@@ -613,6 +613,15 @@ pub const EXC_TREE: &[(&str, Option<&str>)] = &[
     ("MemoryError", Some("Exception")),
     ("NameError", Some("Exception")),
     ("OSError", Some("Exception")),
+    // gh #338 deep band: the socket error family rides the same tree so
+    // a NATIVE raise (gai_flow's name-only EV) catches via the registry
+    // payload walk (exc_class("gaierror").is_subclass(OSError)) — the
+    // vendored socket.py class defs re-exec over these same names, so the
+    // UserClass path and this row agree on the MRO. Rows sit AFTER the
+    // OSError parent (install_exception_classes requires parents first).
+    ("herror", Some("OSError")),
+    ("gaierror", Some("OSError")),
+    ("timeout", Some("OSError")),
     // 02.04 completion: the OSError family (unittest/gettext chain).
     ("FileNotFoundError", Some("OSError")),
     ("PermissionError", Some("OSError")),

@@ -109,7 +109,11 @@ fn parent_of(class: &str) -> Option<&'static str> {
         | "ConnectionAbortedError"
         | "ConnectionRefusedError"
         | "ConnectionResetError"
-        | "ConnectionError" => Some("OSError"),
+ | "ConnectionError" => Some("OSError"),
+ // gh #338 deep band: the socket error family is OSError-derived
+ // (CPython exceptions.c maps gaierror/herror/timeout ⊂ OSError);
+ // EXC_TREE (classes.rs) carries the same rows for the payload walk.
+ "herror" | "gaierror" | "timeout" => Some("OSError"),
         _ => Some("Exception"),
     }
 }
@@ -209,6 +213,13 @@ pub struct ExceptionValue {
     /// arm returns it verbatim instead of repr-ing again (which
     /// double-quoted every JIT-carried miss).
     pub prerendered_str: bool,
+    /// gh #338 deep band: the instance's real class derives from OSError
+    /// (walked off the live TypeRef MRO at instance-recovery time — a
+    /// USER subclass `class E(OSError)` has no tree entry, so the
+    /// class-NAME table alone misses it). CPython's BaseException.__str__
+    /// errno special case fires on isinstance(OSError), which includes
+    /// every user subclass; this flag is the same decision, byte-exact.
+    pub oserror_derived: bool,
 }
 
 impl ExceptionValue {
@@ -252,6 +263,11 @@ impl ExceptionValue {
             raise_line: 0,
             tb: Vec::new(),
             prerendered_str: false,
+            // Name-table default: the builtin OSError family IS derived;
+            // unknown names resolve at instance-recovery time (interp.rs
+            // walks the real TypeRef MRO and overwrites this).
+            oserror_derived: crate::exc_hier::is_subclass(class, "OSError")
+                && parent_of(class).is_some(),
         }
     }
 
@@ -362,7 +378,11 @@ impl ExceptionValue {
         // "Error" and inherits OSError formats errno/strerror/filename).
         // CPython decides by isinstance(OSError); our class-string table
         // (exc_hier.rs OSError parents) is the same closed set.
+        // gh #338 deep band: `oserror_derived` carries the LIVE MRO
+        // decision for user subclasses the name table can't know
+        // (class E(OSError) rendered via its instance).
         if self.class == "OSError"
+            || self.oserror_derived
             || matches!(
                 self.class.as_str(),
                 "PermissionError"

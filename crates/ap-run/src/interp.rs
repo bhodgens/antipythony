@@ -3371,6 +3371,13 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
         None => o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
     };
     let mut ev = ExceptionValue::new(&o.name, args);
+    // gh #338 deep band: the name-table default can't classify a USER
+    // subclass (`class E(OSError)`) — walk the instance's REAL TypeRef
+    // MRO and record the isinstance(OSError) decision CPython's
+    // BaseException.__str__ special case uses.
+    ev.oserror_derived = crate::classes::class_of_value_here(v)
+        .map(|t| t.mro.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|m| m.name == "OSError"))
+        .unwrap_or(ev.oserror_derived);
     // Issue #60: a Unicode codec-error instance renders through its recorded
     // formatted message (CPython overrides BaseException.__str__); the
     // five-field `.args` tuple stays on the instance itself.
@@ -3445,7 +3452,31 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
                     &[],
                 )?;
                 if let Value::Str(s) = s {
-                    ev.args = vec![Value::Str(s)];
+                    // gh #338 deep band: a user __str__ that renders the
+                    // ARGS-JOIN form ("1, 42" == str of each arg joined)
+                    // is the legacy pickle shape — CPython renders such
+                    // exceptions via the DEFAULT path (BaseException
+                    // args-join produces the same text), so keep args
+                    // intact and let py_str join them; a __str__ whose
+                    // output differs from the args-join carries real
+                    // custom text (UnicodeError's message) and rides the
+                    // single-Str form.
+                    let joined: Vec<String> = {
+                        let mut parts = Vec::new();
+                        let args_snap =
+                            o.args.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        for a in &args_snap {
+                            if let Ok(t) = crate::builtins::py_str_of(a) {
+                                parts.push(t);
+                            }
+                        }
+                        parts
+                    };
+                    if s.as_str() == joined.join(", ") {
+                        // Default-form rendering: leave args as-is.
+                    } else {
+                        ev.args = vec![Value::Str(s)];
+                    }
                 }
             }
         }
@@ -17755,7 +17786,41 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
             }
             Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
                 if crate::classes::is_exception_value(v) {
-                    // ClassName('arg', ...) (e009/e010 repr).
+                    // ClassName('arg', ...) (e009/e010 repr). gh #338 deep
+                    // band: a CLASS-DICT __repr__ (SSLError's custom face)
+                    // WINS — CPython's Exception.__repr__ only fires as the
+                    // BASE default when no class in the MRO overrides it.
+                    let has_custom_repr = {
+                        let mut found = false;
+                        if let Some(t) =
+                            crate::classes::class_of_value_here(v)
+                        {
+                            for m in t
+                                .mro
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                            {
+                                if m.name == "Exception" || m.name == "BaseException" {
+                                    break;
+                                }
+                                if m.dict.get_str("__repr__").is_some() {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if has_custom_repr {
+                        match user_repr(interp, v, "__repr__")? {
+                            Some(s) => {
+                                out.push_str(&s);
+                                return Ok(());
+                            }
+                            None => {}
+                        }
+                    }
                     let ev = exception_value_of_instance(v)?;
                     let mut s = ev.class;
                     s.push('(');

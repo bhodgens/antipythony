@@ -692,6 +692,32 @@ fn int_of(v: &Value) -> Result<i64, PyException> {
             .ok_or_else(|| PyException::new("OverflowError", "int too large to convert to C long")),
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
         Value::Float(f) => Ok(*f as i64),
+        // gh #338 deep band: an int-SUBCLASS instance (the vendored
+        // AddressFamily/SocketKind IntEnum mints carry the payload under
+        // __ap_int__) formats through its payload — CPython's %d calls
+        // int(x) which unwraps the subclass. %d on a plain non-number
+        // object still TypeErrors ("a real number is required").
+        Value::Obj(o) => {
+            let stored = {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                match a.get(&Value::Str(crate::PyString::new("__ap_int__"))) {
+                    Some(v) => v.clone(),
+                    None => Value::None,
+                }
+            };
+            match stored {
+                Value::Int(n) => n.to_i64().ok_or_else(|| {
+                    PyException::new("OverflowError", "int too large to convert to C long")
+                }),
+                _ => Err(PyException::new(
+                    "TypeError",
+                    format!(
+                        "%d format: a real number is required, not {}",
+                        v.type_name()
+                    ),
+                )),
+            }
+        }
         other => Err(PyException::new(
             "TypeError",
             format!(
@@ -724,6 +750,36 @@ fn big_int_of(v: &Value) -> Result<(bool, String), PyException> {
                 }
             };
             Ok((neg, mag))
+        }
+        // gh #338 deep band: an int-SUBCLASS instance (the vendored
+        // AddressFamily/SocketKind IntEnum members carry their numeric
+        // payload under __ap_int__) formats through the payload — CPython's
+        // %d/%x/%o call int(x), which unwraps the subclass.
+        Value::Obj(o) => {
+            let stored = {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                match a.get(&Value::Str(crate::PyString::new("__ap_int__"))) {
+                    Some(v) => v.clone(),
+                    None => Value::None,
+                }
+            };
+            match stored {
+                Value::Int(n) => {
+                    let neg = n.is_negative();
+                    let mag = match n.as_big() {
+                        Some(b) => b.to_string(),
+                        None => n.to_i64().unwrap_or(0).unsigned_abs().to_string(),
+                    };
+                    Ok((neg, mag))
+                }
+                _ => Err(PyException::new(
+                    "TypeError",
+                    format!(
+                        "%d format: a real number is required, not {}",
+                        v.type_name()
+                    ),
+                )),
+            }
         }
         Value::Bool(b) => Ok((false, if *b { "1" } else { "0" }.to_string())),
         Value::Float(f) => Ok((*f < 0.0, (*f as i64).unsigned_abs().to_string())),

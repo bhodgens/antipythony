@@ -3475,8 +3475,8 @@ path = "socket.py"
 upstream_path = "socket.py"
 status = "deviated"
 upstream_sha256 = "4a8747dc77383df192b22bb95f4620cadafeffe6b621c61b1f3b8c386393643c"
-deviated_sha256 = "3ade8445661cca15131b4123af169d32ba17a3490cee122c109d1df378c49391"
-note = "gh #338: full darwin constant surface (EAI_*/IPPROTO_*/IPV6_*/IP_*/ETHERTYPE_*/NI_* bands, oracle-pinned Darwin ABI values) + real IntEnum/IntFlag families (AddressFamily/SocketKind/AddressInfo/MsgFlag) + getprotobyname/getservbyname/htonl/if_* helper band. Behavior shims unchanged: the file:// gate performs no network I/O (C-07 _socket gap stands)."
+deviated_sha256 = "2d420d583c87253ceaab2f196f552941cb0543fe3f6e7ca1502049a534057742"
+note = "gh #338 deep band: REAL _socket face (getaddrinfo/getnameinfo/if_nametoindex/if_indextoname/connect over darwin libc via call_socket_band; __ap_cfn__ markers), the socket.socket TYPE face (repr/dup/detach/fileno/os-close/context-manager, CPython errno dialects ENOTCONN 57/EINVAL 22/EBADF 9, real loopback connect), create_connection over the native band (ConnectionRefusedError[61]/gaierror[8] byte-exact), socketpair over real socket-class instances. Prior band: full darwin constant surface + enum kinds (gh #338 first pass). getfqdn/gethostbyname shim (name-resolution face only)."
 
 [[file]]
 path = "socketserver.py"
@@ -3499,8 +3499,8 @@ path = "ssl.py"
 upstream_path = "ssl.py"
 status = "deviated"
 upstream_sha256 = "21d28174e953bcfd042b328676c52584fcd8b4f0457a4db582b7f0acd78854d5"
-deviated_sha256 = "a311ee03e691d590a76c129d85ef46aed97ddc694b9e53baa6a3a81427094f80"
-note = "gh #338: full dir() face - ALERT_DESCRIPTION_*/SSL_ERROR_*/VERIFY_*/OP_*/PROTOCOL_*/CERT_* as real enum classes (oracle-pinned values), Purpose/_ASN1Object, SSLSession/SSLObject/SSLSocket/MemoryBIO class skeletons with correct SSLError dialects, PEM/RAND/cert-time helpers; leaked urllib3-isms removed. The _ssl C TLS engine remains the C-07 gap."
+deviated_sha256 = "f13716db525e688bbfd006da4616474719d660733445ca6ca2b3566c174fa018"
+note = "gh #338 deep band: TLSVersion as _IntEnum (oracle ints 768-772/-1/-2), SSLContext full attribute + method face (security_level/minimum_version/maximum_version/verify_flags/num_tickets/session_stats/get_ca_certs/cert_store_stats/keylog_filename/sni_callback/sslsocket_class/sslobject_class + set_servername_callback ValueError dialect), SSLSocket public-ctor guard + <ssl.SSLSocket fd=...> repr, wrap_socket/wrap_bio arg-validation (check_hostname requires server_hostname / _wrap_bio MemoryBIO TypeError), SSLError.__str__ (args[1]-str-args or repr(args)), get_ciphers() 17-row oracle-pinned band. The _ssl C TLS engine remains the C-07 gap (handshake inert)."
 
 [[file]]
 path = "stat.py"

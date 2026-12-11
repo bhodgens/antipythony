@@ -2211,16 +2211,38 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
             &[
                 "CMSG_LEN", "CMSG_SPACE", "close", "dup", "getdefaulttimeout",
                 "gethostbyaddr", "gethostbyname", "gethostbyname_ex", "gethostname",
-                "getnameinfo", "getprotobyname", "getservbyname", "getservbyport",
-                "htonl", "htons", "if_indextoname", "if_nameindex", "if_nametoindex",
+                "getprotobyname", "getservbyname", "getservbyport",
+                "htonl", "htons", "if_nameindex",
                 "inet_aton", "inet_ntoa", "inet_ntop", "inet_pton", "ntohl", "ntohs",
                 "setdefaulttimeout", "sethostname",
             ]
         } else {
             &["RAND_add", "RAND_bytes", "RAND_status", "_nid2obj", "_txt2obj"]
         };
+        // gh #338 deep band: these names now dispatch through the REAL
+        // _socket face (call_socket_band over darwin libc). The shim's
+        // Python bodies are replaced by __ap_cfn__-prefixed BuiltinFn
+        // markers (the pickle-dump/dumps pattern): the marker's cfn face
+        // reports builtin_function_or_method and call_native_marker strips
+        // the prefix into call_builtin_dotted → call_native("socket", ..).
+        let native_band: &[&str] = &[
+            "getaddrinfo", "getnameinfo", "if_nametoindex", "if_indextoname",
+            "_ap_connect",
+        ];
         if let Some(Value::Obj(mo)) = sys_modules_get(name) {
             if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for &n in native_band {
+                    let m = ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("__ap_cfn__.socket.{n}"),
+                    );
+                    let _ = m
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("__module__"), s("_socket"));
+                    let _ = ns.set(s(n), Value::Obj(m));
+                }
                 for &n in names {
                     // Stamp the EXISTING shim function (replacing it would
                     // drop the Python call target — the shim's body IS the

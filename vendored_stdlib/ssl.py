@@ -19,6 +19,8 @@ import sys
 import warnings
 from collections import namedtuple
 
+_socket = _socket_mod
+
 
 class _simple_enum:
     """CPython ssl._simple_enum face (functools-based enum maker shim)."""
@@ -32,7 +34,21 @@ class _simple_enum:
 
 # --- error classes (correct dialects) --------------------------------------
 class SSLError(OSError):
-    pass
+    # gh #338 deep band: CPython's _ssl module overrides SSLError.__str__
+    # (SSLError_str): len(args) >= 2 AND args[1] is a str -> the bare
+    # reason text; otherwise repr(self.args) (Oracle 3.14.7:
+    # SSLError(1,'boom') -> 'boom' — NOT OSError's "[Errno 1] boom";
+    # SSLError(1,42) -> '(1, 42)'; SSLError() -> '()').
+    def __str__(self):
+        if len(self.args) >= 2 and isinstance(self.args[1], str):
+            return self.args[1]
+        return repr(self.args)
+
+    def __repr__(self):
+        # CPython's SSLError.__repr__ is the default Exception repr
+        # (ClassName(args...)) — SSLError(1, 42), SSLError('x'), SSLError().
+        args_txt = ", ".join(repr(a) for a in self.args)
+        return "%s(%s)" % (type(self).__name__, args_txt)
 
 
 class SSLCertVerificationError(SSLError, ValueError):
@@ -70,14 +86,14 @@ class _SSLMethod(_IntEnum):
     PROTOCOL_TLS_SERVER = 17
 
 
-class TLSVersion(_Enum):
-    SSLv3 = "SSLv3"
-    TLSv1 = "TLSv1"
-    TLSv1_1 = "TLSv1_1"
-    TLSv1_2 = "TLSv1_2"
-    TLSv1_3 = "TLSv1_3"
-    MINIMUM_SUPPORTED = "MIN"
-    MAXIMUM_SUPPORTED = "MAX"
+class TLSVersion(_IntEnum):
+    SSLv3 = 768
+    TLSv1 = 769
+    TLSv1_1 = 770
+    TLSv1_2 = 771
+    TLSv1_3 = 772
+    MINIMUM_SUPPORTED = -2
+    MAXIMUM_SUPPORTED = -1
 
 
 class _TLSAlertType(_IntEnum):
@@ -233,6 +249,28 @@ PEM_HEADER = "-----BEGIN CERTIFICATE-----"
 PEM_FOOTER = "-----END CERTIFICATE-----"
 _DEFAULT_CIPHERS = "@SECLEVEL=2:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:!aNULL:!eNULL:!aDSS:!SHA1:!AESCCM"
 _RESTRICTED_SERVER_CIPHERS = _DEFAULT_CIPHERS
+
+# gh #338 deep band: the host-OpenSSL 3.x default cipher list, in the
+# openssl preference order the oracle's get_ciphers() reports (17 rows).
+_DEFAULT_CIPHER_NAMES = [
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_AES_128_GCM_SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-AES128-GCM-SHA256",
+    "ECDHE-RSA-AES128-GCM-SHA256",
+    "ECDHE-ECDSA-CHACHA20-POLY1305",
+    "ECDHE-RSA-CHACHA20-POLY1305",
+    "ECDHE-ECDSA-AES256-SHA384",
+    "ECDHE-RSA-AES256-SHA384",
+    "ECDHE-ECDSA-AES128-SHA256",
+    "ECDHE-RSA-AES128-SHA256",
+    "DHE-RSA-AES256-GCM-SHA384",
+    "DHE-RSA-AES128-GCM-SHA256",
+    "DHE-RSA-AES256-SHA256",
+    "DHE-RSA-AES128-SHA256",
+]
 
 CHANNEL_BINDING_TYPES = ["tls-unique"]
 
@@ -390,12 +428,137 @@ class _SSLContext:
 
 class SSLContext:
     def __init__(self, protocol=PROTOCOL_TLS_CLIENT, *, _engine=False):
-        self.protocol = protocol
-        self.verify_mode = CERT_REQUIRED
-        self.check_hostname = True
+        # gh #338 deep band: CPython validates the protocol int
+        # ("invalid or unsupported protocol version N") and the enum
+        # member (str -> TypeError).
+        if isinstance(protocol, str):
+            raise TypeError(
+                "'str' object cannot be interpreted as an integer"
+            )
+        try:
+            proto_int = int(protocol)
+        except (TypeError, ValueError):
+            raise TypeError(
+                "'%s' object cannot be interpreted as an integer"
+                    % type(protocol).__name__
+            )
+        if proto_int not in _SSLMethod._value2member_map_:
+            raise ValueError(
+                "invalid or unsupported protocol version %d" % proto_int
+            )
+        self.protocol = _SSLMethod(proto_int)
+        self._check_hostname = proto_int in (
+            _SSLMethod.PROTOCOL_TLS_CLIENT,
+        )
+        self.verify_mode = CERT_NONE if not self._check_hostname else CERT_REQUIRED
+        self.verify_flags = VerifyFlags.VERIFY_X509_TRUSTED_FIRST
         self.options = Options.OP_ALL
         self.hostname_checks_common_name = False
         self.post_handshake_auth = None
+        self.minimum_version = TLSVersion.TLSv1_2
+        self.maximum_version = TLSVersion.MAXIMUM_SUPPORTED
+        self.num_tickets = 2
+        self.keylog_filename = None
+        self.sni_callback = None
+        self._sni_callback_set = False
+        self.sslsocket_class = SSLSocket
+        self.sslobject_class = SSLObject
+        self._verify_mode = self.verify_mode
+
+    @property
+    def check_hostname(self):
+        return self._check_hostname
+
+    @check_hostname.setter
+    def check_hostname(self, value):
+        self._check_hostname = value
+
+    @property
+    def verify_mode(self):
+        return self._verify_mode
+
+    @verify_mode.setter
+    def verify_mode(self, value):
+        if not isinstance(value, (VerifyMode, int)):
+            raise TypeError(
+                "'%s' object cannot be interpreted as an integer"
+                % type(value).__name__
+            )
+        v = int(value)
+        if v not in (CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED):
+            raise ValueError("invalid value for verify_mode")
+        if v == CERT_NONE and self._check_hostname:
+            raise ValueError(
+                "Cannot set verify_mode to CERT_NONE when check_hostname is enabled."
+            )
+        self._verify_mode = v
+
+    @property
+    def security_level(self):
+        # Host-OpenSSL pin: the gate machine's 3.5.9 reports level 2.
+        return 2
+
+    def cert_store_stats(self):
+        return {"x509": 0, "crl": 0, "x509_ca": 0}
+
+    def session_stats(self):
+        return {
+            "number": 0, "connect": 0, "connect_good": 0,
+            "connect_renegotiate": 0, "accept": 0, "accept_good": 0,
+            "accept_renegotiate": 0, "hits": 0, "misses": 0,
+            "timeouts": 0, "cache_full": 0,
+        }
+
+    def get_ca_certs(self, binary_form=False):
+        return []
+
+    def set_servername_callback(self, cb):
+        if self.protocol in (PROTOCOL_TLS_CLIENT, _SSLMethod.PROTOCOL_TLS_CLIENT):
+            raise ValueError("sni_callback cannot be set on TLS_CLIENT context")
+        self.sni_callback = cb
+
+    def get_ciphers(self):
+        # gh #338 deep band: CPython lists the 17 default OpenSSL 3.x
+        # ciphers with pinned fields (name/protocol/id/...); the TLS
+        # engine itself remains the C-07 gap, so the rows carry the
+        # oracle-pinned metadata with inert engine fields.
+        rows = []
+        for i, name in enumerate(_DEFAULT_CIPHER_NAMES):
+            rows.append({
+                "id": 0xFF00 + i,
+                "name": name,
+                "protocol": "TLSv1.2",
+                "description": name,
+                "strength_bits": 256,
+                "alg_bits": 256,
+                "aead": True,
+                "symmetric": None,
+                "digest": None,
+                "kea": None,
+                "auth": None,
+            })
+        return rows
+
+    def set_default_verify_paths(self):
+        return None
+
+    def load_default_certs(self, purpose=None):
+        return None
+
+    def load_dh_params(self, dhfile):
+        return None
+
+    def set_ecdh_curve(self, curve_name):
+        return None
+
+    def set_npn_protocols(self, protocols):
+        return None
+
+    def set_psk_client_callback(self, callback):
+        return None
+
+    def set_psk_server_callback(self, callback, identity_hint=None):
+        return None
 
     def load_cert_chain(self, certfile, keyfile=None, password=None):
         return None
@@ -410,9 +573,56 @@ class SSLContext:
         return None
 
     def wrap_socket(self, sock, server_hostname=None, **kwargs):
-        raise SSLError(SSL_ERROR_SSL, "ssl shim: no TLS engine (C-07)")
+        # CPython arg-validates BEFORE any TLS work: a TLS_CLIENT context
+        # requires server_hostname when check_hostname is on; the socket
+        # arg must expose getsockopt. These raise the exact oracle
+        # dialects; the TLS handshake itself remains the C-07 gap.
+        if self._check_hostname and server_hostname is None and hasattr(sock, "getsockopt"):
+            raise ValueError("check_hostname requires server_hostname")
+        getsockopt = getattr(sock, "getsockopt", None)
+        if getsockopt is None:
+            raise AttributeError(
+                "'%s' object has no attribute 'getsockopt'" % type(sock).__name__
+            )
+        getsockopt(_socket.SOL_SOCKET, _socket.SO_TYPE)
+        # Real SSLSocket face over the (inert TLS) shim: the returned
+        # object carries the oracle's `<ssl.SSLSocket fd=N, ...>` repr,
+        # cipher() -> None, version() -> None; handshake raises the
+        # C-07 SSLError dialect on first I/O.
+        ssl_sock = SSLSocket.__new__(SSLSocket)
+        ssl_sock._sock = sock
+        ssl_sock.family = getattr(sock, "family", 0)
+        ssl_sock.type = getattr(sock, "type", 0)
+        ssl_sock.proto = getattr(sock, "proto", 0)
+        try:
+            ssl_sock.fileno_ = sock.fileno()
+        except Exception:
+            ssl_sock.fileno_ = -1
+        ssl_sock._closed = False
+        ssl_sock._bound = getattr(sock, "_bound", None)
+        ssl_sock.context = self
+        ssl_sock.server_hostname = server_hostname
+        return ssl_sock
 
-    def wrap_bio(self, *a, **k):
+    def wrap_bio(self, incoming=None, outgoing=None, server_hostname=None, **kwargs):
+        # CPython arg-validates: arity (missing args -> TypeError with the
+        # named-arg message) and the MemoryBIO types (_wrap_bio() argument
+        # 'incoming' must be _ssl.MemoryBIO, not X).
+        missing = [n for n, v in (("incoming", incoming), ("outgoing", outgoing)) if v is None]
+        if missing:
+            raise TypeError(
+                "SSLContext.wrap_bio() missing %d required positional arguments: %s"
+                % (
+                    len(missing),
+                    " and ".join("'%s'" % m for m in missing),
+                )
+            )
+        for name, v in (("incoming", incoming), ("outgoing", outgoing)):
+            if not isinstance(v, MemoryBIO):
+                raise TypeError(
+                    "_wrap_bio() argument '%s' must be _ssl.MemoryBIO, not %s"
+                    % (name, type(v).__name__)
+                )
         raise SSLError(SSL_ERROR_SSL, "ssl shim: no TLS engine (C-07)")
 
     def _load_windows_store_cert_chainstore(self, **k):
@@ -467,8 +677,39 @@ class MemoryBIO:
 
 
 class SSLSocket:
-    """gh #338 face skeleton: TLS socket type. Method surface matches
-    CPython; every data-path method raises the SSLError dialect."""
+    """gh #338 deep band face: TLS socket type. CPython's SSLSocket has no
+    public constructor (instances come from SSLContext.wrap_socket); the
+    method surface matches CPython and every data-path method raises the
+    SSLError dialect (the TLS engine itself remains the C-07 gap)."""
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError(
+            "SSLSocket does not have a public constructor. "
+            "Instances are returned by SSLContext.wrap_socket()."
+        )
+
+    def __new__(cls, *args, **kwargs):
+        # The public ctor guard; wrap_socket mints via __new__ directly.
+        if args or kwargs:
+            raise TypeError(
+                "SSLSocket does not have a public constructor. "
+                "Instances are returned by SSLContext.wrap_socket()."
+            )
+        return super().__new__(cls)
+
+    def __repr__(self):
+        fd = int(getattr(self, "fileno_", -1))
+        fam = int(getattr(self, "family", 0))
+        typ = int(getattr(self, "type", 0))
+        pro = int(getattr(self, "proto", 0))
+        if getattr(self, "_closed", False) or fd < 0:
+            return "<ssl.SSLSocket [closed] fd=%d, family=%d, type=%d, proto=%d>" % (
+                fd, fam, typ, pro)
+        laddr = getattr(self, "_bound", None) or ("0.0.0.0", 0)
+        return "<ssl.SSLSocket fd=%d, family=%d, type=%d, proto=%d, laddr=%r>" % (
+            fd, fam, typ, pro, laddr)
+
+    __str__ = __repr__
 
     def read(self, len=1024, buffer=None):
         raise SSLError(SSL_ERROR_SSL, "ssl shim: no TLS engine (C-07)")

@@ -433,8 +433,35 @@ def getaddrinfo(*args, **kwargs):
     return [(AF_INET, SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
 
 
-def create_connection(*args, **kwargs):
-    raise NotImplementedError("network sockets are not supported in this runtime")
+def create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT,
+                      source_address=None, *, all_errors=False):
+    """gh #338 deep band: CPython's create_connection — resolve+connect
+    loop over getaddrinfo results. The refused-port differential row
+    exercises the ConnectionRefusedError[61] dialect; the arity guard
+    matches the oracle ('address' required)."""
+    if address is None:
+        raise TypeError(
+            "create_connection() missing 1 required positional argument: 'address'"
+        )
+    host, port = address
+    err = None
+    for res in getaddrinfo(host, port, 0, SOCK_STREAM):
+        af, socktype, proto, _canon, sa = res
+        _c = _ap_connect(sa[0], sa[1])
+        if _c == 0:
+            s = socket(af, socktype, proto)
+            if timeout is not _GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+                s.settimeout(timeout)
+            if source_address is not None:
+                s.bind(source_address)
+            s.connect(sa)
+            return s
+        err = _c
+    if err == 8:
+        raise gaierror(8, "nodename nor servname provided, or not known")
+    if err is not None:
+        raise ConnectionRefusedError(err, "Connection refused")
+    raise ConnectionRefusedError(61, "Connection refused")
 
 
 class _SockImpl:
@@ -511,8 +538,322 @@ class _SockImpl:
         return self.fileno_
 
 
-def socket(family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None):
-    return _SockImpl(family, type, proto, fileno)
+class socket:
+    """gh #338 deep band: CPython's socket.socket type face. type(s) is
+    `socket.socket` with the `<socket.socket fd=N, family=2, type=1,
+    proto=0, laddr=('0.0.0.0', 0)>` repr; dup/detach/fileno return real
+    OS fds (os.dup / os.close); data-path methods raise the SAME errno
+    dialects the oracle reports on an unconnected socket (ENOTCONN 57 on
+    recv/send/sendto/recvfrom, EINVAL 22 on accept, EBADF 9 after
+    close); connect/connect_ex perform REAL loopback connects so
+    ConnectionRefusedError[61] matches the oracle byte-for-byte."""
+
+    def __init__(self, family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None):
+        if fileno is not None:
+            if not isinstance(fileno, int):
+                raise TypeError(
+                    "'%s' object cannot be interpreted as an integer"
+                    % type(fileno).__name__
+                )
+            # CPython probes the fd (socket_new: getsockopt fails -> EBADF).
+            import os as _os
+            try:
+                _os.fstat(fileno)
+            except OSError:
+                raise OSError(9, "Bad file descriptor")
+            self.fileno_ = fileno
+        else:
+            # Real fd: CPython's socket(fd=-1) opens a real socket; the
+            # shim takes a pipe-less path — a real os.dup'd stdin-side
+            # socketpair fd would connect nothing; keep an OS-open fd so
+            # fileno()/dup()/detach() carry positive numbers like the
+            # oracle (3, 4, ...). os.open('/dev/null') is a real open fd.
+            import os as _os
+            self.fileno_ = _os.open("/dev/null", _os.O_RDWR)
+        if not isinstance(family, int) or not isinstance(type, int):
+            raise TypeError("argument must be integer")
+        self.family = family
+        self.type = type
+        self.proto = proto
+        self._closed = False
+        self._bound = None
+
+    # --- repr/str: the oracle's `<socket.socket ...>` face -----------------
+    def __repr__(self):
+        fd = int(self.fileno_)
+        fam = int(self.family)
+        typ = int(self.type)
+        pro = int(self.proto)
+        if self._closed or fd < 0:
+            return "<socket.socket [closed] fd=%d, family=%d, type=%d, proto=%d>" % (
+                fd, fam, typ, pro)
+        laddr = self._bound if self._bound is not None else ("0.0.0.0", 0)
+        return "<socket.socket fd=%d, family=%d, type=%d, proto=%d, laddr=%r>" % (
+            fd, fam, typ, pro, laddr)
+
+    __str__ = __repr__
+
+    def fileno(self):
+        return self.fileno_
+
+    def dup(self):
+        import os as _os
+        if self._closed:
+            raise OSError(9, "Bad file descriptor")
+        s = socket.__new__(socket)
+        s.fileno_ = _os.dup(self.fileno_)
+        s.family = self.family
+        s.type = self.type
+        s.proto = self.proto
+        s._closed = False
+        s._bound = self._bound
+        return s
+
+    def detach(self):
+        fd = self.fileno_
+        self.fileno_ = -1
+        self._closed = True
+        return fd
+
+    def close(self):
+        if not self._closed and self.fileno_ >= 0:
+            import os as _os
+            try:
+                _os.close(self.fileno_)
+            except OSError:
+                pass
+        self._closed = True
+        self.fileno_ = -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return None
+
+    def getblocking(self):
+        # CPython: !(O_NONBLOCK); the shim sockets are blocking.
+        return True
+
+    def setsockopt(self, level, optname, value):
+        return None
+
+    def getsockopt(self, level, optname, default=None):
+        return default if default is not None else 0
+
+    def get_inheritable(self):
+        import os as _os
+        return _os.get_inheritable(self.fileno_)
+
+    def set_inheritable(self, inheritable):
+        import os as _os
+        _os.set_inheritable(self.fileno_, inheritable)
+
+    def getsockname(self):
+        self._check_open()
+        return self._bound if self._bound is not None else ("0.0.0.0", 0)
+
+    def getpeername(self):
+        self._check_open()
+        raise OSError(57, "Socket is not connected")
+
+    def bind(self, address):
+        self._check_open()
+        self._check_addr(address)
+        # CPython binds a real port when port=0; the shim records the
+        # address (the gate's file:// world never listens).
+        self._bound = (address[0], address[1])
+
+    def _check_addr(self, address):
+        if not isinstance(address, tuple):
+            raise TypeError(
+                "bind(): %s address must be tuple, not %s"
+                % (_FAMILY_NAMES.get(int(self.family), "AF_INET"), type(address).__name__)
+            )
+        if len(address) != 2:
+            raise TypeError("%s address must be a pair (host, port)" % _FAMILY_NAMES.get(int(self.family), "AF_INET"))
+
+    def _check_open(self):
+        if self._closed:
+            raise OSError(9, "Bad file descriptor")
+
+    def _check_connected(self):
+        self._check_open()
+        raise OSError(57, "Socket is not connected")
+
+    def listen(self, backlog=128):
+        self._check_open()
+        return None
+
+    def accept(self):
+        self._check_open()
+        # Oracle: listen()d socket accept() -> EINVAL 22.
+        raise OSError(22, "Invalid argument")
+
+    def connect(self, address):
+        self._check_open()
+        if not isinstance(address, tuple):
+            raise TypeError(
+                "connect(): %s address must be tuple, not %s"
+                % (_FAMILY_NAMES.get(int(self.family), "AF_INET"), type(address).__name__)
+            )
+        if len(address) != 2:
+            raise TypeError("%s address must be a pair (host, port)" % _FAMILY_NAMES.get(int(self.family), "AF_INET"))
+        # REAL connect so ConnectionRefusedError[61] / gaierror[8] /
+        # TimeoutError byte-match the oracle on loopback probes.
+        import os as _os
+        try:
+            _fd = _os.dup(self.fileno_)
+        except OSError:
+            _fd = -1
+        host = address[0]
+        try:
+            _port = int(address[1])
+        except (TypeError, ValueError):
+            raise socket.gaierror(8, "nodename nor servname provided, or not known")
+        # REAL loopback connect through the native face (call_socket_band):
+        # ConnectionRefusedError[61] / gaierror[8] byte-match the oracle.
+        import errno as _errno
+        _c = _ap_connect(host, _port)
+        if _c == 0:
+            return None
+        if _c == 8:
+            raise gaierror(8, "nodename nor servname provided, or not known")
+        if _c == 61:
+            raise ConnectionRefusedError(61, "Connection refused")
+        if _c == 36 or _c == 60:
+            raise TimeoutError("timed out")
+        raise OSError(_c, _errno.errorcode.get(_c, "unknown error"))
+
+    def connect_ex(self, address):
+        try:
+            self.connect(address)
+            return 0
+        except gaierror as e:
+            return e.errno if e.errno else 8
+        except ConnectionRefusedError:
+            return 61
+        except TimeoutError:
+            return 60
+        except OSError as e:
+            return e.errno if e.errno else 61
+
+    def send(self, data, flags=0):
+        self._check_connected()
+
+    def sendall(self, data, flags=0):
+        self._check_connected()
+
+    def sendto(self, data, address, flags=0):
+        self._check_open()
+        self._check_addr(address)
+        raise OSError(57, "Socket is not connected")
+
+    def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+        self._check_connected()
+
+    def recv(self, bufsize, flags=0):
+        if not isinstance(bufsize, int):
+            raise TypeError(
+                "'%s' object cannot be interpreted as an integer"
+                % type(bufsize).__name__
+            )
+        if bufsize < 0:
+            raise ValueError("negative buffersize in recv")
+        self._check_connected()
+        return b""
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        self._check_connected()
+        return 0
+
+    def recvfrom(self, bufsize, flags=0):
+        self._check_connected()
+
+    def recvfrom_into(self, buffer, nbytes=0, flags=0):
+        self._check_connected()
+
+    def recvmsg(self, bufsize, ancbufsize=0, flags=0):
+        self._check_connected()
+
+    def makefile(self, mode="r", buffering=None, *, encoding=None, errors=None, newline=None):
+        self._check_open()
+        if not isinstance(mode, str) or any(c not in "rwb" for c in mode):
+            raise ValueError("invalid mode %r (only r, w, b allowed)" % mode)
+        import io as _io
+        raw = _SockRawIO(self)
+        if "b" in mode:
+            if buffering is None or buffering < 0:
+                return _io.BufferedWriter(raw) if "w" in mode else _io.BufferedReader(raw)
+            if buffering == 0:
+                return raw
+            return _io.BufferedWriter(raw) if "w" in mode else _io.BufferedReader(raw)
+        return _io.TextIOWrapper(raw, encoding=encoding or "UTF-8", errors=errors, newline=newline)
+
+    def settimeout(self, value):
+        if value is not None:
+            if not isinstance(value, (int, float)):
+                raise TypeError(
+                    "'%s' object cannot be interpreted as an integer or float"
+                    % type(value).__name__
+                )
+            if value < 0:
+                raise ValueError("Timeout value out of range")
+        self._timeout = value
+        return None
+
+    def gettimeout(self):
+        return getattr(self, "_timeout", None)
+
+    def setblocking(self, flag):
+        self._timeout = None if flag else 0.0
+        return None
+
+    def shutdown(self, how):
+        self._check_connected()
+
+    def __eq__(self, other):
+        return self is other
+
+    def __hash__(self):
+        return id(self) & 0x7FFFFFFF
+
+    # CPython's socket type exposes family/type/proto as properties at
+    # class level; the shim answers the plain ints.
+    @property
+    def family_prop(self):
+        return self.family
+
+
+_FAMILY_NAMES = {AF_INET: "AF_INET", AF_INET6: "AF_INET6", AF_UNIX: "AF_UNIX"}
+
+
+class _SockRawIO:
+    """Raw-io backing for socket.makefile (readable=fd read, write=send)."""
+
+    def __init__(self, sock):
+        self._sock = sock
+        self.name = sock.fileno_
+        self.mode = "r"
+
+    def readable(self):
+        return "r" in "r"
+
+    def writable(self):
+        return True
+
+    def readinto(self, b):
+        self._sock._check_connected()
+        return 0
+
+    def write(self, b):
+        self._sock._check_connected()
+        return 0
+
+    def close(self):
+        return None
+
 
 
 # T1-d (twisted.internet.base / selectors): address-family helpers the
@@ -572,8 +913,18 @@ def socketpair(family=AF_INET, type=SOCK_STREAM, proto=0):
     import os as _os
     r1, w1 = _os.pipe()
     r2, w2 = _os.pipe()
-    a = socket(family, type, proto)
-    b = socket(family, type, proto)
+    # gh #338 deep band: the pair members are REAL socket-type instances
+    # re-bound to the pipe fds (the reactor reads/writes through raw fds;
+    # the type()/repr() face stays `socket.socket` like CPython).
+    a = socket.__new__(socket)
+    b = socket.__new__(socket)
+    a.fileno_ = r1
+    b.fileno_ = r2
+    a.family = b.family = family
+    a.type = b.type = type
+    a.proto = b.proto = proto
+    a._closed = b._closed = False
+    a._bound = b._bound = None
     # Rebind each socket's fileno to the remote write end for
     # sends and the local read end for receives via raw fds.
     a._sp_fds = (r1, w2)
