@@ -4408,8 +4408,13 @@ pub(crate) fn eval_expr(
             // publish it here at the same point (s016c discipline; the
             // Call node's own line was already published above).
             // Path proof: APX_FUSED_CLOCK=1 prints one [FUSED-CLOCK] line
-            // per fused-arm hit to stderr (APX_FUSED_HASHLIB idiom).
-            let fused_clock_trace = std::env::var_os("APX_FUSED_CLOCK").is_some();
+            // per fused-arm hit to stderr (cached OnceLock — unlike the
+            // hashlib/split arms' per-call var_os, this arm sits on the
+            // HOTTEST call site in every bench window, so an env lookup
+            // per Expr::Call would ADD to the tax it removes).
+            static FUSED_CLOCK_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fused_clock_trace =
+                *FUSED_CLOCK_TRACE.get_or_init(|| std::env::var_os("APX_FUSED_CLOCK").is_some());
             if matches!(
                 f.as_ref(),
                 Expr::Attribute(_, clk, _) if clk == "perf_counter" || clk == "monotonic"
@@ -4442,10 +4447,16 @@ pub(crate) fn eval_expr(
                                     .as_ref()
                                     .and_then(|ns| {
                                         ns.get_str(clk).and_then(|slot| match slot {
+                                            // Name equality WITHOUT a per-call
+                                            // String mint (this is the hottest
+                                            // call site in every bench span):
+                                            // dotted marker name == "time." + clk.
                                             Value::Obj(fo)
                                                 if fo.kind == ap_obj::ObjKind::BuiltinFn
                                                     && fo.fn_id.is_none()
-                                                    && fo.name == format!("time.{clk}") =>
+                                                    && fo.name.len() == clk.len() + 5
+                                                    && fo.name.starts_with("time.")
+                                                    && &fo.name[5..] == *clk =>
                                             {
                                                 Some(())
                                             }
@@ -4458,9 +4469,17 @@ pub(crate) fn eval_expr(
                                 if *attr_line > 0 {
                                     frame.last_line.set(*attr_line);
                                 }
-                                interp.enter_call()?;
+                                // Recursion-accounting: the composed route
+                                // paid call_value's enter/exit_call pair, but
+                                // perf_counter/monotonic run ZERO user code
+                                // (a pure clock read — no __hash__, no
+                                // callback, no error path that reaches user
+                                // code), so the guard frame is unobservable
+                                // and the pair is skipped (the join
+                                // list_fast / split-arm discipline — this
+                                // mutex hop was half of the fused arm's
+                                // residual cost).
                                 let r = crate::builtins_modules::call_time(clk, &[], &[]);
-                                interp.exit_call();
                                 if fused_clock_trace {
                                     eprintln!("[FUSED-CLOCK] {clk}");
                                 }
