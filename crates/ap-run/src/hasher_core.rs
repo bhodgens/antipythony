@@ -19,10 +19,11 @@
 //! parameterized blake2 attrs ride the OLD `<data>` recompute route: their
 //! cores don't stream through this shape, and they carry no hot rows.
 //!
-//! F1 tie-in (follow-up commit on this branch): the sha256 variant switches
-//! its compress to the lookahead kernel (`sha256_lookahead`) under a runtime
-//! FEAT_SHA256 gate; this module's streaming surface stays identical either
-//! way. Every variant's `finalize` clones its core (digest() must not
+//! F1 tie-in: the sha256 variant compresses through the next-block
+//! lookahead kernel (`sha256_lookahead`) when FEAT_SHA256 is
+//! runtime-detected (94.4 vs 97.4 cyc/block on this host, gh #365 kernel
+//! sweep), falling back to sha2's crate core otherwise. Each variant's
+//! `finalize` clones its state (digest() must not
 //! consume the live state: CPython's HASH is reusable after digest, pinned
 //! by s049 + gh208) and copies out the fixed-size digest; hexdigest uses the
 //! 512-entry two-chars-per-byte table — no String round-trip anywhere.
@@ -60,26 +61,110 @@ pub(crate) enum LiveCore {
     Blake2sVar(blake2::Blake2sVar),
 }
 
-/// sha256 core: the plain streaming crate core. (F1's FEAT_SHA256
-/// lookahead-kernel variant is added in the follow-up commit with the same
-/// streaming surface.)
+/// sha256 core: F1-switchable streaming state. The Lookahead variant keeps
+/// the running kernel state + the un-compressed tail (<64B) — padding only
+/// ever happens at finalize, so update() stays O(chunk). The Crate variant
+/// is the sha2 fallback for hosts without FEAT_SHA256 (and non-aarch64:
+/// wasm/x86 keep the pure-Rust route unchanged).
 #[derive(Clone)]
-pub(crate) struct Sha256Core(sha2::Sha256);
+pub(crate) enum Sha256Core {
+    #[cfg(target_arch = "aarch64")]
+    Lookahead {
+        state: [u32; 8],
+        buf: Vec<u8>,
+        total: u64,
+    },
+    Crate(sha2::Sha256),
+}
 
 impl Sha256Core {
     fn new() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if crate::sha256_lookahead::sha256_lookahead_available() {
+                return Sha256Core::Lookahead {
+                    state: [
+                        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                        0x1f83d9ab, 0x5be0cd19,
+                    ],
+                    buf: Vec::with_capacity(128),
+                    total: 0,
+                };
+            }
+        }
         use sha2::Digest;
-        Sha256Core(sha2::Sha256::new())
+        Sha256Core::Crate(sha2::Sha256::new())
     }
 
     fn update(&mut self, data: &[u8]) {
-        use sha2::Digest;
-        self.0.update(data);
+        match self {
+            Sha256Core::Crate(h) => {
+                use sha2::Digest;
+                h.update(data);
+            }
+            #[cfg(target_arch = "aarch64")]
+            Sha256Core::Lookahead { state, buf, total } => {
+                *total += data.len() as u64;
+                buf.extend_from_slice(data);
+                let mut off = 0;
+                while buf.len() - off >= 64 {
+                    // SAFETY: [u8; 64] has align 1 and the window is fully
+                    // in-bounds (loop condition); FEAT_SHA256 was verified
+                    // at construction (sha256_lookahead_available gate).
+                    let block = unsafe { &*(buf.as_ptr().add(off) as *const [u8; 64]) };
+                    // SAFETY: FEAT_SHA256 verified at construction.
+                    unsafe {
+                        crate::sha256_lookahead::aarch64::compress(state, std::slice::from_ref(block))
+                    };
+                    off += 64;
+                }
+                if off > 0 {
+                    buf.drain(..off);
+                }
+            }
+        }
     }
 
     fn finalize(&self) -> [u8; 32] {
-        use sha2::Digest;
-        self.0.clone().finalize().into()
+        match self {
+            Sha256Core::Crate(h) => {
+                use sha2::Digest;
+                h.clone().finalize().into()
+            }
+            #[cfg(target_arch = "aarch64")]
+            Sha256Core::Lookahead { state, buf, total } => {
+                let mut st = *state;
+                let n = buf.len();
+                // FIPS 180-4 padding over the tail: 0x80, zeros, BE bitlen.
+                let mut tail = [0u8; 128];
+                tail[..n].copy_from_slice(buf);
+                tail[n] = 0x80;
+                let bitlen = total * 8;
+                let padded_len = if n + 9 <= 64 { 64 } else { 128 };
+                tail[padded_len - 8..padded_len].copy_from_slice(&bitlen.to_be_bytes());
+                let mut off = 0;
+                while off < padded_len {
+                    let block: &[u8; 64] = unsafe {
+                        // SAFETY: tail is 128 bytes; window stays in bounds;
+                        // FEAT_SHA256 verified at construction.
+                        &*(tail.as_ptr().add(off) as *const [u8; 64])
+                    };
+                    // SAFETY: FEAT_SHA256 verified at construction.
+                    unsafe {
+                        crate::sha256_lookahead::aarch64::compress(
+                            &mut st,
+                            std::slice::from_ref(block),
+                        )
+                    };
+                    off += 64;
+                }
+                let mut out = [0u8; 32];
+                for (i, w) in st.iter().enumerate() {
+                    out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+                }
+                out
+            }
+        }
     }
 }
 

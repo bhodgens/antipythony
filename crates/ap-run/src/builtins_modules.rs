@@ -20844,6 +20844,21 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
         // sha1-asm kernel on aarch64 macOS / OpenSSL elsewhere; the default
         // no-ffi build keeps the sha1 crate below).
         "sha1" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha1_hex(data),
+        // gh #365 F1 (W5): default-build sha256 rides the FEAT_SHA256
+        // next-block-lookahead kernel when the CPU has it (byte-exact,
+        // 94.4 vs 97.4 cyc/block measured on this host — gh #365 kernel
+        // sweep); the sha2-crate arm below stays the fallback. Table-hex
+        // encode straight from the 32 raw bytes.
+        "sha256" if !cfg!(feature = "crypto-ffi") => {
+            if let Some(raw) = crate::sha256_lookahead::sha256_oneshot_fast(data) {
+                return crate::hasher_core::hex_lower(&raw);
+            }
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(data);
+            let out: [u8; 32] = h.finalize().into();
+            crate::hasher_core::hex_lower(&out)
+        }
         "md5" => {
             use md5::Digest;
             let mut h = md5::Md5::new();
@@ -21023,6 +21038,11 @@ fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
                 h.finalize().to_vec()
             }
             "sha256" => {
+                // gh #365 F1: FEAT_SHA256 lookahead kernel first, sha2 crate
+                // fallback (byte-identical outputs; runtime gate).
+                if let Some(raw) = crate::sha256_lookahead::sha256_oneshot_fast(data) {
+                    return raw.to_vec();
+                }
                 use sha2::Digest;
                 let mut h = sha2::Sha256::new();
                 h.update(data);
