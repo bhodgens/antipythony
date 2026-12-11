@@ -1388,6 +1388,61 @@ fn exec_stmt(
             // an annotated attr EXISTS; TypedDict.__new__ pops
             // ns['__annotations__'] even for classes whose annotations were
             // seeded elsewhere, so just ensure the ns dict always carries it.
+            // gh #348 (fw3 stragglers, tractable slice): MODULE-level
+            // AnnAssign records the same way into the module globals —
+            // CPython 3.14 materializes module.__annotations__ lazily but
+            // dir()/annotationlib.get_annotations(mod) must see the row, and
+            // the synthesized __annotate__ callable must exist (PEP 649
+            // module face; the oracle answers __annotate__(Format.VALUE)
+            // with the dict and raises NotImplementedError for STRING).
+            if frame.class_ns.is_none() {
+                let tname = match target {
+                    ap_ir::Target::Name(n) => Some(n.clone()),
+                    _ => None,
+                };
+                if let Some(tn) = tname {
+                    let anns = match frame.globals.get(&Value::Str(PyString::new(
+                        "__annotations__",
+                    ))) {
+                        Some(Value::Dict(d)) => d,
+                        _ => {
+                            let d = PyDict::new();
+                            let _ = frame.globals.set(
+                                Value::Str(PyString::new("__annotations__")),
+                                Value::Dict(d.clone()),
+                            );
+                            // Synthesize the module __annotate__ marker (PEP
+                            // 649): a BuiltinFn marker whose dispatch (the
+                            // __ap_fn_annotate__ arm below) reads the owner's
+                            // __annotations__ — bound to the module dict via
+                            // slice_parts[0] like the function flavor.
+                            let marker = ap_obj::PyObject::new(
+                                ap_obj::ObjKind::BuiltinFn,
+                                "__ap_mod_annotate__",
+                            );
+                            {
+                                let mut parts = marker
+                                    .slice_parts
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if parts.is_empty() {
+                                    parts.push(Value::Dict(d.clone()));
+                                }
+                            }
+                            let _ = frame.globals.set(
+                                Value::Str(PyString::new("__annotate__")),
+                                Value::Obj(marker),
+                            );
+                            d
+                        }
+                    };
+                    let ann_str = ap_ir::dump_expr_inline(&_ann.expr);
+                    let _ = anns.set(
+                        Value::Str(PyString::new(tn)),
+                        Value::Str(PyString::new(ann_str)),
+                    );
+                }
+            }
             if let Some(cns) = &frame.class_ns {
                 let tname = match target {
                     ap_ir::Target::Name(n) => Some(n.clone()),
@@ -8183,7 +8238,7 @@ fn call_value_inner_impl(
                     // annotation dict (functools.singledispatch
                     // register(func) probe). v0 returns __annotations__
                     // (source-string values, get_type_hints resolves).
-                    if o.name == "__ap_fn_annotate__" {
+                    if o.name == "__ap_fn_annotate__" || o.name == "__ap_mod_annotate__" {
                         // 02.08f (s026): get_type_hints passes Format.VALUE —
                         // string annotations (a: "int") must be EVAL'D against
                         // the function's globals, not returned as ForwardRef.
