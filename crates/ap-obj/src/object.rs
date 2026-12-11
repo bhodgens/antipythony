@@ -255,6 +255,14 @@ impl PyObject {
             // of a user def stays `method`.
             ObjKind::BuiltinFn => "builtin_function_or_method".to_string(),
             ObjKind::BoundMethod => {
+                // gh #286: re.Pattern methods are CPython method_descriptors
+                // — their BOUND face reports `builtin_method` (unlike plain
+                // builtin methods like ''.join, which report
+                // builtin_function_or_method). The runtime's Pattern bound
+                // markers are name-keyed "re.Pattern.<m>".
+                if self.name.starts_with("re.Pattern.") {
+                    return "builtin_method".to_string();
+                }
                 let builtin_bound =
                     match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                         Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
