@@ -2095,17 +2095,20 @@ fn min_max(args: &[Value], kwargs: &[(String, Value)], is_min: bool) -> BResult 
     let first = candidates
         .first()
         .ok_or_else(|| raise("ValueError", format!("{name}() arg is an empty sequence")))?;
+    // gh #279 en-route: keyed min/max — precompute the FIRST candidate's key
+    // (the old loop left best_key None and silently compared RAW values
+    // against keyed candidates: max([1,2,3], key=lambda x: -x) returned 2).
     let mut best = first.clone();
-    let mut best_key: Option<Value> = None;
+    let mut best_key: Option<Value> = match key_fn {
+        Some(f) => Some(call_key_stub(f, first)?),
+        None => None,
+    };
     for c in &candidates[1..] {
-        let (bc, cc) = if let Some(f) = key_fn {
-            // key function is called by the executor through interp; here
-            // we can't — the wrapper in interp.rs handles keyed forms.
-            (best_key.clone(), Some(call_key_stub(f, c)?))
-        } else {
-            (None, None)
+        let cc = match key_fn {
+            Some(f) => Some(call_key_stub(f, c)?),
+            None => None,
         };
-        let (l, r) = match (&bc, &cc) {
+        let (l, r) = match (&best_key, &cc) {
             (Some(l), Some(r)) => (l.clone(), r.clone()),
             _ => (best.clone(), c.clone()),
         };
@@ -2118,18 +2121,16 @@ fn min_max(args: &[Value], kwargs: &[(String, Value)], is_min: bool) -> BResult 
         if take {
             best = c.clone();
             best_key = cc;
-        } else if best_key.is_none() {
-            best_key = None;
         }
     }
     Ok(best)
 }
 
-fn call_key_stub(_f: &Value, _v: &Value) -> Result<Value, Flow> {
-    // Keyed min/max route through the interpreter in interp.rs; this stub
-    // is only reachable when key=None was passed positionally (impossible
-    // in v0 corpus). Keeping the signature for future wiring.
-    Err(raise("SystemError", "key functions in min/max: v0 gap"))
+fn call_key_stub(f: &Value, v: &Value) -> Result<Value, Flow> {
+    // gh #279 en-route: keyed min/max (Sniffer._guess_delimiter's
+    // max(items, key=...), enum._proto_member) — call the key fn through
+    // the interpreter (single positional).
+    crate::interp::call_value_pub3(f, std::slice::from_ref(v))
 }
 
 pub fn builtin_sum(args: &[Value]) -> BResult {
@@ -8671,6 +8672,112 @@ pub fn call_builtin(
         // 02.08-full part 1: complex(x[, y]) — Opaque (re, im) pair with
         // repr/.real/.imag surfaces (s001 repr(1j), s029 attrgetter("real")).
         "complex" => {
+            // gh #279 en-route: complex(str) PARSES the string (CPython:
+            // complex("1") == 1+0j, complex("1+2j") == 1+2j) — the old arm
+            // silently answered 0j for every str. Sniffer's has_header uses
+            // complex(cell) as its numeric-probe (csv battery row).
+            if let Some(Value::Str(sv)) = args.first() {
+                let mut t = sv.as_str().trim().to_string();
+                if t.starts_with('(') && t.ends_with(')') {
+                    t = t[1..t.len() - 1].trim().to_string();
+                }
+                if t.is_empty() {
+                    return Err(raise("ValueError", "complex() arg is a malformed string"));
+                }
+                if true {
+                    // split at the last +/- that starts the imaginary part
+                    // (keep a leading sign; honor j/J and e/E exponents by
+                    // scanning right-to-left for the top-level split).
+                    let bytes = t.as_bytes();
+                    let mut split: Option<usize> = None;
+                    for (idx, ch) in bytes.iter().enumerate().rev() {
+                        if *ch == b'j' || *ch == b'J' {
+                            // walk back over the imaginary number's chars
+                            let mut start = idx;
+                            // walk back over the imaginary NUMBER (digits,
+                            // dot, exponent); an exponent sign must follow
+                            // e/E to be consumed.
+                            while start > 0 {
+                                let c = bytes[start - 1];
+                                let exp_sign = (c == b'+' || c == b'-')
+                                    && start >= 2
+                                    && (bytes[start - 2] == b'e' || bytes[start - 2] == b'E');
+                                if c.is_ascii_digit() || c == b'.' || exp_sign {
+                                    start -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if start > 0 && (bytes[start - 1] == b'+' || bytes[start - 1] == b'-')
+                            {
+                                split = Some(start - 1);
+                            } else {
+                                split = Some(0);
+                            }
+                            break;
+                        }
+                    }
+                    let parse_part = |s: &str| -> Option<f64> {
+                        let s = s.trim();
+                        if s.is_empty() || s == "+" || s == "-" {
+                            return if s == "-" { Some(-0.0) } else { Some(0.0) };
+                        }
+                        s.parse::<f64>().ok()
+                    };
+                    let (re, im) = match split {
+                        None => match parse_part(&t) {
+                            Some(v) => (v, 0.0),
+                            None => {
+                                return Err(raise(
+                                    "ValueError",
+                                    "complex() arg is a malformed string",
+                                ));
+                            }
+                        },
+                        Some(sp) if sp > 0 => {
+                            let sign = if bytes[sp] == b'-' { -1.0 } else { 1.0 };
+                            let re_part = match parse_part(&t[..sp]) {
+                                Some(v) => v,
+                                None => {
+                                    return Err(raise(
+                                        "ValueError",
+                                        "complex() arg is a malformed string",
+                                    ));
+                                }
+                            };
+                            let mut im_str = t[sp + 1..].trim().to_string();
+                            im_str.pop(); // drop the j/J
+                            let im_part = match parse_part(&im_str) {
+                                Some(v) if im_str.trim() != "" => v,
+                                Some(_) | None => 1.0,
+                            };
+                            (re_part, sign * im_part)
+                        }
+                        // bare imaginary (no sign split): the whole token
+                        // before j is the imaginary number ("2j" -> 2j).
+                        Some(0) => {
+                            let idx_j = t.rfind(|c| c == 'j' || c == 'J').unwrap_or(t.len());
+                            let mut im_str = t[..idx_j].trim().to_string();
+                            let im_part = if im_str.is_empty() {
+                                1.0
+                            } else {
+                                match parse_part(&im_str) {
+                                    Some(v) => v,
+                                    None => {
+                                        return Err(raise(
+                                            "ValueError",
+                                            "complex() arg is a malformed string",
+                                        ));
+                                    }
+                                }
+                            };
+                            (0.0, im_part)
+                        }
+                        Some(_) => (0.0, 0.0),
+                    };
+                    return Ok(crate::builtins_modules::make_complex_value(re, im));
+                }
+            }
             let re = match args.first() {
                 None => 0.0,
                 Some(v) => match v {
