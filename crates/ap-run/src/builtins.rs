@@ -1872,9 +1872,20 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     if let Some(first) = args.first() {
         match first {
             Value::Dict(m) => {
+                // gh #359 FB2: copy-build through the bulk face (one lock
+                // / one reserve / one epoch; same pair ORDER + hashing as
+                // the old per-pair `set` loop — `m.items()` snapshots the
+                // source first exactly like before, and the fresh target
+                // cannot hold key-equal entries, so insert order is
+                // unchanged). An unhashable source key raises BEFORE the
+                // flush; the discarded partially-unhashable build is
+                // unobservable for a fresh dict.
+                let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
                 for (k, v) in m.items() {
-                    d.set(k, v).map_err(Flow::from_py)?;
+                    let h = PyDict::hash_key(&k).map_err(Flow::from_py)?;
+                    pairs.push((k, v, h));
                 }
+                d.insert_many_hashed(pairs);
             }
             other => {
                 // CPython dict(mapping): keys() + __getitem__ wins over
@@ -1915,11 +1926,32 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                     }
                 } else {
                     // iterable of pairs
+                    // gh #359 FB2: bulk-build (same order/semantics as the
+                    // old per-pair loop: unpack_pair + hash run AT THE
+                    // ELEMENT — first failing pair raises before anything
+                    // else is stored). SCALAR-KEY GATE: the next pair's
+                    // __next__/unpack runs USER code, which could mutate a
+                    // buffered key's eq payload before the deferred probe
+                    // lands; scalar keys are immutable, so deferral is
+                    // exact, anything else flushes the prefix (order
+                    // preserved) and stores per-element verbatim.
                     let it = iterable_of(other)?;
+                    let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
+                    let mut per_store = false;
                     for pair in crate::iter::collect(&it) {
                         let (k, v) = unpack_pair(&pair)?;
-                        d.set(k, v).map_err(Flow::from_py)?;
+                        let h = PyDict::hash_key(&k).map_err(Flow::from_py)?;
+                        if per_store || !PyDict::bulk_key_safe(&k) {
+                            if !pairs.is_empty() {
+                                d.insert_many_hashed(std::mem::take(&mut pairs));
+                            }
+                            per_store = true;
+                            d.set(k, v).map_err(Flow::from_py)?;
+                        } else {
+                            pairs.push((k, v, h));
+                        }
                     }
+                    d.insert_many_hashed(pairs);
                 }
             }
         }

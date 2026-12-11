@@ -1546,10 +1546,33 @@ type HostDictGetI64 = fn(&ap_obj::value::Value, i64) -> Result<ap_obj::value::Va
 
 static DICT_GET_I64_FN: std::sync::RwLock<Option<HostDictGetI64>> = std::sync::RwLock::new(None);
 
+/// gh #358 W1 (F-B): atomic CACHE of the installed seam pointer (same
+/// discipline as ITER_NEXT_FAST / ITER_NEXT_SMI_FAST from D7 — one
+/// Acquire load per access, no RwLock guard). The seam fires once per
+/// loop element on the p09 getitem shape; the per-access RwLock read
+/// (~5-8 ns) was pure overhead. The RwLock stays as the install-side
+/// storage; the Release store pairs with the Acquire load below.
+static DICT_GET_I64_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Install the guarded smi-key dict reader (ap-run at JIT init).
 pub fn set_host_dict_get_i64(f: Option<HostDictGetI64>) {
     if let Ok(mut g) = DICT_GET_I64_FN.write() {
         *g = f;
+        let raw = f.map(|f| f as *const () as usize).unwrap_or(0);
+        DICT_GET_I64_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// gh #358 W1: the cached seam pointer (None when unwired).
+#[inline]
+fn dict_get_i64_fast() -> Option<HostDictGetI64> {
+    let raw = DICT_GET_I64_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: raw was written from a live `HostDictGetI64` fn pointer
+        // by set_host_dict_get_i64; fn pointers are Copy, process-lifetime.
+        Some(unsafe { std::mem::transmute::<usize, HostDictGetI64>(raw) })
     }
 }
 
@@ -1596,8 +1619,9 @@ pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst:
     // Stage B': the key domain is the FULL i64 register — no range gate.
     // (The register physically cannot hold a non-i64 key: producers are
     // the typed loads; Obj/tuple/str keys never occupy it by construction.)
-    let f = DICT_GET_I64_FN.read().ok().and_then(|g| *g);
-    let Some(f) = f else {
+    // gh #358 W1 (F-B): the cached fn pointer (D7 ITER_NEXT_SMI_FAST
+    // discipline) — one Acquire load per access, no RwLock guard read.
+    let Some(f) = dict_get_i64_fast() else {
         return GUARD_FAIL_SENTINEL;
     };
     match f(&Value::Dict(d.clone()), key) {
@@ -1610,32 +1634,43 @@ pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst:
             // Variant-match classification: take the payload of whichever
             // variant the dict holds, magnitude-checked against i64 (an
             // IntBig-beyond-i64 value answers None → sentinel → twin).
-            let int = match v {
+            let int = match &v {
                 Value::Int(i) => i,
                 _ => unreachable!("arm matched Int only"),
             };
             let Some(iv) = int.to_i64() else {
                 return GUARD_FAIL_SENTINEL;
             };
-            // Write-through box: `from_i64` canonicalizes (Smi in smi
-            // range, Big otherwise) — the SAME variant the stored value's
-            // canonical mint produced. A non-canonical smi-range Big
-            // stored in the dict would re-box as Smi; such a value cannot
-            // exist under the int.rs normalization invariant (every mint
-            // routes through from_i64/from_big), and no is-identity pin
-            // exists on dict values (value_is: int identity is the
-            // -256..=256 value-cache arm, variant-blind).
-            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(iv));
+            // gh #358 W1 (F-B): verbatim write-through of the STORED
+            // boxed value — the variant the dict actually holds (the
+            // old `Int::from_i64(iv)` re-canonicalization allocated a
+            // fresh Big heap int per out-of-band access on the p09
+            // 2^62-key shape, and produced the same canonical variant
+            // the stored mint already had, per the int.rs normalization
+            // invariant). No is-identity pin exists on dict values
+            // (value_is: int identity is the -256..=256 value-cache arm,
+            // variant-blind), and the raw i64 returned below is taken
+            // from the SAME Int the box carries, so raw/box stay one
+            // consistent pair by construction.
+            ctx.slots[dst as usize] = v;
             TIER1_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             iv
         }
         _ => {
-            if std::env::var("APX_SEAMDBG").is_ok() {
+            if seamdbg() {
                 eprintln!("[SEAMDBG] subscript sentinel");
             }
             GUARD_FAIL_SENTINEL
         }
     }
+}
+
+/// gh #358 W1: the APX_SEAMDBG knob read ONCE (the old inline
+/// `std::env::var` allocation ran on every sentinel arm — p09-scale
+/// loops hit it per sentinel; env::var allocates on each miss).
+fn seamdbg() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("APX_SEAMDBG").is_ok())
 }
 
 /// Tier-1 loop-body leaf: the FUSED `d.get(k) is not None` typed seam.
