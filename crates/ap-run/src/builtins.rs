@@ -3105,6 +3105,16 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     "ABCMeta".to_string()
                 }
+                // gh #307: the re.RegexFlag IntFlag class mints through
+                // EnumType — type(re.RegexFlag).__name__ == "EnumType".
+                Value::Obj(o)
+                    if matches!(
+                        o.kind,
+                        ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
+                    ) && o.name == "RegexFlag" =>
+                {
+                    "EnumType".to_string()
+                }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
             };
@@ -5903,12 +5913,51 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             }
         }
     }
+    // gh #307: re.RegexFlag mints through EnumType — install the metaclass
+    // so the __class__ read path answers it (repr is stamped at the build
+    // site as `<flag 'RegexFlag'>`).
+    if name == "RegexFlag" {
+        if let Value::Obj(to) = &t {
+            if let Some(tc) = to
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                *(tc.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                    Some(enumtype_class(interp));
+            }
+        }
+    }
     interp
         .type_objects
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(name.to_string(), t.clone());
     t
+}
+
+/// gh #307: the EnumType metaclass handle for RegexFlag. Resolves the REAL
+/// vendored `enum.EnumType` class payload when enum has been imported
+/// (identity with user IntFlag classes chains through); otherwise mints a
+/// standalone type-derived TypeRef named EnumType.
+pub fn enumtype_class(interp: &Interpreter) -> std::sync::Arc<ap_obj::classes::TypeRef> {
+    if let Some(cv) = crate::importer::sys_modules_get("enum") {
+        if let Ok(Some(meta_v)) = crate::interp::attr_get_public(&interp.rc(), &cv, "EnumType") {
+            if let Some(t) = crate::classes::class_of_value(interp, &meta_v) {
+                return t;
+            }
+        }
+    }
+    ap_obj::classes::TypeObject::create(
+        "EnumType".to_string(),
+        "EnumType".to_string(),
+        vec![crate::classes::type_class(interp)],
+        PyDict::new(),
+        ap_obj::classes::TypeFlags::default(),
+        None,
+    )
+    .expect("EnumType flavor mro")
 }
 
 /// Build a function-object Value for the function table id.

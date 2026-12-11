@@ -336,7 +336,7 @@ pub fn sys_modules_get(name: &str) -> Option<Value> {
     rs::with_active(rs::SYS_MODULES_T_acc(), |m| m.get(name).cloned())
 }
 
-fn sys_modules_insert(name: &str, v: &Value) {
+pub fn sys_modules_insert(name: &str, v: &Value) {
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ModDbg)
         && name.contains("_py_warnings")
     {

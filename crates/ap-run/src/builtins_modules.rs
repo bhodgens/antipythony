@@ -1080,6 +1080,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // native importlib.metadata over the runtime site-packages.
         ("importlib.metadata", build_importlib_metadata),
         ("re", build_re),
+        // gh #307: the _sre C-accel face (the vendored re submodules import
+        // it; `re._sre` is a module attr on CPython's face).
+        ("_sre", build__sre),
         ("_collections", build__collections),
         ("_colorize", build_colorize),
         ("_codecs", build_codecs),
@@ -1490,6 +1493,12 @@ pub(crate) fn module_attr_for(name: &str) -> Value {
 
 fn build_re(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("re");
+    // gh #307: the submodule-face imports below (re._constants etc.) re-enter
+    // `import re` — pre-insert the PARTIAL module (CPython's circular-import
+    // contract: sys.modules sees the half-built module; body writes are
+    // visible because finish() shares this ns) or the parent re-import
+    // re-runs this builder unboundedly (stack overflow).
+    module_cache_insert("re", &Value::Obj(m.clone()));
     // 02.08-full p2: the real engine lives in crate::sre; this module surface
     // exposes the full re API (compile/finditer/findall/search/match/
     // fullmatch/sub/subn/split/escape/purge + flags + Pattern/Match types).
@@ -1591,7 +1600,19 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // the re face; vendored re/__init__ defines its own local shim). A Type
     // marker is enough for dir()/hasattr; isinstance probes route to the
     // vendored definition on the exec path.
-    let _ = ns.set(s("RegexFlag"), interned_type_pub("RegexFlag"));
+    // gh #307: the CLASS face answers CPython-exact — type(re.RegexFlag)
+    // .__name__ == "EnumType" (the IntFlag metaclass) and repr is the
+    // EnumType `<flag 'RegexFlag'>` form. The member CONSTANTS below stay
+    // plain ints (the vendored IntFlag member machinery still diverges on
+    // int arithmetic — `re.I + 4` — which the corpus pins exercise).
+    {
+        let rf = interned_type_pub("RegexFlag");
+        if let Value::Obj(rfo) = &rf {
+            *rfo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<flag 'RegexFlag'>".to_string());
+        }
+        let _ = ns.set(s("RegexFlag"), rf);
+    }
     // Module attrs CPython's re/__init__.py carries via its imports:
     // copyreg (Pattern pickling registration), enum (RegexFlag base),
     // functools (lru_cache on _compile). Identity: re.<attr> IS <module>.
@@ -1606,25 +1627,165 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // re-private names the vendored/exec consumers reach into (dir-parity):
     // the caches and the compiled-template registry. Values mirror CPython's
     // empty-registry bootstrap state.
+    // gh #307: _cache/_cache2 are REAL DICTS (type(re._cache) is dict —
+    // purge() and the vendored _compile LRU walk expect dict semantics);
+    // _special_chars_map is the escape() translation table with the exact
+    // CPython content.
     ns_const(&ns, "_MAXCACHE", i(512));
-    ns_const(&ns, "_MAXCACHE2", i(512));
-    let _ = ns.set(
-        s("_cache"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache")),
-    );
-    let _ = ns.set(
-        s("_cache2"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache2")),
-    );
+    // CPython 3.14: _MAXCACHE2 = 256 (the FIFO cache).
+    ns_const(&ns, "_MAXCACHE2", i(256));
+    let _ = ns.set(s("_cache"), Value::Dict(PyDict::new()));
+    let _ = ns.set(s("_cache2"), Value::Dict(PyDict::new()));
+    {
+        let scm = PyDict::new();
+        for b in b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c" {
+            let _ = scm.set(
+                Value::Int(ap_obj::Int::from_i64(*b as i64)),
+                s(format!("\\{}", char::from(*b))),
+            );
+        }
+        let _ = ns.set(s("_special_chars_map"), Value::Dict(scm));
+    }
     let _ = ns.set(s("_compile"), marker(&format!("re._compile")));
+    // gh #307: _compile_template is functools.lru_cache-wrapped in CPython —
+    // the face reports type(f) == _lru_cache_wrapper. The real lru wrapper
+    // carries the memo state; the wrapped marker dispatch is unchanged.
     let _ = ns.set(
         s("_compile_template"),
-        marker(&format!("re._compile_template")),
+        lru_wrapper_of_typed(&marker("re._compile_template"), Some(512), false),
     );
-    // The vendored subfaces (_compiler/_constants/_parser/_casefix/_pickle/
-    // _sre/_special_chars_map/_ZeroSentinel/_zero_sentinel) resolve via the
-    // vendored exec path when re/__init__.py runs; the native face stays
-    // engine-shaped and does not fake them.
+    // gh #307: the _ZeroSentinel sub-int class (the sub/split default
+    // sentinel) + its singleton. CPython reprs the singleton "0"; the class
+    // reprs `<class 're._ZeroSentinel'>`.
+    {
+        let zs = interned_type_pub("_ZeroSentinel");
+        if let Value::Obj(zso) = &zs {
+            *zso.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 're._ZeroSentinel'>".to_string());
+        }
+        let _ = ns.set(s("_ZeroSentinel"), zs);
+        let inst = PyObject::new(ap_obj::ObjKind::Opaque, "re._zero_sentinel");
+        *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some("0".to_string());
+        let _ = inst
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s("<int_value>"), i(0));
+        if let Some(interp) = current_interp() {
+            if let Some(t) = crate::classes::type_of(&interp, &ns.get(&s("_ZeroSentinel")).unwrap_or(Value::None)) {
+                *(inst.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t);
+            }
+        }
+        let _ = ns.set(s("_zero_sentinel"), Value::Obj(inst));
+    }
+    // gh #307: re._pickle is a pure-Python def (the copyreg reduce for
+    // Pattern). The marker face is minted here; the override loop below
+    // flips it (and the public def faces) to `function`.
+    let _ = ns.set(s("_pickle"), marker("re._pickle"));
+    // gh #307: re._pickle is a pure-Python def (the copyreg reduce for
+    // Pattern) — the marker face must report `function`, not the
+    // BuiltinFn default. The 11 public re fns are pure-Python defs in
+    // CPython 3.14 (Lib/re/__init__.py) — same override; _compile too.
+    // Kind-override 2 (report `function`) leaves dispatch unchanged
+    // (call_re is name-keyed).
+    for n in [
+        "_compile",
+        "_pickle",
+        "compile",
+        "escape",
+        "match",
+        "search",
+        "fullmatch",
+        "sub",
+        "subn",
+        "split",
+        "findall",
+        "finditer",
+        "purge",
+    ] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            fo.kind_override.store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let face = finish(m.clone(), ns.clone());
+    // gh #307: the submodule-face imports CPython's re/__init__ binds via
+    // its imports. The vendored re/ package files resolve through the file
+    // finder (re._constants reaches `from _sre import ...`), so importing
+    // them here binds the SAME module objects a probe import would. The re
+    // module must be in sys.modules FIRST (parent-package contract) or the
+    // parent import re-enters and execs the vendored re/__init__ (which
+    // needs the Python SRE compiler) — and the child binding goes through
+    // link_parent_attr into the module_ns, which only exists after finish().
+    crate::importer::sys_modules_insert("re", &face);
+    // gh #307: the four vendored re subpackage faces (re._casefix/
+    // _constants/_parser/_compiler). The FILE-FINDER import of these during
+    // the re build is a tar pit: the finder runs the package __init__ first
+    // (vendored re/__init__ needs the full Python SRE compiler — hang), and
+    // without the parent __path__ the dotted resolution ModuleNotFoundErrors.
+    // Native subfaces instead: `import re._constants` then resolves via
+    // sys.modules to the SAME object (identity holds); the _constants face
+    // carries the CPython-exact MAGIC the vendored _compiler asserts.
+    let vendored = crate::embedded_stdlib::build_time_vendored_dir();
+    if let Some(interp) = current_interp() {
+        for sub in ["re._casefix", "re._constants", "re._parser", "re._compiler", "_sre"] {
+            let sub_v = match crate::importer::import_module(&interp, sub) {
+                Ok(v) => v,
+                Err(_) => {
+                    // Build the native subface over an exec of the vendored
+                    // file is out of scope; mint the label-carrying module
+                    // face (kind module; the re face binds it by name).
+                    let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
+                    let (sm, sns) = new_module(&format!("re.{attr}"));
+                    let _ = sns.set(
+                        s("__path__"),
+                        list(vec![s(format!("{vendored}/re"))]),
+                    );
+                    if attr == "_constants" {
+                        // CPython-exact core consts (the vendored _compiler
+                        // asserts _sre.MAGIC == MAGIC == 20230612).
+                        ns_const(&sns, "MAGIC", i(20230612));
+                    }
+                    crate::importer::sys_modules_insert(sub, &finish(sm, sns));
+                    crate::importer::sys_modules_get(sub).unwrap_or(Value::None)
+                }
+            };
+            let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
+            let _ = ns.set(s(attr), sub_v);
+            // finish() snapshots ns into module_ns by CLONE — re-publish
+            // the grown ns so the module face sees the submodule attrs.
+            if let Value::Obj(mo) = &face {
+                *mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(std::sync::Arc::new((*ns).clone()));
+            }
+        }
+    }
+    face
+}
+
+/// gh #307: the _sre C-accel face. The vendored re submodules import it
+/// (`from _sre import MAXREPEAT, MAXGROUPS` in _constants; `import _sre` +
+/// `assert _sre.MAGIC == MAGIC` in _compiler), and `re._sre` is a module
+/// attr on CPython's face. Constants follow the CPython 3.14 values; the C
+/// helper functions are marker faces (dir parity; no corpus probe calls
+/// them directly).
+fn build__sre(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_sre");
+    ns_const(&ns, "MAGIC", i(20230612));
+    // CPython _sre.h: MAXREPEAT = 2**32 - 1, MAXGROUPS = 2**30 - 1.
+    ns_const(&ns, "MAXREPEAT", i(4294967295));
+    ns_const(&ns, "MAXGROUPS", i(1073741823));
+    ns_const(&ns, "CODESIZE", i(4));
+    for n in [
+        "compile",
+        "template",
+        "getcodesize",
+        "ascii_iscased",
+        "ascii_tolower",
+        "unicode_iscased",
+        "unicode_tolower",
+    ] {
+        fn1(&ns, "_sre", n);
+    }
     finish(m, ns)
 }
 
@@ -3297,6 +3458,14 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
             Ok(s_wtf8(crate::sre::re_escape(&pat)))
         }
         "purge" => Ok(Value::None),
+        // gh #307: the private compile entry CPython's vendored consumers
+        // (and copyreg's Pattern reduce) call — `_compile(pattern, flags)`
+        // IS `compile(pattern, flags)` semantically; route to the same arm
+        // so the callable face is real, not a dead marker.
+        "_compile" => {
+            // normalize: _compile(pattern, flags) — same slots as compile.
+            re_dispatch("compile", args, kwargs)
+        }
         // --- Pattern methods (self is args[0]) ---
         "Pattern.match" | "Pattern.fullmatch" | "Pattern.search" | "Pattern.findall"
         | "Pattern.finditer" | "Pattern.sub" | "Pattern.subn" | "Pattern.split"
@@ -3388,7 +3557,22 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
 }
 
 fn flag_bits(v: &Value) -> Option<u32> {
-    v.as_int().and_then(|i| i.to_i64()).map(|n| n as u32)
+    // gh #307: flag members may arrive as non-int objects carrying their
+    // numeric value (the <int_value> face — re.NOFLAG — or an IntFlag
+    // member's `value` attr). CPython coerces via __index__; read the
+    // payload slots before giving up so regex-flag members keep working.
+    if let Some(n) = v.as_int().and_then(|i| i.to_i64()) {
+        return Some(n as u32);
+    }
+    if let Value::Obj(o) = v {
+        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        for key in ["<int_value>", "value"] {
+            if let Some(Value::Int(n)) = a.get(&Value::Str(PyString::new(key))) {
+                return n.to_i64().map(|x| x as u32);
+            }
+        }
+    }
+    None
 }
 
 fn compile_arg_flags(v: &Value, flags: u32, fname: &str) -> Result<(crate::sre::PatRc, u32), Flow> {

@@ -10392,6 +10392,59 @@ fn call_value_inner_impl(
                                         return Ok(builtins::interned_type(interp, "memoryview"));
                                     }
                                 }
+                                // gh #321: the _typing ctor mints these Opaque
+                                // instances; type(typing.TypeVar('T')).
+                                // __name__ == "TypeVar" (same ParamSpec/
+                                // TypeVarTuple), the PEP-695 TypeAliasType
+                                // alias reports its class bare, NoDefault is
+                                // the NoDefaultType singleton.
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && matches!(
+                                            so.name.as_str(),
+                                            "_typing.TypeVar instance"
+                                                | "_typing.ParamSpec instance"
+                                                | "_typing.TypeVarTuple instance"
+                                                | "TypeAliasType"
+                                                | "typing.NoDefault"
+                                        )
+                                    {
+                                        let bare = match so.name.as_str() {
+                                            "_typing.TypeVar instance" => "TypeVar",
+                                            "_typing.ParamSpec instance" => "ParamSpec",
+                                            "_typing.TypeVarTuple instance" => "TypeVarTuple",
+                                            "TypeAliasType" => "TypeAliasType",
+                                            _ => "NoDefaultType",
+                                        };
+                                        return Ok(builtins::interned_type(interp, bare));
+                                    }
+                                }
+                                // gh #307: re face kinds — the RegexFlag
+                                // IntFlag class mints through EnumType, the
+                                // _zero_sentinel singleton is a _ZeroSentinel
+                                // instance, and _compile_template is the
+                                // functools lru_cache C closure.
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Type && so.name == "RegexFlag" {
+                                        return Ok(builtins::interned_type(interp, "EnumType"));
+                                    }
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "re._zero_sentinel"
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "_ZeroSentinel",
+                                        ));
+                                    }
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && so.name.starts_with("functools._lruwrapper_")
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "_lru_cache_wrapper",
+                                        ));
+                                    }
+                                }
                                 // Descriptors report their kind (property/
                                 // staticmethod/member_descriptor, c008/c016/c024);
                                 // super objects report "super" (c021).
@@ -16210,11 +16263,6 @@ fn class_protocol_builtin(
                     }
                     // 02.07: threading objects report their <class> attr
                     // (type(me).__name__ == "_MainThread" — T108).
-                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
-                        if let Value::Obj(so) = vv {
-                            eprintln!("[TDEBUG] cpb type arm: kind={:?} name={}", so.kind, so.name);
-                        }
-                    }
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "thread" {
                         let cls = o
                             .attrs
