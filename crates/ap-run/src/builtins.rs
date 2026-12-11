@@ -6252,6 +6252,10 @@ pub fn enumtype_class(interp: &Interpreter) -> std::sync::Arc<ap_obj::classes::T
 /// Python-level defs (the def/lambda exec paths); call it through
 /// `make_function` only for def-shaped bodies (Class-1 gh #327: native
 /// registry faces mint `BuiltinFn`, never this).
+pub fn builtin_marker_pub(name: &str) -> Value {
+    builtin_marker(name)
+}
+
 pub fn make_function(fn_id: u32, name: &str) -> Value {
     let o = ap_obj::PyObject::with_fn_id(ap_obj::ObjKind::Function, name, fn_id);
     Value::Obj(o)

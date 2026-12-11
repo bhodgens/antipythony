@@ -4472,6 +4472,17 @@ fn instance_attr(
             }
         }
     }
+    // gh #331 (email.policy/_policybase._extend_docstrings): an INSTANCE
+    // __doc__ read resolves via the type in CPython (instance attr lookup
+    // falls through to the class's __doc__ class-attr; an instance of a
+    // class whose MRO defines no __doc__ answers object's instance face,
+    // which is None). The MRO walk above found no defining class only in
+    // that no-__doc__ case, so CPython's answer here is None — never
+    // AttributeError. Every docstring-extension walker in the vendored
+    // stdlib (_policybase._extend_docstrings) relies on this.
+    if name == "__doc__" {
+        return Ok(Value::None);
+    }
     Err(raise(
         "AttributeError",
         format!("'{}' object has no attribute '{}'", t.name, name),

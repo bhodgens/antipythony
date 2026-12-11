@@ -1168,7 +1168,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // shim imports RTLD_*/CDLL from it (CPython's thin-ctypes split).
         ("_ctypes", crate::ctypes_mod::build_ctypes),
         ("marshal", build_marshal_stub),
-        ("posix", build_os),
+        // gh #339: the real posix face (os.py-shim rows pruned; build_os
+        // remains the "os" builder). See build_posix's doc comment.
+        ("posix", build_posix),
         ("codeop", build_codeop),
         ("tempfile", build_tempfile),
         ("gc", build_gc),
@@ -1268,6 +1270,10 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // import_module_inner). The vendored helper face fills the
             // private dir() rows + the _Environ environ/environb rebinds.
             | "os"
+            // gh #339: os.path — same bypass-augment posture as os (call
+            // paths like get_or_make_module_cached consumers); the vendored
+            // namesake is posixpath.py (rewritten at the augment call).
+            | "os.path"
     ) {
         // gh #222: cache the module BEFORE augmenting — the vendored
         // metadata body imports importlib.abc/_meta etc. and a re-entrant
@@ -1275,7 +1281,19 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
         // find the partial module in the cache, not rebuild + re-augment
         // (unbounded recursion = stack overflow).
         module_cache_insert(name, &m);
-        crate::importer::augment_with_vendored(interp, name, &m);
+        // gh #339: the vendored namesake for the os.path face is
+        // posixpath.py — augment under that name so the file probe hits.
+        let vendored_name = if name == "os.path" { "posixpath" } else { name };
+        crate::importer::augment_with_vendored(interp, vendored_name, &m);
+        // gh #339: the source-face dunder the vendored posixpath exec adds
+        // (__cached__) is NOT on oracle dir(os.path) — pop it post-augment.
+        if name == "os.path" {
+            if let Value::Obj(po) = &m {
+                if let Some(pns) = &*po.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    let _ = pns.pop(&s("__cached__"));
+                }
+            }
+        }
     }
     // Submodule links: `os.path`, `encodings.aliases` style attribute access.
     if let Some((parent, child)) = name.rsplit_once('.') {
@@ -3390,6 +3408,85 @@ fn build_colorize(_i: &crate::frame::Interpreter) -> Value {
     fn1(&ns, "_colorize", "get_theme_no_color");
     fn1(&ns, "_colorize", "decolor");
     fn1(&ns, "_colorize", "colorize");
+    // gh #336 (doctest import chain): vendored doctest imports
+    // `from _colorize import ANSIColors`. CPython's class carries the full
+    // ANSI escape table; the no-color v0 theme answers the empty string for
+    // every code (the same inert-theme posture as get_theme above).
+    if let Some(interp) = current_interp() {
+        let t = ap_obj::classes::TypeObject::create(
+            "ANSIColors".to_string(),
+            "_colorize.ANSIColors".to_string(),
+            vec![crate::classes::object_class(&interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        )
+        .expect("_colorize.ANSIColors mro");
+        let codes: &[(&str, &str)] = &[
+            ("BOLD", "\u{1b}[1m"),
+            ("RESET", "\u{1b}[0m"),
+            ("BLACK", "\u{1b}[30m"),
+            ("RED", "\u{1b}[31m"),
+            ("GREEN", "\u{1b}[32m"),
+            ("YELLOW", "\u{1b}[33m"),
+            ("BLUE", "\u{1b}[34m"),
+            ("MAGENTA", "\u{1b}[35m"),
+            ("CYAN", "\u{1b}[36m"),
+            ("WHITE", "\u{1b}[37m"),
+            ("GREY", "\u{1b}[90m"),
+            ("INTENSE_BLACK", "\u{1b}[90m"),
+            ("INTENSE_RED", "\u{1b}[91m"),
+            ("INTENSE_GREEN", "\u{1b}[92m"),
+            ("INTENSE_YELLOW", "\u{1b}[93m"),
+            ("INTENSE_BLUE", "\u{1b}[94m"),
+            ("INTENSE_MAGENTA", "\u{1b}[95m"),
+            ("INTENSE_CYAN", "\u{1b}[96m"),
+            ("INTENSE_WHITE", "\u{1b}[97m"),
+            ("BACKGROUND_BLACK", "\u{1b}[40m"),
+            ("BACKGROUND_RED", "\u{1b}[41m"),
+            ("BACKGROUND_GREEN", "\u{1b}[42m"),
+            ("BACKGROUND_YELLOW", "\u{1b}[43m"),
+            ("BACKGROUND_BLUE", "\u{1b}[44m"),
+            ("BACKGROUND_MAGENTA", "\u{1b}[45m"),
+            ("BACKGROUND_CYAN", "\u{1b}[46m"),
+            ("BACKGROUND_WHITE", "\u{1b}[47m"),
+            ("INTENSE_BACKGROUND_BLACK", "\u{1b}[100m"),
+            ("INTENSE_BACKGROUND_RED", "\u{1b}[101m"),
+            ("INTENSE_BACKGROUND_GREEN", "\u{1b}[102m"),
+            ("INTENSE_BACKGROUND_YELLOW", "\u{1b}[103m"),
+            ("INTENSE_BACKGROUND_BLUE", "\u{1b}[104m"),
+            ("INTENSE_BACKGROUND_MAGENTA", "\u{1b}[105m"),
+            ("INTENSE_BACKGROUND_CYAN", "\u{1b}[106m"),
+            ("INTENSE_BACKGROUND_WHITE", "\u{1b}[107m"),
+        ];
+        for (k, code) in codes {
+            let _ = t.dict.set(s(*k), s(*code));
+        }
+        for color in ["BLACK", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN", "WHITE"] {
+            let bold = format!("BOLD_{color}");
+            let num = match color {
+                "BLACK" => 30,
+                "RED" => 31,
+                "GREEN" => 32,
+                "YELLOW" => 33,
+                "BLUE" => 34,
+                "MAGENTA" => 35,
+                "CYAN" => 36,
+                _ => 37,
+            };
+            let _ = t.dict.set(s(&bold), s(format!("\u{1b}[1;{num}m").as_str()));
+        }
+        let _ = t.dict.set(s("__module__"), s("_colorize"));
+        let cls = ap_obj::classes::make_class_value(t);
+        let _ = ns.set(s("ANSIColors"), cls.clone());
+        // NoColors = ANSIColors(): a plain instance (all attrs answer the
+        // class-level codes; the no-color face keeps them for API parity).
+        let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "ANSIColors");
+        *inst.type_ref.write().unwrap_or_else(|p| p.into_inner()) =
+            Some(std::sync::Weak::new());
+        let _ = ns.set(s("NoColors"), Value::Obj(inst));
+        let _ = interp;
+    }
     finish(m, ns)
 }
 
@@ -12175,6 +12272,154 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
+/// gh #339: the REAL posix face. CPython's posix is the C module UNDER the
+/// os.py shim — it carries NONE of the pure-Python os.py re-exports
+/// (walk/makedirs/environb/path/sep/.../execv* wrappers/spawn* wrappers/
+/// supports_* sets/abc+sys+Mapping links) that the runtime's shared
+/// build_os face binds. Build through build_os (identical C-callable
+/// dispatch), then prune the os.py-level rows and add the 12 private
+/// darwin/posix rows oracle dir(posix) carries. The returned Obj keeps
+/// o.name == "os" so builtin_dir's os-module hide-filter (SIG*/NSIG/
+/// O_NOINHERIT/O_TEMPORARY/PRIO_TTY/pipe2 — oracle posix lacks those too)
+/// keeps applying; ns.__name__ becomes "posix" (oracle: posix.__name__).
+fn build_posix(_i: &crate::frame::Interpreter) -> Value {
+    let v = build_os(_i);
+    if let Value::Obj(o) = &v {
+        if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            // (a) prune the os.py-shim rows oracle posix does not carry.
+            const OS_PY_ONLY: &[&str] = &[
+                "GenericAlias",
+                "Mapping",
+                "MutableMapping",
+                "P_NOWAIT",
+                "P_NOWAITO",
+                "P_WAIT",
+                "PathLike",
+                "SEEK_CUR",
+                "SEEK_END",
+                "SEEK_SET",
+                "_walk_symlinks_as_files",
+                "abc",
+                "altsep",
+                "curdir",
+                "defpath",
+                "devnull",
+                "environb",
+                "execl",
+                "execle",
+                "execlp",
+                "execlpe",
+                "execvp",
+                "execvpe",
+                "extsep",
+                "fdopen",
+                "fsdecode",
+                "fsencode",
+                "fwalk",
+                "get_exec_path",
+                "getenv",
+                "getenvb",
+                "linesep",
+                "makedirs",
+                "name",
+                "pardir",
+                "path",
+                "pathsep",
+                "popen",
+                "process_cpu_count",
+                "reload_environ",
+                "removedirs",
+                "renames",
+                "sep",
+                "spawnl",
+                "spawnle",
+                "spawnlp",
+                "spawnlpe",
+                "spawnv",
+                "spawnve",
+                "spawnvp",
+                "spawnvpe",
+                "st",
+                "supports_bytes_environ",
+                "supports_dir_fd",
+                "supports_effective_ids",
+                "supports_fd",
+                "supports_follow_symlinks",
+                "sys",
+                "walk",
+            ];
+            for n in OS_PY_ONLY {
+                let _ = ns.pop(&s(*n));
+            }
+            // (b) the face-level dunder rows: oracle posix is a BUILTIN
+            // module — no __file__/__all__/__builtins__ (dir(posix) dunders
+            // are exactly __doc__/__loader__/__name__/__package__/__spec__).
+            for n in ["__file__", "__all__", "__builtins__"] {
+                let _ = ns.pop(&s(n));
+            }
+            let _ = ns.set(s("__name__"), s("posix"));
+            // (c) the 12 private rows (oracle darwin 3.14; _exit already on
+            // the shared face): 4 fcopyfile flag ints + the callable band.
+            ns_const(&ns, "_COPYFILE_ACL", i(1));
+            ns_const(&ns, "_COPYFILE_DATA", i(8));
+            ns_const(&ns, "_COPYFILE_STAT", i(2));
+            ns_const(&ns, "_COPYFILE_XATTR", i(4));
+            for n in [
+                "_create_environ",
+                "_fcopyfile",
+                "_inputhook",
+                "_is_inputhook_installed",
+                "_path_normpath",
+                "_path_splitroot_ex",
+            ] {
+                fn1(&ns, "posix", n);
+            }
+            // _have_functions: the HAVE_* list oracle value (darwin 3.14,
+            // byte-exact).
+            let _ = ns.set(
+                s("_have_functions"),
+                list(vec![
+                    "HAVE_FACCESSAT",
+                    "HAVE_FCHDIR",
+                    "HAVE_FCHMOD",
+                    "HAVE_FCHMODAT",
+                    "HAVE_FCHOWN",
+                    "HAVE_FCHOWNAT",
+                    "HAVE_FDOPENDIR",
+                    "HAVE_FPATHCONF",
+                    "HAVE_FSTATAT",
+                    "HAVE_FSTATVFS",
+                    "HAVE_FTRUNCATE",
+                    "HAVE_FUTIMENS",
+                    "HAVE_FUTIMES",
+                    "HAVE_LINKAT",
+                    "HAVE_LCHFLAGS",
+                    "HAVE_LCHMOD",
+                    "HAVE_LCHOWN",
+                    "HAVE_LSTAT",
+                    "HAVE_LUTIMES",
+                    "HAVE_MKDIRAT",
+                    "HAVE_MKFIFOAT",
+                    "HAVE_MKNODAT",
+                    "HAVE_OPENAT",
+                    "HAVE_READLINKAT",
+                    "HAVE_RENAMEAT",
+                    "HAVE_SYMLINKAT",
+                    "HAVE_UNLINKAT",
+                    "HAVE_UTIMENSAT",
+                    "HAVE_PTSNAME_R",
+                ]
+                .iter()
+                .map(|n| s(*n))
+                .collect(),
+            ));
+            // Mutations above run through PyDict's interior-mutability API
+            // (set/pop take &self) — the Arc'd ns IS the live module_ns.
+        }
+    }
+    v
+}
+
 /// gh #212: the os/posix face expansion — the constant bands (EX_*/CLD_*/
 /// O_*/P_*/PRIO_*/SCHED_*/POSIX_SPAWN_*/F_*/ST_*/RTLD_*/SEEK_*/WEXITED
 /// family) + the *KEPT* dirs (attr-name presence only: dir(os) must match
@@ -13148,6 +13393,46 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let n = as_int_i64(required(args, "_exit")?)?;
                 // SAFETY: _exit(2) with an int status; never returns.
                 unsafe { libc::_exit(n as libc::c_int) }
+            }
+            // gh #339: posix._path_splitroot_ex — the C splitroot CPython's
+            // posixpath imports (`from posix import _path_splitroot_ex as
+            // splitroot`). POSIX 4.13 semantics: 0/1 leading sep → ('', sep,
+            // rest); exactly 2 leading seps → ('', '//', rest) (implementation
+            // defined per POSIX). str and bytes shapes both served.
+            "_path_splitroot_ex" => {
+                let p = required(args, "_path_splitroot_ex")?;
+                match &p {
+                    Value::Bytes(b) => {
+                        let s: &[u8] = b;
+                        let (root, tail) = if s.first() != Some(&b'/') {
+                            (Vec::new(), s.to_vec())
+                        } else if s.get(1) != Some(&b'/') || s.get(2) == Some(&b'/') {
+                            (vec![b'/'], s[1..].to_vec())
+                        } else {
+                            (s[..2].to_vec(), s[2..].to_vec())
+                        };
+                        Ok(tuple(vec![
+                            Value::Bytes(Gc::new(Vec::new())),
+                            Value::Bytes(Gc::new(root)),
+                            Value::Bytes(Gc::new(tail)),
+                        ]))
+                    }
+                    _ => {
+                        let sp = str_arg(p, "_path_splitroot_ex")?;
+                        let (root, tail) = if !sp.starts_with('/') {
+                            (String::new(), sp.to_string())
+                        } else if !sp[1..].starts_with('/') || sp[2..].starts_with('/') {
+                            ("/".to_string(), sp[1..].to_string())
+                        } else {
+                            (sp[..2].to_string(), sp[2..].to_string())
+                        };
+                        Ok(tuple(vec![
+                            s(""),
+                            s(root),
+                            s(tail),
+                        ]))
+                    }
+                }
             }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
@@ -15056,10 +15341,9 @@ fn build_posixpath(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "defpath", s(":"));
     ns_const(&ns, "devnull", s("/dev/null"));
     ns_const(&ns, "ALLOW_MISSING", i(1));
-    // T2 (pytest tmp_path fixture): os.path.supports_follow_symlinks
-    // boolean — the fixture probes it in get_user_id().
-    ns_const(&ns, "supports_follow_symlinks", Value::Bool(true));
-    ns_const(&ns, "supports_bytes_environ", Value::Bool(true));
+    // gh #339: oracle 3.14 dir(os.path) carries NEITHER boolean (they moved
+    // to the os module face — dir(os.path) public rows are byte-exact
+    // without them; the os supports_* sets stay on the os builder).
     for n in [
         "join",
         "split",
@@ -28113,6 +28397,38 @@ pub fn call_native(
         "_collections" => call__collections(fname, args, kwargs),
         "json" => call_json(fname, args, kwargs),
         "os" => call_os(fname, args, kwargs),
+        // gh #339: the posix face's callables ride call_os's dispatch (same
+        // C-callable band; the splitroot/_fcopyfile rows live there).
+        "posix" => call_os(fname, args, kwargs),
+        // gh #346: faulthandler's delegating markers — dispatch to the
+        // parked no-op bodies (zero-arg calls miss the marker_obj unwrap in
+        // call_native_marker_impl's delegate arm).
+        "faulthandler" => {
+            if let Some(mv) = crate::importer::sys_modules_get("faulthandler") {
+                if let Value::Obj(mo) = &mv {
+                    if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                        // Unwrap the delegating marker to its parked no-op
+                        // body — calling the marker re-enters this dispatch.
+                        if let Some(marker) = ns.get(&s(fname)) {
+                            if let Value::Obj(mko) = &marker {
+                                if let Some(target) = mko
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&s("<delegate>"))
+                                {
+                                    return Some(crate::interp::call_value_pub2(
+                                        &target, args, kwargs,
+                                    ));
+                                }
+                            }
+                            return Some(crate::interp::call_value_pub2(&marker, args, kwargs));
+                        }
+                    }
+                }
+            }
+            None
+        }
         // T5 forkexec (gh #62): _posixsubprocess.fork_exec rides the same
         // dotted-marker dispatch.
         "_posixsubprocess" => call__posixsubprocess_full(fname, args, kwargs),
