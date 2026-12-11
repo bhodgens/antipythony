@@ -358,8 +358,18 @@ fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
         let unit = match c {
             'x' | 'b' | 'B' | 'c' | '?' => 1usize,
             'h' | 'H' => 2,
-            'i' | 'I' | 'l' | 'L' | 'f' => 4,
+            // gh #344 (host-truth fix): on darwin/arm64 (LP64) `long` is 8
+            // bytes — the CPython oracle pins calcsize("l"/"L") == 8 and the
+            // vendored ctypes _check_size(c_long) asserts against it. The
+            // old 4 made ctypes.c_long/c_ulong constructions SystemError.
+            'l' | 'L' => 8,
+            'i' | 'I' | 'f' => 4,
             'q' | 'Q' | 'd' | 'n' | 'N' => 8,
+            // gh #344: the ctypes complex codes (ctypes.c_double_complex's
+            // _check_size asserts calcsize("D") == 16 vs the CPython oracle).
+            'D' => 16,
+            'F' => 8,
+            'G' => 32,
             // T1-d (zipfile): 's' (bytes) and 'p' (pascal string) count
             // toward the size with their repeat count.
             's' | 'p' => 1, // repeat count in `count` handles the size
@@ -381,7 +391,9 @@ fn scalar_width(c: char) -> Option<usize> {
     match c {
         'b' | 'B' | '?' | 'c' => Some(1usize),
         'h' | 'H' => Some(2),
-        'i' | 'I' | 'l' | 'L' | 'f' => Some(4),
+        // gh #344: LP64 darwin/arm64 — long is 8 (CPython oracle calcsize).
+        'l' | 'L' => Some(8),
+        'i' | 'I' | 'f' => Some(4),
         'q' | 'Q' | 'd' | 'n' | 'N' => Some(8),
         _ => None,
     }

@@ -40,6 +40,11 @@ fn one<'a, T>(args: &'a [T], name: &str) -> Result<&'a T, Flow> {
 /// rides the value layer. User-instance __str__ dispatches through
 /// methods (call sites that need it use the executor str path).
 pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
+    // gh #344: ctypes simple-CData str() face (repr minus angle brackets)
+    // — print() AND str() both route through here.
+    if let Some(s) = ctypes_cdata_str_of(v) {
+        return Ok(s);
+    }
     // 02.04: user __str__ dispatches BEFORE the default (CPython: str(x)
     // calls type(x).__str__; TestCase.__str__ is the canonical consumer).
     // s013 (rr39): CPython str(CONTAINER) == repr(CONTAINER) — element
@@ -286,6 +291,28 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
         }
     }
     ap_obj::ops::to_str(v)
+}
+
+/// gh #344: ctypes simple-CData str() face — repr_text minus the angle
+/// brackets (CPython str(c_int(42)) == 'c_int(42)'). Shared by str() and
+/// print().
+pub fn ctypes_cdata_str_of(v: &Value) -> Option<String> {
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "ctypes._SimpleCData" {
+            let rt = o
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            return Some(match rt {
+                Some(t) if t.starts_with('<') && t.ends_with('>') => {
+                    t[1..t.len() - 1].to_string()
+                }
+                other => other.unwrap_or_default(),
+            });
+        }
+    }
+    None
 }
 
 /// print(*args, sep=' ', end='\n', file=None) — v0: file must be sys.stdout
@@ -1225,6 +1252,24 @@ pub fn builtin_str(args: &[Value]) -> BResult {
                                 .collect(),
                             _ => return Err(raise("UnicodeDecodeError", msg)),
                         },
+                    };
+                    return Ok(Value::Str(PyString::new(text)));
+                }
+            }
+            // gh #344: ctypes simple-CData str() == repr minus the angle
+            // brackets (CPython str(c_int(42)) == 'c_int(42)').
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "ctypes._SimpleCData" {
+                    let rt = o
+                        .repr_text
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let text = match rt {
+                        Some(t) if t.starts_with('<') && t.ends_with('>') => {
+                            t[1..t.len() - 1].to_string()
+                        }
+                        other => other.unwrap_or_default(),
                     };
                     return Ok(Value::Str(PyString::new(text)));
                 }
@@ -2806,6 +2851,26 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     return Ok(interned_type(interp, &o.name));
                 }
+                // gh #344: the _ctypes C-TYPE markers (_SimpleCData,
+                // Structure, Union, Array, _Pointer, CFuncPtr, CField) are
+                // C type objects in CPython — `type(_ctypes.Structure)` is
+                // `type` (the ctypes.py vendored body does
+                // `class _swapped_struct_meta(_swapped_meta, type(Structure))`
+                // and the metaclass derivation NEEDS type(Structure) == type).
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && matches!(
+                        o.name.as_str(),
+                        "_ctypes._SimpleCData"
+                            | "_ctypes.Structure"
+                            | "_ctypes.Union"
+                            | "_ctypes.Array"
+                            | "_ctypes._Pointer"
+                            | "_ctypes.CFuncPtr"
+                            | "_ctypes.CField"
+                    )
+                {
+                    return Ok(interned_type(interp, "type"));
+                }
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
                 if let Value::Obj(o) = v {
@@ -2894,6 +2959,27 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     ) && crate::builtins_modules::is_cfunc_marker(o) =>
                 {
                     "builtin_function_or_method".to_string()
+                }
+                // gh #344: the _ctypes C-TYPE markers report `type` —
+                // type(_ctypes.Structure) is type (the ctypes._endian
+                // metaclass derivation subclasses it). Must sit BEFORE the
+                // generic cfunc/bfm arms (these markers are not cfunc1'd, so
+                // the arm above doesn't fire, but the fallthrough type_name
+                // would say "function").
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && matches!(
+                            o.name.as_str(),
+                            "_ctypes._SimpleCData"
+                                | "_ctypes.Structure"
+                                | "_ctypes.Union"
+                                | "_ctypes.Array"
+                                | "_ctypes._Pointer"
+                                | "_ctypes.CFuncPtr"
+                                | "_ctypes.CField"
+                        ) =>
+                {
+                    "type".to_string()
                 }
                 // gh #292 face-fixup: a Function stamped __ap_mwrapper__
                 // (inspect._static_getmro/_get_dunder_dict_of_class) answers
@@ -7696,7 +7782,8 @@ pub fn builtin_callable(args: &[Value]) -> BResult {
                 | ap_obj::ObjKind::UserClass
                 | ap_obj::ObjKind::BoundMethod
                 | ap_obj::ObjKind::Generator
-        ),
+        ) || // gh #344: the _FuncPtr instance IS callable (the C-shim call face).
+        (o.kind == ap_obj::ObjKind::Opaque && o.name == "ctypes._FuncPtr"),
         _ => false,
     };
     Ok(Value::Bool(c))
@@ -7931,15 +8018,77 @@ pub fn call_builtin(
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ScopeDebug) {
         eprintln!("[CB] name={}", name);
     }
-    // T5-R2 restore: _FuncPtr call-through (the raw C address) is the
-    // documented v0 gap — fail LOUD naming the symbol, never silently
-    // return 0.
-    if let Some(sym) = name.strip_prefix("ctypes._FuncPtr.call.") {
-        let sym = sym.split_once('.').map(|x| x.1).unwrap_or(sym);
+    // gh #344: _FuncPtr call-through. The marker (minted by cdll_attr on a
+    // successful dlsym) parks the address + symbol; the PYTHON level sets
+    // argtypes/restype as ATTRS on the same marker object (c_int etc type
+    // names). When argtypes are bound, the call routes through the C-shim
+    // face (ctypes_mod::call_func_ptr) — args converted per argtypes, the
+    // return converted per restype. Without argtypes the loud v0 gap stays
+    // (an untyped call has no ABI contract to honor).
+    if let Some(hexaddr) = name.strip_prefix("ctypes._FuncPtr.call.") {
+        let marker_obj = args.first().and_then(|v| match v {
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::BuiltinFn && o.name == name => {
+                Some(o.clone())
+            }
+            _ => None,
+        });
+        if let Some(m) = marker_obj {
+            let attrs = m.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let key = |k: &str| Value::Str(PyString::new(k));
+            let addr = attrs.get(&key("<addr>")).and_then(|v| match v {
+                Value::Int(n) => n.to_i64().map(|x| x as usize),
+                _ => None,
+            });
+            let argtype_names: Vec<String> = match attrs.get(&key("<argtypes>")) {
+                Some(Value::Tuple(t)) => {
+                    t.0.iter()
+                        .filter_map(|v| match v {
+                            Value::Str(st) => Some(st.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            let restype_name = match attrs.get(&key("<restype>")) {
+                Some(Value::Str(st)) => Some(st.as_str().to_string()),
+                _ => None,
+            };
+            drop(attrs);
+            if let (Some(addr), false) = (addr, argtype_names.is_empty()) {
+                // args for the marker call: the receiver marker itself rides
+                // args[0] when the marker was reached as a bound attr — the
+                // real arguments follow. Normalize: drop a leading marker
+                // self-reference.
+                let real_args: &[Value] = match args.first() {
+                    Some(Value::Obj(o))
+                        if o.kind == ap_obj::ObjKind::BuiltinFn && o.name == name =>
+                    {
+                        &args[1..]
+                    }
+                    _ => args,
+                };
+                let kinds: Vec<crate::ctypes_mod::CKind> = argtype_names
+                    .iter()
+                    .filter_map(|tn| crate::ctypes_mod::type_info(tn).map(|ci| ci.kind))
+                    .collect();
+                if kinds.len() != argtype_names.len() {
+                    return Err(raise(
+                        "NotImplementedError",
+                        format!(
+                            "ctypes: unsupported argtype in {:?} (v0 face)",
+                            argtype_names
+                        ),
+                    ));
+                }
+                return crate::ctypes_mod::call_func_ptr(addr, &kinds, real_args, restype_name.as_deref());
+            }
+        }
+        let sym = hexaddr.split_once('.').map(|x| x.1).unwrap_or(hexaddr);
         return Err(raise(
             "NotImplementedError",
             format!(
-                "ctypes: calling native function {sym:?} through its raw address is not supported (v0 face)"
+                "ctypes: calling native function {sym:?} without bound argtypes is not supported (v0 face)"
             ),
         ));
     }
