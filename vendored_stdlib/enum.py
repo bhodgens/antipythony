@@ -1013,8 +1013,11 @@ class EnumType(type):
                       # carry no __dict__ __new__ entry in our runtime —
                       # they are data types by definition (CPython's type
                       # objects have tp_new). Match by name against builtins.
-                      or (base.__name__ in _builtin_type_names
-                          and getattr(base, '__module__', '') != 'enum')
+                      or (base.__name__ in {'int', 'str', 'float', 'bytes',
+                                            'tuple', 'list', 'dict', 'set',
+                                            'frozenset', 'bool', 'complex',
+                                            'range', 'slice', 'bytearray'}
+                          and getattr(base, '__module__', '') != 'enum')  # APX-DEV (gh #284)
                       ):
                     data_types.add(candidate or base)
                     break
@@ -1379,10 +1382,10 @@ class Enum(metaclass=EnumType):
         return self._value_
 
 
-# W110 (T2): names of builtin data types (see _find_data_type_ note).
-_builtin_type_names = frozenset(
-    {'int', 'str', 'float', 'bytes', 'tuple', 'list', 'dict', 'set',
-     'frozenset', 'bool', 'complex', 'range', 'slice', 'bytearray'})
+# APX-DEV (gh #284): upstream 3.14.7 refactored _find_data_type away from
+# the module-level _builtin_type_names table (the name does NOT exist on the
+# 3.14.7 module face). Inline the frozenset at its single use site instead —
+# the module face stays byte-exact with the oracle dir() surface.
 
 class ReprEnum(Enum):
     """
