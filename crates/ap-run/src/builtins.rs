@@ -4473,10 +4473,54 @@ fn stop_iter_flow_cloned() -> Flow {
     stop_iter_flow()
 }
 
+/// gh #367 SB1 kill-switch: APX_SORT_FASTPATH=0 disables the sorted()
+/// Value::List copy fast path (every sorted() routes through the legacy
+/// iterable_of/collect path — byte-identical A/B to the pre-SB1 build).
+/// Read once per process (APX_DICT_BULK_FACE / smi-terminal precedent).
+/// Default ON.
+fn sort_fastpath_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_SORT_FASTPATH")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     let v = one(args, "sorted")?;
-    let it = iterable_of(v)?;
-    let mut items = crate::iter::collect(&it);
+    // gh #367 SB1: Value::List fast path. The generic route goes
+    // iterable_of -> collect -> PyIterator::next, which takes the iterator
+    // Mutex PER ELEMENT (1M int list: 19.31 ms vs CPython's PySequence_Fast
+    // 1.88 ms) and grows the result Vec from Vec::new() (~20 doubling
+    // reallocs). For a plain list CPython never iterates: PySequence_Fast
+    // copies the item array once. Mirror the PyList::copy shape (value.rs
+    // Clone for PyList: ONE items-lock, whole-Vec clone): snapshot the
+    // container's elements under a single lock with exact
+    // Vec::with_capacity via ItemsRef -> to_vec. Semantics unchanged or
+    // tighter:
+    //  * ItemsRef derefs Boxed storage in place (no Smi snapshot on the
+    //    common path); an unboxed (Smi-storage) list materializes its
+    //    boxed snapshot under the same lock (02.09c fence), and the
+    //    PyList::from_vec at the tail re-classifies an all-Smi result back
+    //    to the unboxed arm exactly as before — no demote-visible drift.
+    //  * The snapshot is a shallow copy taken BEFORE the sort, matching
+    //    CPython: a mutation that lands during (a concurrent worker) or
+    //    after (single-thread re-entry is impossible here — plain lists
+    //    have no user __iter__) the copy cannot tear the sorted input,
+    //    and the result is isolated from later input mutation.
+    //  * key/reverse/kwarg handling below is untouched; non-list iterables
+    //    (generators, dict views, str, tuple, range, iterators, list
+    //    SUBCLASSES — Value::Obj, not Value::List) take the old route
+    //    verbatim, including their CPython-visible mid-iteration mutation
+    //    behavior.
+    let mut items: Vec<Value> = match v {
+        Value::List(l) if sort_fastpath_enabled() => l.items().to_vec(),
+        _ => {
+            let it = iterable_of(v)?;
+            crate::iter::collect(&it)
+        }
+    };
     let mut reverse = false;
     let mut key_fn: Option<Value> = None;
     for (k, val) in kwargs {
@@ -6728,6 +6772,45 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
 /// Per-type dir() surface (v0 approximation: enough for the corpus's
 /// `len(dir(int)) > 10` / `"append" in dir(list)` shape checks).
 fn dir_surface(v: &Value) -> Vec<String> {
+    // gh #365 F2 (W5): hashlib HASH instances answer CPython's public face
+    // (dir(hashlib.sha256()) minus dunders == these seven names, probed
+    // 3.14.7). Without the arm the generic Opaque fallthrough lists nothing
+    // — and the private <data>/<alg> bookkeeping attrs must NOT leak, so a
+    // plain attrs listing was not an option.
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Opaque
+            && o.name.ends_with("_HASH")
+            && o.name != "hmacobj_HASH"
+        {
+            // gh #365 F2: blake2 HASH objects carry the four CPython
+            // _blake2 module constants on the instance face (probed 3.14.7:
+            // dir() shows MAX_DIGEST_SIZE/MAX_KEY_SIZE/PERSON_SIZE/SALT_SIZE).
+            if o.name.starts_with("blake2") {
+                return dir_table(&[
+                    "MAX_DIGEST_SIZE",
+                    "MAX_KEY_SIZE",
+                    "PERSON_SIZE",
+                    "SALT_SIZE",
+                    "block_size",
+                    "copy",
+                    "digest",
+                    "digest_size",
+                    "hexdigest",
+                    "name",
+                    "update",
+                ]);
+            }
+            return dir_table(&[
+                "block_size",
+                "copy",
+                "digest",
+                "digest_size",
+                "hexdigest",
+                "name",
+                "update",
+            ]);
+        }
+    }
     // 02.04: user classes list their MRO dicts (unittest.getTestCaseNames
     // discovers test methods through dir()).
     if let Value::Obj(o) = v {

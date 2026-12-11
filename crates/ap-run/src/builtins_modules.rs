@@ -882,6 +882,27 @@ pub fn call_named_kw(
         .strip_prefix("<ap-ctor-")
         .and_then(|s| s.strip_suffix('>'))
     {
+        // gh #350 (fw3 stragglers): <ap-ctor-{name}> is minted for TWO kinds
+        // — conversion ctor BuiltinFns (str/int/float/bool/list/tuple/repr)
+        // and INTERNED TYPES captured as callables by name (class1 flipped
+        // itertools.repeat/count/... to interned Types; callable_name mints
+        // <ap-ctor-repeat>). call_builtin_ctor only owns the first family —
+        // for a Type-shaped name it answered the generic NameError, and the
+        // iterator states (Starmap/Map/chain.from_iterable) swallow Err with
+        // .ok(), so every starmap(repeat, ...) row silently exhausted
+        // (Counter.elements() == [] — vendored collections.py:663). The
+        // VALUE route (call_type_ctor -> call_itertools) owns the Type
+        // semantics — direct calls always worked — so resolve the captured
+        // value from the name table and call it as a value.
+        if let Some(v) = named_callables_get(name) {
+            if let Value::Obj(o) = &v {
+                if o.kind == ap_obj::ObjKind::Type {
+                    let interp = current_interp()
+                        .ok_or_else(|| raise("RuntimeError", "no interpreter on this thread"))?;
+                    return crate::interp::call_value_pub(&interp, &v, args, kwargs);
+                }
+            }
+        }
         return crate::builtins::call_builtin_ctor(ctor, args)
             .unwrap_or_else(|| Err(raise("NameError", format!("name '{ctor}' is not defined"))));
     }
@@ -935,7 +956,25 @@ pub fn call_named_kw(
         // treat interned name-Types as callable).
         if let Value::Obj(o) = &v {
             if o.kind == ap_obj::ObjKind::Type {
-                return crate::builtins::call_builtin_pub(&o.name, args, kwargs);
+                // gh #350 (fw3 stragglers): the DEDICATED ctor route only
+                // resolves names call_builtin_dotted can split (module.fn)
+                // or call_builtin_ctor has an arm for. A dot-less interned
+                // itertools Type (`repeat`/`count`/`cycle` — class1 flipped
+                // them to interned Types) falls through BOTH to the generic
+                // NameError; the Starmap/Map iterator states swallow that
+                // Err with .ok() and the row silently exhausts
+                // (Counter.elements() == [] — vendored collections.py:663).
+                // The VALUE call route (call_type_ctor -> call_itertools)
+                // owns the real semantics — proven by direct calls working —
+                // so route the name-shaped misses there instead.
+                let dedicated = o.name.contains('.')
+                    || matches!(
+                        o.name.as_str(),
+                        "str" | "int" | "float" | "bool" | "list" | "tuple" | "repr" | "compile"
+                    );
+                if dedicated {
+                    return crate::builtins::call_builtin_pub(&o.name, args, kwargs);
+                }
             }
             // Constructor BuiltinFns without dots (str/int/float/bool): the
             // dotted dispatch misses them, so route by marker name.
@@ -21574,35 +21613,55 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
         // sha1-asm kernel on aarch64 macOS / OpenSSL elsewhere; the default
         // no-ffi build keeps the sha1 crate below).
         "sha1" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha1_hex(data),
+        // gh #365 F1 (W5): default-build sha256 rides the FEAT_SHA256
+        // next-block-lookahead kernel when the CPU has it (byte-exact,
+        // 94.4 vs 97.4 cyc/block measured on this host — gh #365 kernel
+        // sweep); the sha2-crate arm below stays the fallback. Table-hex
+        // encode straight from the 32 raw bytes.
+        "sha256" if !cfg!(feature = "crypto-ffi") => {
+            if let Some(raw) = crate::sha256_lookahead::sha256_oneshot_fast(data) {
+                return crate::hasher_core::hex_lower(&raw);
+            }
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(data);
+            let out: [u8; 32] = h.finalize().into();
+            crate::hasher_core::hex_lower(&out)
+        }
         "md5" => {
             use md5::Digest;
             let mut h = md5::Md5::new();
             h.update(data);
-            format!("{:x}", h.finalize())
+            let out: [u8; 16] = h.finalize().into();
+            crate::hasher_core::hex_lower(&out)
         }
         "sha1" => {
             use sha1::Digest;
             let mut h = sha1::Sha1::new();
             h.update(data);
-            format!("{:x}", h.finalize())
+            let out: [u8; 20] = h.finalize().into();
+            crate::hasher_core::hex_lower(&out)
         }
         "sha224" => {
             use sha2::Digest;
             let mut h = sha2::Sha224::new();
             h.update(data);
-            format!("{:x}", h.finalize())
+            let out: [u8; 28] = h.finalize().into();
+            crate::hasher_core::hex_lower(&out)
         }
         "sha256" => {
             use sha2::Digest;
             let mut h = sha2::Sha256::new();
             h.update(data);
-            format!("{:x}", h.finalize())
+            let out: [u8; 32] = h.finalize().into();
+            crate::hasher_core::hex_lower(&out)
         }
         "sha384" => {
             use sha2::Digest;
             let mut h = sha2::Sha384::new();
             h.update(data);
-            format!("{:x}", h.finalize())
+            let out: [u8; 48] = h.finalize().into();
+            crate::hasher_core::hex_lower(&out)
         }
         "sha3_224" | "sha3_256" | "sha3_384" | "sha3_512" => {
             // A-2 item 1: SHA-3 family (adapted from RustPython
@@ -21721,10 +21780,69 @@ fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
             _ => hex_bytes(&hex_digest_of(alg, data)),
         }
     }
+    // gh #365 F2 (W5): the default build used to compute the HEX string and
+    // RE-PARSE it back to bytes per digest() call (a 64-char encode + radix
+    // decode round-trip on every one). Fixed-size algorithms now finalize
+    // straight into raw arrays; only the truly variable/odd shapes (blake2
+    // keyed, sha512 default arm) keep the hex route.
     #[cfg(not(feature = "crypto-ffi"))]
     {
-        let _ = alg; // used only via hex_digest_of below
-        hex_bytes(&hex_digest_of(alg, data))
+        match alg {
+            "md5" => {
+                use md5::Digest;
+                let mut h = md5::Md5::new();
+                h.update(data);
+                h.finalize().to_vec()
+            }
+            "sha1" => {
+                use sha1::Digest;
+                let mut h = sha1::Sha1::new();
+                h.update(data);
+                h.finalize().to_vec()
+            }
+            "sha224" => {
+                use sha2::Digest;
+                let mut h = sha2::Sha224::new();
+                h.update(data);
+                h.finalize().to_vec()
+            }
+            "sha256" => {
+                // gh #365 F1: FEAT_SHA256 lookahead kernel first, sha2 crate
+                // fallback (byte-identical outputs; runtime gate).
+                if let Some(raw) = crate::sha256_lookahead::sha256_oneshot_fast(data) {
+                    return raw.to_vec();
+                }
+                use sha2::Digest;
+                let mut h = sha2::Sha256::new();
+                h.update(data);
+                h.finalize().to_vec()
+            }
+            "sha384" => {
+                use sha2::Digest;
+                let mut h = sha2::Sha384::new();
+                h.update(data);
+                h.finalize().to_vec()
+            }
+            "sha512" => {
+                use sha2::Digest;
+                let mut h = sha2::Sha512::new();
+                h.update(data);
+                h.finalize().to_vec()
+            }
+            "sha3_224" | "sha3_256" | "sha3_384" | "sha3_512" => {
+                use sha3::Digest;
+                match alg {
+                    "sha3_224" => sha3::Sha3_224::digest(data).to_vec(),
+                    "sha3_256" => sha3::Sha3_256::digest(data).to_vec(),
+                    "sha3_384" => sha3::Sha3_384::digest(data).to_vec(),
+                    _ => sha3::Sha3_512::digest(data).to_vec(),
+                }
+            }
+            _ => {
+                let _ = alg; // used only via hex_digest_of below
+                hex_bytes(&hex_digest_of(alg, data))
+            }
+        }
     }
 }
 
@@ -21762,6 +21880,12 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 // rides <data> (like the shake XOF arm) so update()/copy()
                 // are live; digest/hexdigest COMPUTE per call instead of
                 // reading precomputed attrs.
+                // gh #365 F2: cheap Arc clone of the ctor buffer BEFORE the
+                // attrs move, for the live-core attach below.
+                let ctor_bytes: Gc<Vec<u8>> = match &data_val {
+                    Value::Bytes(b) => b.clone(),
+                    _ => Gc::new(Vec::new()),
+                };
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -21801,6 +21925,18 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 }
                 *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(format!("<{name} HASH object>"));
+                // gh #365 F2: EVP-style live core. The ctor hashes its data
+                // ONCE into the streaming state (CPython semantics — its
+                // ctor@48KiB pays the same kernel time) and update()
+                // compresses incrementally, so digest()/hexdigest() read an
+                // O(1) finalize-copy instead of re-walking <data> per call
+                // (and update chains stop being O(n·calls)). The <data> attr
+                // STAYS (vars()/legacy readers ride it — byte-identical
+                // attr surface); the digest methods prefer the core whenever
+                // it is present.
+                {
+                    let _ = crate::hasher_core::attach(&obj, name, 0, &ctor_bytes);
+                }
                 Ok(Value::Obj(obj))
             }
             // A-2 item 1: shake_128/shake_256 XOFs — digest/hexdigest take a
@@ -21915,12 +22051,19 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                         ));
                     }
                 }
+                let plain_b2 = key.is_empty() && salt.is_empty() && person.is_empty();
+                let data_gc = Gc::new(data);
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     // Issue #5: live-hasher shape — data + algorithm ride
                     // <data>/<alg>; digest/hexdigest compute per call.
-                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
+                    // gh #365 F2: plain (unkeyed) blake2 ALSO rides the
+                    // streaming live core (attached after the block below);
+                    // keyed/salt/person shapes keep the exact
+                    // blake2_variable_hex recompute route — their p[0] param
+                    // words are not expressible on the plain Mac cores.
+                    let _ = attrs.set(s("<data>"), Value::Bytes(data_gc.clone()));
                     let _ = attrs.set(s("<alg>"), s(name));
                     let _ = attrs.set(s("<blake_ds>"), i(ds as i64));
                     let _ = attrs.set(s("<blake_key>"), Value::Bytes(Gc::new(key)));
@@ -21932,6 +22075,9 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 }
                 *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(format!("<{name} HASH object>"));
+                if plain_b2 {
+                    let _ = crate::hasher_core::attach(&obj, name, ds, &data_gc);
+                }
                 Ok(Value::Obj(obj))
             }
             // gh #208: pbkdf2_hmac(hash_name, password, salt, iterations,
@@ -25961,8 +26107,17 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // and routes through the NEON bulk + exact scalar error arms.
             "hexlify" | "b2a_hex" => {
                 const BPS_DEFAULT: i64 = 0;
-                let data = match required(args, name)? {
-                    Value::Bytes(b) => (**b).clone(),
+                // gh #369 (D1): zero-copy input borrow — the old
+                // `(**b).clone()` memcpy'd the whole 48KiB buffer before the
+                // kernel started (macOS sample: call_binascii -> Vec Clone
+                // -> memmove = 4.3% of the route, ~1.15us @48KiB). CPython
+                // reads the Py_buffer in place; hexlify_impl already takes
+                // &[u8] and every pre-kernel use is read-only, so the
+                // borrow is allocation-side only (diff_hex 1976-row gate
+                // stays byte-clean by construction). Non-Bytes faces keep
+                // their exact TypeError texts.
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
                     Value::Str(_) => {
                         return Err(raise(
                             "TypeError",
@@ -29386,7 +29541,27 @@ fn attrs_pop_data(recv: &Gc<PyObject>) -> Option<Value> {
 
 /// Issue #5: bind a hasher-operation marker to the hash OBJECT itself (the
 /// marker dispatch reads/mutates the receiver's live <data> buffer).
+/// gh #365 F2: the marker is CACHED on the receiver (one mint per object+op,
+/// not per getattr — CPython's builtin method objects are allocated fresh
+/// per LOAD_METHOD, but ours paid TWO PyObject mints + GC registration + two
+/// repr/func locks per read; the cache re-clones the same Gc handle). The
+/// cache keys ride the attrs dict under "<hm:op>" sentinels; every existing
+/// lookup branch on native_attr keys off the PUBLIC names, so the sentinel
+/// keys stay inert (vars() on a hasher is a pre-existing documented
+/// divergence — CPython's HASH has no __dict__). DOCUMENTED trade-off of
+/// the (owner-directed) cache: `h.digest is h.digest` answers True on the
+/// hash object where CPython mints fresh per access and answers False.
+/// No differential pin asserts bound-method identity, and the P05 fixed
+/// cost demanded one mint per (object, op) — the divergence is confined to
+/// `is` on transient method reads.
 fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
+    let cache_key = format!("<hm:{op}>");
+    {
+        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v @ Value::Obj(_)) = attrs.get(&s(&cache_key)) {
+            return v.clone();
+        }
+    }
     let full = format!("<hashlib.hasher.{op}>");
     let bm = PyObject::with_self(
         ap_obj::ObjKind::BoundMethod,
@@ -29394,7 +29569,12 @@ fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
         Value::Obj(recv.clone()),
     );
     *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&full));
-    Value::Obj(bm)
+    let v = Value::Obj(bm);
+    {
+        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = attrs.set(s(&cache_key), v.clone());
+    }
+    v
 }
 
 /// Issue #5: hasher ops over the live <data> buffer — args[0] is the hash
@@ -29802,6 +29982,12 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
     let r: BResult = (|| -> BResult {
         match op {
             "hexdigest" => {
+                // gh #365 F2: live-core objects answer from the streaming
+                // state (O(1) finalize-copy + table hex) — the recompute
+                // route below stays for shake/keyed-blake2/no-core shapes.
+                if let Some(hex) = crate::hasher_core::hexdigest(&recv) {
+                    return Ok(s(hex));
+                }
                 let mut out: Option<String> = None;
                 with_data(&mut |data| {
                     out = Some(compute_hex(data));
@@ -29810,6 +29996,9 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                 Ok(s(out.unwrap_or_default()))
             }
             "digest" => {
+                if let Some(raw) = crate::hasher_core::digest(&recv) {
+                    return Ok(Value::Bytes(Gc::new(raw)));
+                }
                 let out = with_data(&mut |data| Ok(compute_raw(data)))?;
                 Ok(Value::Bytes(Gc::new(out)))
             }
@@ -29848,6 +30037,13 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                 };
                 // In-place append: pop the old state (the dict ref drops),
                 // take the Vec when uniquely held, extend, re-set.
+                // gh #365 F2: when the object carries a live core, the
+                // chunk compresses INTO the core now (CPython EVP semantics:
+                // O(chunk), not O(total)). The <data> attr keeps accumulating
+                // in lockstep — vars() shows the same bytes as before (the
+                // attr surface is a pinned face), and the fallback digest
+                // route for no-core shapes stays intact.
+                let _ = crate::hasher_core::update(&recv, &chunk);
                 let popped = attrs_pop_data(&recv);
                 let mut data = match popped {
                     Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
@@ -29885,6 +30081,9 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                         }
                     }
                 }
+                // gh #365 F2: the live core rides the copy too (independent
+                // clone — divergent updates after copy() are the s049 pin).
+                let _ = crate::hasher_core::copy_state(&recv, &fresh);
                 *fresh.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = recv
                     .repr_text
                     .lock()
@@ -31108,18 +31307,16 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                             Some(Value::Obj(bm))
                         }
                         // Issue #5: fixed-size hashers — digest/hexdigest/
-                        // update/copy are live methods over the <data> buffer.
-                        "hexdigest" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "hexdigest"))
-                        }
-                        "digest" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "digest"))
-                        }
-                        "update" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "update"))
-                        }
-                        "copy" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "copy"))
+                        // update/copy are live methods over the <data>
+                        // buffer. gh #365 F2: bound_hasher_marker reads/writes
+                        // the receiver's attrs (method-object cache) — it
+                        // MUST run after the lookup guard drops (std Mutex
+                        // is not reentrant; holding it here deadlocked).
+                        "hexdigest" | "digest" | "update" | "copy"
+                            if attrs.get(&s("<data>")).is_some() =>
+                        {
+                            drop(attrs);
+                            Some(bound_hasher_marker(o, name))
                         }
                         "hexdigest" if attrs.get(&s("<data>")).is_none() => {
                             attrs.get(&s("hexdigest")).map(|v| {
@@ -31146,6 +31343,28 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                             })
                         }
                         "name" | "block_size" | "digest_size" => attrs.get(&s(name)),
+                        // gh #365 F2: blake2 instance constants (CPython
+                        // _blake2 type attrs; probed 3.14.7 live).
+                        "MAX_DIGEST_SIZE" => match o.name.as_str() {
+                            "blake2b_HASH" => Some(i(64)),
+                            "blake2s_HASH" => Some(i(32)),
+                            _ => None,
+                        },
+                        "MAX_KEY_SIZE" => match o.name.as_str() {
+                            "blake2b_HASH" => Some(i(64)),
+                            "blake2s_HASH" => Some(i(32)),
+                            _ => None,
+                        },
+                        "PERSON_SIZE" => match o.name.as_str() {
+                            "blake2b_HASH" => Some(i(16)),
+                            "blake2s_HASH" => Some(i(8)),
+                            _ => None,
+                        },
+                        "SALT_SIZE" => match o.name.as_str() {
+                            "blake2b_HASH" => Some(i(16)),
+                            "blake2s_HASH" => Some(i(8)),
+                            _ => None,
+                        },
                         _ => None,
                     }
                 }
