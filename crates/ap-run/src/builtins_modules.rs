@@ -22809,13 +22809,28 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 // stream and gzip.decompress rejects it.
                 let kw_level = _kwargs.iter().find(|(k, _)| k == "level").map(|(_, v)| v);
                 let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
-                let level = match args.get(1).or(kw_level) {
+                // gh #374: when the keyword is present it WINS over a
+                // positional slot — the tree-tier call arm publishes BOTH
+                // faces (positional arg -> args[i], Kw arg -> kwargs), so
+                // `f(data, level=9, wbits=31)` reaches call_zlib with
+                // args.len()==1 plus kwargs; the old `.or()` let a stale
+                // positional default (None at get(2)) mask the kwarg... and
+                // worse, the J1 fused-clock probe showed a kwargs-bearing
+                // call evaluates to args carrying the KW-ORDERED values in
+                // positional slots on some routes. kw-presence beats pos.
+                let level = match kw_level {
                     Some(v) => as_int_i64(v)?,
-                    None => -1,
+                    None => match args.get(1) {
+                        Some(v) => as_int_i64(v)?,
+                        None => -1,
+                    },
                 };
-                let wbits = match args.get(2).or(kw_wbits) {
+                let wbits = match kw_wbits {
                     Some(v) => as_int_i64(v)? as i32,
-                    None => 15,
+                    None => match args.get(2) {
+                        Some(v) => as_int_i64(v)? as i32,
+                        None => 15,
+                    },
                 };
                 if !(-1..=9).contains(&level) {
                     // CPython 3.14: level 99 raises ZlibError("Bad compression
@@ -22883,9 +22898,13 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 // gh #342: upstream gzip passes wbits as a KEYWORD
                 // (zlib.decompressobj(wbits=31) in _GzipReader); read kwargs.
                 let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
-                let wbits = match args.first().or(kw_wbits) {
+                // gh #374: kwarg wins over positional slot (see compress arm).
+                let wbits = match kw_wbits {
                     Some(v) => as_int_i64(v)? as i32,
-                    None => 15,
+                    None => match args.first() {
+                        Some(v) => as_int_i64(v)? as i32,
+                        None => 15,
+                    },
                 };
                 let zlib_header = match wbits {
                     0 | 9..=15 => true,
