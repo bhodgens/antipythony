@@ -1154,6 +1154,13 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // real package's metaclass closure surface is out of v1 scope —
         // docs/lxml-shim.md known gaps).
         ("jmespath", build_jmespath_shim),
+        // gh #322: the _uuid C-accel face — vendored uuid.py's `import _uuid`
+        // must SUCCEED so _uuid/_generate_time_safe/_has_stable_extractable_
+        // node get the oracle kinds (module / builtin_function_or_method /
+        // int). darwin: generate_time_safe exists, UuidCreate does NOT, and
+        // has_stable_extractable_node is the INT 0 (falsy — getnode() skips
+        // _unix_getnode exactly like CPython on this host).
+        ("_uuid", build__uuid),
     ]
 }
 
@@ -1178,6 +1185,11 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
     if matches!(
         name,
         "posixpath" | "genericpath" | "stat" | "keyword" | "linecache" | "collections" | "string"
+            // gh #327 3a: base64 - the vendored CPython base64.py _b32*/
+            // _b85*/_a85* constant tables + helpers (26 names) fill the
+            // native face (name-gated copy; the native callables keep their
+            // slots - b32encode dispatches the marker).
+            | "base64"
             // W110 (T2): functools.WRAPPER_ASSIGNMENTS must carry
             // '__wrapped__' (vendored copy) or inspect.unwrap breaks on
             // pytest's FixtureFunctionDefinition → signature lookups die.
@@ -1211,6 +1223,11 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // build_importlib_metadata) or the vendored private-submodule
             // imports (_meta/_collections/_functools/_itertools) miss.
             | "importlib.metadata"
+            // gh #301: os — same augment path as the importer arm above
+            // (get_or_make_module is reachable from call paths that bypass
+            // import_module_inner). The vendored helper face fills the
+            // private dir() rows + the _Environ environ/environb rebinds.
+            | "os"
     ) {
         // gh #222: cache the module BEFORE augmenting — the vendored
         // metadata body imports importlib.abc/_meta etc. and a re-entrant
@@ -1255,10 +1272,184 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     let _ = ns.set(s("__package__"), s(""));
     let _ = ns.set(s("__spec__"), Value::None);
     let _ = ns.set(s("__loader__"), Value::None);
+    // gh #327 Class 2: the loader-face dunders CPython's C-accel modules
+    // actually carry (measured vs /opt/homebrew/bin/python3.14). The
+    // pre-set None sentinels above are placeholders — REPLACE (not
+    // setdefault) __loader__/__file__/__doc__ here: finalize_module_face's
+    // setdefault would keep the Nones and the oracle rows diverge.
+    // Face shapes (oracle truth table):
+    // - os: FROZEN (loader = FrozenImporter type, __file__ str path,
+    //   __builtins__ dict present — sys.stdlib_module_names faces).
+    // - everything else: C-accel EXTENSION (loader = ExtensionFileLoader
+    //   instance, __file__ str label, no __builtins__).
+    // CPython 3.14 ships json + re as PURE-PYTHON packages (Lib/json,
+    // Lib/re) — their top-level module faces are SourceFileLoader faces
+    // (__cached__ str + __builtins__ dict), not C-accel. (The _json/_sre
+    // C accelerators are separate faces.)
+    // gh #300: operator joins json/re as a PURE-PYTHON package face in
+    // CPython 3.14 (Lib/operator.py) — SourceFileLoader loader + __cached__
+    // pyc path + __builtins__ dict, not the C-accel EXTENSION posture.
+    let source_backed = matches!(name, "json" | "re" | "operator");
+    let frozen = name == "os";
+    let file_label = if frozen {
+        format!(
+            "{}/libpython3.14.dylib",
+            crate::embedded_stdlib::build_time_vendored_dir()
+        )
+    } else {
+        format!("{}/{}.py", crate::embedded_stdlib::build_time_vendored_dir(), name)
+    };
+    let _ = ns.pop(&s("__loader__"));
+    let _ = ns.pop(&s("__file__"));
+    crate::importer::finalize_module_face(
+        &ns,
+        name,
+        Some(&file_label),
+        if frozen {
+            crate::importer::LoaderPick::Frozen
+        } else if source_backed {
+            crate::importer::LoaderPick::Source
+        } else {
+            crate::importer::LoaderPick::Extension
+        },
+        source_backed,
+        frozen || source_backed,
+        native_module_doc(name).map(|d| d.to_string()),
+    );
     (m, ns)
 }
 
+/// gh #327 Class 2: curated native-face docstrings (PSF-2.0, verbatim
+/// CPython 3.14 module `__doc__` values — the same vendoring posture as
+/// base64_cli_face.py). Native registry faces carry no AST, so a docstring
+/// table is the only honest source. Faces not listed keep `__doc__` None
+/// (the pre-existing shape); new faces land here as they matter.
+fn native_module_doc(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "math" => "This module provides access to the mathematical functions\ndefined by the C standard.",
+        "bisect" => "Bisection algorithms.",
+        "functools" => {
+            "functools.py - Tools for working with functions and callable objects\n"
+        }
+        "textwrap" => "Text wrapping and filling.\n",
+        "json" => {
+            "JSON (JavaScript Object Notation) <https://json.org> is a subset of\nJavaScript syntax (ECMA-262 3rd edition) used as a lightweight data\ninterchange format.\n\n:mod:`json` exposes an API familiar to users of the standard library\n:mod:`marshal` and :mod:`pickle` modules.  It is derived from a\nversion of the externally maintained simplejson library.\n"
+        }
+        "errno" => {
+            "This module makes available standard errno system symbols.\n\nThe value of each symbol is the corresponding integer value,\ne.g., on most systems, errno.ENOENT equals the integer 2.\n\nThe dictionary errno.errorcode maps numeric codes to symbol names,\ne.g., errno.errorcode[2] could be the string 'ENOENT'.\n\nSymbols that are not relevant to the underlying system are not defined.\n\nTo map error codes to error messages, use the function os.strerror(),\ne.g. os.strerror(2) could return 'No such file or directory'."
+        }
+        "platform" => {
+            "This module tries to retrieve as much platform-identifying data as\npossible. It makes this information available via function APIs.\n\nIf called from the command line, it prints the platform\ninformation concatenated as single string to stdout. The output\nformat is usable as part of a filename.\n"
+        }
+        "time" => {
+            "This module provides various functions to manipulate time values.\n\nThere are two standard representations of time.  One is the number\nof seconds since the Epoch, in UTC (a.k.a. GMT).  It may be an integer\nor a floating-point number (to represent fractions of seconds).\nThe epoch is the point where the time starts, the return value of time.gmtime(0).\nIt is January 1, 1970, 00:00:00 (UTC) on all platforms.\n"
+        }
+        "atexit" => {
+            "allow programmer to define multiple exit functions to be executed\nupon normal program termination.\n\nTwo public functions, register and unregister, are defined.\n"
+        }
+        "linecache" => {
+            "Cache lines from Python source files.\n\nThis is intended to read lines from modules imported -- hence if a filename\nis not found, it will look down the module search path for a file by\nthat name.\n"
+        }
+        "_random" => "Module implements the Mersenne Twister random number generator.",
+        "base64" => "Base16, Base32, Base64 (RFC 4648), Base85 and Ascii85 data encodings",
+        "binascii" => "Conversion between binary data and ASCII",
+        "_abc" => "Module contains faster C implementation of abc.ABCMeta",
+        "_opcode" => "Opcode support module.",
+        "shutil" => {
+            "Utility functions for copying and archiving files and directory trees.\n\nXXX The functions here don't copy the resource fork or other metadata on Mac.\n"
+        }
+        "_imp" => "(Extremely) low-level import machinery bits as used by importlib.",
+        "_warnings" => {
+            "_warnings provides basic warning filtering support.\nIt is a helper module to speed up interpreter start-up."
+        }
+        "_posixsubprocess" => "A POSIX helper for the subprocess module.",
+        "_ctypes" => "Create and manipulate C compatible data types in Python.",
+        "marshal" => {
+            "This module contains functions that can read and write Python values in\na binary format. The format is specific to Python, but independent of\nmachine architecture issues.\n"
+        }
+        "posix" => {
+            "This module provides access to operating system functionality that is\nstandardized by the C Standard and the POSIX standard (a thinly\ndisguised Unix interface).  Refer to the library manual and\ncorresponding Unix manual entries for more information on calls."
+        }
+        "tempfile" => {
+            "Temporary files.\n\nThis module provides generic, low- and high-level interfaces for\ncreating temporary files and directories.\n"
+        }
+        "gc" => "This module provides access to the garbage collector for reference cycles.",
+        "weakref" => {
+            "Weak reference support for Python.\n\nThis module is an implementation of PEP 205:\n\nhttps://peps.python.org/pep-0205/\n"
+        }
+        "threading" => "Thread module emulating a subset of Java's threading model.",
+        "queue" => "A multi-producer, multi-consumer queue.",
+        "operator" => {
+            "Operator interface.\n\nThis module exports a set of functions implemented in C corresponding\nto the intrinsic operators of Python.  For example, operator.add(x, y)\nis equivalent to the expression x+y.  The function names are those\nused for special methods; variants without leading and trailing\n'__' are also provided for convenience."
+        }
+        "hashlib" => "hashlib module - A common interface to many hash functions.\n",
+        "zlib" => {
+            "The functions in this module allow compression and decompression using the\nzlib library, which is based on GNU zip.\n"
+        }
+        "bz2" => {
+            "Interface to the libbzip2 compression library.\n\nThis module provides a file interface, classes for incremental\n(de)compression, and functions for one-shot (de)compression.\n"
+        }
+        "lzma" => {
+            "Interface to the liblzma compression library.\n\nThis module provides a class for reading and writing compressed files,\nclasses for incremental (de)compression, and convenience functions for\none-shot (de)compression.\n"
+        }
+        "select" => "This module supports asynchronous I/O on multiple file descriptors.\n",
+        "io" => {
+            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n"
+        }
+        "_io" => {
+            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n"
+        }
+        "_signal" => "This module provides mechanisms to use signal handlers in Python.\n",
+        "struct" => "Functions to convert between Python values and C structs.\n",
+        "unicodedata" => {
+            "This module provides access to the Unicode Character Database which\ndefines character properties for all Unicode characters.\n"
+        }
+        "string" => "A collection of string constants.\n",
+        "keyword" => {
+            "Keywords (from \"Grammar/python.gram\")\n\nThis file is automatically generated; please don't muck it up!\n"
+        }
+        "locale" => "Locale support module.\n",
+        "codeop" => "Utilities to compile possibly incomplete Python source code.\n",
+        "heapq" => "Heap queue algorithm (a.k.a. priority queue).\n",
+        "itertools" => "Functional tools for creating and using iterators.\n",
+        "collections" => {
+            "This module implements specialized container datatypes providing\nalternatives to Python's general purpose built-in containers, dict,\nlist, set, and tuple.\n"
+        }
+        "_collections" => {
+            "High performance data structures.\n- deque:        ordered collection accessible from endpoints only\n- defaultdict:  dict subclass with a default value factory\n"
+        }
+        "random" => "Random variable generators.\n",
+        // os + re carry long PSF docstrings; verbatim consts below.
+        "os" => OS_DOC,
+        "re" => RE_DOC,
+        _ => return None,
+    })
+}
+
+/// gh #327 Class 2: verbatim CPython 3.14 os.__doc__ (PSF-2.0).
+pub(crate) const OS_DOC: &str = "OS routines for NT or Posix depending on what system we're on.\n\nThis exports:\n  - all functions from posix or nt, e.g. unlink, stat, etc.\n  - os.path is either posixpath or ntpath\n  - os.name is either 'posix' or 'nt'\n  - os.curdir is a string representing the current directory (always '.')\n  - os.pardir is a string representing the parent directory (always '..')\n  - os.sep is the (or a most common) pathname separator ('/' or '\\\\')\n  - os.extsep is the extension separator (always '.')\n  - os.altsep is the alternate pathname separator (None or '/')\n  - os.pathsep is the component separator used in $PATH etc\n  - os.linesep is the line separator in text files ('\\n' or '\\r\\n')\n  - os.defpath is the default search path for executables\n  - os.devnull is the file path of the null device ('/dev/null', etc.)\n\nPrograms that import and use 'os' stand a better chance of being\nportable between different platforms.  Of course, they must then\nonly use functions that are defined by all platforms (e.g., unlink\nand opendir), and leave all pathname manipulation to os.path\n(e.g., split and join).\n";
+
+/// gh #327 Class 2: verbatim CPython 3.14 re.__doc__ (PSF-2.0).
+pub(crate) const RE_DOC: &str = "Support for regular expressions (RE).\n\nThis module provides regular expression matching operations similar to\nthose found in Perl.  It supports both 8-bit and Unicode strings; both\nthe pattern and the strings being processed can contain null bytes and\ncharacters outside the US ASCII range.\n\nRegular expressions can contain both special and ordinary characters.\nMost ordinary characters, like \"A\", \"a\", or \"0\", are the simplest\nregular expressions; they simply match themselves.  You can\nconcatenate ordinary characters, so last matches the string 'last'.\n\nThe special characters are:\n    \".\"      Matches any character except a newline.\n    \"^\"      Matches the start of the string.\n    \"$\"      Matches the end of the string or just before the newline at\n             the end of the string.\n    \"*\"      Matches 0 or more (greedy) repetitions of the preceding RE.\n             Greedy means that it will match as many repetitions as possible.\n    \"+\"      Matches 1 or more (greedy) repetitions of the preceding RE.\n    \"?\"      Matches 0 or 1 (greedy) of the preceding RE.\n    *?,+?,?? Non-greedy versions of the previous three special characters.\n    {m,n}    Matches from m to n repetitions of the preceding RE.\n    {m,n}?   Non-greedy version of the above.\n    \"\\\\\"     Either escapes special characters or signals a special sequence.\n    []       Indicates a set of characters.\n             A \"^\" as the first character indicates a complementing set.\n    \"|\"      A|B, creates an RE that will match either A or B.\n    (...)    Matches the RE inside the parentheses.\n             The contents can be retrieved and matched later in the string.\n    (?aiLmsux) The letters set the corresponding flags defined below.\n    (?:...)  Non-grouping version of regular parentheses.\n    (?P<name>...) The substring matched by the group is accessible by name.\n    (?P=name)     Matches the text matched earlier by the group named name.\n    (?#...)  A comment; ignored.\n    (?=...)  Matches if ... matches next, but doesn't consume the string.\n    (?!...)  Matches if ... doesn't match next.\n    (?<=...) Matches if preceded by ... (must be fixed length).\n    (?<!...) Matches if not preceded by ... (must be fixed length).\n    (?(id/name)yes|no) Matches yes pattern if the group with id/name matched,\n                       the (optional) no pattern otherwise.\n\nThis module also defines exception 'PatternError', aliased to 'error' for\nbackward compatibility.\n";
+
 pub(crate) fn finish(m: Gc<PyObject>, ns: Gc<PyDict>) -> Value {
+    // gh #327 Class 3b: stub-internal deny-filter at finalize — runtime
+    // internals (`_ap_*` / `__ap_*`) never surface on the visible face.
+    {
+        let internals: Vec<Value> = ns
+            .items()
+            .iter()
+            .filter_map(|(k, _)| match k {
+                Value::Str(kv) if crate::importer::is_stub_internal_name(kv.as_str()) => {
+                    Some(k.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for k in internals {
+            let _ = ns.pop(&k);
+        }
+    }
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -2457,15 +2648,7 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in [
-        "simplefilter",
-        "filterwarnings",
-        "resetwarnings",
-        "_filters_version",
-        "_defaultaction",
-        "_onceregistry",
-        "_filters",
-    ] {
+    for n in ["simplefilter", "filterwarnings", "resetwarnings", "_filters_version"] {
         // gh #323: names already filled from _py_warnings (shared state /
         // delegating markers) must NOT be shadowed by fn1 stubs — the
         // oracle face for defaultaction/onceregistry is the REAL str/dict
@@ -2474,16 +2657,38 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             fn1(&ns, "_warnings", n);
         }
     }
+    // gh #353: `_defaultaction`/`_onceregistry` are DATA in the CPython C
+    // module (`_warnings._defaultaction == 'default'` str; `_onceregistry`
+    // a dict — a FRESH object per the oracle: `w._onceregistry is
+    // _py_warnings.onceregistry` answers False). The fn1 stubs leaked a
+    // FUNCTION as `_defaultaction`; vendored warnings.py then bound
+    // `from _warnings import _defaultaction as defaultaction` to that
+    // function, and _py_warnings.warn_explicit's action dispatch fell
+    // through every known-action arm into the "Unrecognized action"
+    // RuntimeError — whose format references `item`, a name warn_explicit
+    // never binds (CPython's own latent bug in this path) => the NameError
+    // that killed timeit.main's reliability warning (the
+    // timeit_main_cli_shape pin). Oracle faces: the real str + a fresh dict.
+    if ns.get(&s("_defaultaction")).is_none() {
+        if let Some(pns_v) = pyw.as_ref().and_then(|pyw| match pyw {
+            Value::Obj(po) => po.module_ns.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            _ => None,
+        })
+        .and_then(|pns2| pns2.get(&s("defaultaction")))
+        {
+            let _ = ns.set(s("_defaultaction"), pns_v.clone());
+        }
+    }
+    if ns.get(&s("_onceregistry")).is_none() {
+        let _ = ns.set(s("_onceregistry"), Value::Dict(ap_obj::dict::PyDict::new()));
+    }
     // C-accel lock pair: real held-state (reentrancy-tolerant counter).
     fn1(&ns, "_warnings", "_acquire_lock");
     fn1(&ns, "_warnings", "_release_lock");
     WARN_LOCK_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
-    ns_const(
-        &ns,
-        "_filters",
-        Value::List(ap_obj::value::PyList::from_vec(vec![])),
-    );
-    // warnings.py imports `filters` (no underscore) from _warnings.
+    // gh #353: the oracle `_warnings` module has NO `_filters` attribute
+    // (only `filters`); the old unconditional ns_const published a phantom
+    // attr. warnings.py binds `filters` (no underscore) from this module.
     ns_const(
         &ns,
         "filters",
@@ -2608,6 +2813,39 @@ fn build__opcode(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "ENABLE_SPECIALIZATION", i(1));
     ns_const(&ns, "ENABLE_SPECIALIZATION_FT", i(1));
     finish(m, ns)
+}
+
+// gh #322: the _uuid C-accel face (darwin posture — the only host the
+// byte-exact contract pins). generate_time_safe is a callable C fn
+// (returns (16 random bytes, None)); has_uuid_generate_time_safe and
+// has_stable_extractable_node are the INT 0 on this host; UuidCreate is
+// ABSENT (Windows-only). Vendored uuid.py binds _generate_time_safe =
+// getattr(_uuid, "generate_time_safe", None) and
+// _has_stable_extractable_node = _uuid.has_stable_extractable_node, so the
+// module face picks up the oracle kinds through the normal import.
+fn build__uuid(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_uuid");
+    fn1(&ns, "_uuid", "generate_time_safe");
+    ns_const(&ns, "has_uuid_generate_time_safe", i(0));
+    ns_const(&ns, "has_stable_extractable_node", i(0));
+    finish(m, ns)
+}
+
+/// `_uuid.generate_time_safe` dispatch (gh #322): darwin's
+/// uuid_generate_time_safe returns (uuid_bytes, status); the status rides
+/// None on success. The bytes face is what vendored uuid.py's
+/// _unix_getnode unpacks — with has_stable_extractable_node == 0 the getter
+/// is never reached, so a well-formed 16-byte tuple is the honest surface.
+fn call__uuid(name: &str, args: &[Value]) -> Option<BResult> {
+    if name != "generate_time_safe" {
+        return None;
+    }
+    let _ = args;
+    let b = sysrandom_urandom(16);
+    Some(Ok(tuple(vec![
+        Value::Bytes(Gc::new(b)),
+        Value::None,
+    ])))
 }
 
 /// 02.03b-fix: `_ast` name-surface — ast.py imports the C accel module for
@@ -3184,6 +3422,20 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
             .map(|&c| c as char)
             .collect::<String>()
             .into_bytes()),
+        // gh #277: a str-SUBCLASS instance IS a str for the re engine —
+        // configparser's _Line(str) flows straight into
+        // NONSPACECRE.search(line). Contribute the __ap_str__ payload
+        // (the same de-str the % formatter does).
+        Value::Obj(_) => match crate::classes::str_derived_payload_pystr(v) {
+            Some(p) => Ok(p.as_bytes().to_vec()),
+            None => Err(raise(
+                "TypeError",
+                format!(
+                    "expected string or bytes-like object, got '{}'",
+                    v.type_name()
+                ),
+            )),
+        },
         other => {
             let _ = fname;
             Err(raise(
@@ -5022,13 +5274,88 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "operator", n);
     }
-    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327): the
-    // methodcaller/itemgetter factories are CLASSES in CPython — mint the
-    // interned Type (repr `<class 'operator.X'>` comes from the Type face;
-    // type(operator.itemgetter).__name__ == "type"). Construction routes
-    // through call_type_ctor's operator arm.
-    for cls in ["methodcaller", "itemgetter"] {
-        let _ = ns.set(s(cls), interned_type_pub(cls));
+    // gh #300: the 46 module-level __dunder__ aliases CPython operator.py
+    // binds after the `from _operator import *` block (`__lt__ = lt`, ...).
+    // Each dunder is the SAME OBJECT as its public face (repr/type/identity
+    // all match; oracle `operator.__add__ is operator.add` is True) — the
+    // dunder keys share the already-minted markers, whose o.name keeps the
+    // public spelling so call dispatch and repr stay byte-exact. The three
+    // spelled-differently rows ride their real targets: __and__/__not__/
+    // __or__ → and_/not_/or_ (CPython operator.py lines 436-450).
+    for (dunder, pub_name) in [
+        ("__lt__", "lt"),
+        ("__le__", "le"),
+        ("__eq__", "eq"),
+        ("__ne__", "ne"),
+        ("__ge__", "ge"),
+        ("__gt__", "gt"),
+        ("__not__", "not_"),
+        ("__abs__", "abs"),
+        ("__add__", "add"),
+        ("__and__", "and_"),
+        ("__call__", "call"),
+        ("__floordiv__", "floordiv"),
+        ("__index__", "index"),
+        ("__inv__", "inv"),
+        ("__invert__", "invert"),
+        ("__lshift__", "lshift"),
+        ("__mod__", "mod"),
+        ("__mul__", "mul"),
+        ("__matmul__", "matmul"),
+        ("__neg__", "neg"),
+        ("__or__", "or_"),
+        ("__pos__", "pos"),
+        ("__pow__", "pow"),
+        ("__rshift__", "rshift"),
+        ("__sub__", "sub"),
+        ("__truediv__", "truediv"),
+        ("__xor__", "xor"),
+        ("__concat__", "concat"),
+        ("__contains__", "contains"),
+        ("__delitem__", "delitem"),
+        ("__getitem__", "getitem"),
+        ("__setitem__", "setitem"),
+        ("__iadd__", "iadd"),
+        ("__iand__", "iand"),
+        ("__iconcat__", "iconcat"),
+        ("__ifloordiv__", "ifloordiv"),
+        ("__ilshift__", "ilshift"),
+        ("__imod__", "imod"),
+        ("__imul__", "imul"),
+        ("__imatmul__", "imatmul"),
+        ("__ior__", "ior"),
+        ("__ipow__", "ipow"),
+        ("__irshift__", "irshift"),
+        ("__isub__", "isub"),
+        ("__itruediv__", "itruediv"),
+        ("__ixor__", "ixor"),
+    ] {
+        if let Some(v) = ns.get(&s(pub_name)) {
+            let _ = ns.set(s(dunder), v);
+        }
+    }
+    // gh #300: `_abs` is the BUILTINS abs object (`from builtins import abs
+    // as _abs`) — a distinct object from operator.abs with the same repr
+    // "<built-in function abs>" and builtins.abs behavior.
+    if let Some(interp) = current_interp() {
+        if let Some(v) = interp.builtins.get(&s("abs")) {
+            let _ = ns.set(s("_abs"), v);
+        }
+    }
+    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327) + gh #300: the
+    // attrgetter/itemgetter/methodcaller factories are CLASSES in CPython —
+    // mint the interned Type (repr `<class 'operator.X'>` comes from the
+    // Type face; type(operator.itemgetter).__name__ == "type").
+    // Construction routes through call_type_ctor's operator arm.
+    for cls in ["methodcaller", "itemgetter", "attrgetter"] {
+        let t = interned_type_pub(cls);
+        // gh #300: the QUALIFIED repr — interned types default to the bare
+        // `<class 'X'>`; CPython answers <class 'operator.attrgetter'> etc.
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class 'operator.{cls}'>"));
+        }
+        let _ = ns.set(s(cls), t);
     }
     // gh #234: the plain-function faces repr as `<built-in function NAME>`
     // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
@@ -6054,7 +6381,23 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                         }
                     });
                 }
-                Ok(marker(&format!("<attrgetter:{}/>", attrs.join(","))))
+                // gh #300: CPython attrgetter products carry the
+                // `operator.attrgetter('x')` repr; dotted paths ('a.b.c')
+                // and multi-attr tuples ride the serialized name verbatim —
+                // the dispatch arm splits on '.' per component.
+                let ag = marker(&format!("<attrgetter:{}/>", attrs.join(",")));
+                if let Value::Obj(ao) = &ag {
+                    let args_repr: Vec<String> = attrs
+                        .iter()
+                        .map(|a| format!("'{a}'"))
+                        .collect::<Vec<_>>();
+                    *ao.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!(
+                            "operator.attrgetter({})",
+                            args_repr.join(", ")
+                        ));
+                }
+                Ok(ag)
             }
             "itemgetter" => {
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
@@ -9117,6 +9460,24 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
 
 fn build_json(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("json");
+    // gh #327 Class 2: CPython json.__all__ (static list in json/__init__).
+    {
+        let all = PyList::from_vec(
+            [
+                "dump",
+                "dumps",
+                "load",
+                "loads",
+                "JSONDecoder",
+                "JSONDecodeError",
+                "JSONEncoder",
+            ]
+            .iter()
+            .map(|n| s(*n))
+            .collect(),
+        );
+        let _ = ns.set(s("__all__"), Value::List(all));
+    }
     for n in ["dump", "dumps", "load", "loads", "detect_encoding"] {
         fn1(&ns, "json", n);
     }
@@ -10831,6 +11192,41 @@ fn write_u16_escape(out: &mut Vec<u8>, cp: u32) {
 
 fn build_os(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("os");
+    // gh #327 Class 2: CPython os.__all__ (static list in os.py, darwin).
+    // Only names our native face actually exposes land here is over-engineering
+    // — CPython's list itself names faces the corpus probes existentially; the
+    // LIST is the observable face, so it lands verbatim.
+    {
+        let names: &[&str] = &[
+            "altsep", "curdir", "pardir", "sep", "pathsep", "linesep", "defpath", "name",
+            "path", "devnull", "SEEK_SET", "SEEK_CUR", "SEEK_END", "fsencode", "fsdecode",
+            "get_exec_path", "fdopen", "extsep", "_exit", "DirEntry", "F_OK", "R_OK",
+            "W_OK", "X_OK", "NGROUPS_MAX", "TMP_MAX", "abort", "access", "chdir", "chmod",
+            "chown", "close", "closerange", "confstr", "cpu_count", "ctermid",
+            "device_encoding", "dup", "dup2", "environ", "error", "execv", "execve",
+            "fchdir", "fchmod", "fchown", "fork", "fpathconf", "fspath", "fstat", "fsync",
+            "ftruncate", "get_blocking", "get_inheritable", "get_terminal_size", "getcwd",
+            "getcwdb", "getegid", "geteuid", "getgid", "getgrouplist", "getgroups",
+            "getloadavg", "getlogin", "getpgid", "getpgrp", "getpid", "getppid",
+            "getpriority", "getsid", "getuid", "initgroups", "isatty", "kill", "killpg",
+            "lchown", "link", "listdir", "lockf", "lseek", "lstat", "major", "makedev",
+            "minor", "mkdir", "mkfifo", "mknod", "nice", "open", "pathconf", "pipe",
+            "pread", "putenv", "pwrite", "read", "readlink", "readv", "remove", "rename",
+            "replace", "rmdir", "scandir", "sendfile", "set_blocking", "set_inheritable",
+            "setegid", "seteuid", "setgid", "setgroups", "setpgid", "setpgrp",
+            "setpriority", "setregid", "setreuid", "setsid", "setuid", "stat",
+            "stat_result", "strerror", "symlink", "sync", "sysconf", "system", "tcgetpgrp",
+            "tcsetpgrp", "terminal_size", "times", "times_result", "truncate", "ttyname",
+            "umask", "uname", "uname_result", "unlink", "unsetenv", "urandom", "utime",
+            "wait", "wait3", "wait4", "waitid", "waitpid", "write", "writev", "makedirs",
+            "removedirs", "renames", "walk", "execl", "execle", "execlp", "execlpe",
+            "execvp", "execvpe", "getenv", "supports_bytes_environ", "P_WAIT", "P_NOWAIT",
+            "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle", "spawnlp",
+            "spawnlpe", "popen",
+        ];
+        let all = PyList::from_vec(names.iter().map(|n| s(*n)).collect());
+        let _ = ns.set(s("__all__"), Value::List(all));
+    }
     ns_const(&ns, "sep", s("/"));
     ns_const(&ns, "pathsep", s(":"));
     ns_const(&ns, "curdir", s("."));
@@ -10933,6 +11329,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "getenv",
         "putenv",
         "unsetenv",
+        // gh #301: the posix C re-export — oracle kind
+        // builtin_function_or_method; real libc::_exit dispatch below.
+        "_exit",
         "getcwd",
         "chdir",
         "getcwdb",
@@ -11099,16 +11498,18 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // needs a type, not a callable; interned type answers False for
     // str/bytes args, the same route CPython takes for str arguments).
     let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
-    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
-    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
-    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
-    // on darwin (os.walk in os.py reads both).
+    // gh #230 + gh #301: os._walk_symlinks_as_files — CPython 3.14
+    // walk-seam constant the vendored shutil rmtree/copytree read. The
+    // string-marker form stays as the pre-augment fallback; the vendored
+    // os.py body REPLACES it with the oracle object() sentinel via
+    // VENDORED_WINS. (gh #301: _readlink_flags was an EXTRA row — oracle
+    // darwin dir(os) has no such name, and no vendored file reads it;
+    // removed.)
     {
         let _ = ns.set(
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
-        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -12109,6 +12510,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let st = unsafe { libc::system(ccmd.as_ptr()) };
                 Ok(i(st as i64))
             }
+            // gh #301: os._exit(n) — posix _exit(2): immediate termination,
+            // no unwinding, no atexit/finally. CPython re-exports it from
+            // posix; the face must ACTUALLY terminate the process.
+            "_exit" => {
+                let n = as_int_i64(required(args, "_exit")?)?;
+                // SAFETY: _exit(2) with an int status; never returns.
+                unsafe { libc::_exit(n as libc::c_int) }
+            }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
             "ScandirIterator.__enter__" | "ScandirIterator.__iter__" => {
@@ -12232,22 +12641,38 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "getenv" => {
                 let k = str_arg(required(args, "getenv")?, "getenv")?;
                 let dflt = args.get(1).cloned().unwrap_or(Value::None);
-                if let Value::Dict(env) = os_environ()? {
-                    match env.get(&s(k)) {
-                        Some(v) => Ok(v),
-                        None => Ok(dflt),
-                    }
-                } else {
-                    Ok(dflt)
+                // gh #301: os.environ is now a vendored _Environ INSTANCE
+                // (Obj), not the plain dict — route through the process env
+                // (kept in sync by putenv/unsetenv, which both the native
+                // dict writes and the vendored __setitem__ calls hit).
+                match std::env::var(&k) {
+                    Ok(v) => Ok(s(v)),
+                    Err(_) => Ok(dflt),
                 }
             }
             "putenv" => {
-                let k = str_arg(required(args, "putenv")?, "putenv")?;
-                let v = str_arg(
-                    args.get(1)
-                        .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?,
-                    "putenv",
-                )?;
+                // gh #301: the vendored _Environ.__setitem__ passes the
+                // ENCODED (bytes) key/value per CPython posix semantics —
+                // accept both spellings.
+                let k_raw = required(args, "putenv")?;
+                let v_raw = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?;
+                let bytes_to_str = |v: &Value| -> Result<String, Flow> {
+                    match v {
+                        Value::Str(x) => Ok(x.as_str().to_string()),
+                        Value::Bytes(b) => Ok(String::from_utf8_lossy(b.as_slice()).into_owned()),
+                        other => Err(raise(
+                            "TypeError",
+                            format!(
+                                "putenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        )),
+                    }
+                };
+                let k = bytes_to_str(k_raw)?;
+                let v = bytes_to_str(v_raw)?;
                 // B1: CPython raises ValueError("illegal environment variable name")
                 // for names containing '=' or NUL; std::env::set_var Rust-panics on
                 // those (and on empty names on some platforms).
@@ -12261,7 +12686,20 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(Value::None)
             }
             "unsetenv" => {
-                let k = str_arg(required(args, "unsetenv")?, "unsetenv")?;
+                let k_raw = required(args, "unsetenv")?;
+                let k = match k_raw {
+                    Value::Str(x) => x.as_str().to_string(),
+                    Value::Bytes(b) => String::from_utf8_lossy(b.as_slice()).into_owned(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "unsetenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
                 std::env::remove_var(&k);
                 if let Value::Dict(env) = os_environ()? {
                     let _ = env.pop(&s(k));
@@ -25629,31 +26067,66 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // pop and set the stream has no <buf>; single-threaded
                     // write semantics make that window unobservable.
                     let popped = attrs.pop(&s("<buf>"));
-                    let total = match popped {
+                    let (total, pos) = match popped {
                         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
                             Ok(mut v) => {
-                                v.extend_from_slice(&payload);
+                                // gh #325: a write after seek(N) OVERWRITES at
+                                // the stream position (CPython BytesIO
+                                // semantics: seek(0); write(b'HE') on
+                                // b'hello' gives b'HEllo'); the old path
+                                // unconditionally extended - zipfile's
+                                // close()-time local-header rewrite appended
+                                // a second header instead of patching the
+                                // first, corrupting every written archive.
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=v.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    v.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > v.len() {
+                                    v.resize(end, 0);
+                                }
+                                v[pos..end].copy_from_slice(&payload);
                                 let t = v.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(v)));
-                                t
+                                (t, end)
                             }
                             Err(_b) => {
                                 // Genuinely aliased (>=2 holders even after
                                 // the pop — a snapshot escaped): pre-fix
-                                // clone+extend+replace.
+                                // clone+position-write+replace (gh #325
+                                // semantics, matching the Ok arm).
                                 let mut nd = (*_b).clone();
-                                nd.extend_from_slice(&payload);
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=nd.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    nd.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > nd.len() {
+                                    nd.resize(end, 0);
+                                }
+                                nd[pos..end].copy_from_slice(&payload);
                                 let t = nd.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(nd)));
-                                t
+                                (t, end)
                             }
                         },
                         _ => {
                             let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(payload.clone())));
-                            payload.len()
+                            (payload.len(), payload.len())
                         }
                     };
-                    let _ = attrs.set(s("<pos>"), i(total as i64));
+                    let _ = attrs.set(s("<pos>"), i(pos as i64));
                     // T2 (capsys): fd-backed streams write through to
                     // the real fd (the buffer stays for readback). Note the
                     // fast path may have MOVED payload into the buffer —
@@ -25689,6 +26162,16 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "tell" => {
                 let (_, pos, _) = stream_parts(required(args, "tell")?)?;
                 Ok(i(pos as i64))
+            }
+            // gh #325: IOBase.seekable() — zipfile._open_to_write reads
+            // fileobj.seekable() (BytesIO IS seekable); the absence raised
+            // AttributeError 'object' object has no attribute 'seekable'.
+            "seekable" => {
+                let v = required(args, "seekable")?;
+                match v {
+                    Value::Obj(_) => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Bool(false)),
+                }
             }
             "seek" => {
                 let v = required(args, "seek")?;
@@ -26786,6 +27269,7 @@ pub fn call_native(
             };
             Some(r)
         }
+        "_uuid" => call__uuid(fname, args),
         "_opcode" => {
             let r: BResult = match fname {
                 // gh #299: the CPython 3.14 predicate faces — the literal
@@ -28345,6 +28829,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         "read" | "readline" | "readlines" | "write" | "tell" | "seek"
                         | "getvalue" | "close" | "peek" | "read1" | "decode" | "__enter__"
                         | "__exit__" | "fileno" | "flush" | "truncate" | "writelines"
+                        // gh #325: IOBase.seekable() - zipfile._open_to_write
+                        // reads fileobj.seekable() (BytesIO IS seekable).
+                        | "seekable" => {
+                            format!("io.{name}")
+                        }
                         // gh #303: pickle._Framer.commit_frame calls
                         // frame.getbuffer() on the framing BytesIO; the
                         // buffer bytes ARE the frame payload (CPython mints
@@ -29069,11 +29558,31 @@ pub fn call_native_marker_impl(
     if let Some(rest) = full.strip_prefix("<attrgetter:") {
         let attrs_str = rest.strip_suffix("/>")?;
         let recv = args.first()?;
-        let mut out = recv.clone();
-        for attr in attrs_str.split(',') {
-            out = attr_lookup_value(&out, attr).ok()?;
+        // gh #300: CPython attrgetter semantics — dotted components walk
+        // attribute chains ('a.b.c' == recv.a.b.c); N attrs return a tuple;
+        // attr misses RAISE (AttributeError with the CPython wording), they
+        // never decline the dispatch (the old `.ok()?` swallowed the error
+        // and the marker call fell through to a NameError on the marker
+        // name).
+        let lookup_one = |recv0: &Value, path: &str| -> Result<Value, Flow> {
+            let mut out = recv0.clone();
+            for attr in path.split('.') {
+                out = attr_lookup_value(&out, attr)?;
+            }
+            Ok(out)
+        };
+        let paths: Vec<&str> = attrs_str.split(',').collect();
+        if paths.len() == 1 {
+            return Some(lookup_one(recv, paths[0]));
         }
-        return Some(Ok(out));
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            out.push(match lookup_one(recv, p) {
+                Ok(v) => v,
+                Err(f) => return Some(Err(f)),
+            });
+        }
+        return Some(Ok(tuple(out)));
     }
     // 04.01: operator.methodcaller factory — `<methodcaller:name:extras>`
     // called on (receiver, ...) dispatches the named method with the
@@ -34076,14 +34585,22 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 Err(_) => return None,
             };
             let text = String::from_utf8_lossy(&data[pos..]).to_string();
+            // gh #277: CPython stream iteration yields lines WITH their
+            // trailing newline (keepends=True) — the old splitter dropped
+            // it, so configparser's NONSPACECRE.search(line) over
+            // StringIO-fed lines and every other line-oriented consumer
+            // saw unterminated lines. A trailing '\r' before EOF is kept.
             let mut lines: Vec<Value> = Vec::new();
             let mut cur = String::new();
             let mut chars = text.chars().peekable();
             while let Some(c) = chars.next() {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
+                    cur.push('\r');
+                    cur.push('\n');
                     lines.push(s(std::mem::take(&mut cur)));
                 } else if c == '\n' || c == '\r' {
+                    cur.push(c);
                     lines.push(s(std::mem::take(&mut cur)));
                 } else {
                     cur.push(c);

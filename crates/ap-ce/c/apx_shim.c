@@ -410,6 +410,18 @@ int apx_foreign_cpython_object(const void *obj) {
     if (ob_type < 4096) {
         return 0;
     }
+    /* gh #330: a MINTED CeObject (T5-RELSGV onward) carries a layout-cell
+     * address in ob_type — a large pointer-shaped word that passed every
+     * gate below and misclassified the mint as FOREIGN. PyModule_AddType
+     * then ran foreign_type_ready_and_add over a 152-byte allocation,
+     * reading/writing at +0xe8/+0x100/+0x108/+0x150 (heap corruption; the
+     * parallel-run SIGSEGV). The cell table is exact: a foreign image's
+     * ob_type points into ITS OWN image, never at our exported cells.
+     * Fault-free: pure table lookup on the already-read word. */
+    extern int apx_cell_word_is_ours(unsigned long);
+    if (apx_cell_word_is_ours(ob_type) == 1) {
+        return 0;
+    }
     if (refcnt == 1 || refcnt == 0xffffffffUL || (refcnt >> 56) != 0) {
         return 1;
     }
