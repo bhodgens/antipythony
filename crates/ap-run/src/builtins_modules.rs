@@ -21909,11 +21909,17 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             // zlib.error "Bad compression level".
             "compress" => {
                 let data = bytes_arg(required(args, "compress")?)?;
-                let level = match args.get(1) {
+                // gh #342: upstream gzip.compress passes level/wbits as
+                // KEYWORDS (zlib.compress(data, level=n, wbits=31)) — read
+                // kwargs too or the gzip face comes out as a raw zlib
+                // stream and gzip.decompress rejects it.
+                let kw_level = _kwargs.iter().find(|(k, _)| k == "level").map(|(_, v)| v);
+                let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
+                let level = match args.get(1).or(kw_level) {
                     Some(v) => as_int_i64(v)?,
                     None => -1,
                 };
-                let wbits = match args.get(2) {
+                let wbits = match args.get(2).or(kw_wbits) {
                     Some(v) => as_int_i64(v)? as i32,
                     None => 15,
                 };
@@ -21980,7 +21986,10 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             // are the module-level CPython ctor faces (zipfile's deflate path
             // lives on them).
             "decompressobj" => {
-                let wbits = match args.first() {
+                // gh #342: upstream gzip passes wbits as a KEYWORD
+                // (zlib.decompressobj(wbits=31) in _GzipReader); read kwargs.
+                let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
+                let wbits = match args.first().or(kw_wbits) {
                     Some(v) => as_int_i64(v)? as i32,
                     None => 15,
                 };
