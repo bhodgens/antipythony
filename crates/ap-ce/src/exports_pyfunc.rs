@@ -1081,7 +1081,17 @@ fn class_token_blocks() -> &'static std::sync::Mutex<std::collections::HashMap<u
 fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize) -> CeHandle {
     use std::sync::atomic::AtomicU64;
     let idx = spec_idx;
-    let total = ht_off::BLOCK_BYTES + 64;
+    // gh #328 (GuardMalloc + .ips confirmed): the tail at raw+BLOCK_BYTES
+    // carries a full CeObject (measured size_of 88 on darwin arm64; the
+    // PayloadSlot RwLock dominates). The fixed +64 pad under-allocated by
+    // 24 bytes -> the ptr::write tail scribbled past the allocation end
+    // (silent heap corruption under plain malloc; under GuardMalloc each
+    // alloc is page-isolated and the fault lands INSIDE the mint — the
+    // antipythony .ips at exports_pyfunc mint_type_token_block_named).
+    // Size the pad with size_of::<CeObject>() — the same posture every
+    // other block+CeObject mint here already uses (pyfunc/tuple/dict/
+    // module/str mints, line 427/912/1309/1589/1780).
+    let total = ht_off::BLOCK_BYTES + std::mem::size_of::<CeObject>() + 64;
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };

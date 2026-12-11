@@ -931,10 +931,21 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
     let mut out = Vec::new();
     // 02.08f (s020): CallFn needs interp access (pull_iter special-case);
     // pull eagerly here so zip()/list() over an iter(callable, sent) works.
-    if matches!(
-        &*it.state.lock().unwrap_or_else(|p| p.into_inner()),
-        IterState::CallFn { .. }
-    ) {
+    // gh #311: UserNext (user __iter__-returns-self objects — shlex.shlex,
+    // email.feedparser.BufferedSubFile) is the same interp-access class:
+    // the inline iterator carries NO table id, so list(lex) answered [] via
+    // the premature-exhaustion arm. Pull obj.__next__ per step here.
+    let state_kind = {
+        let s = it.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&*s, IterState::CallFn { .. }) {
+            1
+        } else if matches!(&*s, IterState::UserNext { .. }) {
+            2
+        } else {
+            0
+        }
+    };
+    if state_kind == 1 {
         let interp = crate::interp::current_interp_for_bindings_pub();
         let id = it.table_id.get();
         if let Some(id) = id {
@@ -952,6 +963,30 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
             }
             return DrainOutcome::Done(out);
         }
+    } else if state_kind == 2 {
+        let obj = {
+            let s = it.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &*s {
+                IterState::UserNext { obj } => obj.clone(),
+                _ => unreachable!("state_kind == 2"),
+            }
+        };
+        let interp = crate::interp::current_interp_for_bindings_pub();
+        let next_fn = match crate::classes::special_lookup(&interp, &obj, "__next__") {
+            Some((f, _)) => f,
+            // Object lost __next__: CPython treats iterator-without-__next__
+            // as exhausted-at-first-pull (same posture as pull_iter_inner).
+            None => return DrainOutcome::Done(out),
+        };
+        loop {
+            match crate::interp::call_value_pub(&interp, &next_fn, std::slice::from_ref(&obj), &[])
+            {
+                Ok(v) => out.push(v),
+                Err(Flow::Raise(e)) if e.class == "StopIteration" => break,
+                Err(f) => return DrainOutcome::Failed(out, f),
+            }
+        }
+        return DrainOutcome::Done(out);
     }
     while let Some(v) = it.next() {
         out.push(v);

@@ -1722,6 +1722,30 @@ pub fn exec_class_def(
             *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) = Some(meta.clone());
         }
     }
+    // Class-1b (gh #327): the _collections_abc-backed stub-class NAMES
+    // minted as VENDORED user classes (collections.ChainMap/UserDict/
+    // UserList/UserString — v0 dict/list/str bases resolve metaclass
+    // `type`) carry the ABCMeta flavor in CPython. When the resolved
+    // metaclass is the plain `type` payload, install the ABCMeta flavor
+    // so type(C).__name__ / C.__class__ answer ABCMeta the CPython way.
+    // Bases/behavior stay untouched (dict-subclass v0 semantics intact).
+    {
+        let meta_is_plain = t
+            .metaclass
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|m| m.name == "type")
+            .unwrap_or(true);
+        if meta_is_plain
+            && crate::builtins::ABC_META_FLAVORED_REPR
+                .iter()
+                .any(|(n, _)| *n == t.name.as_str())
+        {
+            *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                Some(crate::builtins::abcmeta_class(interp));
+        }
+    }
     let class_v = ap_obj::classes::make_class_value(t.clone());
 
     // Module marker: builtin exceptions report "builtins" (e010); user
@@ -2106,6 +2130,18 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                 None,
             )
             .map_err(|_| raise("TypeError", "cannot synthesize builtin base class"))?;
+            // Class-1b (gh #327): the _collections_abc-backed stub Types
+            // (os.PathLike, io.IOBase family, collections.ChainMap family,
+            // ...) carry the ABCMeta flavor — the synthesized payload must
+            // too, so vendored subclasses (zipfile.ZipExtFile(BufferedIOBase))
+            // resolve their metaclass from the base chain the CPython way.
+            if crate::builtins::ABC_META_FLAVORED_REPR
+                .iter()
+                .any(|(n, _)| *n == o.name.as_str())
+            {
+                *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                    Some(crate::builtins::abcmeta_class(interp));
+            }
             // T1-d (attr/_make.py): dynamic tuple subclasses
             // (type("XAttributes", (tuple,), body)) must CONSTRUCT from an
             // iterable like tuple() does — mark the synthesized base so
@@ -2700,6 +2736,7 @@ pub fn bind_function_owned(f: &Value, receiver: Value, owner: Option<&Arc<TypeRe
             // the registry held a second strong count on fresh objects.
             let m = ap_obj::PyObject {
                 kind: ap_obj::ObjKind::BoundMethod,
+                kind_override: std::sync::atomic::AtomicU8::new(0),
                 name: o.name.clone(),
                 fn_id: None,
                 self_value: std::sync::Mutex::new(Some(receiver)),

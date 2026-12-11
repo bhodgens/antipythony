@@ -1320,6 +1320,19 @@ class _Unpickler:
                 dispatch[key[0]](self)
         except _Stop as stopinst:
             return stopinst.value
+        except KeyError as k:
+            # gh #303 dialect shim: the C _pickle accel (the reference face)
+            # translates an unknown-opcode KeyError into UnpicklingError
+            # ("invalid load key, '<byte>'."); the pure-python engine here is
+            # our only engine (the _pickle accel face is PickleBuffer-only),
+            # so mirror the C translation at the public load().
+            raise UnpicklingError("invalid load key, %r." % chr(k.args[0])) from None
+        except EOFError:
+            raise EOFError("Ran out of input") from None
+        except (ValueError, UnicodeDecodeError, AssertionError):
+            # C _pickle maps mid-stream structural failures (truncated
+            # payloads, bad counts) to "pickle data was truncated".
+            raise UnpicklingError("pickle data was truncated") from None
 
     # Return a list of items pushed in the stack after last MARK instruction.
     def pop_mark(self):
