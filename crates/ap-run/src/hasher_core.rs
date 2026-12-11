@@ -59,6 +59,13 @@ pub(crate) enum LiveCore {
     // old recompute route (their exact semantics live in blake2_variable_hex).
     Blake2bVar(blake2::Blake2bVar),
     Blake2sVar(blake2::Blake2sVar),
+    // gh #365 W8: runtime-dlopen OpenSSL EVP cores for the two hot rows
+    // (sha256/md5). Selected at CORE CONSTRUCTION only: when the backend
+    // resolves, the object streams through the CPython-parity EVP kernel;
+    // when it does not (no dylib, APX_HASH_BACKEND=rust, wasm builds), the
+    // Md5/Sha256 variants above serve the identical digests bit-for-bit.
+    EvpMd5(crate::evp_backend::EvpCtx),
+    EvpSha256(crate::evp_backend::EvpCtx),
 }
 
 /// sha256 core: F1-switchable streaming state. The Lookahead variant keeps
@@ -190,6 +197,19 @@ pub fn live_alg(name: &str) -> bool {
 
 fn core_for(name: &str, ds: usize) -> Option<LiveCore> {
     use sha2::Digest as _;
+    // gh #365 W8: sha256/md5 construction consults the runtime-dlopen EVP
+    // backend FIRST (resolved once per process at first hashlib use; env
+    // APX_HASH_BACKEND=rust or a missing dylib => None => the pure-Rust
+    // core below serves the identical digest).
+    if name == "sha256" {
+        if let Some(ctx) = crate::evp_backend::EvpCtx::new(crate::evp_backend::EvpAlg::Sha256) {
+            return Some(LiveCore::EvpSha256(ctx));
+        }
+    } else if name == "md5" {
+        if let Some(ctx) = crate::evp_backend::EvpCtx::new(crate::evp_backend::EvpAlg::Md5) {
+            return Some(LiveCore::EvpMd5(ctx));
+        }
+    }
     Some(match name {
         "md5" => {
             use md5::Digest as _;
@@ -334,6 +354,7 @@ impl LiveCore {
                 use blake2::digest::Update;
                 h.update(data)
             }
+            LiveCore::EvpMd5(ctx) | LiveCore::EvpSha256(ctx) => ctx.update(data),
         }
     }
 }
@@ -389,6 +410,18 @@ pub fn digest(obj: &Arc<PyObject>) -> Option<Vec<u8>> {
         LiveCore::Blake2sVar(h) => {
             use blake2::digest::VariableOutput;
             h.clone().finalize_boxed().to_vec()
+        }
+        // gh #365 W8: finalize a DEEP COPY of the EVP ctx (clone above) —
+        // the live state stays usable (digest twice, update-after-digest).
+        LiveCore::EvpMd5(ctx) => {
+            let mut out = vec![0u8; 16];
+            ctx.finalize_into(&mut out);
+            out
+        }
+        LiveCore::EvpSha256(ctx) => {
+            let mut out = vec![0u8; 32];
+            ctx.finalize_into(&mut out);
+            out
         }
     };
     Some(out)
