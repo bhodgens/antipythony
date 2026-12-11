@@ -1851,6 +1851,35 @@ fn module_path_dir(m: &Value) -> Option<String> {
 }
 
 fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<(), Flow> {
+    let r = exec_found_inner(interp, name, found);
+    // gh #291: CPython's import machinery binds EVERY loaded module as an
+    // attribute of its parent package (importlib._bootstrap load arm).
+    // This covers all exec paths (walk, from-import fallback, embedded);
+    // CPython's `from ._collections import Pair` leaves
+    // importlib.metadata._collections bound on the parent, and dir()
+    // parity requires it.
+    if r.is_ok() {
+        if let Some((parent_name, child_name)) = name.rsplit_once('.') {
+            if let Some(Value::Obj(pp)) = sys_modules_get(parent_name) {
+                if let Some(fresh) = sys_modules_get(name) {
+                    let pns_opt = pp
+                        .module_ns
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(pns) = pns_opt {
+                        if pns.get_str(child_name).is_none() {
+                            let _ = pns.set(s(child_name), fresh);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+fn exec_found_inner(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<(), Flow> {
     match found {
         Found::Embedded {
             name: emb_name,
@@ -2477,16 +2506,26 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     // through the REAL threading prim ctors (marker("threading.Lock") /
     // marker("threading.RLock") dispatch via interp's threading ctor arm,
     // the same path threading.Lock()/threading.RLock() uses).
-    let _ = ns.set(
-        s("allocate_lock"),
-        crate::builtins_modules::marker("threading.Lock"),
-    );
+    // gh #317 face: CPython's _thread.allocate_lock IS a C builtin
+    // (builtin_function_or_method) and its instances report `lock`
+    // (type(_thread.allocate_lock()) == 'lock'). Mint via cfunc1-style
+    // markers and rename the lock class to `lock` for the type face.
+    {
+        let alloc = crate::builtins_modules::marker("threading.Lock");
+        if let Value::Obj(oo) = &alloc {
+            oo.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(s("__ap_cfunc__"), Value::None);
+        }
+        let _ = ns.set(s("allocate_lock"), alloc);
+    }
     // 02.04a fix pass (BUG-C): RLock — _py_warnings does `with _lock:`.
     // v0: a no-op context manager (single-threaded runtime; real locking is
     // a Plan-04 surface).
     let lock_type = ap_obj::classes::TypeObject::create(
-        "RLock".to_string(),
-        "RLock".to_string(),
+        "lock".to_string(),
+        "lock".to_string(),
         vec![crate::classes::object_class(interp)],
         PyDict::new(),
         ap_obj::classes::TypeFlags::default(),
@@ -2864,8 +2903,71 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                     *mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(loaded.ns.clone());
                 }
+                // gh #291: CPython binds every loaded submodule as an
+                // attribute of its parent package; the wholesale share
+                // REPLACED this module's ns after any submodule bind landed
+                // on the pre-share ns, wiping it. Re-link every registered
+                // dotted child onto the SURVIVING ns (CPython's
+                // _handle_fromlist posture; dir(importlib.metadata) must
+                // carry _collections/_functools/_itertools/_meta/_text).
+                for (child, cv) in sys_modules_snapshot_children(name) {
+                    if loaded.ns.get_str(&child).is_none() {
+                        let _ = loaded.ns.set(s(&child), cv);
+                    }
+                }
+                // gh #304: the vendored heapq.py defines heappush/heappop
+                // etc. as PYTHON functions; CPython's heapq re-exports the
+                // C accelerators (builtin_function_or_method). Re-stamp the
+                // C faces onto the surviving ns post-share (the cfunc
+                // markers dispatch to the same call_heapq surface the
+                // native module used, so behavior is identical).
+                if name == "heapq" {
+                    for n in [
+                        "heappush",
+                        "heappop",
+                        "heapify",
+                        "heapreplace",
+                        "heappushpop",
+                        "merge",
+                        "nlargest",
+                        "nsmallest",
+                        "heapify_max",
+                        "heappop_max",
+                        "heappush_max",
+                        "heappushpop_max",
+                        "heapreplace_max",
+                    ] {
+                        let o = PyObject::new(ap_obj::ObjKind::BuiltinFn, &format!("heapq.{n}"));
+                        o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("__ap_cfunc__"), Value::None);
+                        let _ = loaded.ns.set(s(n), Value::Obj(o));
+                    }
+                }
             }
         }
         return;
     }
+}
+
+/// gh #291: (child_name, module_value) pairs for every sys.modules entry
+/// directly under `parent` ("a.b" under "a").
+fn sys_modules_snapshot_children(parent: &str) -> Vec<(String, Value)> {
+    use crate::runtime_state as rs;
+    let prefix = format!("{parent}.");
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let names: Vec<String> =
+        rs::with_active(rs::SYS_MODULES_T_acc(), |m| m.keys().cloned().collect());
+    for full in names {
+        if let Some(child) = full.strip_prefix(&prefix) {
+            // Direct children only (no further dots).
+            if !child.contains('.') {
+                if let Some(v) = sys_modules_get(&full) {
+                    out.push((child.to_string(), v));
+                }
+            }
+        }
+    }
+    out
 }
