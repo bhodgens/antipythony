@@ -27026,10 +27026,11 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             // gh #325: IOBase.seekable() — zipfile._open_to_write reads
             // fileobj.seekable() (BytesIO IS seekable); the absence raised
             // AttributeError 'object' object has no attribute 'seekable'.
+            // The io.<pred> attr markers (make_stream) bind without self —
+            // empty args is the BytesIO route, always seekable.
             "seekable" => {
-                let v = required(args, "seekable")?;
-                match v {
-                    Value::Obj(_) => Ok(Value::Bool(true)),
+                match args.first() {
+                    Some(Value::Obj(_)) | None => Ok(Value::Bool(true)),
                     _ => Ok(Value::Bool(false)),
                 }
             }
@@ -35790,7 +35791,17 @@ fn build_importlib__bootstrap(_i: &crate::frame::Interpreter) -> Value {
 /// (the vendored _bootstrap lock machinery needs real thread primitives).
 fn build_importlib(interp: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("importlib");
-    let _ = ns.set(s("import_module"), marker("importlib.import_module"));
+    // gh #291: importlib.import_module is a PYTHON def in CPython 3.14's
+    // importlib/__init__.py (importlib.metadata re-imports it and the
+    // dir()-surface differential compares kinds) — stamp kind_override=2
+    // so the merged Class-1 taxonomy reports `function` despite the
+    // BuiltinFn marker kind.
+    let im = marker("importlib.import_module");
+    if let Value::Obj(imo) = &im {
+        imo.kind_override
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _ = ns.set(s("import_module"), im);
     let _ = ns.set(s("reload"), marker("importlib.reload"));
     let _ = ns.set(
         s("invalidate_caches"),
