@@ -1192,6 +1192,35 @@ pub(crate) fn fn1(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
     let _ = ns.set(s(name), marker(&format!("{mod_name}.{name}")));
 }
 
+/// gh #318/#319/#292/#304/#325 fleet face: CPython C-level module functions
+/// are `builtin_function_or_method` objects, NOT Python functions — the
+/// marker seam (ObjKind::BuiltinFn) type-reports "function" (the PYTHON
+/// function type) everywhere, and a global retyping would reface plain
+/// `function`-kind names. The exact face needs (a) type(x).__name__ ==
+/// "builtin_function_or_method", (b) repr <built-in method ...> style,
+/// (c) __module__/__qualname__/__doc__ readback. We mint the marker with a
+/// "__ap_cfunc__" marker attr; the type()/__class__ arms
+/// (builtins.rs builtin_type + type-site, interp.rs type(), object
+/// __class__ readback) answer the CPython dialect for marked objects.
+pub(crate) fn cfunc1(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
+    let o = PyObject::new(ap_obj::ObjKind::BuiltinFn, &format!("{mod_name}.{name}"));
+    o.attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set(s("__ap_cfunc__"), Value::None);
+    let _ = ns.set(s(name), Value::Obj(o));
+}
+
+/// True when a marker was minted as a C-level builtin function (cfunc1)
+/// or a Python function stamped `__ap_cfunc__` by a vendored face-fixup.
+pub(crate) fn is_cfunc_marker(o: &ap_obj::PyObject) -> bool {
+    o.attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("__ap_cfunc__")
+        .is_some()
+}
+
 pub(crate) fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
     let _ = ns.set(s(k), v);
 }
@@ -4376,11 +4405,17 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
         "permutations",
         "product",
         "repeat",
-        "starmap",
         "takewhile",
         "tee",
         "zip_longest",
     ] {
+        // gh #291: itertools.starmap is a TYPE in CPython — the module
+        // attr is the starmap type object, and importlib.metadata's
+        // `from itertools import starmap` rebind carries that face
+        // (dir(importlib.metadata) kind-compares oracle-vs-binary).
+        // Call dispatch routes through the interned type's ctor arm
+        // (call_type_ctor "starmap" → call_itertools).
+        let _ = ns.set(s("starmap"), interned_type_pub("itertools.starmap"));
         fn1(&ns, "itertools", n);
     }
     finish(m, ns)
@@ -4659,10 +4694,21 @@ pub fn call_itertools(name: &str, args: &[Value], kwargs: &[(String, Value)]) ->
                     let items = snapshot(args.get(1).ok_or_else(|| {
                         raise("TypeError", "starmap() missing required argument")
                     })?)?;
-                    Ok(make_iter(NativeIterState::Starmap {
-                        items: items.into_iter(),
-                        func,
-                    }))
+                    // gh #291: itertools.starmap is a TYPE in CPython —
+                    // type(itertools.starmap).__name__ == "starmap" and
+                    // importlib.metadata's `from itertools import starmap`
+                    // rebind carries that face. Named-Iterator mint so
+                    // type(x) answers "starmap" (same shape as count's).
+                    let obj = PyObject::new(ap_obj::ObjKind::Iterator, "starmap");
+                    let it = crate::iter::PyIterator::new(crate::iter::IterState::Native(
+                        Box::new(NativeIterState::Starmap {
+                            items: items.into_iter(),
+                            func,
+                        }),
+                    ));
+                    let id = register_shared_iter(it);
+                    *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+                    Ok(Value::Obj(obj))
                 }
                 "groupby" => {
                     let items = snapshot(required(args, "groupby")?)?;
@@ -4813,10 +4859,16 @@ fn product_rec(pools: &[Vec<Value>], depth: usize, cur: &mut Vec<Value>, out: &m
 
 fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("operator");
+    // gh #292: attrgetter/itemgetter/methodcaller are C TYPES in CPython
+    // (type(operator.attrgetter).__name__ == "attrgetter"); inspect.py
+    // re-imports attrgetter so the kind face rides along. Calls route
+    // through call_type_ctor's bare-name arms → call_operator.
+    for n in ["attrgetter", "itemgetter", "methodcaller"] {
+        let _ = ns.set(s(n), interned_type_pub(&format!("operator.{n}")));
+    }
     for n in [
         "add",
         "and_",
-        "attrgetter",
         "concat",
         "contains",
         "countOf",
@@ -4848,7 +4900,6 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "is_none",
         "is_not_none",
         "isub",
-        "itemgetter",
         "itruediv",
         "ixor",
         "le",
@@ -4856,7 +4907,6 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "lshift",
         "lt",
         "matmul",
-        "methodcaller",
         "mod",
         "mul",
         "ne",
@@ -6143,7 +6193,9 @@ fn build_heapq(_i: &crate::frame::Interpreter) -> Value {
         "heappushpop_max",
         "heapreplace_max",
     ] {
-        fn1(&ns, "heapq", n);
+        // gh #304: heapq's C module functions — queue.py re-imports
+        // heappush/heappop, so the C face rides into queue's dir().
+        cfunc1(&ns, "heapq", n);
     }
     finish(m, ns)
 }
@@ -6669,6 +6721,21 @@ pub fn python_tokens_of(source: &str) -> Result<Vec<Value>, Flow> {
             Value::Tuple(Gc::new(Tuple(vec![i(row), i(col)]))),
             Value::Tuple(Gc::new(Tuple(vec![i(row), i(end_col)]))),
             Value::Str(PyString::new(line_text.as_str())),
+        ])));
+        out.push(tup);
+    }
+    // gh #319: CPython's tokenizer appends the ENDMARKER token
+    // (type 0, string '', end-of-source position) after the final NEWLINE.
+    // The vendored tokenize.py feeds these 5-tuples to TokenInfo._make —
+    // the trailing ('', 0) must be present byte-exactly.
+    {
+        let (row, col, _, _) = line_of_off(source.len());
+        let tup = Value::Tuple(Gc::new(Tuple(vec![
+            i(0),
+            Value::Str(PyString::new("")),
+            Value::Tuple(Gc::new(Tuple(vec![i(row), i(col)]))),
+            Value::Tuple(Gc::new(Tuple(vec![i(row), i(col)]))),
+            Value::Str(PyString::new("")),
         ])));
         out.push(tup);
     }
@@ -8089,9 +8156,13 @@ fn build_collections_abc(_i: &crate::frame::Interpreter) -> Value {
 
 fn build_collections(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("collections");
-    for n in ["deque", "namedtuple"] {
+    // gh #304: deque is the C TYPE in CPython (type(collections.deque) is
+    // type; queue.py re-imports it). The ctor routes through call_type_ctor's
+    // "deque" arm → call_collections.
+    for n in ["namedtuple"] {
         fn1(&ns, "collections", n);
     }
+    let _ = ns.set(s("deque"), interned_type_pub("deque"));
     // s015: `abc` submodule surface (collections.abc import identity).
     if let Some(interp) = current_interp() {
         if let Some(abc_mod) = get_or_make_module(&interp, "collections.abc") {
@@ -14893,7 +14964,9 @@ fn build_keyword(_i: &crate::frame::Interpreter) -> Value {
         .map(|k| s(*k))
         .collect();
     ns_const(&ns, "softkwlist", list(soft));
-    fn1(&ns, "keyword", "iskeyword");
+    // gh #292: keyword.iskeyword is a C builtin (builtin_function_or_method
+    // in CPython); inspect.py imports it, so inspect.iskeyword rides along.
+    cfunc1(&ns, "keyword", "iskeyword");
     fn1(&ns, "keyword", "issoftkeyword");
     finish(m, ns)
 }
@@ -15133,7 +15206,11 @@ fn build_time(_i: &crate::frame::Interpreter) -> Value {
         "asctime",
         "ctime",
     ] {
-        fn1(&ns, "time", n);
+        // gh #318: CPython time module functions are C builtins
+        // (builtin_function_or_method) — vendored timeit.py rebinds
+        // default_timer = time.perf_counter, so the rebind must also
+        // carry the C face.
+        cfunc1(&ns, "time", n);
     }
     ns_const(&ns, "timezone", i(0));
     ns_const(&ns, "CLOCK_MONOTONIC", i(6));
@@ -19860,7 +19937,9 @@ fn build_zlib(_i: &crate::frame::Interpreter) -> Value {
         "compressobj",
         "decompressobj",
     ] {
-        fn1(&ns, "zlib", n);
+        // gh #325: zlib functions are C builtins — zipfile.py rebinds
+        // crc32 = zlib.crc32 (the zlib branch of its try/import wins).
+        cfunc1(&ns, "zlib", n);
     }
     // zlib.error — a real exception class so `except zlib.error` binds.
     if let Some(interp) = current_interp() {
@@ -21654,7 +21733,10 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
         "a2b_uu",
         "b2a_uu",
     ] {
-        fn1(&ns, "binascii", n);
+        // gh #325: binascii functions are C builtins — zipfile.py rebinds
+        // crc32 (`from binascii import crc32`) and the dir()-surface
+        // differential compares kinds.
+        cfunc1(&ns, "binascii", n);
     }
     // error/Incomplete exception classes (real Type payloads so
     // `except binascii.Error` binds + matches).
@@ -23659,6 +23741,19 @@ fn make_stream(kind: &str, data: Vec<u8>, encoding: Option<String>) -> Value {
         // gh #208 file_digest: CPython's _hashimpl check reads `.mode` ('b'
         // for binary streams) — BytesIO/open('rb') carry "rb".
         let _ = attrs.set(s("mode"), s(if kind == "StringIO" { "w" } else { "rb" }));
+        // gh #325 (zipfile.ZipExtFile reads file.seekable): seed the
+        // predicate METHOD markers — in-memory streams are
+        // seekable/readable/writable (call_io arms answer the call).
+        for pred in ["seekable", "readable", "writable"] {
+            let m = crate::builtins_modules::marker(&format!("io.{pred}"));
+            if let Value::Obj(mo) = &m {
+                mo.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(s("__ap_cfunc__"), Value::None);
+            }
+            let _ = attrs.set(s(pred), m);
+        }
     }
     Value::Obj(obj)
 }
@@ -24360,6 +24455,9 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             _ => text,
                         }
                     };
+                    // gh #325: read the stream POSITION before locking attrs
+                    // (stream_parts locks the same non-reentrant mutex).
+                    let (_, cur_pos, _) = stream_parts(v)?;
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     // F3 (oom-bughunt 2026-11-06): write() used to clone the
                     // ENTIRE buffer per call (b.to_vec() + extend + replace),
@@ -24374,16 +24472,25 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // getvalue returns a str; the only other holder would be
                     // a captured attrs iteration) fall back to clone+extend.
                     let n = payload.len();
-                    // F3: POP the old buffer out (dict refcount drops to 1 —
-                    // ours), take the Vec via try_unwrap, extend IN PLACE
-                    // (Vec geometric growth = amortized O(1)/byte), re-set.
-                    // The old get()+clone kept the dict ref alive through the
-                    // call, so try_unwrap NEVER fired and every write cloned
-                    // the whole buffer (the O(n²) this fix targets). Between
-                    // pop and set the stream has no <buf>; single-threaded
-                    // write semantics make that window unobservable.
+                    // gh #325 (zipfile close→seek→rewrite header): write()
+                    // must honor the stream POSITION set by seek() — when
+                    // pos < len the write SPLICES at pos (overwriting,
+                    // truncating any tail per CPython BytesIO semantics);
+                    // append (extend) only when pos == len.
                     let popped = attrs.pop(&s("<buf>"));
                     let total = match popped {
+                        Some(Value::Bytes(b)) if (cur_pos as usize) < b.len() => {
+                            let mut v2 = match std::sync::Arc::try_unwrap(b) {
+                                Ok(mut vv) => vv,
+                                Err(_b) => (*_b).clone(),
+                            };
+                            let pos_u = cur_pos as usize;
+                            let end = (pos_u + payload.len()).min(v2.len());
+                            v2.splice(pos_u..end, payload.iter().copied());
+                            let t = v2.len();
+                            let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(v2)));
+                            t
+                        }
                         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
                             Ok(mut v) => {
                                 v.extend_from_slice(&payload);
@@ -24534,6 +24641,12 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             }
             // flush(): no-op (write-mode disk flush rides close()).
             "flush" => Ok(Value::None),
+            // gh #325 (zipfile.ZipExtFile init probes fileobj.seekable()):
+            // in-memory streams are seekable/readable; writable depends on
+            // the stream being write-open (BytesIO always is).
+            "seekable" => Ok(Value::Bool(true)),
+            "readable" => Ok(Value::Bool(true)),
+            "writable" => Ok(Value::Bool(true)),
             // truncate(size=None): resize to size or current pos; returns the
             // new size (pytest snap() calls seek(0); truncate() per snapshot).
             "truncate" => {

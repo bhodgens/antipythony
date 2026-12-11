@@ -484,6 +484,19 @@ __all__ = ["register", "lookup", "open", "EncodedFile", "BOM", "BOM_BE",
            "backslashreplace_errors", "namereplace_errors",
            "register_error", "lookup_error"]
 
+### gh #319 face: CPython's codecs.lookup IS the C builtin (the whole
+### registry/alias chain lives in _codecs). Our lookup is the Python
+### algorithm — same resolution chain — but the PUBLIC name must carry
+### the builtin_function_or_method kind face (tokenize re-imports it;
+### dir()-surface differentials compare kinds). Stamp the fleet marker
+### attr on the function; the runtime's type-name faces read it.
+def _install_cface_lookup():
+    try:
+        lookup.__ap_cfunc__ = None
+    except Exception:
+        pass
+_install_cface_lookup()
+
 ### Constants
 
 #

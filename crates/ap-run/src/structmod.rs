@@ -342,6 +342,41 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
         } else {
             count_str.parse().unwrap_or(1)
         };
+        // gh #325 (zipfile.FileHeader): 's' packs a bytes arg verbatim
+        // (padded/truncated to the repeat count); 'p' prepends a length
+        // byte. ONE value per format spec (the repeat count is the byte
+        // width, not a repeat) — handled OUTSIDE the per-count loop.
+        if c == 's' || c == 'p' {
+            let bytes: Vec<u8> = match vals.get(vi) {
+                Some(Value::Bytes(b)) => b.iter().copied().collect(),
+                Some(Value::Str(sv)) => sv.as_str().as_bytes().to_vec(),
+                other => {
+                    let tn = other
+                        .map(|v| v.type_name().to_string())
+                        .unwrap_or_else(|| "NoneType".to_string());
+                    return Err(raise(
+                        "TypeError",
+                        format!("required argument is not a bytes-like object: {tn}"),
+                    ));
+                }
+            };
+            vi += 1;
+            if c == 's' {
+                let mut b2 = bytes;
+                b2.resize(count, 0);
+                out.extend_from_slice(&b2);
+            } else {
+                // 'p': one length byte (min(count-1, len)) + payload.
+                let cap = count.saturating_sub(1).min(255);
+                let n = bytes.len().min(cap);
+                out.push(n as u8);
+                out.extend_from_slice(&bytes[..n]);
+                for _ in n..count.saturating_sub(1) {
+                    out.push(0);
+                }
+            }
+            continue;
+        }
         for _ in 0..count {
             match c {
                 'x' => out.push(0),
@@ -491,6 +526,25 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
         } else {
             count_str.parse().unwrap_or(1)
         };
+        // gh #325: 's' unpacks `count` bytes verbatim; 'p' reads the
+        // length byte then that many payload bytes (padded to count-1).
+        // ONE value per format spec — handled OUTSIDE the per-count loop
+        // (the repeat count is the byte width, not a repeat).
+        if c == 's' || c == 'p' {
+            if off + count > data.len() {
+                return Err(raise("struct.error", "unpack buffer too short"));
+            }
+            if c == 's' {
+                out.push(Value::Bytes(Gc::new(data[off..off + count].to_vec())));
+                off += count;
+            } else {
+                let n = (*data.get(off).unwrap_or(&0)) as usize;
+                let n = n.min(count.saturating_sub(1));
+                out.push(Value::Bytes(Gc::new(data[off + 1..off + 1 + n].to_vec())));
+                off += count;
+            }
+            continue;
+        }
         for _ in 0..count {
             if c == 'x' {
                 off += 1;
