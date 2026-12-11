@@ -10578,30 +10578,46 @@ fn first_control(s: &[u8]) -> Option<usize> {
     None
 }
 
-/// gh #364 S1 (W9): SWAR high-bit probe — index of the first byte >= 0x80
-/// in `s` (i.e. first non-ASCII byte), None if the span is pure ASCII.
-/// Same 8-byte chunk shape as first_control (fuzz-parity argument applies:
-/// the mask `x & 0x8080...` flags lane j iff byte >= 0x80, no
-/// adjacent-lane false positives — unlike the sub-trick, it is a plain
-/// per-lane bit test). Used by string_stop_ascii to prove the escape-free
-/// string span ASCII in the SAME pass family as the stop scan.
+/// gh #364 S1 (W9): ONE SWAR pass computing both the first control byte
+/// (< 0x20) and the all-ASCII proof (no byte >= 0x80) over `s` — the two
+/// separate scalar/8-lane walks the old string-value lane paid (control
+/// validity + is_ascii + from_utf8 revalidation). Both masks are derived
+/// from the SAME per-word reads: `hi = x & 0x8080..` (high-bit lanes) and
+/// `lo = (x - 0x2020..) & !x & 0x8080..` (control lanes, the first_control
+/// trick, fuzz-verified identical stop positions). Returns
+/// (first control index, ascii_proven). ascii_proven == true iff NO lane
+/// had its high bit set: every byte <= 0x7F == ASCII == valid UTF-8.
 #[inline]
-fn first_high_bit(s: &[u8]) -> Option<usize> {
+fn scan_control_ascii(s: &[u8]) -> (Option<usize>, bool) {
     let mut chunks = s.chunks_exact(8);
+    let mut ascii = true;
     for (k, ch) in chunks.by_ref().enumerate() {
-        let x = u64::from_le_bytes(ch.try_into().ok()?);
+        // chunks_exact(8) yields EXACTLY 8-byte slices, so the TryInto
+        // cannot fail; the conservative Err arm (no proof, no control)
+        // keeps the soundness direction honest even under a changed API.
+        let x = match ch.try_into() {
+            Ok(a) => u64::from_le_bytes(a),
+            Err(_) => return (None, false),
+        };
         if x & 0x8080_8080_8080_8080 != 0 {
-            return Some(k * 8 + ((x & 0x8080_8080_8080_8080).trailing_zeros() as usize >> 3));
+            ascii = false;
+        }
+        let t = x.wrapping_sub(0x2020_2020_2020_2020) & !x & 0x8080_8080_8080_8080;
+        if t != 0 {
+            return (Some(k * 8 + (t.trailing_zeros() as usize >> 3)), false);
         }
     }
     let tail = chunks.remainder();
     let base = s.len() - tail.len();
     for (j, &b) in tail.iter().enumerate() {
         if b & 0x80 != 0 {
-            return Some(base + j);
+            ascii = false;
+        }
+        if b < 0x20 {
+            return (Some(base + j), false);
         }
     }
-    None
+    (None, ascii)
 }
 
 /// gh #364 S2 (W9): count occurrences of `needle` in bytes[start..end],
@@ -10697,23 +10713,22 @@ impl<'a> JsonParser<'a> {
     fn string_stop_ascii(&self, from: usize) -> (usize, u8, bool) {
         let rest = &self.bytes[from..];
         let qb = memchr::memchr2(b'"', b'\\', rest).unwrap_or(rest.len());
-        // Control check first (unchanged semantics: a control byte BEFORE
-        // the quote/backslash stop is a sig-3 error stop).
-        if let Some(j) = first_control(&rest[..qb]) {
+        // gh #364 S1: ONE SWAR pass over the pre-stop span computes BOTH
+        // the control-byte mask (x-0x2020.. & ~x & 0x8080..) and the
+        // high-bit mask (x & 0x8080..) — the old shape walked the span
+        // separately for controls (first_control) and then in string_value
+        // for is_ascii + from_utf8. A control byte STRICTLY before the
+        // stop is the sig-3 error stop (unchanged semantics); a high-bit
+        // byte anywhere in the span only says "ASCII not proven" — the
+        // caller keeps the full from_wtf8 validation lane, so invalid
+        // UTF-8 behavior is bit-identical.
+        let span = &rest[..qb];
+        let (ctrl, ascii) = scan_control_ascii(span);
+        if let Some(j) = ctrl {
             return (from + j, 3, false);
         }
         if qb < rest.len() {
             let sig = if rest[qb] == b'"' { 1 } else { 2 };
-            // ASCII proof: one SWAR high-bit pass over the SAME pre-stop
-            // span the memchr/control passes walked. No high-bit byte =
-            // every byte <= 0x7F = valid ASCII = valid UTF-8, so the
-            // caller mints new_ascii WITHOUT the is_ascii + from_utf8
-            // re-walks. A high-bit byte simply says "not proven ASCII" —
-            // from_wtf8 classification runs unchanged (it, not this
-            // probe, owns UTF-8 validity: invalid UTF-8 keeps raising
-            // exactly where the old path raised). Skipped on the sig-2
-            // (escape) lane — the Owned decode path never consumes it.
-            let ascii = sig == 1 && first_high_bit(&rest[..qb]).is_none();
             return (from + qb, sig, ascii);
         }
         (from + rest.len(), 0, false)
