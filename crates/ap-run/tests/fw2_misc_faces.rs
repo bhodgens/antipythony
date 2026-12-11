@@ -96,6 +96,23 @@ print(hasattr(lzma, "_decode_filter_properties"), hasattr(lzma, "_encode_filter_
         "type type\nb'payload'\nb'payload'\nTrue True\nTrue True\n",
         0,
     ),
+    // ---------------- gh #339: posix/os.path face ----------------
+    (
+        "posix_ospath_faces",
+        r#"
+import posix, os.path
+print(len([n for n in dir(posix) if not n.startswith("__")]))
+print(hasattr(posix, "walk"), hasattr(posix, "sep"), hasattr(posix, "environb"))
+print(posix._fcopyfile is not None, posix._COPYFILE_DATA, len(posix._have_functions))
+print(posix.__name__, posix._path_splitroot_ex("/usr/local/bin"))
+print(os.path.splitroot("/usr/local/bin"), os.path.splitroot("rel/path"))
+print(os.path.isjunction("/tmp"), os.path.isdevdrive("/x"), os.path.supports_unicode_filenames)
+print(hasattr(os.path, "errno"), hasattr(os.path, "genericpath"), hasattr(os.path, "sys"))
+print(os.path.join("a", "b"))
+"#,
+        "256\nFalse False False\nTrue 8 29\nposix ('', '/', 'usr/local/bin')\n('', '/', 'usr/local/bin') ('', '', 'rel/path')\nFalse False True\nTrue True True\na/b\n",
+        0,
+    ),
 ];
 
 fn run_engine(src: &str) -> (String, String, i32) {

@@ -1327,6 +1327,14 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // reports them PyCFunction-kind (is_cface_marker) while behavior
         // rides the vendored bodies.
         | "pickle"
+        // gh #339: `import os.path` directly (posix never imported first)
+        // built the native posixpath face and SKIPPED the vendored augment
+        // (the namesake file is posixpath.py) — splitroot/isjunction/
+        // isdevdrive/supports_unicode_filenames + the errno/os/sys/stat/
+        // genericpath module links went missing on that import order.
+        // Augment under the vendored namesake; the face stays the one
+        // "os.path" cache object (posixpath imports normalize to it).
+        | "os.path"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             // gh #222: insert BEFORE augmenting — the vendored metadata body
@@ -1335,7 +1343,10 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
             // sys.modules (CPython's partial-module contract), or the
             // import arm re-enters the builder and loops to stack overflow.
             sys_modules_insert(name, &m);
-            augment_with_vendored(interp, name, &m);
+            // gh #339: the vendored namesake for the os.path face is
+            // posixpath.py — augment under that name so the file probe hits.
+            let vendored_name = if name == "os.path" { "posixpath" } else { name };
+            augment_with_vendored(interp, vendored_name, &m);
             return Ok(m);
         }
     }
