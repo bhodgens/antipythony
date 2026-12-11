@@ -4370,6 +4370,133 @@ pub(crate) fn eval_expr(
                     }
                 }
             }
+            // gh #366 (J1): fused `time.perf_counter()` / `time.monotonic()`
+            // call arm — the tree-tier emit-window clock tax. Every bench
+            // probe's timed span pays TWO of these calls through the generic
+            // route: eval of `time.perf_counter` walks attr_get (module-ns
+            // read + a FRESH cfunc-marker BuiltinFn mint per read — the
+            // documented ~1.5us GC-insert floor) then call_value -> the
+            // marker's dotted dispatch -> call_builtin_dotted ->
+            // call_native("time") -> call_time. Measured 0.97us/call vs
+            // CPython 0.05 (W4 profile, gh #366; 2.75-3.0us of the ~1.5us
+            // clock share x2 inside every sub-10us bench row's window).
+            // The fused arm runs the EXACT same terminal the composed route
+            // reaches — builtins_modules::call_time, the function the
+            // `call_native("time", fname)` arm (builtins_modules.rs
+            // :27870) dispatches the marker to — so the returned Value is
+            // identical BY CONSTRUCTION (same float from
+            // monotonic_since_start, no repr/format divergence). Gated
+            // (fp-join-fast / fused-hashlib precedent, interp.rs :3943):
+            // attr name perf_counter/monotonic, ZERO positional args, no
+            // kwargs/star/kwstar, a Name receiver expression, and the
+            // Name must evaluate to the LIVE `time` MODULE object with the
+            // ns slot still holding its un-mutated cfunc1 marker — a
+            // shadowed `time` binding or a reassigned `time.perf_counter`
+            // (timeit-style monkeypatching) falls through to the untouched
+            // generic route, where observable behavior (incl. any user
+            // side effects) is preserved because a Name re-read is
+            // side-effect-free. Recursion-accounting parity: the composed
+            // route paid call_value's enter/exit_call for the marker call;
+            // mirror the pair (no user code runs inside, same reasoning as
+            // the join list_fast gate). Line-publish parity: the generic
+            // route publishes the ATTRIBUTE line when evaluating
+            // `time.perf_counter` (Expr::Attribute) BEFORE the call runs —
+            // publish it here at the same point (s016c discipline; the
+            // Call node's own line was already published above).
+            // Path proof: APX_FUSED_CLOCK=1 prints one [FUSED-CLOCK] line
+            // per fused-arm hit to stderr (cached OnceLock — unlike the
+            // hashlib/split arms' per-call var_os, this arm sits on the
+            // HOTTEST call site in every bench window, so an env lookup
+            // per Expr::Call would ADD to the tax it removes).
+            static FUSED_CLOCK_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fused_clock_trace =
+                *FUSED_CLOCK_TRACE.get_or_init(|| std::env::var_os("APX_FUSED_CLOCK").is_some());
+            if matches!(
+                f.as_ref(),
+                Expr::Attribute(_, clk, _) if clk == "perf_counter" || clk == "monotonic"
+            ) && args.is_empty()
+            {
+                if let Expr::Attribute(obj_e, clk, attr_line) = f.as_ref() {
+                    if matches!(obj_e.as_ref(), Expr::Name(_)) {
+                        // Module identity gate: evaluate the Name (a re-read
+                        // is side-effect-free) and require the live time
+                        // module object.
+                        let mod_v = eval_expr(interp, frame, obj_e, reg)?;
+                        let is_time_mod = matches!(
+                            &mod_v,
+                            Value::Obj(mo)
+                                if mo.kind == ap_obj::ObjKind::Module && mo.name == "time"
+                        );
+                        if is_time_mod {
+                            // The ns slot must still be the pristine
+                            // `time.<clk>` cfunc marker (ObjKind::BuiltinFn,
+                            // dotted name, no fn_id re-face — a rebind or a
+                            // Class-1 def-stamp keeps the generic route).
+                            let slot_is_marker = {
+                                let mo = match &mod_v {
+                                    Value::Obj(mo) => mo,
+                                    _ => unreachable!("gated module value"),
+                                };
+                                let ns_guard =
+                                    mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+                                ns_guard
+                                    .as_ref()
+                                    .and_then(|ns| {
+                                        ns.get_str(clk).and_then(|slot| match slot {
+                                            // Name equality WITHOUT a per-call
+                                            // String mint (this is the hottest
+                                            // call site in every bench span):
+                                            // dotted marker name == "time." + clk.
+                                            Value::Obj(fo)
+                                                if fo.kind == ap_obj::ObjKind::BuiltinFn
+                                                    && fo.fn_id.is_none()
+                                                    && fo.name.len() == clk.len() + 5
+                                                    && fo.name.starts_with("time.")
+                                                    && &fo.name[5..] == *clk =>
+                                            {
+                                                Some(())
+                                            }
+                                            _ => None,
+                                        })
+                                    })
+                                    .is_some()
+                            };
+                            if slot_is_marker {
+                                if *attr_line > 0 {
+                                    frame.last_line.set(*attr_line);
+                                }
+                                // Recursion-accounting parity: the composed
+                                // route paid call_value's enter/exit_call for
+                                // the marker call, and that guard frame IS
+                                // observable at the recursion boundary — a
+                                // leaf clock call at sys.setrecursionlimit
+                                // depth raises RecursionError through the
+                                // pair, matching CPython's edge exactly
+                                // (measured: skipping it lets deep(119) at
+                                // limit 120 succeed where composed + cp
+                                // both raise). Keep the pair (~0.07us).
+                                interp.enter_call()?;
+                                let r = crate::builtins_modules::call_time(clk, &[], &[]);
+                                interp.exit_call();
+                                if fused_clock_trace {
+                                    eprintln!("[FUSED-CLOCK] {clk}");
+                                }
+                                // call_time answers perf_counter/monotonic
+                                // unconditionally; None is unreachable for
+                                // these names — fall through defensively if
+                                // it somehow fires (byte-identical route).
+                                if let Some(r) = r {
+                                    return r;
+                                }
+                            }
+                        }
+                        // non-module / mutated binding: fall through with
+                        // the receiver already evaluated — the generic
+                        // route re-evaluates the Name (side-effect-free,
+                        // same reasoning as the fused-hashlib arms).
+                    }
+                }
+            }
             // T1 (typing_extensions): `abc.ABCMeta.__new__(mcls, ...)` — an
             // UNBOUND user function fetched off a class. Zero-arg super()
             // inside it needs the defining class staged; bound-method
