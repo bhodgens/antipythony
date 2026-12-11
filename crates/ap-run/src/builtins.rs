@@ -2927,6 +2927,13 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "coroutine" => {
                     "coroutine".to_string()
                 }
+                // gh #272: sys.monitoring.events is a SimpleNamespace
+                // instance in CPython (bdb.E face row).
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "monitoring.events" =>
+                {
+                    "SimpleNamespace".to_string()
+                }
                 // 02RESID-B (s014): the vendored lru_cache wrapper (a plain
                 // Function carrying the ___ap_lru_wrapper__ marker attr)
                 // reports type(f) == _lru_cache_wrapper (CPython C closure).
@@ -4863,38 +4870,39 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             let ev = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "monitoring.events");
             {
                 let eva = ev.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                // CPython 3.14 sys.monitoring.events int members (bdb reads
-                // them at import: E = sys.monitoring.events).
-                for (i, name) in [
-                    "BRANCH",
-                    "BRANCH_LEFT",
-                    "BRANCH_RIGHT",
-                    "CALL",
-                    "C_RAISE",
-                    "C_RETURN",
-                    "EXCEPTION_HANDLED",
-                    "INSTRUCTION",
-                    "JUMP",
-                    "LINE",
-                    "NO_EVENTS",
-                    "PY_RESUME",
-                    "PY_RETURN",
-                    "PY_START",
-                    "PY_THROW",
-                    "PY_UNWIND",
-                    "PY_YIELD",
-                    "RAISE",
-                    "RERAISE",
-                    "STOP_ITERATION",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let _ = eva.set(
-                        Value::Str(PyString::new(*name)),
-                        Value::Int(ap_obj::Int::from_i64(i as i64)),
-                    );
+                // gh #272: CPython 3.14 sys.monitoring.events is a
+                // SimpleNamespace with the REAL event bitmask values (bdb
+                // ORs them: GLOBAL_EVENTS = PY_START | PY_RESUME | ...). The
+                // old sequential-0..19 numbering made every mask read wrong.
+                for (name, v) in [
+                    ("PY_START", 1i64),
+                    ("PY_RESUME", 2),
+                    ("PY_RETURN", 4),
+                    ("PY_YIELD", 8),
+                    ("CALL", 16),
+                    ("LINE", 32),
+                    ("INSTRUCTION", 64),
+                    ("JUMP", 128),
+                    ("BRANCH_LEFT", 256),
+                    ("BRANCH_RIGHT", 512),
+                    ("STOP_ITERATION", 1024),
+                    ("RAISE", 2048),
+                    ("EXCEPTION_HANDLED", 4096),
+                    ("PY_UNWIND", 8192),
+                    ("PY_THROW", 16384),
+                    ("RERAISE", 32768),
+                    ("C_RETURN", 65536),
+                    ("C_RAISE", 131072),
+                    ("BRANCH", 262144),
+                    ("NO_EVENTS", 0),
+                ] {
+                    let _ = eva.set(Value::Str(PyString::new(name)), Value::Int(ap_obj::Int::from_i64(v)));
                 }
+                // gh #272: type(E).__name__ == "SimpleNamespace" and
+                // repr == namespace(...) — the CPython SimpleNamespace faces.
+                // repr_text carries the probed byte-exact rendering (attr
+                // order = insertion order, same as CPython's instance dict).
+                                *ev.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some("namespace(PY_START=1, PY_RESUME=2, PY_RETURN=4, PY_YIELD=8, CALL=16, LINE=32, INSTRUCTION=64, JUMP=128, BRANCH_LEFT=256, BRANCH_RIGHT=512, STOP_ITERATION=1024, RAISE=2048, EXCEPTION_HANDLED=4096, PY_UNWIND=8192, PY_THROW=16384, RERAISE=32768, C_RETURN=65536, C_RAISE=131072, BRANCH=262144, NO_EVENTS=0)".to_string());
             }
             let _ = ma.set(Value::Str(PyString::new("events")), Value::Obj(ev));
             for f in [

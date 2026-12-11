@@ -10434,6 +10434,16 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, "PyCapsule"));
                                     }
+                                    // gh #272: sys.monitoring.events is a
+                                    // SimpleNamespace instance in CPython.
+                                    if so.kind == ap_obj::ObjKind::Namespace
+                                        && so.name == "monitoring.events"
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "SimpleNamespace",
+                                        ));
+                                    }
                                 }
                                 // gh #321: the _typing ctor mints these Opaque
                                 // instances; type(typing.TypeVar('T')).
@@ -16308,6 +16318,13 @@ fn class_protocol_builtin(
                     // — type(c).__name__ == "PyCapsule".
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" {
                         return Some(Ok(crate::builtins::interned_type(interp, "PyCapsule")));
+                    }
+                    // gh #272: sys.monitoring.events is a SimpleNamespace.
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "monitoring.events" {
+                        return Some(Ok(crate::builtins::interned_type(
+                            interp,
+                            "SimpleNamespace",
+                        )));
                     }
                     // T5 openfd (gh #57): io.open(fd) streams report their
                     // REAL io class — type(open(0)) is _io.TextIOWrapper,
