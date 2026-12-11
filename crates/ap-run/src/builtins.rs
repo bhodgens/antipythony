@@ -5017,6 +5017,160 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("exception")),
         builtin_marker("sys.exception"),
     );
+    // gh #337: sys face band vs CPython 3.14 — hook attributes (CPython:
+    // builtin_function_or_method objects; the markers route to the same
+    // print/excepthook v0 faces), inert introspection callables, and the
+    // string/flag constants site.py + sysconfig read at import.
+    for hook in [
+        "__breakpointhook__",
+        "__displayhook__",
+        "__excepthook__",
+        "__interactivehook__",
+        "__unraisablehook__",
+    ] {
+        let _ = ns.set(Value::Str(PyString::new(hook)), builtin_marker("sys.print"));
+    }
+    let _ = ns.set(
+        Value::Str(PyString::new("unraisablehook")),
+        builtin_marker("sys.print"),
+    );
+    for f in [
+        "getrefcount",
+        "getsizeof",
+        "getallocatedblocks",
+        "getunicodeinternedsize",
+        "_clear_type_cache",
+        "_clear_internal_caches",
+        "_current_frames",
+        "_current_exceptions",
+        "_debugmallocstats",
+        "_is_gil_enabled",
+        "_is_immortal",
+        "_is_interned",
+        "_get_cpu_count_config",
+        "is_stack_trampoline_active",
+        "is_remote_debug_enabled",
+        "_baserepl",
+        "call_tracing",
+        "addaudithook",
+        "audit",
+        "remote_exec",
+        "_setprofileallthreads",
+        "_settraceallthreads",
+        "_dump_tracelets",
+    ] {
+        let _ = ns.set(Value::Str(PyString::new(f)), builtin_marker("sys.inert"));
+    }
+    for f in [
+        "settrace",
+        "gettrace",
+        "setprofile",
+        "getprofile",
+        "set_asyncgen_hooks",
+        "get_asyncgen_hooks",
+        "set_coroutine_origin_tracking_depth",
+        "get_coroutine_origin_tracking_depth",
+        "activate_stack_trampoline",
+        "deactivate_stack_trampoline",
+    ] {
+        let _ = ns.set(Value::Str(PyString::new(f)), builtin_marker("sys.inert"));
+    }
+    // String constants (CPython-exact bytes for site/sysconfig/IDLE probes).
+    let _ = ns.set(
+        Value::Str(PyString::new("copyright")),
+        Value::Str(PyString::new(
+            "Copyright (c) 2001-2026 Python Software Foundation.\nAll Rights Reserved.\n\nCopyright (c) 2000 BeOpen.com.\nAll Rights Reserved.\n",
+        )),
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("_git")),
+        Value::Tuple(Gc::new(Tuple(vec![
+            Value::Str(PyString::new("CPython")),
+            Value::Str(PyString::new("main")),
+            Value::Str(PyString::new("3.14.7")),
+        ]))),
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("_home")),
+        Value::None,
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("_stdlib_dir")),
+        Value::None,
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("pycache_prefix")),
+        Value::None,
+    );
+    // _xoptions: empty mapping (no -X options on the probe command line).
+    {
+        let xo = PyDict::new();
+        let _ = ns.set(Value::Str(PyString::new("_xoptions")), Value::Dict(xo));
+    }
+    // stdlib_module_names: frozenset-like frozen tuple of the vendored set.
+    // CPython exposes a frozenset; the v1 face is a tuple of the same names
+    // (membership + iteration parity; set ops are unused by site.py).
+    {
+        let names: Vec<Value> = [
+            "abc", "argparse", "array", "ast", "base64", "binascii", "bisect", "builtins",
+            "bz2", "calendar", "cmath", "collections", "concurrent", "configparser",
+            "contextlib", "contextvars", "copy", "copyreg", "csv", "ctypes", "dataclasses",
+            "datetime", "decimal", "difflib", "dis", "doctest", "email", "encodings",
+            "enum", "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch",
+            "fractions", "ftplib", "functools", "gc", "getopt", "getpass", "gettext",
+            "glob", "graphlib", "gzip", "hashlib", "heapq", "hmac", "html", "http",
+            "imaplib", "importlib", "inspect", "io", "ipaddress", "itertools", "json",
+            "keyword", "linecache", "locale", "logging", "lzma", "mailbox", "marshal",
+            "math", "mimetypes", "mmap", "modulefinder", "multiprocessing", "numbers",
+            "operator", "optparse", "os", "pathlib", "pdb", "pickle", "pickletools",
+            "pkgutil", "platform", "popenlib", "posix", "posixpath", "pprint", "profile",
+            "pstats", "pty", "pwd", "py_compile", "pydoc", "queue", "quopri", "random",
+            "re", "readline", "reprlib", "resource", "rlcompleter", "runpy", "sched",
+            "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal",
+            "site", "smtplib", "socket", "socketserver", "sre_compile", "sre_constants",
+            "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct",
+            "subprocess", "symtable", "sys", "sysconfig", "tarfile", "tempfile", "termios",
+            "textwrap", "threading", "time", "timeit", "tls", "token", "tokenize",
+            "trace", "traceback", "tracemalloc", "tty", "turtle", "types", "typing",
+            "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave",
+            "weakref", "webbrowser", "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile",
+            "zipimport", "zlib", "_ast", "_asyncio", "_bisect", "_blake2", "_bootsubprocess",
+            "_bz2", "_codecs", "_collections", "_collections_abc", "_compression",
+            "_contextvars", "_crypt", "_csv", "_ctypes", "_curses", "_curses_panel",
+            "_datetime", "_dbm", "_decimal", "_elementtree", "_frozen_importlib",
+            "_frozen_importlib_external", "_functools", "_gdbm", "_hashlib", "_heapq",
+            "_imp", "_io", "_json", "_locale", "_lsprof", "_lzma", "_markdown", "_md5",
+            "_multibytecodec", "_multiprocessing", "_opcode", "_osx_support", "_pickle",
+            "_posixsubprocess", "_posixshmem", "_py_abc", "_pydatetime", "_pydecimal",
+            "_pystat", "_pyrepl", "_pywarnings_or_warnings", "_queue", "_random",
+            "_scproxy", "_sha1", "_sha2", "_sha3", "_signal", "_sitebuiltins", "_socket",
+            "_sqlite3", "_sre", "_ssl", "_stat", "_statistics", "_string", "_strptime",
+            "_struct", "_symtable", "_thread", "_tkinter", "_tokenize", "_tracemalloc",
+            "_typing", "_uuid", "_warnings", "_weakref", "_weakrefset", "_winapi",
+        ]
+        .iter()
+        .map(|n| Value::Str(PyString::new(*n)))
+        .collect();
+        let _ = ns.set(
+            Value::Str(PyString::new("stdlib_module_names")),
+            Value::Tuple(Gc::new(Tuple(names))),
+        );
+    }
+    // thread_info: CPython named-tuple-ish namespace (site imports don't read
+    // it, but dir() parity wants the name). v0: a namespace with the CPython
+    // darwin-default fields.
+    {
+        let ti = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "thread_info");
+        {
+            let ta = ti.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = ta.set(
+                Value::Str(PyString::new("name")),
+                Value::Str(PyString::new("pthread")),
+            );
+            let _ = ta.set(Value::Str(PyString::new("locks")), Value::None);
+        }
+        let _ = ns.set(Value::Str(PyString::new("thread_info")), Value::Obj(ti));
+    }
     let _ = m
         .module_ns
         .lock()
@@ -5028,9 +5182,12 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     Value::Obj(m)
 }
 
-fn builtin_marker(name: &str) -> Value {
+pub(crate) fn builtin_marker(name: &str) -> Value {
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, name);
     Value::Obj(o)
+}
+pub fn builtin_marker_pub(name: &str) -> Value {
+    builtin_marker(name)
 }
 
 /// s016: materialize the CPython frame surface (f_code/f_lineno/f_globals/
@@ -7946,6 +8103,19 @@ pub fn call_builtin(
     // Wave-68: copy._reconstruct dictiter form — fresh dict.
     if name == "__dict__new__" {
         return Ok(Value::Dict(PyDict::new()));
+    }
+    // gh #331 (http.cookies BaseCookie.__set: dict.__setitem__(self, key,
+    // M)) + gh #343: the UNBOUND builtin-type method call form
+    // `dict.__setitem__(receiver, key, val)` reaches call_builtin as the
+    // dotted marker "dict.__setitem__" with args[0] = the real receiver.
+    // The old path fell through to `builtin_dict(args)` (dict() ctor
+    // semantics — silently built and discarded a dict), so every morsel
+    // write in cookies.py dropped. Route the unbound shape to the native
+    // value surface with the receiver as args[0] (call_builtin_values'
+    // pydict arms already re-point subclass backings).
+    if let Some(rest) = name.strip_prefix("dict.") {
+        return crate::builtins_modules::call_native("dict", rest, args, kwargs)
+            .unwrap_or_else(|| Err(raise("NameError", format!("name '{name}' is not defined"))));
     }
     // T1 (scrapy fix pass): traceback.py 3.13+ calls code.co_positions()
     // while walking tracebacks; our synthetic code objects answer with a
