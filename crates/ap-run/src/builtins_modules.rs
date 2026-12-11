@@ -27342,11 +27342,26 @@ pub fn call_native_marker_impl(
     if let Some(rest) = full.strip_prefix("<attrgetter:") {
         let attrs_str = rest.strip_suffix("/>")?;
         let recv = args.first()?;
-        let mut out = recv.clone();
-        for attr in attrs_str.split(',') {
-            out = attr_lookup_value(&out, attr).ok()?;
+        // gh #292: dotted names chain per-component (attrgetter("a.b") walks
+        // a then b); MULTIPLE attrs return a tuple (CPython attrgetter
+        // semantics). Failure raises AttributeError, never a dispatcher
+        // fallthrough (the marker name must not leak as an identifier).
+        let attrs: Vec<&str> = attrs_str.split(',').collect();
+        let mut results = Vec::with_capacity(attrs.len());
+        for attr in attrs {
+            let mut out = recv.clone();
+            for comp in attr.split('.') {
+                out = match attr_lookup_value(&out, comp) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+            }
+            results.push(out);
         }
-        return Some(Ok(out));
+        if results.len() == 1 {
+            return Some(Ok(results.pop().unwrap_or(Value::None)));
+        }
+        return Some(Ok(Value::Tuple(Gc::new(Tuple(results)))));
     }
     // 04.01: operator.methodcaller factory — `<methodcaller:name:extras>`
     // called on (receiver, ...) dispatches the named method with the
