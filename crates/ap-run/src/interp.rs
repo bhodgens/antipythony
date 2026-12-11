@@ -9717,6 +9717,73 @@ fn call_value_inner_impl(
                                 }
                                 return Ok(Value::None);
                             }
+                            // gh #331 (http.cookies BaseCookie.__set: `M =
+                            // self[key]` after `dict.__setitem__(self, key,
+                            // M)`): the unbound dict.__setitem__/__getitem__/
+                            // __delitem__ virtual markers resolved to this
+                            // handler with NO arm and the call silently
+                            // returned None (the set dropped the morsel; the
+                            // get then KeyError'd). Route through the
+                            // receiver's dict backing (slice_parts[0], or
+                            // args[0] for the unbound form).
+                            "setitem" | "getitem" | "delitem" => {
+                                let parked = o
+                                    .slice_parts
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .first()
+                                    .cloned();
+                                let recv = match parked {
+                                    Some(r) if !matches!(r, Value::None) => r,
+                                    _ => args.first().cloned().unwrap_or(Value::None),
+                                };
+                                // Unbound form: (receiver, key, [value]); bound
+                                // form: (key, [value]) with receiver parked.
+                                let recv_is_parked = !matches!(recv, Value::None);
+                                let (key, val) = if recv_is_parked {
+                                    (
+                                        args.first().cloned().unwrap_or(Value::None),
+                                        args.get(1).cloned().unwrap_or(Value::None),
+                                    )
+                                } else {
+                                    (
+                                        args.get(1).cloned().unwrap_or(Value::None),
+                                        args.get(2).cloned().unwrap_or(Value::None),
+                                    )
+                                };
+                                let d = crate::classes::dict_backing(&recv)
+                                    .ok_or_else(|| {
+                                        raise(
+                                            "TypeError",
+                                            "dict virtual on a non-dict-derived receiver",
+                                        )
+                                    })?;
+                                return match base.trim_start_matches('_') {
+                                    "setitem" => {
+                                        d.set(key, val).map_err(Flow::from_py)?;
+                                        Ok(Value::None)
+                                    }
+                                    "getitem" => d
+                                        .get(&key)
+                                        .ok_or_else(|| {
+                                            Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                                                "KeyError",
+                                                vec![key],
+                                            ))
+                                        }),
+                                    _ => {
+                                        let gone = d.pop(&key);
+                                        if gone.is_some() {
+                                            Ok(Value::None)
+                                        } else {
+                                            Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                                                "KeyError",
+                                                vec![key],
+                                            )))
+                                        }
+                                    }
+                                };
+                            }
                             "delattr" => {
                                 return Ok(Value::None);
                             }

@@ -8,6 +8,7 @@ use crate::frame::Interpreter;
 use crate::Flow;
 
 use ap_obj::int::{Gc, Int};
+use ap_obj::dict::PyDict;
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
 pub type MResult = Result<Value, Flow>;
@@ -2166,6 +2167,121 @@ pub fn call_method(
         }
     }
     let r: Option<MResult> = match (obj, name) {
+        // gh #331/#343 (http.cookies BaseCookie, concurrent.futures band):
+        // dict.__setitem__/__getitem__/__delitem__/get called UNBOUND with a
+        // dict-SUBCLASS instance receiver (cookies.py's `M = self[key]` after
+        // `dict.__setitem__(self, key, M)`). The (Value::Dict, name) arms
+        // below only match a plain dict payload; a UserInstance receiver fell
+        // through every arm and the write silently no-op'd. Route through the
+        // instance's __ap_dict__ backing (the same store d[k]=v uses).
+        (
+            Value::Obj(o),
+            "__setitem__" | "__getitem__" | "__delitem__" | "get" | "setdefault",
+        ) if o.kind == ap_obj::ObjKind::UserInstance => {
+            let has_dict_base = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .map(|t| {
+                    t.mro
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .any(|m| m.name == "dict")
+                })
+                .unwrap_or(false);
+            if has_dict_base {
+                if let Some(d) = crate::classes::dict_backing(obj) {
+                    let k = one_arg(args)?.clone();
+                    match name {
+                        "__setitem__" => {
+                            let v = args.get(1).cloned().unwrap_or(Value::None);
+                            let existed = d.contains_key(&k);
+                            d.set(k.clone(), v.clone()).map_err(Flow::from_py).ok();
+                            crate::weakrefs::fire_dict_watch(
+                                &Value::Dict(d.clone()),
+                                Some(&k),
+                                Some(&v),
+                                if existed { 1 } else { 0 },
+                            );
+                            Some(Ok(Value::None))
+                        }
+                        "__getitem__" => match d.get(&k) {
+                            Some(v) => Some(Ok(v)),
+                            None => Some(Err(raise(
+                                "KeyError",
+                                format!("{:?}", k),
+                            ))),
+                        },
+                        "__delitem__" => {
+                            let gone = d.pop(&k);
+                            if gone.is_some() {
+                                crate::weakrefs::fire_dict_watch(
+                                    &Value::Dict(d.clone()),
+                                    Some(&k),
+                                    None,
+                                    2,
+                                );
+                                Some(Ok(Value::None))
+                            } else {
+                                Some(Err(raise(
+                                    "KeyError",
+                                    format!("{:?}", k),
+                                )))
+                            }
+                        }
+                        "get" => {
+                            let dv = args.get(1).cloned().unwrap_or(Value::None);
+                            Some(Ok(d.get(&k).unwrap_or(dv)))
+                        }
+                        _ => {
+                            let dv = args.get(1).cloned().unwrap_or(Value::None);
+                            if let Some(v) = d.get(&k) {
+                                Some(Ok(v))
+                            } else {
+                                d.set(k.clone(), dv.clone()).map_err(Flow::from_py).ok();
+                                Some(Ok(dv))
+                            }
+                        }
+                    }
+                } else {
+                    // dict-derived instance with no backing dict yet: treat
+                    // as an empty dict for reads, seed one for writes.
+                    match name {
+                        "__getitem__" | "__delitem__" => {
+                            let kk = one_arg(args)?.clone();
+                            Some(Err(raise("KeyError", format!("{:?}", kk))))
+                        }
+                        "get" => Some(Ok(args.get(1).cloned().unwrap_or(Value::None))),
+                        _ => {
+                            let d = PyDict::new();
+                            let k = one_arg(args)?.clone();
+                            let v = args.get(1).cloned().unwrap_or(Value::None);
+                            let _ = d.set(k, v.clone());
+                            if let Value::Obj(o2) = obj {
+                                let _ = o2
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .set(
+                                        Value::Str(PyString::new("__ap_dict__")),
+                                        Value::Dict(d),
+                                    );
+                            }
+                            if name == "__setitem__" {
+                                Some(Ok(Value::None))
+                            } else {
+                                Some(Ok(v))
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        }
         // fix_bytes: bytes method surface routes through
         // call_builtin_values' pybytes arms (find/count/replace/split/...).
         (Value::Bytes(_), "find")
@@ -3040,8 +3156,41 @@ pub fn call_method(
         // `dict.__setitem__(self, ...)` unbound calls; plain dict values
         // also need the method surface for `d.__setitem__` attr reads.
         (Value::Dict(d), "__setitem__") => {
-            let k = one_arg(args)?.clone();
-            let v = args.get(1).cloned().unwrap_or(Value::None);
+            // gh #331/#343: the TYPE-face `dict.__setitem__` marker binds an
+            // empty orphan dict as its __self__ (interned-type method face);
+            // the unbound CPython form `dict.__setitem__(receiver, key, val)`
+            // arrives here with args[0] = the REAL receiver. When args[0] is
+            // a dict payload or a dict-derived instance NOT identical to the
+            // bound self, re-point at it (3-arg unbound shape). The plain
+            // bound shape `d.__setitem__(k, v)` keeps the 2-arg path below.
+            let d = match args.first() {
+                Some(Value::Dict(od)) if args.len() >= 3 && !std::sync::Arc::ptr_eq(od, d) => {
+                    od.clone()
+                }
+                Some(Value::Obj(io))
+                    if args.len() >= 3
+                        && io.kind == ap_obj::ObjKind::UserInstance =>
+                {
+                    match crate::classes::dict_backing(&args[0]) {
+                        Some(bd) => bd,
+                        None => d.clone(),
+                    }
+                }
+                _ => d.clone(),
+            };
+            // Unbound 3-arg shape: key/val are args[1]/args[2]; bound 2-arg
+            // shape keeps one_arg/args[1].
+            let (k, v) = if args.len() >= 3 {
+                (
+                    args.get(1).cloned().unwrap_or(Value::None),
+                    args.get(2).cloned().unwrap_or(Value::None),
+                )
+            } else {
+                (
+                    one_arg(args)?.clone(),
+                    args.get(1).cloned().unwrap_or(Value::None),
+                )
+            };
             // Plan 10 S2 slice 3: watcher events ride the dict-mutation
             // chokepoint (present/absent decides MODIFIED vs ADDED).
             let existed = d.contains_key(&k);
