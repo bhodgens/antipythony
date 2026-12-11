@@ -882,6 +882,27 @@ pub fn call_named_kw(
         .strip_prefix("<ap-ctor-")
         .and_then(|s| s.strip_suffix('>'))
     {
+        // gh #350 (fw3 stragglers): <ap-ctor-{name}> is minted for TWO kinds
+        // — conversion ctor BuiltinFns (str/int/float/bool/list/tuple/repr)
+        // and INTERNED TYPES captured as callables by name (class1 flipped
+        // itertools.repeat/count/... to interned Types; callable_name mints
+        // <ap-ctor-repeat>). call_builtin_ctor only owns the first family —
+        // for a Type-shaped name it answered the generic NameError, and the
+        // iterator states (Starmap/Map/chain.from_iterable) swallow Err with
+        // .ok(), so every starmap(repeat, ...) row silently exhausted
+        // (Counter.elements() == [] — vendored collections.py:663). The
+        // VALUE route (call_type_ctor -> call_itertools) owns the Type
+        // semantics — direct calls always worked — so resolve the captured
+        // value from the name table and call it as a value.
+        if let Some(v) = named_callables_get(name) {
+            if let Value::Obj(o) = &v {
+                if o.kind == ap_obj::ObjKind::Type {
+                    let interp = current_interp()
+                        .ok_or_else(|| raise("RuntimeError", "no interpreter on this thread"))?;
+                    return crate::interp::call_value_pub(&interp, &v, args, kwargs);
+                }
+            }
+        }
         return crate::builtins::call_builtin_ctor(ctor, args)
             .unwrap_or_else(|| Err(raise("NameError", format!("name '{ctor}' is not defined"))));
     }
@@ -918,7 +939,25 @@ pub fn call_named_kw(
         // treat interned name-Types as callable).
         if let Value::Obj(o) = &v {
             if o.kind == ap_obj::ObjKind::Type {
-                return crate::builtins::call_builtin_pub(&o.name, args, kwargs);
+                // gh #350 (fw3 stragglers): the DEDICATED ctor route only
+                // resolves names call_builtin_dotted can split (module.fn)
+                // or call_builtin_ctor has an arm for. A dot-less interned
+                // itertools Type (`repeat`/`count`/`cycle` — class1 flipped
+                // them to interned Types) falls through BOTH to the generic
+                // NameError; the Starmap/Map iterator states swallow that
+                // Err with .ok() and the row silently exhausts
+                // (Counter.elements() == [] — vendored collections.py:663).
+                // The VALUE call route (call_type_ctor -> call_itertools)
+                // owns the real semantics — proven by direct calls working —
+                // so route the name-shaped misses there instead.
+                let dedicated = o.name.contains('.')
+                    || matches!(
+                        o.name.as_str(),
+                        "str" | "int" | "float" | "bool" | "list" | "tuple" | "repr" | "compile"
+                    );
+                if dedicated {
+                    return crate::builtins::call_builtin_pub(&o.name, args, kwargs);
+                }
             }
             // Constructor BuiltinFns without dots (str/int/float/bool): the
             // dotted dispatch misses them, so route by marker name.
