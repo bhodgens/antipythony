@@ -3619,8 +3619,8 @@ path = "typing.py"
 upstream_path = "typing.py"
 status = "deviated"
 upstream_sha256 = "de569368c2c4958b7aaddbe755056860a89b1d313f69d437177864f37cb2503b"
-deviated_sha256 = "28e4a27b2fc382efec1fda7eef39a34abb32f09bbe1fa9f6ad3f1d885fefe1ed"
-note = "antipythony copy of CPython typing with a 16-line deviation: when a later base resolves to a Generic subclass, drop the resolved origin entirely (the subclass already pulls Generic into the MRO; bases-order C3 contradiction, twisted ZipPath) (wave-109)."
+deviated_sha256 = "49442fe14e927978d0aff55d8e832590943702c0893789b08559ef239dd46c4c"
+note = "antipythony copy of CPython typing with a 16-line deviation: when a later base resolves to a Generic subclass, drop the resolved origin entirely (the subclass already pulls Generic into the MRO; bases-order C3 contradiction, twisted ZipPath) (wave-109). gh #321: the PEP 695 `type _Func = ...` statement (outside the v1 grammar; the compiler silently dropped the name) replaced with the explicit TypeAliasType constructor, and the _any_repr metaclass-shim helper deleted from the module namespace (CPython carries it on _AnyMeta only)."
 
 [[file]]
 path = "unittest/__init__.py"

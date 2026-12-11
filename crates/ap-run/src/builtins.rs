@@ -2724,6 +2724,10 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "zlib.decompressobj"
             // gh #299 opcode — stack_effect re-export through opcode.py
             | "_opcode.stack_effect"
+            // gh #322: the _uuid C-accel face
+            | "_uuid.generate_time_safe"
+            // gh #301: os._exit (posix C re-export)
+            | "os._exit"
             // gh #323 warnings — C warn() face
             | "_warnings.warn"
             | "_warnings.warn_explicit"
@@ -2759,6 +2763,10 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "keyword.issoftkeyword"
             | "binascii.a2b_qp"
             | "binascii.b2a_qp"
+            // gh #294: itertools.tee stays a plain C function in CPython
+            // (builtin_function_or_method) while every OTHER itertools name
+            // is a static type — the gh #309 class arm below must not eat it.
+            | "itertools.tee"
             | "functools.reduce",
     ) || name.starts_with("time.")
         || name.starts_with("math.")
@@ -2898,6 +2906,16 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // A-3 item 5: opaque native result records report their own
                 // name (type(os.uname()) == "uname_result"; stat_result too).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque => match o.name.as_str() {
+                    // gh #321: the _typing ctor mints these Opaque instances;
+                    // CPython type(typing.TypeVar('T')).__name__ == "TypeVar"
+                    // (same for ParamSpec/TypeVarTuple). The TypeAliasType
+                    // PEP-695 alias instance (typing._Func) reports its class
+                    // bare; NoDefault is the NoDefaultType singleton.
+                    "_typing.TypeVar instance" => "TypeVar".to_string(),
+                    "_typing.ParamSpec instance" => "ParamSpec".to_string(),
+                    "_typing.TypeVarTuple instance" => "TypeVarTuple".to_string(),
+                    "TypeAliasType" => "TypeAliasType".to_string(),
+                    "typing.NoDefault" => "NoDefaultType".to_string(),
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
@@ -3005,6 +3023,13 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     "itemgetter".to_string()
                 }
+                // gh #300: attrgetter products ride the same bare-name face.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("<attrgetter:") =>
+                {
+                    "attrgetter".to_string()
+                }
                 // Issue #5: hashlib hasher bound markers report CPython's
                 // builtin_function_or_method (bound C method), not "method".
                 Value::Obj(o)
@@ -3012,6 +3037,24 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         && o.name.starts_with("<hashlib.") =>
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // gh #321: typing.TypeVar/ParamSpec/TypeVarTuple/Union are
+                // CLASSES in CPython (type(typing.TypeVar).__name__ == "type")
+                // even though the face value stays a _typing marker for call
+                // dispatch (the ctor arms below). repr is parked as
+                // `<class 'typing.X'>` in typing_stub_module.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && matches!(
+                            o.name.as_str(),
+                            "_typing.TypeVar"
+                                | "_typing.ParamSpec"
+                                | "_typing.TypeVarTuple"
+                                | "_typing.Union"
+                        ) =>
+                {
+                    let t = interned_type(interp, "type");
                     return Ok(t);
                 }
                 // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/#326)
@@ -3040,7 +3083,8 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     if o.kind == ap_obj::ObjKind::BuiltinFn
                         && (o.name.starts_with("itertools.")
                             || o.name == "operator.itemgetter"
-                            || o.name == "operator.methodcaller") =>
+                            || o.name == "operator.methodcaller"
+                            || o.name == "operator.attrgetter") =>
                 {
                     let t = interned_type(interp, "type");
                     return Ok(t);
@@ -3102,6 +3146,16 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         .any(|(n, _)| *n == o.name.as_str()) =>
                 {
                     "ABCMeta".to_string()
+                }
+                // gh #307: the re.RegexFlag IntFlag class mints through
+                // EnumType — type(re.RegexFlag).__name__ == "EnumType".
+                Value::Obj(o)
+                    if matches!(
+                        o.kind,
+                        ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
+                    ) && o.name == "RegexFlag" =>
+                {
+                    "EnumType".to_string()
                 }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
@@ -5901,12 +5955,51 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             }
         }
     }
+    // gh #307: re.RegexFlag mints through EnumType — install the metaclass
+    // so the __class__ read path answers it (repr is stamped at the build
+    // site as `<flag 'RegexFlag'>`).
+    if name == "RegexFlag" {
+        if let Value::Obj(to) = &t {
+            if let Some(tc) = to
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                *(tc.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                    Some(enumtype_class(interp));
+            }
+        }
+    }
     interp
         .type_objects
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(name.to_string(), t.clone());
     t
+}
+
+/// gh #307: the EnumType metaclass handle for RegexFlag. Resolves the REAL
+/// vendored `enum.EnumType` class payload when enum has been imported
+/// (identity with user IntFlag classes chains through); otherwise mints a
+/// standalone type-derived TypeRef named EnumType.
+pub fn enumtype_class(interp: &Interpreter) -> std::sync::Arc<ap_obj::classes::TypeRef> {
+    if let Some(cv) = crate::importer::sys_modules_get("enum") {
+        if let Ok(Some(meta_v)) = crate::interp::attr_get_public(&interp.rc(), &cv, "EnumType") {
+            if let Some(t) = crate::classes::class_of_value(interp, &meta_v) {
+                return t;
+            }
+        }
+    }
+    ap_obj::classes::TypeObject::create(
+        "EnumType".to_string(),
+        "EnumType".to_string(),
+        vec![crate::classes::type_class(interp)],
+        PyDict::new(),
+        ap_obj::classes::TypeFlags::default(),
+        None,
+    )
+    .expect("EnumType flavor mro")
 }
 
 /// Build a function-object Value for the function table id.
@@ -7919,6 +8012,10 @@ pub fn call_builtin(
             });
         }
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, format!("_typing.{rest} instance"));
+        // gh #321: the type() faces route by the mint name (Opaque arms map
+        // "_typing.TypeVar instance" -> "TypeVar" etc.) — no class_ref here:
+        // a raw TypeRef on class_ref makes type(x) answer the METACLASS
+        // (<class 'type'>) via the class_of_value fallthrough, not the class.
         {
             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
             let nm = args.first().and_then(|v| match v {
@@ -7979,12 +8076,14 @@ pub fn call_builtin(
                 vec![Value::Str(PyString::new("__ap_typevar__"))];
             // T5-modattr (gh #94): CPython reprs a TypeVar as `~T` /
             // ParamSpec as `~P` (the bound/variance prefix with the
-            // declared name). The default Opaque object repr diverged.
+            // declared name); a TypeVarTuple reprs BARE `TT` (no prefix).
+            // The default Opaque object repr diverged.
             if let Some(nmv) = args.first() {
                 match nmv {
                     Value::Str(sv) => {
+                        let prefix = if rest == "TypeVarTuple" { "" } else { "~" };
                         *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(format!("~{}", sv.as_str()));
+                            Some(format!("{prefix}{}", sv.as_str()));
                     }
                     _ => {}
                 }
@@ -8174,15 +8273,90 @@ pub fn call_builtin(
                 // bytes.__new__ accepts any bytes-like; a bytes-subclass
                 // instance IS one). Non-payload instances fall through to
                 // the iterable arm.
-                match o
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new("__ap_bytes__")))
-                {
-                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())),
+                // gh #322: the payload probe's MutexGuard was the match
+                // SCRUTINEE temporary — it lived across the fallthrough arm,
+                // and the iterable path (dict_backing) re-locks the same
+                // attrs Mutex on this thread: bytes(obj) self-deadlocked for
+                // ANY object without a __ap_bytes__ payload (uuid3's
+                // bytes(namespace)). Copy the probe out, drop the guard,
+                // then fall through.
+                let payload = {
+                    let a = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    a.get(&Value::Str(PyString::new("__ap_bytes__")))
+                        .map(|v| v.clone())
+                };
+                match payload {
+                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b)),
                     _ => {
                         let _ = v;
+                        // gh #322: CPython bytes(obj) protocol order —
+                        // __bytes__ first, then __index__ (zero-fill of the
+                        // index value: bytes(obj-with-__index__-65) is 65
+                        // NUL bytes), then the buffer/iterable protocol.
+                        // The old path went straight to iterable_of and
+                        // raised 'UUID' object is not iterable.
+                        let interp2 = crate::builtins_modules::current_interp()
+                            .ok_or_else(|| raise("SystemError", "no live interpreter"))?;
+                        if let Some((f, _)) =
+                            crate::classes::special_lookup(&interp2, v, "__bytes__")
+                        {
+                            let r = crate::interp::call_value_pub(
+                                &interp2,
+                                &f,
+                                std::slice::from_ref(v),
+                                &[],
+                            )?;
+                            return match r {
+                                Value::Bytes(b) => Ok(Value::Bytes(b)),
+                                other => Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__bytes__ returned non-bytes (type {})",
+                                        other.type_name()
+                                    ),
+                                )),
+                            };
+                        }
+                        if let Some((f, _)) =
+                            crate::classes::special_lookup(&interp2, v, "__index__")
+                        {
+                            let r = crate::interp::call_value_pub(
+                                &interp2,
+                                &f,
+                                std::slice::from_ref(v),
+                                &[],
+                            )?;
+                            return match r {
+                                Value::Int(n) => {
+                                    let n64 = n.to_i64().ok_or_else(|| {
+                                        raise(
+                                            "OverflowError",
+                                            format!(
+                                                "cannot fit '{}' into an index-sized integer",
+                                                o.name
+                                            ),
+                                        )
+                                    })?;
+                                    if n64 < 0 {
+                                        return Err(raise(
+                                            "ValueError",
+                                            "__index__ returned negative",
+                                        ));
+                                    }
+                                    Ok(Value::Bytes(Gc::new(vec![0u8; n64 as usize])))
+                                }
+                                other => Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__index__ returned non-int (type {})",
+                                        other.type_name()
+                                    ),
+                                )),
+                            };
+                        }
                         let it = iterable_of(&Value::Obj(o.clone()))?;
                         let items = crate::iter::collect_result(&it)?;
                         let mut out = Vec::with_capacity(items.len());
@@ -8230,8 +8404,74 @@ pub fn call_builtin(
                     .map(|b| Value::Bytes(Gc::new(b)))
             }
             Some(other) => {
+                // gh #347: builtin bytes() dunder dispatch — a user class
+                // with __bytes__ converts through it (CPython
+                // PyObject_Bytes); the old path fell straight to the
+                // iterable fallback, whose __iter__/__getitem__ probe on a
+                // __bytes__-only instance raised TypeError ('X' object is
+                // not iterable) — the uuid3/5 vendored shim's
+                // bytes(namespace) hang/not-iterable root cause.
+                // getattr(obj, "__bytes__")() worked; only the builtin
+                // dispatch was missing.
+                if let Value::Obj(o) = other {
+                    if o.kind == ap_obj::ObjKind::UserInstance {
+                        let interp = match crate::builtins_modules::current_interp() {
+                            Some(i) => i,
+                            None => crate::interp::interp_rc_pub(),
+                        };
+                        if let Some((f, _)) =
+                            crate::classes::special_lookup(&interp, other, "__bytes__")
+                        {
+                            let r = crate::interp::call_value_pub(
+                                &interp,
+                                &f,
+                                std::slice::from_ref(other),
+                                &[],
+                            )?;
+                            // CPython bytes_new: __bytes__ must return bytes
+                            // EXACTLY (not bytearray/memoryview — strict
+                            // type check, TypeError otherwise).
+                            return match r {
+                                Value::Bytes(b) => Ok(Value::Bytes(Gc::new(b.as_ref().clone()))),
+                                other_r => Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__bytes__ returned non-bytes (type {})",
+                                        other_r.type_name()
+                                    ),
+                                )),
+                            };
+                        }
+                    }
+                }
                 // bytes(iterable of ints).
-                let it = iterable_of(other)?;
+                // gh #347 dialect: CPython bytes_new's fallback error for an
+                // object with no __bytes__/__iter__ is "cannot convert 'X'
+                // object to bytes" — NOT the generic iterator error the
+                // iterable path raises. Catch the not-iterable flow and
+                // re-raise in bytes' own dialect (any OTHER error — including
+                // one raised by a real __iter__ or __getitem__ — propagates
+                // unchanged, CPython behavior).
+                let it = match iterable_of(other) {
+                    Ok(it) => it,
+                    Err(Flow::Raise(e)) if e.class == "TypeError" && e.args.first().map(|a| py_str_of(a).map(|s| s.contains("object is not iterable")).unwrap_or(false)).unwrap_or(false) => {
+                        // The subject's OWN type name (o.name) — the
+                        // iterable path's synthesized receiver can make
+                        // type_name() answer 'object'.
+                        let tname = match other {
+                            Value::Obj(io) => io.name.as_str().to_string(),
+                            v => v.type_name().to_string(),
+                        };
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "cannot convert '{}' object to bytes",
+                                tname
+                            ),
+                        ));
+                    }
+                    Err(f) => return Err(f),
+                };
                 let items = crate::iter::collect(&it);
                 let mut out = Vec::with_capacity(items.len());
                 for x in items {

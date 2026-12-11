@@ -336,7 +336,7 @@ pub fn sys_modules_get(name: &str) -> Option<Value> {
     rs::with_active(rs::SYS_MODULES_T_acc(), |m| m.get(name).cloned())
 }
 
-fn sys_modules_insert(name: &str, v: &Value) {
+pub fn sys_modules_insert(name: &str, v: &Value) {
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ModDbg)
         && name.contains("_py_warnings")
     {
@@ -1287,6 +1287,11 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // vendored CPython Lib/codeop.py (byte-identical, sha 6777d19f)
         // carries the full tri-state surface; augment wholesale.
         | "codeop"
+        // gh #301: os — the vendored helper face fills the private rows the
+        // native stub lacks (_Environ/_check_methods/_execvpe/... kind-exact)
+        // and rebinds environ/environb as real _Environ instances (oracle
+        // kind rows). Name-gated: the native callables keep their slots.
+        | "os"
         // gh #243/#244: weakref/textwrap/heapq/random — same posture; the
         // vendored CPython Lib/ copies carry the full dir() face the native
         // stubs under-fill. queue excluded (pre-existing Condition bug — see
@@ -2829,6 +2834,17 @@ fn typing_stub_module(interp: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(t), crate::builtins::interned_type(interp, t));
     }
+    // gh #321: typing.NoDefault is the SINGLETON INSTANCE of NoDefaultType
+    // (type(typing.NoDefault).__name__ == "NoDefaultType", repr is
+    // "typing.NoDefault") — not a type. The type() faces route by the Opaque
+    // mint name ("typing.NoDefault" -> "NoDefaultType"); no class_ref here
+    // (a raw TypeRef would make type() answer the metaclass).
+    {
+        let inst = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing.NoDefault");
+        *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("typing.NoDefault".to_string());
+        let _ = ns.set(s("NoDefault"), Value::Obj(inst));
+    }
     // Generic must be a class-derivable base: a real (object-derived)
     // TypeObject so `class Protocol(Generic)` and subclasses synthesize MROs.
     let generic = ap_obj::classes::TypeObject::create(
@@ -3056,8 +3072,18 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 &["S_ISDIR", "S_ISREG", "S_ISPORT", "S_ISDOOR", "S_ISWHT"],
             ),
             ("functools", &["reduce", "cmp_to_key"]),
+            // gh #301: _create_environ is a posix C re-export in CPython
+            // (kind builtin_function_or_method); the vendored os.py body
+            // defines it as a Python def — flip the taxonomy only.
+            ("os", &["_create_environ"]),
         ];
         const VENDORED_WINS: &[&str] = &[
+            // gh #301: os environ/environb rebind as real _Environ instances
+            // (the native plain-dict faces lose the kind row), and the walk
+            // sentinel replaces the string marker with CPython's object().
+            "environ",
+            "environb",
+            "_walk_symlinks_as_files",
             "defaultdict",
             // s015: the vendored Counter is a REAL dict subclass with
             // __repr__/most_common/total/__sub__/__missing__; the native
@@ -3100,16 +3126,27 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             "aRepr",
             "recursive_repr",
             // gh #324 (weakref face): the vendored CPython class VALUES are
-            // the byte-exact faces — WeakKeyDictionary/WeakValueDictionary
-            // are ABCMeta-metaclass classes (the native Type stubs are
-            // bare `type`), WeakMethod subclasses ref, finalize is a class
+            // the byte-exact faces — WeakKeyDictionary is an
+            // ABCMeta-metaclass class (the native Type stub is bare
+            // `type`), WeakMethod subclasses ref, finalize is a class
             // (not the native marker fn). Composition with gh #248/#215
             // pinned-immortal liveness: the vendored finalize rides the SAME
             // ref/token machinery (verified live — repr "<finalize object at
             // 0x...; for K at 0x...>" byte-identical on mortal targets).
+            // NOTE (gh #327 class-1 re-verify): WeakValueDictionary stays
+            // NATIVE — the vendored class stores KeyedRef instances (its
+            // ref subclass of a synthesized builtin base) whose instances
+            // lose the callable-ref surface, so wvd[k]() KeyedRef reads
+            // TypeError (gc_differential weakvaluedict probe). The
+            // ABCMeta type() row for the name still answers via the
+            // builtins.rs ABC_META_FLAVORED_REPR name-match on the native
+            // Type face.
             "WeakKeyDictionary",
-            "WeakValueDictionary",
-            "WeakMethod",
+            // NOTE: WeakMethod stays NATIVE — its vendored class calls
+            // super().__call__() on the synthesized ref base which lacks
+            // the super context ("super(): no arguments"; gc_differential
+            // weakmethod probe). The ABCMeta type() row rides the name
+            // match on the native Type face.
             "finalize",
         ];
         // W110 (T2): functools augmentation must be wholesale — the native

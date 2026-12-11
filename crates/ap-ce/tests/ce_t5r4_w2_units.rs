@@ -78,3 +78,63 @@ fn w2_add_type_uses_the_type_name() {
     assert_eq!(rc, 0);
     err_clear();
 }
+
+// ---------------------------------------------------------------------------
+// gh #330 regression pin: the foreign-object discriminator must classify
+// OUR minted handles (CeObject mints, layout blocks) as OURS, never as
+// foreign CPython-layout images — the pre-fix misroute sent
+// PyModule_AddType down foreign_type_ready_and_add, which reads/writes at
+// +0xe8/+0x100/+0x108/+0x150, far past the 152-byte mint allocation (the
+// parallel-run SIGSEGV: heap corruption lands on live allocations only
+// when sibling tests allocate concurrently).
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    fn apx_foreign_cpython_type(obj: *const std::ffi::c_void) -> i32;
+    fn apx_foreign_cpython_object(obj: *const std::ffi::c_void) -> i32;
+}
+
+#[test]
+fn w2_minted_handles_never_classify_foreign() {
+    // The apx_type! token dialect (CeKind::Str mint) — the w2 AddType shape.
+    let tok = new_handle(CeKind::Str, CePayload::Str("int".into())) as PyObjPtr;
+    let obj_probe = unsafe { apx_foreign_cpython_object(tok as *const std::ffi::c_void) };
+    let type_probe = unsafe { apx_foreign_cpython_type(tok as *const std::ffi::c_void) };
+    assert_eq!(
+        obj_probe, 0,
+        "minted Str handle must NOT classify as foreign object"
+    );
+    assert_eq!(
+        type_probe, 0,
+        "minted Str handle must NOT classify as foreign type"
+    );
+
+    // The module mint (CePayload::Module) — same CeObject family.
+    let cmod = std::ffi::CString::new("probe_mod").unwrap();
+    let m = unsafe { ap_ce::exports_t5r4::PyModule_New(cmod.as_ptr()) };
+    assert_eq!(
+        unsafe { apx_foreign_cpython_type(m as *const std::ffi::c_void) },
+        0,
+        "minted module handle must NOT classify as foreign type"
+    );
+
+    // The identity token PyModule_AddType actually receives.
+    let long_tok = ap_ce::exports_pydantic::apx_PyLong_Type();
+    assert_eq!(
+        unsafe { apx_foreign_cpython_type(long_tok as *const std::ffi::c_void) },
+        0,
+        "apx_PyLong_Type token must NOT classify as foreign type"
+    );
+}
+
+#[test]
+fn add_type_on_token_stays_in_process() {
+    // End-to-end: AddType of our own token must return 0 via the ns.set
+    // route (never the foreign-image walker).
+    let cmod = std::ffi::CString::new("w2_addtype_pin").unwrap();
+    let m = unsafe { ap_ce::exports_t5r4::PyModule_New(cmod.as_ptr()) };
+    let long_tok = ap_ce::exports_pydantic::apx_PyLong_Type();
+    let rc = unsafe { ap_ce::exports_t5r4::PyModule_AddType(m, long_tok) };
+    assert_eq!(rc, 0, "AddType(token) must succeed through the ns route");
+    ap_ce::state::err_clear();
+}

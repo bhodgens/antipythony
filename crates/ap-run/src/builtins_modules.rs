@@ -1111,6 +1111,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // native importlib.metadata over the runtime site-packages.
         ("importlib.metadata", build_importlib_metadata),
         ("re", build_re),
+        // gh #307: the _sre C-accel face (the vendored re submodules import
+        // it; `re._sre` is a module attr on CPython's face).
+        ("_sre", build__sre),
         ("_collections", build__collections),
         ("_colorize", build_colorize),
         ("_codecs", build_codecs),
@@ -1191,6 +1194,13 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // real package's metaclass closure surface is out of v1 scope —
         // docs/lxml-shim.md known gaps).
         ("jmespath", build_jmespath_shim),
+        // gh #322: the _uuid C-accel face — vendored uuid.py's `import _uuid`
+        // must SUCCEED so _uuid/_generate_time_safe/_has_stable_extractable_
+        // node get the oracle kinds (module / builtin_function_or_method /
+        // int). darwin: generate_time_safe exists, UuidCreate does NOT, and
+        // has_stable_extractable_node is the INT 0 (falsy — getnode() skips
+        // _unix_getnode exactly like CPython on this host).
+        ("_uuid", build__uuid),
     ]
 }
 
@@ -1253,6 +1263,11 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // build_importlib_metadata) or the vendored private-submodule
             // imports (_meta/_collections/_functools/_itertools) miss.
             | "importlib.metadata"
+            // gh #301: os — same augment path as the importer arm above
+            // (get_or_make_module is reachable from call paths that bypass
+            // import_module_inner). The vendored helper face fills the
+            // private dir() rows + the _Environ environ/environb rebinds.
+            | "os"
     ) {
         // gh #222: cache the module BEFORE augmenting — the vendored
         // metadata body imports importlib.abc/_meta etc. and a re-entrant
@@ -1311,7 +1326,10 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     // Lib/re) — their top-level module faces are SourceFileLoader faces
     // (__cached__ str + __builtins__ dict), not C-accel. (The _json/_sre
     // C accelerators are separate faces.)
-    let source_backed = matches!(name, "json" | "re");
+    // gh #300: operator joins json/re as a PURE-PYTHON package face in
+    // CPython 3.14 (Lib/operator.py) — SourceFileLoader loader + __cached__
+    // pyc path + __builtins__ dict, not the C-accel EXTENSION posture.
+    let source_backed = matches!(name, "json" | "re" | "operator");
     let frozen = name == "os";
     let file_label = if frozen {
         format!(
@@ -1556,6 +1574,12 @@ pub(crate) fn module_attr_for(name: &str) -> Value {
 
 fn build_re(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("re");
+    // gh #307: the submodule-face imports below (re._constants etc.) re-enter
+    // `import re` — pre-insert the PARTIAL module (CPython's circular-import
+    // contract: sys.modules sees the half-built module; body writes are
+    // visible because finish() shares this ns) or the parent re-import
+    // re-runs this builder unboundedly (stack overflow).
+    module_cache_insert("re", &Value::Obj(m.clone()));
     // 02.08-full p2: the real engine lives in crate::sre; this module surface
     // exposes the full re API (compile/finditer/findall/search/match/
     // fullmatch/sub/subn/split/escape/purge + flags + Pattern/Match types).
@@ -1657,7 +1681,19 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // the re face; vendored re/__init__ defines its own local shim). A Type
     // marker is enough for dir()/hasattr; isinstance probes route to the
     // vendored definition on the exec path.
-    let _ = ns.set(s("RegexFlag"), interned_type_pub("RegexFlag"));
+    // gh #307: the CLASS face answers CPython-exact — type(re.RegexFlag)
+    // .__name__ == "EnumType" (the IntFlag metaclass) and repr is the
+    // EnumType `<flag 'RegexFlag'>` form. The member CONSTANTS below stay
+    // plain ints (the vendored IntFlag member machinery still diverges on
+    // int arithmetic — `re.I + 4` — which the corpus pins exercise).
+    {
+        let rf = interned_type_pub("RegexFlag");
+        if let Value::Obj(rfo) = &rf {
+            *rfo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<flag 'RegexFlag'>".to_string());
+        }
+        let _ = ns.set(s("RegexFlag"), rf);
+    }
     // Module attrs CPython's re/__init__.py carries via its imports:
     // copyreg (Pattern pickling registration), enum (RegexFlag base),
     // functools (lru_cache on _compile). Identity: re.<attr> IS <module>.
@@ -1672,25 +1708,165 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // re-private names the vendored/exec consumers reach into (dir-parity):
     // the caches and the compiled-template registry. Values mirror CPython's
     // empty-registry bootstrap state.
+    // gh #307: _cache/_cache2 are REAL DICTS (type(re._cache) is dict —
+    // purge() and the vendored _compile LRU walk expect dict semantics);
+    // _special_chars_map is the escape() translation table with the exact
+    // CPython content.
     ns_const(&ns, "_MAXCACHE", i(512));
-    ns_const(&ns, "_MAXCACHE2", i(512));
-    let _ = ns.set(
-        s("_cache"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache")),
-    );
-    let _ = ns.set(
-        s("_cache2"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache2")),
-    );
+    // CPython 3.14: _MAXCACHE2 = 256 (the FIFO cache).
+    ns_const(&ns, "_MAXCACHE2", i(256));
+    let _ = ns.set(s("_cache"), Value::Dict(PyDict::new()));
+    let _ = ns.set(s("_cache2"), Value::Dict(PyDict::new()));
+    {
+        let scm = PyDict::new();
+        for b in b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c" {
+            let _ = scm.set(
+                Value::Int(ap_obj::Int::from_i64(*b as i64)),
+                s(format!("\\{}", char::from(*b))),
+            );
+        }
+        let _ = ns.set(s("_special_chars_map"), Value::Dict(scm));
+    }
     let _ = ns.set(s("_compile"), marker(&format!("re._compile")));
+    // gh #307: _compile_template is functools.lru_cache-wrapped in CPython —
+    // the face reports type(f) == _lru_cache_wrapper. The real lru wrapper
+    // carries the memo state; the wrapped marker dispatch is unchanged.
     let _ = ns.set(
         s("_compile_template"),
-        marker(&format!("re._compile_template")),
+        lru_wrapper_of_typed(&marker("re._compile_template"), Some(512), false),
     );
-    // The vendored subfaces (_compiler/_constants/_parser/_casefix/_pickle/
-    // _sre/_special_chars_map/_ZeroSentinel/_zero_sentinel) resolve via the
-    // vendored exec path when re/__init__.py runs; the native face stays
-    // engine-shaped and does not fake them.
+    // gh #307: the _ZeroSentinel sub-int class (the sub/split default
+    // sentinel) + its singleton. CPython reprs the singleton "0"; the class
+    // reprs `<class 're._ZeroSentinel'>`.
+    {
+        let zs = interned_type_pub("_ZeroSentinel");
+        if let Value::Obj(zso) = &zs {
+            *zso.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 're._ZeroSentinel'>".to_string());
+        }
+        let _ = ns.set(s("_ZeroSentinel"), zs);
+        let inst = PyObject::new(ap_obj::ObjKind::Opaque, "re._zero_sentinel");
+        *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some("0".to_string());
+        let _ = inst
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s("<int_value>"), i(0));
+        if let Some(interp) = current_interp() {
+            if let Some(t) = crate::classes::type_of(&interp, &ns.get(&s("_ZeroSentinel")).unwrap_or(Value::None)) {
+                *(inst.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t);
+            }
+        }
+        let _ = ns.set(s("_zero_sentinel"), Value::Obj(inst));
+    }
+    // gh #307: re._pickle is a pure-Python def (the copyreg reduce for
+    // Pattern). The marker face is minted here; the override loop below
+    // flips it (and the public def faces) to `function`.
+    let _ = ns.set(s("_pickle"), marker("re._pickle"));
+    // gh #307: re._pickle is a pure-Python def (the copyreg reduce for
+    // Pattern) — the marker face must report `function`, not the
+    // BuiltinFn default. The 11 public re fns are pure-Python defs in
+    // CPython 3.14 (Lib/re/__init__.py) — same override; _compile too.
+    // Kind-override 2 (report `function`) leaves dispatch unchanged
+    // (call_re is name-keyed).
+    for n in [
+        "_compile",
+        "_pickle",
+        "compile",
+        "escape",
+        "match",
+        "search",
+        "fullmatch",
+        "sub",
+        "subn",
+        "split",
+        "findall",
+        "finditer",
+        "purge",
+    ] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            fo.kind_override.store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let face = finish(m.clone(), ns.clone());
+    // gh #307: the submodule-face imports CPython's re/__init__ binds via
+    // its imports. The vendored re/ package files resolve through the file
+    // finder (re._constants reaches `from _sre import ...`), so importing
+    // them here binds the SAME module objects a probe import would. The re
+    // module must be in sys.modules FIRST (parent-package contract) or the
+    // parent import re-enters and execs the vendored re/__init__ (which
+    // needs the Python SRE compiler) — and the child binding goes through
+    // link_parent_attr into the module_ns, which only exists after finish().
+    crate::importer::sys_modules_insert("re", &face);
+    // gh #307: the four vendored re subpackage faces (re._casefix/
+    // _constants/_parser/_compiler). The FILE-FINDER import of these during
+    // the re build is a tar pit: the finder runs the package __init__ first
+    // (vendored re/__init__ needs the full Python SRE compiler — hang), and
+    // without the parent __path__ the dotted resolution ModuleNotFoundErrors.
+    // Native subfaces instead: `import re._constants` then resolves via
+    // sys.modules to the SAME object (identity holds); the _constants face
+    // carries the CPython-exact MAGIC the vendored _compiler asserts.
+    let vendored = crate::embedded_stdlib::build_time_vendored_dir();
+    if let Some(interp) = current_interp() {
+        for sub in ["re._casefix", "re._constants", "re._parser", "re._compiler", "_sre"] {
+            let sub_v = match crate::importer::import_module(&interp, sub) {
+                Ok(v) => v,
+                Err(_) => {
+                    // Build the native subface over an exec of the vendored
+                    // file is out of scope; mint the label-carrying module
+                    // face (kind module; the re face binds it by name).
+                    let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
+                    let (sm, sns) = new_module(&format!("re.{attr}"));
+                    let _ = sns.set(
+                        s("__path__"),
+                        list(vec![s(format!("{vendored}/re"))]),
+                    );
+                    if attr == "_constants" {
+                        // CPython-exact core consts (the vendored _compiler
+                        // asserts _sre.MAGIC == MAGIC == 20230612).
+                        ns_const(&sns, "MAGIC", i(20230612));
+                    }
+                    crate::importer::sys_modules_insert(sub, &finish(sm, sns));
+                    crate::importer::sys_modules_get(sub).unwrap_or(Value::None)
+                }
+            };
+            let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
+            let _ = ns.set(s(attr), sub_v);
+            // finish() snapshots ns into module_ns by CLONE — re-publish
+            // the grown ns so the module face sees the submodule attrs.
+            if let Value::Obj(mo) = &face {
+                *mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(std::sync::Arc::new((*ns).clone()));
+            }
+        }
+    }
+    face
+}
+
+/// gh #307: the _sre C-accel face. The vendored re submodules import it
+/// (`from _sre import MAXREPEAT, MAXGROUPS` in _constants; `import _sre` +
+/// `assert _sre.MAGIC == MAGIC` in _compiler), and `re._sre` is a module
+/// attr on CPython's face. Constants follow the CPython 3.14 values; the C
+/// helper functions are marker faces (dir parity; no corpus probe calls
+/// them directly).
+fn build__sre(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_sre");
+    ns_const(&ns, "MAGIC", i(20230612));
+    // CPython _sre.h: MAXREPEAT = 2**32 - 1, MAXGROUPS = 2**30 - 1.
+    ns_const(&ns, "MAXREPEAT", i(4294967295));
+    ns_const(&ns, "MAXGROUPS", i(1073741823));
+    ns_const(&ns, "CODESIZE", i(4));
+    for n in [
+        "compile",
+        "template",
+        "getcodesize",
+        "ascii_iscased",
+        "ascii_tolower",
+        "unicode_iscased",
+        "unicode_tolower",
+    ] {
+        fn1(&ns, "_sre", n);
+    }
     finish(m, ns)
 }
 
@@ -2704,15 +2880,7 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in [
-        "simplefilter",
-        "filterwarnings",
-        "resetwarnings",
-        "_filters_version",
-        "_defaultaction",
-        "_onceregistry",
-        "_filters",
-    ] {
+    for n in ["simplefilter", "filterwarnings", "resetwarnings", "_filters_version"] {
         // gh #323: names already filled from _py_warnings (shared state /
         // delegating markers) must NOT be shadowed by fn1 stubs — the
         // oracle face for defaultaction/onceregistry is the REAL str/dict
@@ -2721,16 +2889,38 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             fn1(&ns, "_warnings", n);
         }
     }
+    // gh #353: `_defaultaction`/`_onceregistry` are DATA in the CPython C
+    // module (`_warnings._defaultaction == 'default'` str; `_onceregistry`
+    // a dict — a FRESH object per the oracle: `w._onceregistry is
+    // _py_warnings.onceregistry` answers False). The fn1 stubs leaked a
+    // FUNCTION as `_defaultaction`; vendored warnings.py then bound
+    // `from _warnings import _defaultaction as defaultaction` to that
+    // function, and _py_warnings.warn_explicit's action dispatch fell
+    // through every known-action arm into the "Unrecognized action"
+    // RuntimeError — whose format references `item`, a name warn_explicit
+    // never binds (CPython's own latent bug in this path) => the NameError
+    // that killed timeit.main's reliability warning (the
+    // timeit_main_cli_shape pin). Oracle faces: the real str + a fresh dict.
+    if ns.get(&s("_defaultaction")).is_none() {
+        if let Some(pns_v) = pyw.as_ref().and_then(|pyw| match pyw {
+            Value::Obj(po) => po.module_ns.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            _ => None,
+        })
+        .and_then(|pns2| pns2.get(&s("defaultaction")))
+        {
+            let _ = ns.set(s("_defaultaction"), pns_v.clone());
+        }
+    }
+    if ns.get(&s("_onceregistry")).is_none() {
+        let _ = ns.set(s("_onceregistry"), Value::Dict(ap_obj::dict::PyDict::new()));
+    }
     // C-accel lock pair: real held-state (reentrancy-tolerant counter).
     fn1(&ns, "_warnings", "_acquire_lock");
     fn1(&ns, "_warnings", "_release_lock");
     WARN_LOCK_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
-    ns_const(
-        &ns,
-        "_filters",
-        Value::List(ap_obj::value::PyList::from_vec(vec![])),
-    );
-    // warnings.py imports `filters` (no underscore) from _warnings.
+    // gh #353: the oracle `_warnings` module has NO `_filters` attribute
+    // (only `filters`); the old unconditional ns_const published a phantom
+    // attr. warnings.py binds `filters` (no underscore) from this module.
     ns_const(
         &ns,
         "filters",
@@ -2855,6 +3045,39 @@ fn build__opcode(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "ENABLE_SPECIALIZATION", i(1));
     ns_const(&ns, "ENABLE_SPECIALIZATION_FT", i(1));
     finish(m, ns)
+}
+
+// gh #322: the _uuid C-accel face (darwin posture — the only host the
+// byte-exact contract pins). generate_time_safe is a callable C fn
+// (returns (16 random bytes, None)); has_uuid_generate_time_safe and
+// has_stable_extractable_node are the INT 0 on this host; UuidCreate is
+// ABSENT (Windows-only). Vendored uuid.py binds _generate_time_safe =
+// getattr(_uuid, "generate_time_safe", None) and
+// _has_stable_extractable_node = _uuid.has_stable_extractable_node, so the
+// module face picks up the oracle kinds through the normal import.
+fn build__uuid(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_uuid");
+    fn1(&ns, "_uuid", "generate_time_safe");
+    ns_const(&ns, "has_uuid_generate_time_safe", i(0));
+    ns_const(&ns, "has_stable_extractable_node", i(0));
+    finish(m, ns)
+}
+
+/// `_uuid.generate_time_safe` dispatch (gh #322): darwin's
+/// uuid_generate_time_safe returns (uuid_bytes, status); the status rides
+/// None on success. The bytes face is what vendored uuid.py's
+/// _unix_getnode unpacks — with has_stable_extractable_node == 0 the getter
+/// is never reached, so a well-formed 16-byte tuple is the honest surface.
+fn call__uuid(name: &str, args: &[Value]) -> Option<BResult> {
+    if name != "generate_time_safe" {
+        return None;
+    }
+    let _ = args;
+    let b = sysrandom_urandom(16);
+    Some(Ok(tuple(vec![
+        Value::Bytes(Gc::new(b)),
+        Value::None,
+    ])))
 }
 
 /// 02.03b-fix: `_ast` name-surface — ast.py imports the C accel module for
@@ -3368,6 +3591,14 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
             Ok(s_wtf8(crate::sre::re_escape(&pat)))
         }
         "purge" => Ok(Value::None),
+        // gh #307: the private compile entry CPython's vendored consumers
+        // (and copyreg's Pattern reduce) call — `_compile(pattern, flags)`
+        // IS `compile(pattern, flags)` semantically; route to the same arm
+        // so the callable face is real, not a dead marker.
+        "_compile" => {
+            // normalize: _compile(pattern, flags) — same slots as compile.
+            re_dispatch("compile", args, kwargs)
+        }
         // --- Pattern methods (self is args[0]) ---
         "Pattern.match" | "Pattern.fullmatch" | "Pattern.search" | "Pattern.findall"
         | "Pattern.finditer" | "Pattern.sub" | "Pattern.subn" | "Pattern.split"
@@ -3431,6 +3662,20 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
             .map(|&c| c as char)
             .collect::<String>()
             .into_bytes()),
+        // gh #277: a str-SUBCLASS instance IS a str for the re engine —
+        // configparser's _Line(str) flows straight into
+        // NONSPACECRE.search(line). Contribute the __ap_str__ payload
+        // (the same de-str the % formatter does).
+        Value::Obj(_) => match crate::classes::str_derived_payload_pystr(v) {
+            Some(p) => Ok(p.as_bytes().to_vec()),
+            None => Err(raise(
+                "TypeError",
+                format!(
+                    "expected string or bytes-like object, got '{}'",
+                    v.type_name()
+                ),
+            )),
+        },
         other => {
             let _ = fname;
             Err(raise(
@@ -3445,7 +3690,22 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
 }
 
 fn flag_bits(v: &Value) -> Option<u32> {
-    v.as_int().and_then(|i| i.to_i64()).map(|n| n as u32)
+    // gh #307: flag members may arrive as non-int objects carrying their
+    // numeric value (the <int_value> face — re.NOFLAG — or an IntFlag
+    // member's `value` attr). CPython coerces via __index__; read the
+    // payload slots before giving up so regex-flag members keep working.
+    if let Some(n) = v.as_int().and_then(|i| i.to_i64()) {
+        return Some(n as u32);
+    }
+    if let Value::Obj(o) = v {
+        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        for key in ["<int_value>", "value"] {
+            if let Some(Value::Int(n)) = a.get(&Value::Str(PyString::new(key))) {
+                return n.to_i64().map(|x| x as u32);
+            }
+        }
+    }
+    None
 }
 
 fn compile_arg_flags(v: &Value, flags: u32, fname: &str) -> Result<(crate::sre::PatRc, u32), Flow> {
@@ -4755,6 +5015,12 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
         "starmap",
         "takewhile",
         "zip_longest",
+        // gh #294: the private helper TYPES CPython's itertools C module
+        // carries (grouper's filler, tee's split node/data faces). dir()
+        // parity only — no corpus behavior probes construct them.
+        "_grouper",
+        "_tee",
+        "_tee_dataobject",
     ] {
         // Class-1b (gh #327): CPython's itertools C "functions" ARE types
         // (type(itertools.count) is type; isinstance(count(1), itertools
@@ -5269,13 +5535,88 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "operator", n);
     }
-    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327): the
-    // methodcaller/itemgetter factories are CLASSES in CPython — mint the
-    // interned Type (repr `<class 'operator.X'>` comes from the Type face;
-    // type(operator.itemgetter).__name__ == "type"). Construction routes
-    // through call_type_ctor's operator arm.
-    for cls in ["methodcaller", "itemgetter"] {
-        let _ = ns.set(s(cls), interned_type_pub(cls));
+    // gh #300: the 46 module-level __dunder__ aliases CPython operator.py
+    // binds after the `from _operator import *` block (`__lt__ = lt`, ...).
+    // Each dunder is the SAME OBJECT as its public face (repr/type/identity
+    // all match; oracle `operator.__add__ is operator.add` is True) — the
+    // dunder keys share the already-minted markers, whose o.name keeps the
+    // public spelling so call dispatch and repr stay byte-exact. The three
+    // spelled-differently rows ride their real targets: __and__/__not__/
+    // __or__ → and_/not_/or_ (CPython operator.py lines 436-450).
+    for (dunder, pub_name) in [
+        ("__lt__", "lt"),
+        ("__le__", "le"),
+        ("__eq__", "eq"),
+        ("__ne__", "ne"),
+        ("__ge__", "ge"),
+        ("__gt__", "gt"),
+        ("__not__", "not_"),
+        ("__abs__", "abs"),
+        ("__add__", "add"),
+        ("__and__", "and_"),
+        ("__call__", "call"),
+        ("__floordiv__", "floordiv"),
+        ("__index__", "index"),
+        ("__inv__", "inv"),
+        ("__invert__", "invert"),
+        ("__lshift__", "lshift"),
+        ("__mod__", "mod"),
+        ("__mul__", "mul"),
+        ("__matmul__", "matmul"),
+        ("__neg__", "neg"),
+        ("__or__", "or_"),
+        ("__pos__", "pos"),
+        ("__pow__", "pow"),
+        ("__rshift__", "rshift"),
+        ("__sub__", "sub"),
+        ("__truediv__", "truediv"),
+        ("__xor__", "xor"),
+        ("__concat__", "concat"),
+        ("__contains__", "contains"),
+        ("__delitem__", "delitem"),
+        ("__getitem__", "getitem"),
+        ("__setitem__", "setitem"),
+        ("__iadd__", "iadd"),
+        ("__iand__", "iand"),
+        ("__iconcat__", "iconcat"),
+        ("__ifloordiv__", "ifloordiv"),
+        ("__ilshift__", "ilshift"),
+        ("__imod__", "imod"),
+        ("__imul__", "imul"),
+        ("__imatmul__", "imatmul"),
+        ("__ior__", "ior"),
+        ("__ipow__", "ipow"),
+        ("__irshift__", "irshift"),
+        ("__isub__", "isub"),
+        ("__itruediv__", "itruediv"),
+        ("__ixor__", "ixor"),
+    ] {
+        if let Some(v) = ns.get(&s(pub_name)) {
+            let _ = ns.set(s(dunder), v);
+        }
+    }
+    // gh #300: `_abs` is the BUILTINS abs object (`from builtins import abs
+    // as _abs`) — a distinct object from operator.abs with the same repr
+    // "<built-in function abs>" and builtins.abs behavior.
+    if let Some(interp) = current_interp() {
+        if let Some(v) = interp.builtins.get(&s("abs")) {
+            let _ = ns.set(s("_abs"), v);
+        }
+    }
+    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327) + gh #300: the
+    // attrgetter/itemgetter/methodcaller factories are CLASSES in CPython —
+    // mint the interned Type (repr `<class 'operator.X'>` comes from the
+    // Type face; type(operator.itemgetter).__name__ == "type").
+    // Construction routes through call_type_ctor's operator arm.
+    for cls in ["methodcaller", "itemgetter", "attrgetter"] {
+        let t = interned_type_pub(cls);
+        // gh #300: the QUALIFIED repr — interned types default to the bare
+        // `<class 'X'>`; CPython answers <class 'operator.attrgetter'> etc.
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class 'operator.{cls}'>"));
+        }
+        let _ = ns.set(s(cls), t);
     }
     // gh #234: the plain-function faces repr as `<built-in function NAME>`
     // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
@@ -6301,7 +6642,23 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                         }
                     });
                 }
-                Ok(marker(&format!("<attrgetter:{}/>", attrs.join(","))))
+                // gh #300: CPython attrgetter products carry the
+                // `operator.attrgetter('x')` repr; dotted paths ('a.b.c')
+                // and multi-attr tuples ride the serialized name verbatim —
+                // the dispatch arm splits on '.' per component.
+                let ag = marker(&format!("<attrgetter:{}/>", attrs.join(",")));
+                if let Value::Obj(ao) = &ag {
+                    let args_repr: Vec<String> = attrs
+                        .iter()
+                        .map(|a| format!("'{a}'"))
+                        .collect::<Vec<_>>();
+                    *ao.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!(
+                            "operator.attrgetter({})",
+                            args_repr.join(", ")
+                        ));
+                }
+                Ok(ag)
             }
             "itemgetter" => {
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
@@ -11390,6 +11747,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "getenv",
         "putenv",
         "unsetenv",
+        // gh #301: the posix C re-export — oracle kind
+        // builtin_function_or_method; real libc::_exit dispatch below.
+        "_exit",
         "getcwd",
         "chdir",
         "getcwdb",
@@ -11556,16 +11916,18 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // needs a type, not a callable; interned type answers False for
     // str/bytes args, the same route CPython takes for str arguments).
     let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
-    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
-    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
-    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
-    // on darwin (os.walk in os.py reads both).
+    // gh #230 + gh #301: os._walk_symlinks_as_files — CPython 3.14
+    // walk-seam constant the vendored shutil rmtree/copytree read. The
+    // string-marker form stays as the pre-augment fallback; the vendored
+    // os.py body REPLACES it with the oracle object() sentinel via
+    // VENDORED_WINS. (gh #301: _readlink_flags was an EXTRA row — oracle
+    // darwin dir(os) has no such name, and no vendored file reads it;
+    // removed.)
     {
         let _ = ns.set(
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
-        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -12565,6 +12927,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let st = unsafe { libc::system(ccmd.as_ptr()) };
                 Ok(i(st as i64))
             }
+            // gh #301: os._exit(n) — posix _exit(2): immediate termination,
+            // no unwinding, no atexit/finally. CPython re-exports it from
+            // posix; the face must ACTUALLY terminate the process.
+            "_exit" => {
+                let n = as_int_i64(required(args, "_exit")?)?;
+                // SAFETY: _exit(2) with an int status; never returns.
+                unsafe { libc::_exit(n as libc::c_int) }
+            }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
             "ScandirIterator.__enter__" | "ScandirIterator.__iter__" => {
@@ -12688,22 +13058,38 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "getenv" => {
                 let k = str_arg(required(args, "getenv")?, "getenv")?;
                 let dflt = args.get(1).cloned().unwrap_or(Value::None);
-                if let Value::Dict(env) = os_environ()? {
-                    match env.get(&s(k)) {
-                        Some(v) => Ok(v),
-                        None => Ok(dflt),
-                    }
-                } else {
-                    Ok(dflt)
+                // gh #301: os.environ is now a vendored _Environ INSTANCE
+                // (Obj), not the plain dict — route through the process env
+                // (kept in sync by putenv/unsetenv, which both the native
+                // dict writes and the vendored __setitem__ calls hit).
+                match std::env::var(&k) {
+                    Ok(v) => Ok(s(v)),
+                    Err(_) => Ok(dflt),
                 }
             }
             "putenv" => {
-                let k = str_arg(required(args, "putenv")?, "putenv")?;
-                let v = str_arg(
-                    args.get(1)
-                        .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?,
-                    "putenv",
-                )?;
+                // gh #301: the vendored _Environ.__setitem__ passes the
+                // ENCODED (bytes) key/value per CPython posix semantics —
+                // accept both spellings.
+                let k_raw = required(args, "putenv")?;
+                let v_raw = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?;
+                let bytes_to_str = |v: &Value| -> Result<String, Flow> {
+                    match v {
+                        Value::Str(x) => Ok(x.as_str().to_string()),
+                        Value::Bytes(b) => Ok(String::from_utf8_lossy(b.as_slice()).into_owned()),
+                        other => Err(raise(
+                            "TypeError",
+                            format!(
+                                "putenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        )),
+                    }
+                };
+                let k = bytes_to_str(k_raw)?;
+                let v = bytes_to_str(v_raw)?;
                 // B1: CPython raises ValueError("illegal environment variable name")
                 // for names containing '=' or NUL; std::env::set_var Rust-panics on
                 // those (and on empty names on some platforms).
@@ -12717,7 +13103,20 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(Value::None)
             }
             "unsetenv" => {
-                let k = str_arg(required(args, "unsetenv")?, "unsetenv")?;
+                let k_raw = required(args, "unsetenv")?;
+                let k = match k_raw {
+                    Value::Str(x) => x.as_str().to_string(),
+                    Value::Bytes(b) => String::from_utf8_lossy(b.as_slice()).into_owned(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "unsetenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
                 std::env::remove_var(&k);
                 if let Value::Dict(env) = os_environ()? {
                     let _ = env.pop(&s(k));
@@ -26396,31 +26795,66 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // pop and set the stream has no <buf>; single-threaded
                     // write semantics make that window unobservable.
                     let popped = attrs.pop(&s("<buf>"));
-                    let total = match popped {
+                    let (total, pos) = match popped {
                         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
                             Ok(mut v) => {
-                                v.extend_from_slice(&payload);
+                                // gh #325: a write after seek(N) OVERWRITES at
+                                // the stream position (CPython BytesIO
+                                // semantics: seek(0); write(b'HE') on
+                                // b'hello' gives b'HEllo'); the old path
+                                // unconditionally extended - zipfile's
+                                // close()-time local-header rewrite appended
+                                // a second header instead of patching the
+                                // first, corrupting every written archive.
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=v.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    v.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > v.len() {
+                                    v.resize(end, 0);
+                                }
+                                v[pos..end].copy_from_slice(&payload);
                                 let t = v.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(v)));
-                                t
+                                (t, end)
                             }
                             Err(_b) => {
                                 // Genuinely aliased (>=2 holders even after
                                 // the pop — a snapshot escaped): pre-fix
-                                // clone+extend+replace.
+                                // clone+position-write+replace (gh #325
+                                // semantics, matching the Ok arm).
                                 let mut nd = (*_b).clone();
-                                nd.extend_from_slice(&payload);
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=nd.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    nd.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > nd.len() {
+                                    nd.resize(end, 0);
+                                }
+                                nd[pos..end].copy_from_slice(&payload);
                                 let t = nd.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(nd)));
-                                t
+                                (t, end)
                             }
                         },
                         _ => {
                             let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(payload.clone())));
-                            payload.len()
+                            (payload.len(), payload.len())
                         }
                     };
-                    let _ = attrs.set(s("<pos>"), i(total as i64));
+                    let _ = attrs.set(s("<pos>"), i(pos as i64));
                     // T2 (capsys): fd-backed streams write through to
                     // the real fd (the buffer stays for readback). Note the
                     // fast path may have MOVED payload into the buffer —
@@ -26456,6 +26890,16 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "tell" => {
                 let (_, pos, _) = stream_parts(required(args, "tell")?)?;
                 Ok(i(pos as i64))
+            }
+            // gh #325: IOBase.seekable() — zipfile._open_to_write reads
+            // fileobj.seekable() (BytesIO IS seekable); the absence raised
+            // AttributeError 'object' object has no attribute 'seekable'.
+            "seekable" => {
+                let v = required(args, "seekable")?;
+                match v {
+                    Value::Obj(_) => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Bool(false)),
+                }
             }
             "seek" => {
                 let v = required(args, "seek")?;
@@ -27552,6 +27996,7 @@ pub fn call_native(
             };
             Some(r)
         }
+        "_uuid" => call__uuid(fname, args),
         "_opcode" => {
             let r: BResult = match fname {
                 // gh #299: the CPython 3.14 predicate faces — the literal
@@ -29136,6 +29581,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         "read" | "readline" | "readlines" | "write" | "tell" | "seek"
                         | "getvalue" | "close" | "peek" | "read1" | "decode" | "__enter__"
                         | "__exit__" | "fileno" | "flush" | "truncate" | "writelines"
+                        // gh #325: IOBase.seekable() - zipfile._open_to_write
+                        // reads fileobj.seekable() (BytesIO IS seekable).
+                        | "seekable" => {
+                            format!("io.{name}")
+                        }
                         // gh #303: pickle._Framer.commit_frame calls
                         // frame.getbuffer() on the framing BytesIO; the
                         // buffer bytes ARE the frame payload (CPython mints
@@ -29866,11 +30316,31 @@ pub fn call_native_marker_impl(
     if let Some(rest) = full.strip_prefix("<attrgetter:") {
         let attrs_str = rest.strip_suffix("/>")?;
         let recv = args.first()?;
-        let mut out = recv.clone();
-        for attr in attrs_str.split(',') {
-            out = attr_lookup_value(&out, attr).ok()?;
+        // gh #300: CPython attrgetter semantics — dotted components walk
+        // attribute chains ('a.b.c' == recv.a.b.c); N attrs return a tuple;
+        // attr misses RAISE (AttributeError with the CPython wording), they
+        // never decline the dispatch (the old `.ok()?` swallowed the error
+        // and the marker call fell through to a NameError on the marker
+        // name).
+        let lookup_one = |recv0: &Value, path: &str| -> Result<Value, Flow> {
+            let mut out = recv0.clone();
+            for attr in path.split('.') {
+                out = attr_lookup_value(&out, attr)?;
+            }
+            Ok(out)
+        };
+        let paths: Vec<&str> = attrs_str.split(',').collect();
+        if paths.len() == 1 {
+            return Some(lookup_one(recv, paths[0]));
         }
-        return Some(Ok(out));
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            out.push(match lookup_one(recv, p) {
+                Ok(v) => v,
+                Err(f) => return Some(Err(f)),
+            });
+        }
+        return Some(Ok(tuple(out)));
     }
     // 04.01: operator.methodcaller factory — `<methodcaller:name:extras>`
     // called on (receiver, ...) dispatches the named method with the
@@ -34873,14 +35343,22 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 Err(_) => return None,
             };
             let text = String::from_utf8_lossy(&data[pos..]).to_string();
+            // gh #277: CPython stream iteration yields lines WITH their
+            // trailing newline (keepends=True) — the old splitter dropped
+            // it, so configparser's NONSPACECRE.search(line) over
+            // StringIO-fed lines and every other line-oriented consumer
+            // saw unterminated lines. A trailing '\r' before EOF is kept.
             let mut lines: Vec<Value> = Vec::new();
             let mut cur = String::new();
             let mut chars = text.chars().peekable();
             while let Some(c) = chars.next() {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
+                    cur.push('\r');
+                    cur.push('\n');
                     lines.push(s(std::mem::take(&mut cur)));
                 } else if c == '\n' || c == '\r' {
+                    cur.push(c);
                     lines.push(s(std::mem::take(&mut cur)));
                 } else {
                     cur.push(c);
