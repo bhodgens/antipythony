@@ -14,9 +14,9 @@ use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
-use ap_obj::value::{PyList, PyString, Tuple, Value, interned_str, interned_str_ref};
+use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
 
-use crate::exc_hier::{ExceptionValue, is_subclass};
+use crate::exc_hier::{is_subclass, ExceptionValue};
 
 // 02.09a P3 (the two allowed interp.rs declaration moves — SPLIT-02.09.md
 // file-ownership note): CELL_BACKING / CELL_BACKING_PINS /
@@ -29,10 +29,10 @@ use crate::exc_hier::{ExceptionValue, is_subclass};
 use crate::cell_slot::CellSlotHandle;
 use crate::frame::{CellSlot, FnEntry, Frame, Interpreter, Loc, NESTED_DEDUPE};
 use crate::iter::{IterState, PyIterator};
-use crate::{RunOutcome, builtins, builtins_modules, importer, methods};
-use ap_ir::Module;
+use crate::{builtins, builtins_modules, importer, methods, RunOutcome};
 use ap_ir::expr::{Arg, BinOp, BoolOp, CmpOp, Conversion, Expr, FStrPart, UnaryOp};
 use ap_ir::item::{FnDef, Param, ParamKind, Pattern, Stmt, Target};
+use ap_ir::Module;
 use ap_parse::ScopeInfoModule;
 
 type EResult = Result<Value, Flow>;
@@ -174,7 +174,11 @@ pub fn run_module(
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_string());
-        if d.is_empty() { ".".to_string() } else { d }
+        if d.is_empty() {
+            ".".to_string()
+        } else {
+            d
+        }
     };
     importer::bootstrap_sys_path(&script_dir, &[]);
 
@@ -2672,7 +2676,7 @@ thread_local! {
 /// Byte-exactness: with no APX flag set, LAST_PY_LOC was never read, so
 /// skipping the write is unobservable.
 pub fn note_py_loc(interp: &Arc<Interpreter>) {
-    use ap_obj::debug_flags::{ApxFlag, debug_flag};
+    use ap_obj::debug_flags::{debug_flag, ApxFlag};
     let armed = debug_flag(ApxFlag::IdxDebug)
         || debug_flag(ApxFlag::TbDbg)
         || debug_flag(ApxFlag::GenDebug);
@@ -6217,14 +6221,11 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             if let Value::Obj(o) = v {
                 if o.kind == ap_obj::ObjKind::UserInstance {
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(Value::Int(p)) =
-                        attrs.get(&Value::Str(PyString::new("__ap_int__")))
+                    if let Some(Value::Int(p)) = attrs.get(&Value::Str(PyString::new("__ap_int__")))
                     {
                         return Value::Int(p.clone());
                     }
-                    if let Some(Value::Int(p)) =
-                        attrs.get(&Value::Str(PyString::new("_value_")))
-                    {
+                    if let Some(Value::Int(p)) = attrs.get(&Value::Str(PyString::new("_value_"))) {
                         return Value::Int(p.clone());
                     }
                 }
@@ -6232,17 +6233,17 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             v.clone()
         };
         let a_int = matches!(a, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
-            && {
-                let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                matches!(at.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
-                    || matches!(at.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
-            });
+        && {
+            let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            matches!(at.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
+                || matches!(at.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
+        });
         let b_int = matches!(b, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
-            && {
-                let bt = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                matches!(bt.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
-                    || matches!(bt.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
-            });
+        && {
+            let bt = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            matches!(bt.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
+                || matches!(bt.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
+        });
         // The OTHER side must be a PRIMITIVE: member-vs-member ops (IntFlag
         // `IF.C | IF.A` composites) keep the instance dispatch (s024 pin).
         let b_obj = matches!(b, Value::Obj(_));
@@ -6520,12 +6521,12 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             BinOp::BitAnd => ("__and__", "__rand__", "&", "__iand__"),
         };
         let _ = iop_name; // augmented ops route through exec_stmt's AugAssign
-        // Union types: X | Y on class values (S-03-31 isinstance union form).
-        // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
-        // `|` valid across ALL class-like operands — builtin Types, user
-        // classes, existing unions (flatten), and typing._GenericAlias
-        // placeholders (`Any | Sequence[bytes]`). Previously only the
-        // UserClass|UserClass pair unioned; everything else TypeErrored.
+                          // Union types: X | Y on class values (S-03-31 isinstance union form).
+                          // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
+                          // `|` valid across ALL class-like operands — builtin Types, user
+                          // classes, existing unions (flatten), and typing._GenericAlias
+                          // placeholders (`Any | Sequence[bytes]`). Previously only the
+                          // UserClass|UserClass pair unioned; everything else TypeErrored.
         if op == BinOp::BitOr {
             let is_classlike = |v: &Value| match v {
                 Value::Obj(o)
@@ -6876,9 +6877,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 ap_obj::ObjKind::UserInstance | ap_obj::ObjKind::Namespace
             );
             if is_mapping_instance {
-                if let Ok(Some(keys_fn)) =
-                    crate::interp::attr_get_public(&interp.rc(), b, "keys")
-                {
+                if let Ok(Some(keys_fn)) = crate::interp::attr_get_public(&interp.rc(), b, "keys") {
                     if let Ok(keys_v) =
                         crate::interp::call_value_pub(&interp.rc(), &keys_fn, &[], &[])
                     {
@@ -6889,14 +6888,11 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                             let _ = out.set(k.clone(), v.clone());
                         }
                         for k in keys {
-                            let get_fn = crate::interp::attr_get_public(
-                                &interp.rc(),
-                                b,
-                                "__getitem__",
-                            )?
-                            .ok_or_else(|| {
-                                raise("TypeError", "mapping missing __getitem__")
-                            })?;
+                            let get_fn =
+                                crate::interp::attr_get_public(&interp.rc(), b, "__getitem__")?
+                                    .ok_or_else(|| {
+                                        raise("TypeError", "mapping missing __getitem__")
+                                    })?;
                             let v = crate::interp::call_value_pub(
                                 &interp.rc(),
                                 &get_fn,
@@ -7153,7 +7149,11 @@ fn ref_base_in_mro(t: &std::sync::Arc<ap_obj::classes::TypeRef>) -> bool {
     if t.name == "ref" {
         return false; // the exact ref Type constructs through call_type_ctor
     }
-    t.mro.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|m| m.name == "ref")
+    t.mro
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| m.name == "ref")
 }
 
 fn call_value_inner_impl(
@@ -7520,9 +7520,7 @@ fn call_value_inner_impl(
                             // _io.TextIOWrapper); the <fdopen> marker gates
                             // the arm so pre-existing Opaque("TextIOWrapper")
                             // markers (sys.stdin etc.) keep their shape.
-                            if so.kind == ap_obj::ObjKind::Opaque
-                                && so.name == "struct.Struct"
-                            {
+                            if so.kind == ap_obj::ObjKind::Opaque && so.name == "struct.Struct" {
                                 // gh #316: Struct instances report the
                                 // Struct class face (CPython: type(st) is
                                 // _struct.Struct).
@@ -8723,13 +8721,31 @@ fn call_value_inner_impl(
                     // 02.03b: dict.__setitem__/__getitem__ virtuals — route
                     // to the receiver's backing dict.
                     if o.name.starts_with("__ap_dict_") {
-                        let subject = o
+                        // gh #333: the UNBOUND form (dict.__getitem__(d, k)
+                        // — logging.config's ConvertingDict.__getitem__)
+                        // carries the real receiver as args[0]; the parked
+                        // subject is the attribute-FETCH subject (the dict
+                        // TYPE), whose dict_backing lookup is wrong.
+                        // Disambiguate by arity: getitem/delitem unbound = 2
+                        // args, setitem = 3, get/setdefault = 2+.
+                        let parked = o
                             .slice_parts
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .first()
                             .cloned()
                             .unwrap_or(Value::None);
+                        let unbound = match o.name.as_str() {
+                            "__ap_dict_setitem__" => args.len() >= 3,
+                            "__ap_dict_getitem__" | "__ap_dict_delitem__" => args.len() >= 2,
+                            "__ap_dict_get__" | "__ap_dict_setdefault__" => args.len() >= 2,
+                            _ => false,
+                        };
+                        let subject = if unbound {
+                            args.first().cloned().unwrap_or(Value::None)
+                        } else {
+                            parked
+                        };
                         let d = crate::classes::dict_backing(&subject).ok_or_else(|| {
                             raise("TypeError", "dict virtual on a non-dict-derived receiver")
                         })?;
@@ -8772,7 +8788,15 @@ fn call_value_inner_impl(
                     // the subject's backing dict (__ap_dict__ or dict_
                     // backing).
                     if o.name.starts_with("__ap_base_dict_") && !o.name.ends_with("__init__") {
-                        let subject = o
+                        // gh #333: the UNBOUND form (dict.__getitem__(d, k) —
+                        // logging.config's ConvertingDict.__getitem__) carries
+                        // the real receiver as args[0]; the parked subject is
+                        // the attribute-FETCH subject (the dict TYPE), whose
+                        // dict_backing lookup created a FRESH EMPTY backing and
+                        // keyed the lookup on the INSTANCE (the observed
+                        // KeyError 'Obj(PyObject(UserInstance, ...))').
+                        // Shape-disambiguate exactly like the __ap_dict_ arm.
+                        let parked = o
                             .slice_parts
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -8784,7 +8808,19 @@ fn call_value_inner_impl(
                             .trim_start_matches("__ap_base_dict_")
                             .trim_end_matches("__")
                             .to_string();
-                        let key = args.first().cloned().unwrap_or(Value::None);
+                        let unbound = match op.as_str() {
+                            "setitem" => args.len() >= 3,
+                            "getitem" | "delitem" => args.len() >= 2,
+                            _ => false,
+                        };
+                        let (subject, key) = if unbound {
+                            (
+                                args.first().cloned().unwrap_or(Value::None),
+                                args.get(1).cloned().unwrap_or(Value::None),
+                            )
+                        } else {
+                            (parked, args.first().cloned().unwrap_or(Value::None))
+                        };
                         let backing = crate::classes::dict_backing(&subject);
                         let backing = backing.or_else(|| {
                             if let Value::Obj(so) = &subject {
@@ -9934,44 +9970,56 @@ fn call_value_inner_impl(
                                     .unwrap_or_else(|p| p.into_inner())
                                     .first()
                                     .cloned();
-                                let recv = match parked {
-                                    Some(r) if !matches!(r, Value::None) => r,
-                                    _ => args.first().cloned().unwrap_or(Value::None),
+                                // gh #333: the parked slot is the
+                                // ATTRIBUTE-FETCH subject (the dict TYPE for
+                                // unbound `dict.__getitem__(d, k)` fetches),
+                                // NOT a bound receiver — treating it as the
+                                // receiver made every unbound virtual call
+                                // read args[0] (the real receiver) as the KEY
+                                // (logging.config dictConfig died at
+                                // dict.__getitem__(cd, 'version') with
+                                // KeyError on the instance). Disambiguate by
+                                // SHAPE: unbound getitem/delitem carry 2 args
+                                // (receiver, key), setitem 3; the bound form
+                                // carries one fewer.
+                                let unbound = match base.trim_start_matches('_') {
+                                    "setitem" => args.len() >= 3,
+                                    _ => args.len() >= 2,
                                 };
-                                // Unbound form: (receiver, key, [value]); bound
-                                // form: (key, [value]) with receiver parked.
-                                let recv_is_parked = !matches!(recv, Value::None);
-                                let (key, val) = if recv_is_parked {
+                                let (recv, key, val) = if unbound {
                                     (
                                         args.first().cloned().unwrap_or(Value::None),
                                         args.get(1).cloned().unwrap_or(Value::None),
+                                        args.get(2).cloned().unwrap_or(Value::None),
                                     )
                                 } else {
                                     (
+                                        parked.unwrap_or(Value::None),
+                                        args.first().cloned().unwrap_or(Value::None),
                                         args.get(1).cloned().unwrap_or(Value::None),
-                                        args.get(2).cloned().unwrap_or(Value::None),
                                     )
                                 };
-                                let d = crate::classes::dict_backing(&recv)
-                                    .ok_or_else(|| {
-                                        raise(
-                                            "TypeError",
-                                            "dict virtual on a non-dict-derived receiver",
-                                        )
-                                    })?;
+                                let recv = match recv {
+                                    r if !matches!(r, Value::None) => r,
+                                    _ => args.first().cloned().unwrap_or(Value::None),
+                                };
+                                let d = crate::classes::dict_backing(&recv).ok_or_else(|| {
+                                    raise(
+                                        "TypeError",
+                                        "dict virtual on a non-dict-derived receiver",
+                                    )
+                                })?;
                                 return match base.trim_start_matches('_') {
                                     "setitem" => {
                                         d.set(key, val).map_err(Flow::from_py)?;
                                         Ok(Value::None)
                                     }
-                                    "getitem" => d
-                                        .get(&key)
-                                        .ok_or_else(|| {
-                                            Flow::Raise(crate::exc_hier::ExceptionValue::new(
-                                                "KeyError",
-                                                vec![key],
-                                            ))
-                                        }),
+                                    "getitem" => d.get(&key).ok_or_else(|| {
+                                        Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                                            "KeyError",
+                                            vec![key],
+                                        ))
+                                    }),
                                     _ => {
                                         let gone = d.pop(&key);
                                         if gone.is_some() {
@@ -10441,14 +10489,44 @@ fn call_value_inner_impl(
                         }
                     }
                     if o.name == "__object_new__" {
-                        let subject = o
-                            .slice_parts
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
+                        // gh #333: CPython's super(...).__new__ IS the
+                        // unbound object.__new__ — calling it with an
+                        // explicit CLASS argument allocates THAT class
+                        // (mock.py's NonCallableMock.__new__ does
+                        // super().__new__(new) with the per-instance
+                        // class `new`; unittest.mock.MagicMock() died
+                        // because the instance allocated from `cls`
+                        // instead, collapsing _get_child_mock's
+                        // `_type.__mro__[1]` to MagicMixin). Prefer the
+                        // args[0] CLASS over the parked super subject —
+                        // identical for the plain super().__new__(cls)
+                        // form (args[0] IS cls there).
+                        let subject = args
                             .first()
+                            .filter(|v| {
+                                matches!(
+                                    v,
+                                    Value::Obj(vo)
+                                        if matches!(
+                                            vo.kind,
+                                            ap_obj::ObjKind::UserClass
+                                                | ap_obj::ObjKind::Type
+                                        )
+                                )
+                            })
                             .cloned()
+                            .or_else(|| {
+                                o.slice_parts
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .first()
+                                    .cloned()
+                            })
                             .unwrap_or(Value::None);
-                        if let Some(t) = crate::classes::type_of(interp, &subject) {
+                        if let Some(t) = crate::classes::base_type_ref(interp, &subject)
+                            .unwrap_or(None)
+                            .or_else(|| crate::classes::type_of(interp, &subject))
+                        {
                             let obj = crate::classes::alloc_instance(&t);
                             // B2/F1 (issue #48): a str-derived class's
                             // __new__ chain ends here when super().__new__
@@ -10528,16 +10606,11 @@ fn call_value_inner_impl(
                                         "__ap_pre_token__".to_string(),
                                         Value::Obj(io.clone()),
                                     )];
-                                    let _ =
-                                        crate::gcsupport::weakref_ref(&a2, &kwargs2);
-                                    let _ = io
-                                        .attrs
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .set(
-                                            Value::Str(PyString::new("__ap_weakref_instance__")),
-                                            Value::Bool(true),
-                                        );
+                                    let _ = crate::gcsupport::weakref_ref(&a2, &kwargs2);
+                                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                        Value::Str(PyString::new("__ap_weakref_instance__")),
+                                        Value::Bool(true),
+                                    );
                                 }
                             }
                             return Ok(obj);
@@ -10569,16 +10642,11 @@ fn call_value_inner_impl(
                                         "__ap_pre_token__".to_string(),
                                         Value::Obj(io.clone()),
                                     )];
-                                    let _ =
-                                        crate::gcsupport::weakref_ref(&a2, &kwargs2);
-                                    let _ = io
-                                        .attrs
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .set(
-                                            Value::Str(PyString::new("__ap_weakref_instance__")),
-                                            Value::Bool(true),
-                                        );
+                                    let _ = crate::gcsupport::weakref_ref(&a2, &kwargs2);
+                                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                        Value::Str(PyString::new("__ap_weakref_instance__")),
+                                        Value::Bool(true),
+                                    );
                                 }
                             }
                             return Ok(obj);
@@ -10793,7 +10861,8 @@ fn call_value_inner_impl(
                                 // Struct class face (CPython: type(st) is
                                 // _struct.Struct, __name__ "Struct").
                                 if let Value::Obj(so) = subject {
-                                    if so.kind == ap_obj::ObjKind::Opaque && so.name == "struct.Struct"
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "struct.Struct"
                                     {
                                         if let Some(t) = so
                                             .class_ref
@@ -10810,8 +10879,7 @@ fn call_value_inner_impl(
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner());
                                             if rep.is_none() {
-                                                *rep =
-                                                    Some("<class '_struct.Struct'>".to_string());
+                                                *rep = Some("<class '_struct.Struct'>".to_string());
                                             }
                                         }
                                         return Ok(t);
@@ -11316,8 +11384,7 @@ fn call_value_inner_impl(
                     // user KR) IS a callable weak reference when the
                     // __object_new2__ seam registered it — alive -> referent,
                     // dead -> None (the _weakref_token arm's contract).
-                    if o
-                        .attrs
+                    if o.attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .get_str("__ap_weakref_instance__")
@@ -11394,6 +11461,17 @@ fn call_value_inner_impl(
                                         &o.name, &full, kwargs,
                                     );
                                 }
+                                // gh #332: pyexpat parser bound methods —
+                                // same receiver-rides-args[0] shape
+                                // (p.Parse(data, final) is the bound
+                                // Parse(self, data, final)).
+                                if o.name.starts_with("pyexpat.xmlparser.") {
+                                    let mut full: Vec<Value> = vec![recv.clone()];
+                                    full.extend_from_slice(args);
+                                    return crate::builtins_modules::call_named_kw(
+                                        &o.name, &full, kwargs,
+                                    );
+                                }
                                 return crate::builtins_modules::call_named_kw(
                                     &o.name, args, kwargs,
                                 );
@@ -11414,13 +11492,12 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None);
-                    let mut full: Vec<Value> = vec![
-                        o.self_value
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone()
-                            .unwrap_or(Value::None),
-                    ];
+                    let mut full: Vec<Value> = vec![o
+                        .self_value
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .unwrap_or(Value::None)];
                     // gh #260: an object-virtual __format__ BoundMethod rides
                     // the receiver as full[0] AND the func marker carries it
                     // in slice_parts — the marker arm's unbound-shape read
@@ -12465,8 +12542,14 @@ fn call_type_ctor(
     // kind "type"); construction routes to the same call_select ctor arms
     // the old fn1 markers fed (gh #223 kqueue(2)/kevent(2) unchanged).
     if name == "kqueue" || name == "kevent" {
-        return crate::builtins_modules::call_native("select", name, args, kwargs)
-            .unwrap_or_else(|| Err(raise("TypeError", format!("'{name}' object is not callable"))));
+        return crate::builtins_modules::call_native("select", name, args, kwargs).unwrap_or_else(
+            || {
+                Err(raise(
+                    "TypeError",
+                    format!("'{name}' object is not callable"),
+                ))
+            },
+        );
     }
     if name == "itemgetter" || name == "methodcaller" || name == "attrgetter" {
         return crate::builtins_modules::call_native("operator", name, args, kwargs)
@@ -16870,6 +16953,12 @@ fn class_protocol_builtin(
             // static type name (named native iterators → "count" etc).
             if let Some(vv) = args.first() {
                 if let Value::Obj(o) = vv {
+                    // gh #333: threading.RLock() instances are _thread.RLock
+                    // (type(x).__name__ == "RLock") — first, before the
+                    // generic Opaque fallthroughs.
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "rlock" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "RLock")));
+                    }
                     // ppfix-random: type(Random()) is <class 'Random'> —
                     // check BEFORE the generic fallthroughs.
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
@@ -16888,6 +16977,11 @@ fn class_protocol_builtin(
                     // (CPython 3.14 _thread.lock; tempfile._once_lock rides).
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "lock" {
                         return Some(Ok(crate::builtins::interned_type(interp, "lock")));
+                    }
+                    // gh #333: threading.RLock() instances are _thread.RLock
+                    // (type(x).__name__ == "RLock"; repr dialected at the ctor).
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "rlock" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "RLock")));
                     }
                     // gh #316: struct.Struct instances report the Struct class
                     // face (CPython: type(Struct('<iH')).__name__ == "Struct",
@@ -18357,8 +18451,7 @@ thread_local! {
 }
 pub fn getattr_raised_mark(name: &str, message: &str) {
     GETATTR_RAISED.with(|m| {
-        m.borrow_mut()
-            .insert(name.to_string(), message.to_string());
+        m.borrow_mut().insert(name.to_string(), message.to_string());
     });
 }
 pub fn getattr_raised_take(name: &str) -> bool {
@@ -22732,10 +22825,27 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             } else {
                                 name.to_string()
                             };
+                            // gh #333: `dict.__getitem__` fetched on the TYPE
+                            // is an UNBOUND method_descriptor in CPython —
+                            // binding a FRESH EMPTY DICT here made every
+                            // unbound call dict.__getitem__(d, k) look the
+                            // key up in the empty dict, KeyError-ing on the
+                            // RECEIVER instance (logging.config dictConfig
+                            // died exactly there). Bind the dict TYPE value;
+                            // the call arms answer the unbound shape
+                            // (args[0] = real dict receiver).
+                            let bind_self = if (name == "__getitem__" || name == "__setitem__")
+                                && o.kind == ap_obj::ObjKind::Type
+                                && o.name == "dict"
+                            {
+                                Value::Obj(o.clone())
+                            } else {
+                                inst
+                            };
                             let bm = ap_obj::PyObject::with_self(
                                 ap_obj::ObjKind::BoundMethod,
                                 &bm_name,
-                                inst,
+                                bind_self,
                             );
                             return Ok(Some(Value::Obj(bm)));
                         }
@@ -23235,14 +23345,11 @@ pub fn eval_unary_pub(interp: &Arc<Interpreter>, op: UnaryOp, xv: Value) -> ERes
             if let Value::Obj(o) = v {
                 if o.kind == ap_obj::ObjKind::UserInstance {
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(Value::Int(p)) =
-                        attrs.get(&Value::Str(PyString::new("__ap_int__")))
+                    if let Some(Value::Int(p)) = attrs.get(&Value::Str(PyString::new("__ap_int__")))
                     {
                         return Some(Value::Int(p.clone()));
                     }
-                    if let Some(Value::Int(p)) =
-                        attrs.get(&Value::Str(PyString::new("_value_")))
-                    {
+                    if let Some(Value::Int(p)) = attrs.get(&Value::Str(PyString::new("_value_"))) {
                         return Some(Value::Int(p.clone()));
                     }
                 }

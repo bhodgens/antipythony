@@ -65,6 +65,10 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 # (flate2 -> crc32fast; miniz_oxide -> simd-adler32): no new graph nodes.
 crc32fast = "1.5"
 simd-adler32 = "0.3"
+# gh #332: the pyexpat XML parser engine (ElementTree/minidom parse paths).
+# quick-xml (MIT/Apache-2.0, pure Rust, Wasm-reachable) drives the callback
+# dispatch; the pyexpat parser-object protocol lives in pyexpat_mod.rs.
+quick-xml = "0.37"
 # issue #67 (perf): json.loads span scanner — string-content scan
 # (quote/backslash stop-set) with a SWAR control-byte check. License
 # Unlicense OR MIT (see THIRD_PARTY_NOTICES), safe Rust, already in
