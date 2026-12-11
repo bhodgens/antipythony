@@ -5388,6 +5388,19 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
 
 /// Dispatch a sys-module attribute access that is a function marker.
 pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<BResult> {
+    // gh #337: the sys.inert marker family. audit(event, *args) no-ops
+    // (single-threaded v0 has no audit sink — tempfile.py's mkdtemp calls
+    // it); every other inert introspection callable fails LOUD naming the
+    // symbol (never a silent wrong answer).
+    if name == "inert" {
+        if matches!(args.first(), Some(Value::Str(sv)) if sv.as_str().starts_with("tempfile.")) {
+            return Some(Ok(Value::None));
+        }
+        return Some(Err(raise(
+            "NotImplementedError",
+            "this sys introspection callable is not supported by the antipythony v0 runtime",
+        )));
+    }
     match name {
         // T2 (pytest faulthandler get_stderr_fileno): the console streams
         // report the real fd numbers.
