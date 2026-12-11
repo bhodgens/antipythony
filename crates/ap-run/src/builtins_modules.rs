@@ -22766,8 +22766,10 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     ] {
         ns_const(&ns, k, i(*&v));
     }
-    fn1(&ns, "select", "select");
-    fn1(&ns, "select", "poll");
+    // gh #338: CPython select.select/poll are C builtins (type kind
+    // "builtin_function_or_method") — the cfn face, not fn1.
+    cfn(&ns, "select", "select");
+    cfn(&ns, "select", "poll");
     // linux: CPython's select.epoll is a real object type. On
     // x86_64-linux-gnu the ctor below (call_select "epoll" + the
     // "select.epoll.<method>" markers) implements it against
@@ -22777,8 +22779,19 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     fn1(&ns, "select", "epoll");
     #[cfg(target_os = "macos")]
     {
-        fn1(&ns, "select", "kqueue");
-        fn1(&ns, "select", "kevent");
+        // gh #338: CPython-darwin select.kqueue/kevent are TYPES (dir kind
+        // "type", repr <class 'select.kqueue'>). Mint real interned types;
+        // construction routes through call_type_ctor's Class-1b arm (added
+        // for gh #338) which calls the SAME ctor machinery the old fn1
+        // markers fed, so gh #223's working kqueue(2)/kevent(2) behavior is
+        // unchanged.
+        for t in ["kqueue", "kevent"] {
+            let tv = crate::builtins::interned_type(
+                current_interp().as_ref().expect("select build outside a run"),
+                t,
+            );
+            let _ = ns.set(s(t), tv);
+        }
     }
     // select.error IS OSError in CPython (identity probed on 3.14.7).
     if let Some(ev) = current_interp().and_then(|interp| {

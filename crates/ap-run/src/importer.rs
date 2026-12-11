@@ -2047,6 +2047,40 @@ fn module_path_dir(m: &Value) -> Option<String> {
 
 fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<(), Flow> {
     let r = exec_found_inner(interp, name, found);
+    // gh #338: vendored shim C-band face stamp — CPython's socket/ssl C
+    // helpers are builtin_function_or_method; the shims define them as
+    // Python functions, so re-stamp the cfunc kind post-exec (call targets
+    // unchanged — behavior identical, dir()/type() kind parity).
+    if r.is_ok() && matches!(name, "socket" | "ssl") {
+        let names: &[&str] = if name == "socket" {
+            &[
+                "CMSG_LEN", "CMSG_SPACE", "close", "dup", "getdefaulttimeout",
+                "gethostbyaddr", "gethostbyname", "gethostbyname_ex", "gethostname",
+                "getnameinfo", "getprotobyname", "getservbyname", "getservbyport",
+                "htonl", "htons", "if_indextoname", "if_nameindex", "if_nametoindex",
+                "inet_aton", "inet_ntoa", "inet_ntop", "inet_pton", "ntohl", "ntohs",
+                "setdefaulttimeout", "sethostname",
+            ]
+        } else {
+            &["RAND_add", "RAND_bytes", "RAND_status", "_nid2obj", "_txt2obj"]
+        };
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for &n in names {
+                    // Stamp the EXISTING shim function (replacing it would
+                    // drop the Python call target — the shim's body IS the
+                    // behavior; only the type()/repr() face changes).
+                    if let Some(Value::Obj(fn_obj)) = ns.get(&s(n)) {
+                        fn_obj
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("__ap_cfunc__"), Value::None);
+                    }
+                }
+            }
+        }
+    }
     // gh #291: CPython's import machinery binds EVERY loaded module as an
     // attribute of its parent package (importlib._bootstrap load arm).
     // This covers all exec paths (walk, from-import fallback, embedded);

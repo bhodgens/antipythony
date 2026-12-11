@@ -11914,6 +11914,13 @@ fn call_type_ctor(
         return crate::builtins_modules::call_native("collections", "deque", args, kwargs)
             .unwrap_or_else(|| Err(raise("TypeError", "'deque' object is not callable")));
     }
+    // gh #338: select.kqueue/kevent mint as interned TYPES (CPython dir
+    // kind "type"); construction routes to the same call_select ctor arms
+    // the old fn1 markers fed (gh #223 kqueue(2)/kevent(2) unchanged).
+    if name == "kqueue" || name == "kevent" {
+        return crate::builtins_modules::call_native("select", name, args, kwargs)
+            .unwrap_or_else(|| Err(raise("TypeError", format!("'{name}' object is not callable"))));
+    }
     if name == "itemgetter" || name == "methodcaller" || name == "attrgetter" {
         return crate::builtins_modules::call_native("operator", name, args, kwargs).unwrap_or_else(
             || Err(raise("TypeError", format!("'{name}' object is not callable"))),
