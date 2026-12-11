@@ -6199,6 +6199,51 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // gh #312 (IntEnum semantics): int-derived instances delegate ALL binops
+    // to their int payload — CPython's IntEnum members ARE ints
+    // (signal.SIGTERM + 0 == 15, signal.SIGTERM == 15, etc.). Mirrors the
+    // gh #249 bytes-unwrap below; parked BEFORE the dunder walk so the
+    // user-slot TypeError never surfaces for numeric payloads.
+    {
+        let unwrap_int = |v: &Value| -> Value {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("__ap_int__")))
+                    {
+                        return Value::Int(p.clone());
+                    }
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("_value_")))
+                    {
+                        return Value::Int(p.clone());
+                    }
+                }
+            }
+            v.clone()
+        };
+        let a_int = matches!(a, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
+            && {
+                let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                matches!(at.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
+                    || matches!(at.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
+            });
+        let b_int = matches!(b, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
+            && {
+                let bt = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                matches!(bt.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
+                    || matches!(bt.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
+            });
+        // The OTHER side must be a PRIMITIVE: member-vs-member ops (IntFlag
+        // `IF.C | IF.A` composites) keep the instance dispatch (s024 pin).
+        let b_obj = matches!(b, Value::Obj(_));
+        let a_obj = matches!(a, Value::Obj(_));
+        if (a_int && !b_obj) || (b_int && !a_obj) {
+            let (a2, b2) = (unwrap_int(a), unwrap_int(b));
+            return eval_binop(&a2, op, &b2);
+        }
+    }
     // gh #249: bytes-SUBCLASS instances delegate binops to their payload
     // (CPython: bytes.__add__/__contains__/... of the C layout). Unwrap
     // __ap_bytes__ on either side and re-dispatch with the raw bytes.
@@ -6530,6 +6575,51 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             }
         }
         if let Some(r) = user_binop(&interp, op_name, rop_name, sym, a, b) {
+            // gh #312 (IntEnum semantics): an int-derived instance (IntEnum
+            // member) whose user slot dispatch failed against a PRIMITIVE
+            // int must fall through to the builtin numeric path on the
+            // __ap_int__ payload — CPython's IntEnum members ARE ints
+            // (signal.SIGTERM + 0 == 15). Without this the user-slot arm
+            // raises its TypeError before the builtin int arithmetic runs.
+            if let Err(ref flow) = r {
+                let is_type_err = matches!(flow, Flow::Raise(ev) if ev.class == "TypeError");
+                if is_type_err {
+                    let unwrap = |v: &Value| -> Option<Value> {
+                        if let Value::Obj(o) = v {
+                            if o.kind == ap_obj::ObjKind::UserInstance {
+                                if let Some(p) = o
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("__ap_int__")))
+                                {
+                                    return Some(p.clone());
+                                }
+                                if let Some(Value::Int(n)) = o
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("_value_")))
+                                {
+                                    return Some(Value::Int(n.clone()));
+                                }
+                            }
+                        }
+                        None
+                    };
+                    let (pa, pb) = (unwrap(a), unwrap(b));
+                    if pa.is_some() || pb.is_some() {
+                        let a2 = pa.unwrap_or_else(|| a.clone());
+                        let b2 = pb.unwrap_or_else(|| b.clone());
+                        let retry = eval_binop(&a2, op, &b2);
+                        if !matches!(&retry,
+                            Err(Flow::Raise(ev)) if ev.class == "TypeError"
+                        ) {
+                            return retry;
+                        }
+                    }
+                }
+            }
             return r;
         }
     }
@@ -16264,6 +16354,19 @@ fn class_protocol_builtin(
                         {
                             return Some(Ok(Value::Int(n.clone())));
                         }
+                        // gh #312 (IntEnum semantics): _convert_-built
+                        // members (signal.Signals/Handlers) park only the
+                        // enum's own `_value_` int attr — no __ap_int__
+                        // payload. CPython's int mixin wins the MRO for
+                        // IntEnum, so hash(member) == hash(int value).
+                        if let Some(Value::Int(n)) = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("_value_")))
+                        {
+                            return Some(Ok(Value::Int(n.clone())));
+                        }
                     }
                     call_value(
                         interp,
@@ -18083,8 +18186,9 @@ fn user_compare_value(
         }
         None
     };
-    if slot == "__eq__" {
+    if matches!(slot, "__eq__" | "__ne__") {
         let (av, bv) = (enum_value(a), enum_value(b));
+        let want = slot == "__eq__";
         if let (Some(av), Some(bv)) = (&av, &bv) {
             if matches!(
                 (a, b),
@@ -18096,7 +18200,54 @@ fn user_compare_value(
                     Value::Obj(_)
                 )
             ) {
-                return Some(Ok(Value::Bool(ap_obj::ops::eq(av, bv))));
+                let eq = ap_obj::ops::eq(av, bv);
+                return Some(Ok(Value::Bool(if want { eq } else { !eq })));
+            }
+        }
+        // gh #312 (IntEnum semantics): a member-vs-PRIMITIVE compare must
+        // use the member's int payload even when only ONE side carries
+        // `_value_` — the old both-sides gate let member-vs-int fall
+        // through to the object-identity virtual __eq__ (signal.SIGTERM ==
+        // 15 was False). CPython: IntEnum members ARE ints; `15 == member`
+        // reflects through the same numeric payload. __ne__ is the negation
+        // (signal.SIGTERM != 15 must be False).
+        let primitive_side = |v: &Value| {
+            matches!(
+                v,
+                Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::Str(_)
+            )
+        };
+        let member_payload = |v: &Value| -> Option<Value> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    // Prefer __ap_int__ (the int.__new__ payload classes.rs
+                    // parks) then the enum's own _value_ attr.
+                    for key in ["__ap_int__", "_value_"] {
+                        if let Some(val) = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new(key)))
+                        {
+                            if matches!(val, Value::Int(_) | Value::Bool(_) | Value::Float(_)) {
+                                return Some(val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if primitive_side(a) {
+            if let Some(pv) = member_payload(b) {
+                let eq = ap_obj::ops::eq(a, &pv);
+                return Some(Ok(Value::Bool(if want { eq } else { !eq })));
+            }
+        }
+        if primitive_side(b) {
+            if let Some(pv) = member_payload(a) {
+                let eq = ap_obj::ops::eq(&pv, b);
+                return Some(Ok(Value::Bool(if want { eq } else { !eq })));
             }
         }
     }
@@ -22473,6 +22624,37 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
 /// no semantic duplication. Takes the value by clone (bytecode stack pops
 /// it; the walker holds it in a local).
 pub fn eval_unary_pub(interp: &Arc<Interpreter>, op: UnaryOp, xv: Value) -> EResult {
+    // gh #312 (IntEnum semantics): int-derived instances delegate unary ops
+    // to their int payload — CPython's IntEnum members ARE ints
+    // (-signal.SIGTERM == -15). Mirrors the eval_binop payload unwrap.
+    {
+        let int_payload = |v: &Value| -> Option<Value> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("__ap_int__")))
+                    {
+                        return Some(Value::Int(p.clone()));
+                    }
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("_value_")))
+                    {
+                        return Some(Value::Int(p.clone()));
+                    }
+                }
+            }
+            None
+        };
+        if let Some(p) = int_payload(&xv) {
+            // gh #312 note: IntFlag members (~IF.A composites) keep their
+            // own __invert__ dispatch — only Minus/Plus delegate to the
+            // int payload (s024 pin: ~IF.A is <IF.B|C: 6>, not -2).
+            if !matches!(op, UnaryOp::Invert) {
+                return eval_unary_pub(interp, op, p);
+            }
+        }
+    }
     // 02.03 unary dunders (__neg__/__pos__/__invert__/__abs__)
     // before the builtin numeric paths (c030).
     let unary_slot = match op {
