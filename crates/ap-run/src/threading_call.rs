@@ -1112,6 +1112,15 @@ fn lock_method(
             Ok(Value::None)
         }
         "locked" | "locked_lock" => Ok(Value::Bool(*prim.locked.lock().unwrap())),
+        // gh #343 (concurrent.futures.thread module import): the vendored
+        // module registers `after_in_child=_global_shutdown_lock._at_fork_reinit`
+        // at import; CPython's _thread.Lock has the method. v0: reset to the
+        // unlocked state (the fork child never inherits a held lock).
+        "_at_fork_reinit" => {
+            *prim.locked.lock().unwrap() = false;
+            prim.cv.notify_all();
+            Ok(Value::None)
+        }
         _ => None2Err(method),
     }
 }
@@ -2393,7 +2402,11 @@ pub fn native_thread_attr(obj: &Value, name: &str) -> Option<Value> {
             }
         }
         "lock" | "rlock" => match name {
-            "acquire" | "release" | "locked" | "__enter__" | "__exit__" | "_is_owned" => {
+            "acquire" | "release" | "locked" | "__enter__" | "__exit__" | "_is_owned"
+            // gh #343: concurrent.futures.thread registers
+            // `after_in_child=_global_shutdown_lock._at_fork_reinit` at import
+            // — the name must resolve as an attr (hasattr) too.
+            | "_at_fork_reinit" => {
                 Some(bound_method(obj, name))
             }
             _ => None,
