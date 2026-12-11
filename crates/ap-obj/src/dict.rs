@@ -140,6 +140,107 @@ pub fn mk_probe_stats() -> (u64, u64) {
     MK_PROBE_STATS.with(|c| *c.borrow())
 }
 
+// ---------------------------------------------------------------------------
+// gh #358 W1 (F-B): the probe-cache LADDER GATE.
+//
+// The W1 profile measured the mono+mk ladder scoring ~0-1% hits on the
+// p09 getitem shape (6144 distinct keys vs the 128-row mk table): the
+// ladder costs ~8 ns/op and earns nothing at bench cardinality
+// (APX_DICT_PROBE_CACHE=0 A/B: 159.8 vs 168.1 adaptive). The gate makes
+// that decision AUTOMATIC and per-window instead of all-or-nothing:
+//
+//   rolling window = 16384 ladder probes per thread. If the window ends
+//   with <1/16 hit rate AND >1/16 of its probes went through the
+//   mk_locked leg, the NEXT 16384 probes SKIP the whole ladder (no TLS
+//   row/table traversal, no commit traffic) and fall straight to the
+//   exact locked terminal; then the window re-opens (self-healing: a
+//   shape whose locality returns gets its cache back within 16k probes).
+//
+// EXACTNESS: the ladder is a pure cache — skipping it changes WHICH
+// sound reader answers (always the locked `get_hashed`/replay path),
+// never the answer. The #172/#175 abstain discipline, smi-residency of
+// committed rows, and the epoch Release/Acquire validation are all
+// untouched — this only throttles cache TRAFFIC. APX_DICT_PROBE_CACHE=0
+// remains the whole-ladder kill-switch; APX_DICT_LADDER_GATE=0 disables
+// ONLY the gate (the pre-W1 always-probe posture) for A/B.
+// ---------------------------------------------------------------------------
+
+const LADDER_WINDOW: u32 = 16384;
+
+#[derive(Clone, Copy)]
+struct LadderState {
+    probes: u32,    // ladder-eligible accesses in the open window
+    hits: u32,      // validated ladder hits in the open window
+    skip_left: u32, // accesses remaining on the skip sentence
+}
+
+thread_local! {
+    static LADDER: std::cell::Cell<LadderState> = const {
+        std::cell::Cell::new(LadderState { probes: 0, hits: 0, skip_left: 0 })
+    };
+}
+
+fn ladder_gate_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_LADDER_GATE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Read-only sentence check (the mk rung consults this; the tick happens
+/// once per ACCESS at the mono rung, which every seam ladder route hits
+/// after mk, so the countdown is per-access, not per-rung).
+#[inline]
+fn ladder_skipping() -> bool {
+    LADDER.with(|c| c.get().skip_left > 0)
+}
+
+/// Mono-rung entry: consume one skip tick. `false` = this access skips
+/// the whole ladder (straight to the exact locked terminal).
+#[inline]
+fn ladder_tick() -> bool {
+    LADDER.with(|c| {
+        let mut s = c.get();
+        if s.skip_left > 0 {
+            s.skip_left -= 1;
+            c.set(s);
+            return false;
+        }
+        true
+    })
+}
+
+/// Record one open-window access outcome (validated ladder hit vs
+/// locked-terminal fallback).
+#[inline]
+fn ladder_note(hit: bool) {
+    if !ladder_gate_enabled() {
+        return;
+    }
+    LADDER.with(|c| {
+        let mut s = c.get();
+        s.probes += 1;
+        if hit {
+            s.hits += 1;
+        }
+        if s.probes >= LADDER_WINDOW {
+            // <1/16 hit rate over a full window of traffic: sentence the
+            // next window to skip. A healthy mono-key shape (the Stage C
+            // design target — one dict, one key, near-100% hits) never
+            // trips this; neither does a small dict whose loop repeats a
+            // <128-key set (mk rows persist, hits dominate).
+            if s.hits * 16 < s.probes {
+                s.skip_left = LADDER_WINDOW;
+            }
+            s.probes = 0;
+            s.hits = 0;
+        }
+        c.set(s);
+    });
+}
+
 thread_local! {
     static MK_PROBE_STATS: std::cell::RefCell<(u64, u64)> =
         const { std::cell::RefCell::new((0, 0)) };
@@ -867,6 +968,77 @@ impl PyDict {
         }
     }
 
+    /// gh #358 W1 (F-B): the RAW i64-key read terminal — the typed
+    /// subscript seam's no-reify probe for the FULL i64 key domain.
+    /// Mirrors `smi_get_arm`'s posture exactly (one bounded state-lock
+    /// acquisition, the CPython probe recurrence, no eq_pair_can_block,
+    /// no snapshot/clone) with the query as a raw i64 instead of a
+    /// boxed Smi — the p09 getitem shape's keys are i64-magnitude
+    /// `Int::Big`s (mod 2^62 > SMI_MAX=2^59), so the boxed seam paid a
+    /// `from_i64` Big allocation + the generic `values_eq`/as_int
+    /// re-derivation per access with nothing to show for it.
+    /// TRI-STATE (identical discipline to `smi_get_arm`):
+    /// `Ok(Some(v))` hit (exact), `Ok(None)` DEFINITIVE miss (EMPTY
+    /// terminates the recurrence), `Err(())` ABSTAIN — a Bool/Float/Obj
+    /// entry (True==1 / 1.0==1 / int-payload UserInstance can legally
+    /// equal an int query; the generic `values_eq` machinery owns those
+    /// verdicts — #172/#175 discipline UNCHANGED) or a contended
+    /// acquire. Str/Tuple/etc. entries never equal an int: skipped in
+    /// recurrence. EQUALITY is pure payload arithmetic both ways
+    /// (Smi `kv == key`; Big `b.to_i64() == Some(key)` — a Big beyond
+    /// i64 cannot equal an i64 query by definition, `to_i64` is exact),
+    /// no lock is possible on either side, so the arm cannot re-enter
+    /// the #172 lock-order hazard BY CONSTRUCTION (same structural
+    /// argument as the D2 smi terminal). The hash `h` rides from the
+    /// caller's exact `hash_i64` band logic (identity |x| < 2^61-1 with
+    /// the -1 -> -2 remap; modular beyond) — equal ints have equal
+    /// hashes, so the stored entry's insert-hash matches the probe-hash
+    /// for every candidate hit (the table invariant).
+    #[inline]
+    pub fn get_i64_raw_arm(&self, key: i64, h: u64) -> Result<Option<Value>, ()> {
+        // Kill-switch parity (APX_DICT_SMI_TERMINAL, same OnceLock): off
+        // => abstain on every query => the callers' generic bodies run
+        // verbatim (the pre-W1 binary shape).
+        if !Self::smi_terminal_enabled() {
+            return Err(());
+        }
+        let state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()), // #175
+        };
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Ok(None),
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get(slot) {
+                        match &entry.key {
+                            // Int entries (either variant): `Int::to_i64`
+                            // is exact (Smi payload; Big magnitude-
+                            // checked), so equality against the i64 query
+                            // is pure payload arithmetic — no lock.
+                            Value::Int(i) => {
+                                if i.to_i64() == Some(key) {
+                                    return Ok(Some(entry.value.clone()));
+                                }
+                            }
+                            Value::Bool(_) | Value::Float(_) | Value::Obj(_) => {
+                                return Err(()); // undecidable -> generic path
+                            }
+                            _ => {} // Str/Bytes/Tuple/...: never eq an int
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
     /// D2/D3 insert arm. `true` = committed (insert or overwrite,
     /// CPython-exact: overwrite keeps the FIRST key object + insertion
     /// position); `false` = aborted BEFORE any mutation — the caller
@@ -1444,8 +1616,17 @@ impl PyDict {
     /// the state guard.
     pub fn probe_cache_get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
         use std::sync::atomic::Ordering;
+        // gh #358 W1: ladder gate — a sentenced window skips the mono
+        // rung entirely (straight to the exact locked terminal; skipping
+        // changes no answer — see the ladder gate block above).
+        if !ladder_tick() {
+            return self.get_hashed(key, h);
+        }
         let Some((kind, ka, kh)) = Self::mono_key_stamp(key) else {
             // Non-mono key (#172): locked path, no cache traffic at all.
+            // gh #358 W1: counts against the ladder window (cache cannot
+            // serve this key class — the evidence the gate scores).
+            ladder_note(false);
             return self.get_hashed(key, h);
         };
         // 1. commit stamp (Acquire — pairs with the installer's Release),
@@ -1485,6 +1666,7 @@ impl PyDict {
                 if probe_stats_enabled() {
                     PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
                 }
+                ladder_note(true); // gh #358 W1: ladder working
                 return Some(v);
             }
         }
@@ -1493,6 +1675,8 @@ impl PyDict {
         }
         // Locked fallback: exact semantics; on a hit, commit the row so
         // the NEXT access of this (dict, key) pair is lock-free.
+        // gh #358 W1: a locked fallback is a ladder miss for the gate.
+        ladder_note(false);
         let v = self.get_hashed(key, h);
         if v.is_some() {
             self.commit_probe_row(key, epoch, kind, ka, kh, v.as_ref().unwrap());
@@ -1633,6 +1817,12 @@ impl PyDict {
     #[inline]
     pub fn mk_probe_get_hashed(&self, key: &Value, h: u64) -> Option<i64> {
         use std::sync::atomic::Ordering;
+        // gh #358 W1: ladder gate — a sentenced window skips this rung
+        // entirely (the mono rung below ticks the per-access countdown;
+        // skipping changes no answer — see the ladder gate block above).
+        if ladder_skipping() {
+            return None;
+        }
         // Admission: Smi keys only (see the block header for scope).
         let (ka, _raw) = match key {
             Value::Int(Int::Smi(v)) => (*v as u64, *v),
@@ -1666,6 +1856,10 @@ impl PyDict {
                     if probe_stats_enabled() {
                         MK_PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
                     }
+                    // gh #358 W1: an mk hit counts as a working ladder
+                    // (the mono rung's per-access tick/note never runs
+                    // on this path).
+                    ladder_note(true);
                     return Some(v);
                 }
             }
