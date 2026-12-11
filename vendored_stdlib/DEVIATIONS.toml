@@ -4201,14 +4201,6 @@ deviated_sha256 = "c4a7dfc929794ddecb049e0584995ddf832c65ace0e6bef0ffd1683227380
 note = "gh #314: NormalDist.__slots__ dict (name->docstring) converted to a slot-name tuple + parallel doc mapping — the ap class machinery requires tuple/list __slots__; behavior-identical."
 
 
-[[file]]
-path = "statistics.py"
-upstream_path = "statistics.py"
-status = "deviated"
-upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
-deviated_sha256 = "5bb820ce45266e386d54b3c5e431975026325b9e1e88bec110634569aeba55ca"
-note = "gh #327 class-3a/#314: vendored pristine CPython 3.14 statistics with ONE deviation - NormalDist.__slots__ dict-with-docstrings form (a dict literal) rejected by the runtime's class machinery (__slots__ must be a non-empty iterable); rewritten as the equivalent tuple of keys. Whole-module face: 85 of 90 oracle dir() names at exec."
-
 
 [[file]]
 path = "string.py"
