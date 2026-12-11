@@ -1,9 +1,10 @@
 """antipythony deviation shim — annotationlib (see docs/lxml-shim.md)."""
 
+import enum
 import types
 
 
-class Format:
+class Format(enum.IntEnum):
     VALUE = 1
     FORWARDREF = 2
     STRING = 3
