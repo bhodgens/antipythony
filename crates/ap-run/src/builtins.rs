@@ -2547,6 +2547,68 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" && want == "DirEntry" {
             return true;
         }
+        // gh #316: struct.Struct instances ARE instances of struct.Struct
+        // (the interned "Struct" class face) — isinstance(st, struct.Struct)
+        // must answer True, not TypeError "arg 2 must be a type".
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct.Struct" && want == "Struct" {
+            return true;
+        }
+        // gh #293 (io ABC band): native stream instances satisfy the io ABC
+        // bases by inheritance (CPython: BytesIO ⊂ BufferedIOBase ⊂ IOBase,
+        // StringIO/TextIOWrapper ⊂ TextIOBase, FileIO ⊂ RawIOBase, buffered
+        // pair/random ⊂ BufferedIOBase) — the native Opaque streams carry no
+        // real base chain, so answer the family structurally.
+        if o.kind == ap_obj::ObjKind::Opaque && matches!(want, "IOBase" | "RawIOBase" | "BufferedIOBase" | "TextIOBase") {
+            let kind = o.name.as_str();
+            let ok = match want {
+                "IOBase" => matches!(
+                    kind,
+                    "BytesIO" | "StringIO" | "TextIOWrapper" | "FileIO" | "BufferedReader"
+                        | "BufferedWriter" | "BufferedRWPair" | "BufferedRandom"
+                ),
+                "RawIOBase" => matches!(kind, "FileIO"),
+                "BufferedIOBase" => matches!(
+                    kind,
+                    "BytesIO" | "BufferedReader" | "BufferedWriter" | "BufferedRWPair"
+                        | "BufferedRandom"
+                ),
+                "TextIOBase" => matches!(kind, "StringIO" | "TextIOWrapper"),
+                _ => false,
+            };
+            if ok {
+                return true;
+            }
+        }
+        // gh #293 (ABC band): a CLASS whose METACLASS answers `want` is an
+        // instance of that metaclass (CPython: isinstance(io.IOBase,
+        // abc.ABCMeta) is True because type(C) IS an ABCMeta instance — the
+        // metaclass back-pointer decides, not the name tables).
+        if matches!(o.kind, ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass) {
+            if let Some(t) = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| {
+                    o.type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                })
+            {
+                let meta_is = t
+                    .metaclass
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|m| m.name == want)
+                    .unwrap_or(false);
+                if meta_is {
+                    return true;
+                }
+            }
+        }
     }
     match (v, want) {
         (_, "object") => true,

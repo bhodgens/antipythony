@@ -17321,6 +17321,59 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
             return Ok(Value::Bool(true));
         }
     }
+    // gh #293 (io ABC band): native stream instances satisfy the io ABC
+    // bases by inheritance (CPython: BytesIO ⊂ BufferedIOBase ⊂ IOBase,
+    // StringIO/TextIOWrapper ⊂ TextIOBase, FileIO ⊂ RawIOBase, buffered
+    // pair/random ⊂ BufferedIOBase) — the Opaque streams carry no real base
+    // chain, so answer the family structurally before the class-payload
+    // walk.
+    if matches!(
+        t,
+        Value::Obj(to) if matches!(
+            to.kind,
+            ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
+        ) && matches!(
+                to.name.as_str(),
+                "IOBase" | "RawIOBase" | "BufferedIOBase" | "TextIOBase"
+            )
+    ) {
+        if let Value::Obj(vo) = v {
+            if vo.kind == ap_obj::ObjKind::Opaque {
+                let want = match t {
+                    Value::Obj(to) => to.name.as_str(),
+                    _ => "",
+                };
+                let kind = vo.name.as_str();
+                let ok = match want {
+                    "IOBase" => matches!(
+                        kind,
+                        "BytesIO"
+                            | "StringIO"
+                            | "TextIOWrapper"
+                            | "FileIO"
+                            | "BufferedReader"
+                            | "BufferedWriter"
+                            | "BufferedRWPair"
+                            | "BufferedRandom"
+                    ),
+                    "RawIOBase" => matches!(kind, "FileIO"),
+                    "BufferedIOBase" => matches!(
+                        kind,
+                        "BytesIO"
+                            | "BufferedReader"
+                            | "BufferedWriter"
+                            | "BufferedRWPair"
+                            | "BufferedRandom"
+                    ),
+                    "TextIOBase" => matches!(kind, "StringIO" | "TextIOWrapper"),
+                    _ => false,
+                };
+                if ok {
+                    return Ok(Value::Bool(true));
+                }
+            }
+        }
+    }
     // W112: ABC-name targets (Mapping/MutableMapping/...) for subjects
     // whose class MRO roots at a native protocol type (dict/list/tuple/
     // str) — CPython answers True via ABCMeta.__instancecheck__ +
