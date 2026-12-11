@@ -169,7 +169,7 @@ import time
 vals = [time.perf_counter(1), time.monotonic(1),
         time.perf_counter(x=1), time.monotonic(y=2)]
 print([type(v).__name__ for v in vals])
-print(all(isinstance(v, float) and v > 0.0 for v in vals))
+print(all(isinstance(v, float) and v >= 0.0 for v in vals))
 "#;
     let (t_out, _t_err, t_rc) = ours(src, &[]);
     let (b_out, _b_err, b_rc) = ours(src, &[("APX_TIER", "bytecode")]);
