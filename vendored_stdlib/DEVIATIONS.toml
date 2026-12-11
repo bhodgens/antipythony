@@ -1,6 +1,6 @@
 # Provenance manifest for vendored_stdlib/ (robustness-ci 03.02).
 #
-# One [[file]] entry per tracked vendored file:
+# One  entry per tracked vendored file:
 #   path              file relative to vendored_stdlib/ (slash-separated)
 #   upstream_path     file relative to CPython 3.14.7 Lib/ ("" = no counterpart)
 #   status            pristine | deviated
@@ -923,8 +923,8 @@ path = "collections.py"
 upstream_path = "collections/__init__.py"
 status = "deviated"
 upstream_sha256 = "cb8367b8edd188662143ea2e3942d360c2deae51c72fd779ec898f5076d2c2b9"
-deviated_sha256 = "dd7e146856fcfd8c6f1811114a82147792b0fd80af3646210860f52f28450d04"
-note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the shim (deque/UserDict seed for the T1 pickle/csv chain)."
+deviated_sha256 = "b6a667de4bcd0a63cc45a018a61a2267fd9009496c187aef91d90c0debdc9253"
+note = "gh #276: the real CPython 3.14 Lib/collections/__init__.py IS the module face (wholesale vendored over the native stub; the private band _Link/_chain/_sys/... + ABCMeta-metaclass ChainMap/UserDict/UserList/UserString + order-aware OrderedDict rows are the oracle face). Declared deviations, all marked APX-DEV inline: (1) three super() calls inside dict-subclass bodies (Counter.__init__/update/__delitem__) spelled as explicit dict.X(self, ...) — our engine's super() on a dict-subclass stub does not bind the interned dict methods; (2) the try: from _collections import OrderedDict/defaultdict blocks dropped — our native _collections.OrderedDict/defaultdict are name-table stubs without the C order-aware/__missing__ surface, so the pure-Python classes (appended at the tail) stay the module faces (byte-equal behavior, same dir rows); (3) collections.namedtuple rebinds post-share to the native factory marker (kind function) — the real 200-line namedtuple's generated class body rides tuple-subclass instance storage the engine does not back. Verified dir()-surface + behavior byte-exact vs 3.14.7 live oracle (gh #276 differential)."
 
 [[file]]
 path = "colorsys.py"
@@ -2675,8 +2675,8 @@ path = "enum.py"
 upstream_path = "enum.py"
 status = "deviated"
 upstream_sha256 = "fd23a7598fa1104ef892abcd4154d3627283e6361eb7a91cd11dc4a7b6fb3a93"
-deviated_sha256 = "bccd2a5ab0b5e9fef0e6811af21ceef0e640b9d70f8d4c6e677ac8b91cc7c613"
-note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 1 line - classdict._member_names read via getattr(..., []) fallback; our class-dict instance may lack the attr during partial metaclass construction."
+deviated_sha256 = "b1e4c00342f8502feab9385df9437403ead12099f9e647924441e42de94b16aa"
+note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 1 line - classdict._member_names read via getattr(..., []) fallback; our class-dict instance may lack the attr during partial metaclass construction. gh #284 second deviation: the module-level _builtin_type_names binding dropped and its single use site inlined (upstream 3.14.7 refactored _find_data_type away from the table; the name does NOT exist on the 3.14.7 module face - our stale-vintage copy kept it and the extra dir() row diverged)."
 
 [[file]]
 path = "faulthandler.py"
@@ -2713,10 +2713,10 @@ note = ""
 [[file]]
 path = "ftplib.py"
 upstream_path = "ftplib.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "8cdd78b6090b1e6a98af349ff156e11837e2600fb54d3f415a854d0ac0915e9c"
-deviated_sha256 = "e7038d97c4e13b4d4bf945b2380b37b0b69ce5309d73b23ac7afb386a894a271"
-note = "antipythony copy of CPython ftplib rewritten as a minimal stdlib-compatible surface (76 lines vs 975): import-level surface for the network import chain; no FTP is performed in the gate."
+deviated_sha256 = "8cdd78b6090b1e6a98af349ff156e11837e2600fb54d3f415a854d0ac0915e9c"
+note = ""
 
 [[file]]
 path = "functools.py"
@@ -2761,10 +2761,10 @@ note = ""
 [[file]]
 path = "gzip.py"
 upstream_path = "gzip.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "bc3f00153a2cfdf28ae0cb41f2dde3ee2e39d88efc220c1e47de87fc58e970cb"
-deviated_sha256 = "fb33f2550adb5d9a6ef7d61c8c06d8a4172bcfb776363ba7d6660dc7bcca8979"
-note = "antipythony shim replacing CPython's gzip (57 lines vs 719): GZS1-framed storage pseudo-compression built on the zlib shim (real DEFLATE is a documented v0 gap) (4b228b8)."
+deviated_sha256 = "bc3f00153a2cfdf28ae0cb41f2dde3ee2e39d88efc220c1e47de87fc58e970cb"
+note = ""
 
 [[file]]
 path = "heapq.py"
@@ -3211,8 +3211,8 @@ path = "pdb.py"
 upstream_path = "pdb.py"
 status = "deviated"
 upstream_sha256 = "5956fe273910bd6a7496eed2543a16cdd1c17fb5bf49290e90474f2629c62118"
-deviated_sha256 = "f2b8360056f71dd2087b3e034cc995bcafeb33a84570cc367d7659099851cd00"
-note = "antipythony copy of CPython pdb rewritten as an import-success stub (41 lines vs 3682): pytest's --pdb support imports pdb; under our runtime an interactive debugger is inert, so only the names callers touch are provided."
+deviated_sha256 = "8222bc8d21a6947a9bbd6e1903c3876702262fb33124d6b54aa725e52f00277c"
+note = "gh #342: full dir() face - Restart, find_function/lasti2lineno/runctx, target/client/server class faces, module-binding band (bdb/dis/inspect/...). The interactive command dispatch (Pdb.do_*, _pyrepl-backed REPL) stays a documented gap: the engine cannot exec upstream pdb.py (PEP 695 type aliases unsupported)."
 
 [[file]]
 path = "pickle.py"
@@ -3385,10 +3385,10 @@ note = ""
 [[file]]
 path = "secrets.py"
 upstream_path = "secrets.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "277000574358a6ecda4bb40e73332ae81a3bc1c8e1fa36f50e5c6a7d4d3f0f17"
-deviated_sha256 = "18c5d755879a4d2a2dc0de069fb8ff0316155a0aaa1c8b002823ff336342c734"
-note = "antipythony copy of CPython secrets rewritten as a stdlib-compatible shim (43 lines vs 71): os.urandom-backed token_hex/token_bytes/token_urlsafe/choice/randbelow + hmac.compare_digest; used by third-party packages."
+deviated_sha256 = "277000574358a6ecda4bb40e73332ae81a3bc1c8e1fa36f50e5c6a7d4d3f0f17"
+note = ""
 
 [[file]]
 path = "select.py"
@@ -3475,8 +3475,8 @@ path = "socket.py"
 upstream_path = "socket.py"
 status = "deviated"
 upstream_sha256 = "4a8747dc77383df192b22bb95f4620cadafeffe6b621c61b1f3b8c386393643c"
-deviated_sha256 = "d8a9495ecc3143cdb2b1306410ef7ba5e1a0ef2b5dc91893044743538c733c45"
-note = "T1 chain: socket surface stub adjustments Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the socket shim (error types, address-family/IPPROTO/MSG constants, trivial helpers used by http.client/urllib at import)."
+deviated_sha256 = "3ade8445661cca15131b4123af169d32ba17a3490cee122c109d1df378c49391"
+note = "gh #338: full darwin constant surface (EAI_*/IPPROTO_*/IPV6_*/IP_*/ETHERTYPE_*/NI_* bands, oracle-pinned Darwin ABI values) + real IntEnum/IntFlag families (AddressFamily/SocketKind/AddressInfo/MsgFlag) + getprotobyname/getservbyname/htonl/if_* helper band. Behavior shims unchanged: the file:// gate performs no network I/O (C-07 _socket gap stands)."
 
 [[file]]
 path = "socketserver.py"
@@ -3499,8 +3499,8 @@ path = "ssl.py"
 upstream_path = "ssl.py"
 status = "deviated"
 upstream_sha256 = "21d28174e953bcfd042b328676c52584fcd8b4f0457a4db582b7f0acd78854d5"
-deviated_sha256 = "b7727765a65bd1f860fcc8008ed036c8f266f80f23fdd59d050c0d457fedec44"
-note = "antipythony shim replacing CPython's C _ssl-backed ssl (107 lines): error classes, CERT_/PROTOCOL_/OP_ constants and a stubbed SSLContext for import-time constant reads; no TLS is performed (4b228b8)."
+deviated_sha256 = "a311ee03e691d590a76c129d85ef46aed97ddc694b9e53baa6a3a81427094f80"
+note = "gh #338: full dir() face - ALERT_DESCRIPTION_*/SSL_ERROR_*/VERIFY_*/OP_*/PROTOCOL_*/CERT_* as real enum classes (oracle-pinned values), Purpose/_ASN1Object, SSLSession/SSLObject/SSLSocket/MemoryBIO class skeletons with correct SSLError dialects, PEM/RAND/cert-time helpers; leaked urllib3-isms removed. The _ssl C TLS engine remains the C-07 gap."
 
 [[file]]
 path = "stat.py"
@@ -3753,10 +3753,10 @@ note = "antipythony copy of CPython urllib/parse.py, one-line APX-W113 deviation
 [[file]]
 path = "urllib/request.py"
 upstream_path = "urllib/request.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "f3464032de00c1fbc839f4657577065ea6efb30d99e5a86e204b1aefdcb77430"
-deviated_sha256 = "07ffa8bedf9056c09dfe7e5804320540ac5e1fe8faa5c9f11e528ecdfd140ebe"
-note = "T1 chain: import surface adjustments (trimmed copy keeps only the posixpath path-conversion helpers + proxy helpers, no socket/email/http.client pulls). T3 wave: parse_http_list + parse_keqv_list appended verbatim from CPython 3.14.7 (httpx/_auth.py:9 imports parse_http_list)."
+deviated_sha256 = "f3464032de00c1fbc839f4657577065ea6efb30d99e5a86e204b1aefdcb77430"
+note = ""
 
 [[file]]
 path = "urllib/response.py"
@@ -3781,14 +3781,6 @@ status = "pristine"
 upstream_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e150"
 deviated_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e150"
 note = "gh #327 class-3c: replaced the 94-line deviation shim with the pristine CPython 3.14 source (sha-verified); the shim's trailing-underscore name workarounds (RFC_4122_/_NSDNS*) leaked stub internals into dir(uuid) and bound RESERVED_*/RFC_4122 as int where the oracle binds str. The pristine exec resolves clean on the runtime (dir parity minus loader dunders, which Class 2 supplies)."
-
-[[file]]
-path = "statistics.py"
-upstream_path = "statistics.py"
-status = "deviated"
-upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
-deviated_sha256 = "5bb820ce45266e386d54b3c5e431975026325b9e1e88bec110634569aeba55ca"
-note = "gh #327 class-3a/#314: vendored pristine CPython 3.14 statistics with ONE deviation - NormalDist.__slots__ dict-with-docstrings form (a dict literal) rejected by the runtime's class machinery (__slots__ must be a non-empty iterable); rewritten as the equivalent tuple of keys. Whole-module face: 85 of 90 oracle dir() names at exec."
 
 [[file]]
 path = "warnings.py"
@@ -4051,8 +4043,8 @@ path = "zipimport.py"
 upstream_path = "zipimport.py"
 status = "deviated"
 upstream_sha256 = "4de64633a484e16c39fdb46a3f939ce7c577b14a6e9ee49b79871ec1880b4597"
-deviated_sha256 = "11061f68b88b81a354b1f46f8cc2bdeb7cc3649fce01617f990ec881f885b37e"
-note = "antipythony copy of CPython zipimport rewritten as a minimal surface (38 lines vs 822): our runtime reads .py sources directly from the filesystem so zip-archive importing is out of scope; the module exists so `import zipimport` and pkgutil/PyInstaller feature probes succeed."
+deviated_sha256 = "d7e22810b5f760c6dfa265e3ba9bed689454e7a7f843df8fe50bbdeef1312667"
+note = "gh #342: full dir() face - zip64/EOCD constants (byte-pinned), _get_*/_read_directory machinery names (inert; the runtime reads .py sources from the filesystem), cp437_table (exact 256-entry table), marshal/_imp module refs. zip-archive importing itself stays out of scope."
 
 [[file]]
 path = "zlib.py"
@@ -4141,3 +4133,59 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "235ac04794e6237d9b32aba5571776867adeda06dffe419d794374b91faa2e91"
 note = "antipythony shim with no CPython counterpart (zope.interface is third-party): minimal InterfaceClass/SpecificationBase token surface backing the advisory-only zope shim (4b228b8)."
+
+[[file]]
+path = "compression/_common/__init__.py"
+upstream_path = "compression/_common/__init__.py"
+status = "pristine"
+upstream_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+deviated_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+note = ""
+
+[[file]]
+path = "compression/_common/_streams.py"
+upstream_path = "compression/_common/_streams.py"
+status = "pristine"
+upstream_sha256 = "8b8e943815c748d030e540a023400cb87fb13f75c2f0615a63ec42ef9f156c92"
+deviated_sha256 = "8b8e943815c748d030e540a023400cb87fb13f75c2f0615a63ec42ef9f156c92"
+note = ""
+
+[[file]]
+path = "compression/gzip.py"
+upstream_path = "compression/gzip.py"
+status = "pristine"
+upstream_sha256 = "20c9914eeadab67976d460979f111c0679f6c515ad2430df605a592bac71f7e8"
+deviated_sha256 = "20c9914eeadab67976d460979f111c0679f6c515ad2430df605a592bac71f7e8"
+note = ""
+
+[[file]]
+path = "compression/bz2.py"
+upstream_path = "compression/bz2.py"
+status = "pristine"
+upstream_sha256 = "0179b1d941eb89941776a5a4a92108c2680cc3b9da614998ca5e621617ce8bf8"
+deviated_sha256 = "0179b1d941eb89941776a5a4a92108c2680cc3b9da614998ca5e621617ce8bf8"
+note = ""
+
+[[file]]
+path = "compression/lzma.py"
+upstream_path = "compression/lzma.py"
+status = "pristine"
+upstream_sha256 = "b9c1d0a5a84f0af8c022db06732a2a9331186cb1fc589123ab39d53525491352"
+deviated_sha256 = "b9c1d0a5a84f0af8c022db06732a2a9331186cb1fc589123ab39d53525491352"
+note = ""
+
+[[file]]
+path = "compression/zlib.py"
+upstream_path = "compression/zlib.py"
+status = "pristine"
+upstream_sha256 = "421ce16560784b698eeda5052235308e80807889847393845eeec9ffc4f4f7d7"
+deviated_sha256 = "421ce16560784b698eeda5052235308e80807889847393845eeec9ffc4f4f7d7"
+note = ""
+
+[[file]]
+path = "_scproxy.py"
+upstream_path = ""
+status = "deviated"
+upstream_sha256 = ""
+deviated_sha256 = "37ec0da74ff86fcf6a7979fae82cc1689d6dfcceac6736362f3962ada807bfa2"
+note = "gh #341: antipythony shim for the darwin _scproxy C module - inert system-proxy probe (env-var proxies only; the file:// gate performs no HTTP)."

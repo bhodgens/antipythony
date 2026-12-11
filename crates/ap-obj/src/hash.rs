@@ -151,6 +151,16 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                 {
                     return Ok(hash_bytes(b.as_ref()));
                 }
+                // gh #312 (IntEnum semantics): members whose _value_ is
+                // NUMERIC (IntEnum/IntFlag) hash by that payload — CPython:
+                // hash(member) == hash(int value). The str probe above only
+                // served the StrEnum band; int-valued members fell through
+                // to the identity hash (hash(SIGTERM) != hash(15)).
+                if let Some(crate::Value::Int(n)) =
+                    attrs.get(&crate::Value::Str(crate::PyString::new("_value_")))
+                {
+                    return hash_int(&n.clone());
+                }
             }
             let h = crate::value::addr_of(o) as i64;
             Ok(if h == -1 { -2 } else { h })

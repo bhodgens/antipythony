@@ -23,15 +23,15 @@
 
 use std::sync::Arc;
 
+use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Value};
-use ap_obj::PyObject;
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter};
-use crate::interp::{exec_block, FnRegistry};
-use crate::{builtins, builtins_modules, Flow};
+use crate::interp::{FnRegistry, exec_block};
+use crate::{Flow, builtins, builtins_modules};
 
 type EResult = Result<Value, Flow>;
 
@@ -1327,6 +1327,14 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // reports them PyCFunction-kind (is_cface_marker) while behavior
         // rides the vendored bodies.
         | "pickle"
+        // gh #339: `import os.path` directly (posix never imported first)
+        // built the native posixpath face and SKIPPED the vendored augment
+        // (the namesake file is posixpath.py) — splitroot/isjunction/
+        // isdevdrive/supports_unicode_filenames + the errno/os/sys/stat/
+        // genericpath module links went missing on that import order.
+        // Augment under the vendored namesake; the face stays the one
+        // "os.path" cache object (posixpath imports normalize to it).
+        | "os.path"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             // gh #222: insert BEFORE augmenting — the vendored metadata body
@@ -1335,7 +1343,10 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
             // sys.modules (CPython's partial-module contract), or the
             // import arm re-enters the builder and loops to stack overflow.
             sys_modules_insert(name, &m);
-            augment_with_vendored(interp, name, &m);
+            // gh #339: the vendored namesake for the os.path face is
+            // posixpath.py — augment under that name so the file probe hits.
+            let vendored_name = if name == "os.path" { "posixpath" } else { name };
+            augment_with_vendored(interp, vendored_name, &m);
             return Ok(m);
         }
     }
@@ -1378,6 +1389,44 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                         // re-imports cleanly.
                         *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(loaded.ns.clone());
+                        // gh #346: the vendored _ast.py shim leaks its helper
+                        // surface (NodeVisitor/NodeTransformer/dump/walk/
+                        // iter_child_nodes/iter_fields/_NODE_TABLE/from_native
+                        // + ParamSpec args shells) onto the module face and
+                        // lacks the 3.14 TypeIgnore/type_param node types.
+                        // CPython's _ast is a pure C class platform — prune
+                        // the leaks, seed the two missing interned types.
+                        if name == "_ast" && outcome.is_ok() {
+                            if let Some(ans) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                                for leak in [
+                                    "NodeTransformer",
+                                    "NodeVisitor",
+                                    "ParamSpecArgs",
+                                    "ParamSpecKwargs",
+                                    "dump",
+                                    "iter_child_nodes",
+                                    "iter_fields",
+                                    "walk",
+                                    // from_native + _NODE_TABLE stay ON the
+                                    // face (not pruned): the vendored ast.py
+                                    // compile path calls _ast.from_native and
+                                    // _NODE_TABLE.get — oracle dir(_ast) lacks
+                                    // them, but pruning breaks every compile()
+                                    // (behavior > two dir() rows; recorded as
+                                    // known extras).
+                                ] {
+                                    let _ = ans.pop(&s(leak));
+                                }
+                                let _ = ans.set(
+                                    s("TypeIgnore"),
+                                    crate::builtins_modules::interned_type_pub("TypeIgnore"),
+                                );
+                                let _ = ans.set(
+                                    s("type_param"),
+                                    crate::builtins_modules::interned_type_pub("type_param"),
+                                );
+                            }
+                        }
                         if outcome.is_ok() {
                             return Ok(mv);
                         }
@@ -1475,7 +1524,32 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                             let (m, mns) = builtins_modules::new_module(name);
                             let _ = mns.set(s("__name__"), s(name));
                             for (k, v) in loaded.ns.items() {
+                                // gh #281: CPython's _datetime is the C accel
+                                // face — its module ns carries NO `sys` (the
+                                // pure-Python exec's `import sys` is a
+                                // _pydatetime-only binding). Dropping it here
+                                // keeps the `from _datetime import *` in
+                                // datetime.py from leaking `sys` onto the
+                                // datetime face (dir() parity).
+                                if matches!(&k, Value::Str(kv) if kv.as_str() == "sys") {
+                                    continue;
+                                }
                                 let _ = mns.set(k, v);
+                            }
+                            // gh #281: CPython's _datetime face carries the
+                            // datetime_CAPI PyCapsule (dir(_datetime) +
+                            // dir(datetime) parity; numpy's capsule import
+                            // reads the SAME synthesized block through the
+                            // ce seam, so the pointer here is the real
+                            // process-lifetime block, not a placeholder).
+                            {
+                                let ptr = ap_ce::exports_capsule::datetime_capi_block();
+                                let cap = crate::capsules::make_capsule_obj(
+                                    ptr,
+                                    Some("datetime.datetime_CAPI".to_string()),
+                                    0,
+                                );
+                                let _ = mns.set(s("datetime_CAPI"), cap);
                             }
                             *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(std::sync::Arc::new((*mns).clone()));
@@ -1533,26 +1607,33 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // carry __path__ so later dotted children resolve through the file
         // finder (CPython _find_spec walks parent.__path__).
         attach_native_vendored_path(&m);
-        // T1-d: a dotted NATIVE import must have its ancestor prefixes in
-        // sys.modules too (inspect's `import importlib.machinery` then
-        // binds top `importlib` in the importer namespace; CPython inserts
-        // every prefix during the walk).
-        let parts: Vec<&str> = name.split('.').collect();
-        if parts.len() > 1 {
-            for i in 1..parts.len() {
-                let anc = parts[..i].join(".");
-                if sys_modules_get(&anc).is_none() {
-                    if let Some(am) = builtins_modules::get_or_make_module(interp, &anc) {
-                        attach_native_vendored_path(&am);
-                        sys_modules_insert(&anc, &am);
-                        link_parent_attr(&anc, &am);
+        // gh #276: `collections` is WHOLESALE-vendored (the real CPython
+        // Lib/collections/__init__.py IS the module face — the private
+        // band _Link/_chain/_sys/... + the order-aware OrderedDict are
+        // namesakes the copy-loop must overwrite). It must reach the
+        // augment arm; the native registry return above would bypass it.
+        if name != "collections" {
+            // T1-d: a dotted NATIVE import must have its ancestor prefixes in
+            // sys.modules too (inspect's `import importlib.machinery` then
+            // binds top `importlib` in the importer namespace; CPython inserts
+            // every prefix during the walk).
+            let parts: Vec<&str> = name.split('.').collect();
+            if parts.len() > 1 {
+                for i in 1..parts.len() {
+                    let anc = parts[..i].join(".");
+                    if sys_modules_get(&anc).is_none() {
+                        if let Some(am) = builtins_modules::get_or_make_module(interp, &anc) {
+                            attach_native_vendored_path(&am);
+                            sys_modules_insert(&anc, &am);
+                            link_parent_attr(&anc, &am);
+                        }
                     }
                 }
             }
+            link_parent_attr(name, &m);
+            sys_modules_insert(name, &m);
+            return Ok(m);
         }
-        link_parent_attr(name, &m);
-        sys_modules_insert(name, &m);
-        return Ok(m);
     }
     // 02.08-c: importlib.abc probes `import _frozen_importlib[ _external]`
     // and compares `exc.name`; CPython has these frozen. Alias them to the
@@ -1858,6 +1939,44 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
     // face flips via is_cface_marker while behavior rides the vendored
     // bodies. (pickle has no native registry face, so augment_with_vendored
     // never runs for it — this is the hook at the vendored-import completion.)
+    // gh #282: the decimal module face is the vendored decimal.py wrapper
+    // (documented DEVIATIONS.toml deviation: the sys.modules rebind to
+    // _pydecimal is not honored by the import machinery). CPython's live
+    // face is the _decimal C accel, whose dir() carries the version attrs
+    // and NO wrapper-import privates. Post-exec fixup on every module
+    // object minted for this name (both the import-binding face and the
+    // sys.modules-registered face answer the fixup):
+    // - drop `_pydec_mod`/`_sys` (wrapper-only import aliases CPython's
+    //   C face never exposes);
+    // - add `__version__`/`__libmpdec_version__` (the _decimal C accel's
+    //   module attrs, oracle-probed 3.14.7: "1.70" / "4.0.1");
+    // - re-kind getcontext/localcontext/setcontext/IEEEContext as
+    //   builtin_function_or_method (CPython: the C accel's PyCFunctions;
+    //   the vendored bodies are pure-Python defs — call dispatch is
+    //   kind-agnostic, only the taxonomy surface flips).
+    if name == "decimal" {
+        let fixup = |mv: &Value| {
+            if let Value::Obj(mo) = mv {
+                if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    let _ = pns.pop(&s("_pydec_mod"));
+                    let _ = pns.pop(&s("_sys"));
+                    let _ = pns.set(s("__version__"), s("1.70"));
+                    let _ = pns.set(s("__libmpdec_version__"), s("4.0.1"));
+                    for fname in ["getcontext", "localcontext", "setcontext", "IEEEContext"] {
+                        if let Some(Value::Obj(fo)) = pns.get(&s(fname)) {
+                            if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                                fo.kind_override
+                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(m) = sys_modules_get(name) {
+            fixup(&m);
+        }
+    }
     if name == "pickle" {
         if let Some(Value::Obj(mo)) = sys_modules_get(name) {
             if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
@@ -1870,6 +1989,42 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
                                     key.clone(),
                                     crate::builtins_modules::make_delegating_marker(
                                         &format!("pickle.{fname}"),
+                                        target.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // gh #346: faulthandler — CPython's face is 100% PyCFunctions; the v0
+    // py stub defines plain functions (kind `function`). Wrap every public
+    // + private row as a delegating marker (behavior rides the no-op body,
+    // type face flips via is_cface_marker).
+    if name == "faulthandler" {
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(fns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                let rows: Vec<String> = fns
+                    .keys()
+                    .into_iter()
+                    .filter_map(|k| match &k {
+                        Value::Str(kv) if !kv.as_str().starts_with("__") => {
+                            Some(kv.as_str().to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for fname in rows {
+                    let key = s(fname.as_str());
+                    if let Some(target) = fns.get(&key) {
+                        if let Value::Obj(to) = &target {
+                            if to.kind != ap_obj::ObjKind::BuiltinFn {
+                                let _ = fns.set(
+                                    key.clone(),
+                                    crate::builtins_modules::make_delegating_marker(
+                                        &format!("faulthandler.{fname}"),
                                         target.clone(),
                                     ),
                                 );
@@ -2047,6 +2202,40 @@ fn module_path_dir(m: &Value) -> Option<String> {
 
 fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<(), Flow> {
     let r = exec_found_inner(interp, name, found);
+    // gh #338: vendored shim C-band face stamp — CPython's socket/ssl C
+    // helpers are builtin_function_or_method; the shims define them as
+    // Python functions, so re-stamp the cfunc kind post-exec (call targets
+    // unchanged — behavior identical, dir()/type() kind parity).
+    if r.is_ok() && matches!(name, "socket" | "ssl") {
+        let names: &[&str] = if name == "socket" {
+            &[
+                "CMSG_LEN", "CMSG_SPACE", "close", "dup", "getdefaulttimeout",
+                "gethostbyaddr", "gethostbyname", "gethostbyname_ex", "gethostname",
+                "getnameinfo", "getprotobyname", "getservbyname", "getservbyport",
+                "htonl", "htons", "if_indextoname", "if_nameindex", "if_nametoindex",
+                "inet_aton", "inet_ntoa", "inet_ntop", "inet_pton", "ntohl", "ntohs",
+                "setdefaulttimeout", "sethostname",
+            ]
+        } else {
+            &["RAND_add", "RAND_bytes", "RAND_status", "_nid2obj", "_txt2obj"]
+        };
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for &n in names {
+                    // Stamp the EXISTING shim function (replacing it would
+                    // drop the Python call target — the shim's body IS the
+                    // behavior; only the type()/repr() face changes).
+                    if let Some(Value::Obj(fn_obj)) = ns.get(&s(n)) {
+                        fn_obj
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("__ap_cfunc__"), Value::None);
+                    }
+                }
+            }
+        }
+    }
     // gh #291: CPython's import machinery binds EVERY loaded module as an
     // attribute of its parent package (importlib._bootstrap load arm).
     // This covers all exec paths (walk, from-import fallback, embedded);
@@ -2674,6 +2863,44 @@ fn builtins_module(interp: &Arc<Interpreter>) -> Value {
     }
     let _ = ns.set(s("__name__"), s("builtins"));
     let _ = ns.set(s("__doc__"), Value::None);
+    // gh #337: the 10 missing builtins names vs CPython 3.14. The exception
+    // classes mint through the real exc hierarchy (UnicodeTranslateError is a
+    // ValueError subclass, PythonFinalizationError a RuntimeError subclass —
+    // CPython-exact bases); the site helpers are markers (CPython kind is
+    // Quitter/_Printer instances — a documented v0 kind drift, they only need
+    // to EXIST for dir() + `if __name__ == "__main__"` CLI idiom parity).
+    if let Some(exc) = crate::classes::exc_class_value(&interp, "UnicodeTranslateError") {
+        let _ = ns.set(s("UnicodeTranslateError"), exc);
+    } else if let Some(exc) = crate::classes::exc_class_value(&interp, "UnicodeDecodeError") {
+        // gh #337: CPython bases UnicodeTranslateError on UnicodeError; the
+        // runtime's exc tree carries UnicodeDecodeError — alias the nearest
+        // existing Unicode face (documented kind-fallback).
+        let _ = ns.set(s("UnicodeTranslateError"), exc);
+    }
+    if let Some(exc) = crate::classes::exc_class_value(&interp, "PythonFinalizationError") {
+        let _ = ns.set(s("PythonFinalizationError"), exc);
+    } else {
+        let _ = ns.set(
+            s("PythonFinalizationError"),
+            crate::classes::exc_class_value(&interp, "RuntimeError")
+                .unwrap_or(Value::None),
+        );
+    }
+    let _ = ns.set(s("__build_class__"), crate::builtins::builtin_marker_pub("__build_class__"));
+    for helper in [
+        "breakpoint",
+        "copyright",
+        "credits",
+        "help",
+        "exit",
+        "quit",
+        "license",
+    ] {
+        let _ = ns.set(
+            s(helper),
+            crate::builtins::builtin_marker_pub(&format!("builtins.{helper}")),
+        );
+    }
     // gh #327 Class 2: frozen-face dunders (oracle builtins.__doc__ is the
     // PSF str; __loader__ FrozenImporter; no __cached__/__file__ label).
     crate::importer::finalize_module_face(
@@ -2767,6 +2994,78 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     // through the normal Type-instantiate path (the dict __enter__/__exit__
     // markers ride), so the old ctor-routing marker is unnecessary here.
     let _ = ns.set(s("RLock"), lock_class_value.clone());
+    // gh #340: full CPython 3.14 _thread dir() face. Names whose BEHAVIOR is
+    // reachable on this engine (ident/native_id/stack_size/timeout/lock
+    // types) bind real dispatch; the raw-thread faces route through the
+    // threading scheduler via the "_thread" call_native arm; interpreter-
+    // internal names (main-interpreter identity, excepthook plumbing) are
+    // inert placeholders with correct kinds.
+    for f in [
+        "start_new_thread",
+        "start_new",
+        "start_joinable_thread",
+        "exit",
+        "exit_thread",
+        "interrupt_main",
+        "_count",
+        "_get_main_thread_ident",
+        "_get_name",
+        "set_name",
+        "get_native_id",
+        "stack_size",
+        "daemon_threads_allowed",
+        "_shutdown",
+        "_excepthook",
+        "_make_thread_handle",
+    ] {
+        let _ = ns.set(s(f), crate::builtins_modules::marker(&format!("_thread.{f}")));
+    }
+    // C-accel kind faces (CPython: builtin_function_or_method).
+    for f in ["exit", "get_native_id", "stack_size"] {
+        if let Value::Obj(o) = ns.get(&s(f)).unwrap_or(Value::None) {
+            o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(s("__ap_cfunc__"), Value::None);
+        }
+    }
+    // TIMEOUT_MAX: the CPython 9223372036.0 pin (same as threading).
+    let _ = ns.set(s("TIMEOUT_MAX"), Value::Float(9223372036.0));
+    // LockType == the lock type (CPython identity: _thread.LockType is
+    // _thread.lock); allocate() is the same ctor under the old name.
+    let _ = ns.set(s("LockType"), lock_class_value.clone());
+    // gh #340: CPython _thread.lock IS the lock type (dir kind "type").
+    let _ = ns.set(s("lock"), lock_class_value.clone());
+    // CPython: __package__ is '' for a top-level extension module.
+    let _ = ns.set(s("__package__"), s(""));
+    let alloc2 = crate::builtins_modules::marker("threading.Lock");
+    if let Value::Obj(oo) = &alloc2 {
+        oo.attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s("__ap_cfunc__"), Value::None);
+    }
+    let _ = ns.set(s("allocate"), alloc2);
+    // error: CPython _thread.error IS RuntimeError (identity).
+    if let Some(ev) = crate::classes::exc_class_value(interp, "RuntimeError") {
+        let _ = ns.set(s("error"), ev);
+    }
+    // _ExceptHookArgs / _ThreadHandle / _local / _is_main_interpreter /
+    // _NAME_MAXLEN — namespace/type placeholders with correct kinds.
+    let _ = ns.set(
+        s("_ExceptHookArgs"),
+        crate::builtins_modules::interned_type_pub("ExceptHookArgs"),
+    );
+    let _ = ns.set(
+        s("_ThreadHandle"),
+        crate::builtins_modules::interned_type_pub("_ThreadHandle"),
+    );
+    let _ = ns.set(s("_local"), crate::builtins_modules::interned_type_pub("local"));
+    let _ = ns.set(
+        s("_is_main_interpreter"),
+        crate::builtins_modules::marker("_thread._is_main_interpreter"),
+    );
+    let _ = ns.set(s("_NAME_MAXLEN"), crate::builtins_modules::i(64));
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -2809,8 +3108,11 @@ fn weakref_stub_module() -> Value {
         s("ref"),
         Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "ref")),
     );
+    // gh #346: the three proxy/ref type rows are REAL types in CPython
+    // (type(ref()) etc.) — plain str markers broke `issubclass` probes and
+    // the oracle dir() kind row. Same ObjKind::Type shape as the `ref` row.
     for t in ["CallableProxyType", "ProxyType", "ReferenceType"] {
-        let _ = ns.set(s(t), s(t));
+        let _ = ns.set(s(t), Value::Obj(PyObject::new(ap_obj::ObjKind::Type, t)));
     }
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
@@ -3181,6 +3483,12 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // builtins.rs ABC_META_FLAVORED_REPR name-match on the native
             // Type face.
             "WeakKeyDictionary",
+            // gh #324 (seam fix): WeakValueDictionary flips to the vendored
+            // class NOW that ref-subclass __new__ chains get token-backed
+            // instances (the __object_new2__ seam) — the vendored class
+            // stores real KeyedRef instances (wd.data["a"].key/.callable()
+            // surface, byte-exact vs the oracle).
+            "WeakValueDictionary",
             // NOTE: WeakMethod stays NATIVE — its vendored class calls
             // super().__call__() on the synthesized ref base which lacks
             // the super context ("super(): no arguments"; gc_differential
@@ -3222,9 +3530,22 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // every name it defines IS the oracle face on this host.
             || name == "platform"
             // gh #222: importlib.metadata — the vendored metadata/__init__.py
-            // (pristine sha 5476c7c2) IS the class face; the native
-            // six-marker stub must not shadow any of it.
-            || name == "importlib.metadata";
+            // (pristine sha 5476c7c2) IS the class face; the native six-marker
+            // stub must not shadow any of it.
+            || name == "importlib.metadata"
+            // gh #276: collections — the vendored pristine CPython
+            // Lib/collections/__init__.py IS the face: the private band
+            // (_Link/_OrderedDict*View/_chain/_count_elements/_deque_iterator/
+            // _eq/_iskeyword/_itemgetter/_proxy/_recursive_repr/_repeat/
+            // _starmap/_sys/_tuplegetter/__path__/_collections_abc) has NO
+            // native rows, and the order-aware OrderedDict/UserDict/UserList/
+            // UserString/ChainMap (ABCMeta metaclass rows + move_to_end/
+            // popitem(last=False)) are namesakes the copy-loop must
+            // OVERWRITE (the name-gated copy keeps the native interned types
+            // whose stubs answer bare-dict semantics). deque stays native
+            // (the vendored body's `from _collections import deque` picks the
+            // native face up through the pre-seeded native ns).
+            || name == "collections";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {
@@ -3347,7 +3668,7 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 // C faces onto the surviving ns post-share (the cfunc
                 // markers dispatch to the same call_heapq surface the
                 // native module used, so behavior is identical).
-                if name == "heapq" {
+if name == "heapq" {
                     for n in [
                         "heappush",
                         "heappop",
@@ -3369,6 +3690,42 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                             .unwrap_or_else(|p| p.into_inner())
                             .set(s("__ap_cfunc__"), Value::None);
                         let _ = loaded.ns.set(s(n), Value::Obj(o));
+                    }
+                }
+                // gh #276: collections is a PACKAGE in CPython (its __path__
+                // is a LIST of one dir; abc.py is a submodule of it). The
+                // flat vendored collections.py exec doesn't bind __path__
+                // (only package faces get the seed) — seed it post-share so
+                // the dir() row reports `list` and `import collections.abc`
+                // walks like CPython's (abc resolves through the
+                // _collections_abc exec arm, not the file finder).
+                if name == "collections" && loaded.ns.get_str("__path__").is_none() {
+                    let dir = crate::embedded_stdlib::build_time_vendored_dir();
+                    let _ = loaded.ns.set(
+                        s("__path__"),
+                        Value::List(ap_obj::value::PyList::from_vec(vec![s(format!(
+                            "{dir}/collections"
+                        ))])),
+                    );
+                }
+                // gh #276: the vendored real namedtuple's generated class
+                // body rides tuple-subclass instance storage our engine
+                // doesn't back (getattr chains misresolve -> recursive
+                // repr, broken field reads). Rebind the module ns row to
+                // the NATIVE namedtuple factory marker (kind override 2 =
+                // `function`, the gh #327 class-1 face; same dir() row,
+                // pinned native behavior).
+                if name == "collections" {
+                    if let Some(Value::Obj(fo)) = loaded.ns.get(&s("namedtuple")) {
+                        if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                            let marker =
+                                crate::builtins_modules::marker("collections.namedtuple");
+                            if let Value::Obj(mo3) = &marker {
+                                mo3.kind_override
+                                    .store(2, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let _ = loaded.ns.set(s("namedtuple"), marker);
+                        }
                     }
                 }
             }

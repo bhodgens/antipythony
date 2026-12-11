@@ -1185,7 +1185,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         #[cfg(not(target_arch = "wasm32"))]
         ("sqlite3", crate::sqlite3_mod::build_sqlite3),
         ("marshal", build_marshal_stub),
-        ("posix", build_os),
+        // gh #339: the real posix face (os.py-shim rows pruned; build_os
+        // remains the "os" builder). See build_posix's doc comment.
+        ("posix", build_posix),
         ("codeop", build_codeop),
         ("tempfile", build_tempfile),
         ("gc", build_gc),
@@ -1285,6 +1287,10 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // import_module_inner). The vendored helper face fills the
             // private dir() rows + the _Environ environ/environb rebinds.
             | "os"
+            // gh #339: os.path — same bypass-augment posture as os (call
+            // paths like get_or_make_module_cached consumers); the vendored
+            // namesake is posixpath.py (rewritten at the augment call).
+            | "os.path"
     ) {
         // gh #222: cache the module BEFORE augmenting — the vendored
         // metadata body imports importlib.abc/_meta etc. and a re-entrant
@@ -1292,7 +1298,19 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
         // find the partial module in the cache, not rebuild + re-augment
         // (unbounded recursion = stack overflow).
         module_cache_insert(name, &m);
-        crate::importer::augment_with_vendored(interp, name, &m);
+        // gh #339: the vendored namesake for the os.path face is
+        // posixpath.py — augment under that name so the file probe hits.
+        let vendored_name = if name == "os.path" { "posixpath" } else { name };
+        crate::importer::augment_with_vendored(interp, vendored_name, &m);
+        // gh #339: the source-face dunder the vendored posixpath exec adds
+        // (__cached__) is NOT on oracle dir(os.path) — pop it post-augment.
+        if name == "os.path" {
+            if let Value::Obj(po) = &m {
+                if let Some(pns) = &*po.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    let _ = pns.pop(&s("__cached__"));
+                }
+            }
+        }
     }
     // Submodule links: `os.path`, `encodings.aliases` style attribute access.
     if let Some((parent, child)) = name.rsplit_once('.') {
@@ -3318,35 +3336,30 @@ fn build__ast(_i: &crate::frame::Interpreter) -> Value {
 
 /// 02.03b-fix: `_collections` (the C accel module) name-surface — pprint
 /// reads _collections.UserDict/UserList at import to register repr dispatch.
+/// gh #276 re-verify vs live 3.14.7: oracle dir(_collections) = OrderedDict,
+/// _count_elements, _deque_iterator, _deque_reverse_iterator, _tuplegetter,
+/// defaultdict, deque (+ dunders). UserDict/UserList/UserString/ChainMap/
+/// Counter are NOT on the C face — pprint's registration reads them from
+/// `collections` itself; the extra rows were divergences.
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
 fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("_collections");
-    for n in [
-        "UserDict",
-        "UserList",
-        "UserString",
-        "OrderedDict",
-        "defaultdict",
-        "ChainMap",
-        "Counter",
-    ] {
-        let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
-    }
     // gh #243/#244: the real CPython 3.14 _collections face — deque +
     // defaultdict + the accel helpers vendored consumers reach into
     // (typing imports _collections.deque-style names via collections, and
     // the tuplegetter/deque-iterator markers mirror the C accel layout).
-    for n in ["deque"] {
-        let _ = ns.set(s(n), interned_type_pub(n));
+    // gh #276: CPython 3.14 KINDS — _tuplegetter and the deque iterator
+    // types are CLASSES (type(collections._tuplegetter) is type; the vendored
+    // real collections.py's `from _collections import _tuplegetter` binds
+    // them into the module face and namedtuple's generated class body CALLS
+    // _tuplegetter(index, doc)); _count_elements stays a C function.
+    let _ = ns.set(s("deque"), interned_type_pub("deque"));
+    let _ = ns.set(Value::Str(PyString::new("OrderedDict")), interned_type_pub("OrderedDict"));
+    let _ = ns.set(Value::Str(PyString::new("defaultdict")), interned_type_pub("defaultdict"));
+    for n in ["_deque_iterator", "_deque_reverse_iterator", "_tuplegetter"] {
+        let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
     }
-    for n in [
-        "_count_elements",
-        "_deque_iterator",
-        "_deque_reverse_iterator",
-        "_tuplegetter",
-    ] {
-        fn1(&ns, "_collections", n);
-    }
+    fn1(&ns, "_collections", "_count_elements");
     // CPython dunder quartet on the _collections face (new_module supplies
     // it now — keep the explicit sets for builders that bypass new_module).
     finish(m, ns)
@@ -3412,6 +3425,85 @@ fn build_colorize(_i: &crate::frame::Interpreter) -> Value {
     fn1(&ns, "_colorize", "get_theme_no_color");
     fn1(&ns, "_colorize", "decolor");
     fn1(&ns, "_colorize", "colorize");
+    // gh #336 (doctest import chain): vendored doctest imports
+    // `from _colorize import ANSIColors`. CPython's class carries the full
+    // ANSI escape table; the no-color v0 theme answers the empty string for
+    // every code (the same inert-theme posture as get_theme above).
+    if let Some(interp) = current_interp() {
+        let t = ap_obj::classes::TypeObject::create(
+            "ANSIColors".to_string(),
+            "_colorize.ANSIColors".to_string(),
+            vec![crate::classes::object_class(&interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        )
+        .expect("_colorize.ANSIColors mro");
+        let codes: &[(&str, &str)] = &[
+            ("BOLD", "\u{1b}[1m"),
+            ("RESET", "\u{1b}[0m"),
+            ("BLACK", "\u{1b}[30m"),
+            ("RED", "\u{1b}[31m"),
+            ("GREEN", "\u{1b}[32m"),
+            ("YELLOW", "\u{1b}[33m"),
+            ("BLUE", "\u{1b}[34m"),
+            ("MAGENTA", "\u{1b}[35m"),
+            ("CYAN", "\u{1b}[36m"),
+            ("WHITE", "\u{1b}[37m"),
+            ("GREY", "\u{1b}[90m"),
+            ("INTENSE_BLACK", "\u{1b}[90m"),
+            ("INTENSE_RED", "\u{1b}[91m"),
+            ("INTENSE_GREEN", "\u{1b}[92m"),
+            ("INTENSE_YELLOW", "\u{1b}[93m"),
+            ("INTENSE_BLUE", "\u{1b}[94m"),
+            ("INTENSE_MAGENTA", "\u{1b}[95m"),
+            ("INTENSE_CYAN", "\u{1b}[96m"),
+            ("INTENSE_WHITE", "\u{1b}[97m"),
+            ("BACKGROUND_BLACK", "\u{1b}[40m"),
+            ("BACKGROUND_RED", "\u{1b}[41m"),
+            ("BACKGROUND_GREEN", "\u{1b}[42m"),
+            ("BACKGROUND_YELLOW", "\u{1b}[43m"),
+            ("BACKGROUND_BLUE", "\u{1b}[44m"),
+            ("BACKGROUND_MAGENTA", "\u{1b}[45m"),
+            ("BACKGROUND_CYAN", "\u{1b}[46m"),
+            ("BACKGROUND_WHITE", "\u{1b}[47m"),
+            ("INTENSE_BACKGROUND_BLACK", "\u{1b}[100m"),
+            ("INTENSE_BACKGROUND_RED", "\u{1b}[101m"),
+            ("INTENSE_BACKGROUND_GREEN", "\u{1b}[102m"),
+            ("INTENSE_BACKGROUND_YELLOW", "\u{1b}[103m"),
+            ("INTENSE_BACKGROUND_BLUE", "\u{1b}[104m"),
+            ("INTENSE_BACKGROUND_MAGENTA", "\u{1b}[105m"),
+            ("INTENSE_BACKGROUND_CYAN", "\u{1b}[106m"),
+            ("INTENSE_BACKGROUND_WHITE", "\u{1b}[107m"),
+        ];
+        for (k, code) in codes {
+            let _ = t.dict.set(s(*k), s(*code));
+        }
+        for color in ["BLACK", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN", "WHITE"] {
+            let bold = format!("BOLD_{color}");
+            let num = match color {
+                "BLACK" => 30,
+                "RED" => 31,
+                "GREEN" => 32,
+                "YELLOW" => 33,
+                "BLUE" => 34,
+                "MAGENTA" => 35,
+                "CYAN" => 36,
+                _ => 37,
+            };
+            let _ = t.dict.set(s(&bold), s(format!("\u{1b}[1;{num}m").as_str()));
+        }
+        let _ = t.dict.set(s("__module__"), s("_colorize"));
+        let cls = ap_obj::classes::make_class_value(t);
+        let _ = ns.set(s("ANSIColors"), cls.clone());
+        // NoColors = ANSIColors(): a plain instance (all attrs answer the
+        // class-level codes; the no-color face keeps them for API parity).
+        let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "ANSIColors");
+        *inst.type_ref.write().unwrap_or_else(|p| p.into_inner()) =
+            Some(std::sync::Weak::new());
+        let _ = ns.set(s("NoColors"), Value::Obj(inst));
+        let _ = interp;
+    }
     finish(m, ns)
 }
 
@@ -7047,7 +7139,7 @@ fn sift_up(h: &mut [Value], mut pos: usize, is_max: bool) -> Result<(), Flow> {
     Ok(())
 }
 
-pub fn call_heapq(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+pub fn call_heapq(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
     let is_max = name.ends_with("_max");
     let base = name.trim_end_matches("_max").trim_end_matches('_');
     let r: BResult = (|| match base {
@@ -7129,12 +7221,52 @@ pub fn call_heapq(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             let items = snapshot(args.get(1).ok_or_else(|| {
                 raise("TypeError", format!("{base}() missing required argument"))
             })?)?;
-            let mut sorted_items = items;
-            sorted_items.sort_by(|a, b| {
-                let ord = if py_lt(a, b).unwrap_or(false) {
+            // gh #276: the `key=` kwarg was ignored (sorted the ITEMS
+            // themselves) — Counter.most_common(n) rides
+            // heapq.nlargest(n, items, key=itemgetter(1)) and got wrong
+            // rows. CPython: nlargest = sorted(iterable, key=key,
+            // reverse=True)[:n]; nsmallest = sorted(...)[:n]. Both are
+            // STABLE sorts (ties keep iteration order). Decorate with an
+            // index for a stable ordering, sort by the key value.
+            let interp = match current_interp() {
+                Some(i) => i,
+                None => {
+                    return Err(raise("RuntimeError", "no interpreter on this thread"));
+                }
+            };
+            let key_fn = kwargs
+                .iter()
+                .find(|(k, _)| k == "key")
+                .map(|(_, v)| v.clone());
+            let mut decorated: Vec<(Value, Value)> = match &key_fn {
+                Some(kf) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (i, it) in items.iter().enumerate() {
+                        let kv = crate::interp::call_value_pub(
+                            &interp,
+                            kf,
+                            std::slice::from_ref(it),
+                            &[],
+                        )?;
+                        out.push((kv, Value::Int(ap_obj::Int::from_i64(i as i64))));
+                    }
+                    out
+                }
+                None => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| (it.clone(), Value::Int(ap_obj::Int::from_i64(i as i64))))
+                    .collect(),
+            };
+            decorated.sort_by(|a, b| {
+                let ord = if py_lt(&a.0, &b.0).unwrap_or(false) {
                     std::cmp::Ordering::Less
-                } else if py_eq(a, b) {
-                    std::cmp::Ordering::Equal
+                } else if py_eq(&a.0, &b.0) {
+                    // STABLE: ties keep iteration order (decorated index).
+                    return a.1
+                        .as_int()
+                        .and_then(|i| i.to_i64())
+                        .cmp(&b.1.as_int().and_then(|i| i.to_i64()));
                 } else {
                     std::cmp::Ordering::Greater
                 };
@@ -7144,8 +7276,23 @@ pub fn call_heapq(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                     ord
                 }
             });
-            sorted_items.truncate(n.max(0) as usize);
-            Ok(list(sorted_items))
+            let mut out: Vec<Value> = decorated
+                .into_iter()
+                .map(|(kv, idx)| match &key_fn {
+                    // Keyed: decorated .0 is the key value, .1 the index —
+                    // recover the ORIGINAL item.
+                    Some(_) => items
+                        .get(idx.as_int().and_then(|i| i.to_i64()).unwrap_or(0) as usize)
+                        .cloned()
+                        .unwrap_or(Value::None),
+                    // Unkeyed: decorated .0 IS the original item.
+                    None => kv,
+                })
+                .collect();
+            // Re-sort by index to restore the stable tie order the reverse
+            // broke for nlargest, then take n and strip to originals.
+            out.truncate(n.max(0) as usize);
+            Ok(list(out))
         }
         "merge" => {
             let mut streams: Vec<std::vec::IntoIter<Value>> = Vec::new();
@@ -9706,6 +9853,62 @@ fn set_deque_items(v: &Value, mut items: Vec<Value>, maxlen: Option<i64>) -> Res
     Ok(())
 }
 
+/// gh #276: the native `_collections` C-accel dispatch. The vendored real
+/// collections.py overwrites its own pure-Python `_count_elements` def with
+/// `from _collections import _count_elements`; the C helper must actually
+/// tally (Counter.update's self-update path calls it). `_tuplegetter` is a
+/// TYPE whose ctor routes through call_type_ctor (interp.rs); the deque
+/// iterator types are kind-row faces only.
+pub fn call__collections(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    if name != "_count_elements" {
+        return None;
+    }
+    let (mapping, iterable) = match (args.first(), args.get(1)) {
+        (Some(m), Some(i)) => (m.clone(), i.clone()),
+        _ => {
+            return Some(Err(raise(
+                "TypeError",
+                "_count_elements() missing required argument",
+            )))
+        }
+    };
+    let interp = current_interp()?;
+    // mapping[elem] = mapping.get(elem, 0) + 1 per element (CPython's C
+    // helper semantics: get-once, set-per-element).
+    let it = match crate::interp::iterable_of_public(&iterable) {
+        Ok(it) => it,
+        Err(f) => return Some(Err(f)),
+    };
+    let items = crate::interp::collect_iter_public(&it);
+    for elem in items {
+        let get_fn = match crate::interp::attr_get_public(&interp.rc(), &mapping, "get") {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                return Some(Err(raise(
+                    "TypeError",
+                    "argument must support .get(key, default)",
+                )))
+            }
+            Err(f) => return Some(Err(f)),
+        };
+        let cur = match crate::interp::call_value_pub(
+            &interp.rc(),
+            &get_fn,
+            &[elem.clone(), Value::Int(ap_obj::Int::from_i64(0))],
+            &[],
+        ) {
+            Ok(v) => v,
+            Err(f) => return Some(Err(f)),
+        };
+        let n = cur.as_int().and_then(|i| i.to_i64()).unwrap_or(0);
+        let nv = Value::Int(ap_obj::Int::from_i64(n + 1));
+        if let Err(f) = crate::methods::subscript_set(&mapping, &elem, nv) {
+            return Some(Err(f));
+        }
+    }
+    Some(Ok(Value::None))
+}
+
 pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
     if name == "namedtuple" {
         let interp = current_interp()?;
@@ -12086,6 +12289,154 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
+/// gh #339: the REAL posix face. CPython's posix is the C module UNDER the
+/// os.py shim — it carries NONE of the pure-Python os.py re-exports
+/// (walk/makedirs/environb/path/sep/.../execv* wrappers/spawn* wrappers/
+/// supports_* sets/abc+sys+Mapping links) that the runtime's shared
+/// build_os face binds. Build through build_os (identical C-callable
+/// dispatch), then prune the os.py-level rows and add the 12 private
+/// darwin/posix rows oracle dir(posix) carries. The returned Obj keeps
+/// o.name == "os" so builtin_dir's os-module hide-filter (SIG*/NSIG/
+/// O_NOINHERIT/O_TEMPORARY/PRIO_TTY/pipe2 — oracle posix lacks those too)
+/// keeps applying; ns.__name__ becomes "posix" (oracle: posix.__name__).
+fn build_posix(_i: &crate::frame::Interpreter) -> Value {
+    let v = build_os(_i);
+    if let Value::Obj(o) = &v {
+        if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            // (a) prune the os.py-shim rows oracle posix does not carry.
+            const OS_PY_ONLY: &[&str] = &[
+                "GenericAlias",
+                "Mapping",
+                "MutableMapping",
+                "P_NOWAIT",
+                "P_NOWAITO",
+                "P_WAIT",
+                "PathLike",
+                "SEEK_CUR",
+                "SEEK_END",
+                "SEEK_SET",
+                "_walk_symlinks_as_files",
+                "abc",
+                "altsep",
+                "curdir",
+                "defpath",
+                "devnull",
+                "environb",
+                "execl",
+                "execle",
+                "execlp",
+                "execlpe",
+                "execvp",
+                "execvpe",
+                "extsep",
+                "fdopen",
+                "fsdecode",
+                "fsencode",
+                "fwalk",
+                "get_exec_path",
+                "getenv",
+                "getenvb",
+                "linesep",
+                "makedirs",
+                "name",
+                "pardir",
+                "path",
+                "pathsep",
+                "popen",
+                "process_cpu_count",
+                "reload_environ",
+                "removedirs",
+                "renames",
+                "sep",
+                "spawnl",
+                "spawnle",
+                "spawnlp",
+                "spawnlpe",
+                "spawnv",
+                "spawnve",
+                "spawnvp",
+                "spawnvpe",
+                "st",
+                "supports_bytes_environ",
+                "supports_dir_fd",
+                "supports_effective_ids",
+                "supports_fd",
+                "supports_follow_symlinks",
+                "sys",
+                "walk",
+            ];
+            for n in OS_PY_ONLY {
+                let _ = ns.pop(&s(*n));
+            }
+            // (b) the face-level dunder rows: oracle posix is a BUILTIN
+            // module — no __file__/__all__/__builtins__ (dir(posix) dunders
+            // are exactly __doc__/__loader__/__name__/__package__/__spec__).
+            for n in ["__file__", "__all__", "__builtins__"] {
+                let _ = ns.pop(&s(n));
+            }
+            let _ = ns.set(s("__name__"), s("posix"));
+            // (c) the 12 private rows (oracle darwin 3.14; _exit already on
+            // the shared face): 4 fcopyfile flag ints + the callable band.
+            ns_const(&ns, "_COPYFILE_ACL", i(1));
+            ns_const(&ns, "_COPYFILE_DATA", i(8));
+            ns_const(&ns, "_COPYFILE_STAT", i(2));
+            ns_const(&ns, "_COPYFILE_XATTR", i(4));
+            for n in [
+                "_create_environ",
+                "_fcopyfile",
+                "_inputhook",
+                "_is_inputhook_installed",
+                "_path_normpath",
+                "_path_splitroot_ex",
+            ] {
+                fn1(&ns, "posix", n);
+            }
+            // _have_functions: the HAVE_* list oracle value (darwin 3.14,
+            // byte-exact).
+            let _ = ns.set(
+                s("_have_functions"),
+                list(vec![
+                    "HAVE_FACCESSAT",
+                    "HAVE_FCHDIR",
+                    "HAVE_FCHMOD",
+                    "HAVE_FCHMODAT",
+                    "HAVE_FCHOWN",
+                    "HAVE_FCHOWNAT",
+                    "HAVE_FDOPENDIR",
+                    "HAVE_FPATHCONF",
+                    "HAVE_FSTATAT",
+                    "HAVE_FSTATVFS",
+                    "HAVE_FTRUNCATE",
+                    "HAVE_FUTIMENS",
+                    "HAVE_FUTIMES",
+                    "HAVE_LINKAT",
+                    "HAVE_LCHFLAGS",
+                    "HAVE_LCHMOD",
+                    "HAVE_LCHOWN",
+                    "HAVE_LSTAT",
+                    "HAVE_LUTIMES",
+                    "HAVE_MKDIRAT",
+                    "HAVE_MKFIFOAT",
+                    "HAVE_MKNODAT",
+                    "HAVE_OPENAT",
+                    "HAVE_READLINKAT",
+                    "HAVE_RENAMEAT",
+                    "HAVE_SYMLINKAT",
+                    "HAVE_UNLINKAT",
+                    "HAVE_UTIMENSAT",
+                    "HAVE_PTSNAME_R",
+                ]
+                .iter()
+                .map(|n| s(*n))
+                .collect(),
+            ));
+            // Mutations above run through PyDict's interior-mutability API
+            // (set/pop take &self) — the Arc'd ns IS the live module_ns.
+        }
+    }
+    v
+}
+
 /// gh #212: the os/posix face expansion — the constant bands (EX_*/CLD_*/
 /// O_*/P_*/PRIO_*/SCHED_*/POSIX_SPAWN_*/F_*/ST_*/RTLD_*/SEEK_*/WEXITED
 /// family) + the *KEPT* dirs (attr-name presence only: dir(os) must match
@@ -13059,6 +13410,46 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let n = as_int_i64(required(args, "_exit")?)?;
                 // SAFETY: _exit(2) with an int status; never returns.
                 unsafe { libc::_exit(n as libc::c_int) }
+            }
+            // gh #339: posix._path_splitroot_ex — the C splitroot CPython's
+            // posixpath imports (`from posix import _path_splitroot_ex as
+            // splitroot`). POSIX 4.13 semantics: 0/1 leading sep → ('', sep,
+            // rest); exactly 2 leading seps → ('', '//', rest) (implementation
+            // defined per POSIX). str and bytes shapes both served.
+            "_path_splitroot_ex" => {
+                let p = required(args, "_path_splitroot_ex")?;
+                match &p {
+                    Value::Bytes(b) => {
+                        let s: &[u8] = b;
+                        let (root, tail) = if s.first() != Some(&b'/') {
+                            (Vec::new(), s.to_vec())
+                        } else if s.get(1) != Some(&b'/') || s.get(2) == Some(&b'/') {
+                            (vec![b'/'], s[1..].to_vec())
+                        } else {
+                            (s[..2].to_vec(), s[2..].to_vec())
+                        };
+                        Ok(tuple(vec![
+                            Value::Bytes(Gc::new(Vec::new())),
+                            Value::Bytes(Gc::new(root)),
+                            Value::Bytes(Gc::new(tail)),
+                        ]))
+                    }
+                    _ => {
+                        let sp = str_arg(p, "_path_splitroot_ex")?;
+                        let (root, tail) = if !sp.starts_with('/') {
+                            (String::new(), sp.to_string())
+                        } else if !sp[1..].starts_with('/') || sp[2..].starts_with('/') {
+                            ("/".to_string(), sp[1..].to_string())
+                        } else {
+                            (sp[..2].to_string(), sp[2..].to_string())
+                        };
+                        Ok(tuple(vec![
+                            s(""),
+                            s(root),
+                            s(tail),
+                        ]))
+                    }
+                }
             }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
@@ -14967,10 +15358,9 @@ fn build_posixpath(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "defpath", s(":"));
     ns_const(&ns, "devnull", s("/dev/null"));
     ns_const(&ns, "ALLOW_MISSING", i(1));
-    // T2 (pytest tmp_path fixture): os.path.supports_follow_symlinks
-    // boolean — the fixture probes it in get_user_id().
-    ns_const(&ns, "supports_follow_symlinks", Value::Bool(true));
-    ns_const(&ns, "supports_bytes_environ", Value::Bool(true));
+    // gh #339: oracle 3.14 dir(os.path) carries NEITHER boolean (they moved
+    // to the os module face — dir(os.path) public rows are byte-exact
+    // without them; the os supports_* sets stay on the os builder).
     for n in [
         "join",
         "split",
@@ -20778,6 +21168,12 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     // (adapted from RustPython crates/stdlib/src/hashlib.rs HASH_ALGORITHMS,
     // MIT — the algorithm layer only; the PyHasher object model is excluded
     // per the needs-redesign list). new() resolves by name like CPython.
+    // gh #288 (kind faces): the C-digest constructors (md5/sha1/sha2/sha3/
+    // shake) stay default BuiltinFn markers — that kind reports
+    // builtin_function_or_method, the oracle kind for the _hashlib-backed
+    // faces. `new` and `file_digest` are DEFS in CPython's hashlib.py
+    // (kind `function`) — the marker keeps the call dispatch while
+    // kind_override=2 re-types the face.
     for n in [
         "md5",
         "sha1",
@@ -20791,12 +21187,82 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
         "sha3_512",
         "shake_128",
         "shake_256",
-        "blake2b",
-        "blake2s",
         "new",
     ] {
         fn1(&ns, "hashlib", n);
     }
+    // gh #288: blake2b/blake2s are CLASSES in CPython (`<class
+    // '_blake2.blake2b'>`, OpenSSL/_blake2-backed). The interned Type face
+    // carries the bare __name__ + the qualified repr; calls route through
+    // call_type_ctor's blake2b/blake2s arm into call_hashlib (same ctor
+    // surface the fn markers used — keyed dispatch, face kind only).
+    for n in ["_blake2.blake2b", "_blake2.blake2s"] {
+        let _ = ns.set(s(n.rsplit('.').next().unwrap_or(n)), interned_type_pub(n));
+    }
+    // gh #208 landed the KDF + file-digest surface; gh #288 re-faces it:
+    // file_digest is a DEF in hashlib.py (`function`), pbkdf2_hmac/scrypt
+    // are _hashlib C faces (default BuiltinFn kind is the oracle kind).
+    for n in ["pbkdf2_hmac", "scrypt", "file_digest"] {
+        fn1(&ns, "hashlib", n);
+    }
+    for n in ["new", "file_digest"] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            fo.kind_override
+                .store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // gh #288: the hashlib.py-private faces + __all__. __all__ is the
+    // oracle's exact list (python3.14.7); the private helpers report the
+    // module-body kinds (set / dict / function). _hashlib binds the REAL
+    // registry module (CPython: hashlib imports it; identity matters for
+    // hmac's `import _hashlib as _hashopenssl` probes).
+    if let Some(interp) = current_interp() {
+        if let Ok(hv) = crate::importer::import_module(&interp, "_hashlib") {
+            let _ = ns.set(s("_hashlib"), hv);
+        }
+    }
+    {
+        let blake_names: Vec<Value> = ["blake2b", "blake2s"].iter().map(|n| s(*n)).collect();
+        let block_ctor = Value::Set(frozenset_of(blake_names.clone()));
+        let _ = ns.set(s("__block_openssl_constructor"), block_ctor);
+        let cache = PyDict::new_unregistered();
+        for n in ["blake2b", "blake2s"] {
+            let _ = cache.set(s(n), interned_type_pub(&format!("_blake2.{n}")));
+        }
+        let cache = Value::Dict(std::sync::Arc::new(cache));
+        let _ = ns.set(s("__builtin_constructor_cache"), cache);
+    }
+    fn1(&ns, "hashlib", "__get_builtin_constructor");
+    if let Some(Value::Obj(fo)) = ns.get(&s("__get_builtin_constructor")) {
+        fo.kind_override
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+    // gh #288: __all__ is the oracle's exact list.
+    let all_names: Vec<Value> = [
+        "algorithms_available",
+        "algorithms_guaranteed",
+        "blake2b",
+        "blake2s",
+        "file_digest",
+        "md5",
+        "new",
+        "pbkdf2_hmac",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha3_224",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+        "sha512",
+        "shake_128",
+        "shake_256",
+    ]
+    .iter()
+    .map(|n| s(*n))
+    .collect();
+    let _ = ns.set(s("__all__"), tuple(all_names));
     // CPython 3.14: algorithms_guaranteed is a set of the always-present
     // names; algorithms_available is OpenSSL's list (superset). We pin both
     // to the exact set python3.14.7-darwin reports as guaranteed; available
@@ -20821,12 +21287,6 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     .iter()
     .map(|n| s(*n))
     .collect();
-    // gh #208: the KDF + file-digest surface (CPython 3.14 hashlib module
-    // face; pbkdf2_hmac/scrypt land in _hashlib on CPython, file_digest in
-    // hashlib.py — all three are plain module attributes either way).
-    for n in ["pbkdf2_hmac", "scrypt", "file_digest"] {
-        fn1(&ns, "hashlib", n);
-    }
     ns_const(
         &ns,
         "algorithms_guaranteed",
@@ -21926,11 +22386,17 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             // zlib.error "Bad compression level".
             "compress" => {
                 let data = bytes_arg(required(args, "compress")?)?;
-                let level = match args.get(1) {
+                // gh #342: upstream gzip.compress passes level/wbits as
+                // KEYWORDS (zlib.compress(data, level=n, wbits=31)) — read
+                // kwargs too or the gzip face comes out as a raw zlib
+                // stream and gzip.decompress rejects it.
+                let kw_level = _kwargs.iter().find(|(k, _)| k == "level").map(|(_, v)| v);
+                let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
+                let level = match args.get(1).or(kw_level) {
                     Some(v) => as_int_i64(v)?,
                     None => -1,
                 };
-                let wbits = match args.get(2) {
+                let wbits = match args.get(2).or(kw_wbits) {
                     Some(v) => as_int_i64(v)? as i32,
                     None => 15,
                 };
@@ -21997,7 +22463,10 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             // are the module-level CPython ctor faces (zipfile's deflate path
             // lives on them).
             "decompressobj" => {
-                let wbits = match args.first() {
+                // gh #342: upstream gzip passes wbits as a KEYWORD
+                // (zlib.decompressobj(wbits=31) in _GzipReader); read kwargs.
+                let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
+                let wbits = match args.first().or(kw_wbits) {
                     Some(v) => as_int_i64(v)? as i32,
                     None => 15,
                 };
@@ -22783,8 +23252,10 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     ] {
         ns_const(&ns, k, i(*&v));
     }
-    fn1(&ns, "select", "select");
-    fn1(&ns, "select", "poll");
+    // gh #338: CPython select.select/poll are C builtins (type kind
+    // "builtin_function_or_method") — the cfn face, not fn1.
+    cfn(&ns, "select", "select");
+    cfn(&ns, "select", "poll");
     // linux: CPython's select.epoll is a real object type. On
     // x86_64-linux-gnu the ctor below (call_select "epoll" + the
     // "select.epoll.<method>" markers) implements it against
@@ -22794,8 +23265,19 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     fn1(&ns, "select", "epoll");
     #[cfg(target_os = "macos")]
     {
-        fn1(&ns, "select", "kqueue");
-        fn1(&ns, "select", "kevent");
+        // gh #338: CPython-darwin select.kqueue/kevent are TYPES (dir kind
+        // "type", repr <class 'select.kqueue'>). Mint real interned types;
+        // construction routes through call_type_ctor's Class-1b arm (added
+        // for gh #338) which calls the SAME ctor machinery the old fn1
+        // markers fed, so gh #223's working kqueue(2)/kevent(2) behavior is
+        // unchanged.
+        for t in ["kqueue", "kevent"] {
+            let tv = crate::builtins::interned_type(
+                current_interp().as_ref().expect("select build outside a run"),
+                t,
+            );
+            let _ = ns.set(s(t), tv);
+        }
     }
     // select.error IS OSError in CPython (identity probed on 3.14.7).
     if let Some(ev) = current_interp().and_then(|interp| {
@@ -27833,6 +28315,52 @@ pub fn call_native(
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
     match mod_name {
+        // gh #324: the _weakref stub's dotted markers dispatch here.
+        // _remove_dead_weakref(d, key) is the GC-callback removal seam the
+        // vendored weakref.py binds as _atomic_removal: dict values are
+        // weakrefs; a DEAD ref's entry is removed, an ALIVE one stays, a
+        // non-weakref value raises the oracle's TypeError.
+        "_weakref" => {
+            if fname == "_remove_dead_weakref" {
+                let Some(d) = args.first().cloned() else {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "_remove_dead_weakref needs a mapping",
+                    )));
+                };
+                let key = args.get(1).cloned().unwrap_or(Value::None);
+                let wr = match &d {
+                    Value::Dict(dd) => dd.get(&key),
+                    _ => None,
+                };
+                let Some(Value::Obj(o)) = wr else {
+                    return Some(Err(raise("KeyError", "missing key")));
+                };
+                let dead = if o.name == "_weakref_token"
+                    || o.name == "_weakref_proxy"
+                    || o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("__ap_weakref_instance__")
+                        .is_some()
+                {
+                    // gh #324 seam: ref-SUBCLASS instances are token-backed
+                    // (the __object_new2__ seam parks <target_addr>/<target_seq>).
+                    crate::gcsupport::weakref_call(&o.clone()).type_name() == "NoneType"
+                } else {
+                    return Some(Err(raise("TypeError", "not a weakref")));
+                };
+                if dead {
+                    if let Value::Dict(dd) = &d {
+                        let _ = dd.pop(&key);
+                    }
+                }
+                return Some(Ok(Value::None));
+            }
+            // getweakrefcount/getweakrefs/proxy route through the module face.
+            return crate::gcsupport::call_weakref(fname, args, kwargs);
+        }
         // 02.07: threading + queue take the CURRENT interpreter handle.
         "threading" => {
             let interp = current_interp();
@@ -27845,6 +28373,15 @@ pub fn call_native(
             let interp = current_interp();
             match interp {
                 Some(i) => crate::threading_call::call_queue(&i, fname, args, kwargs),
+                None => Some(Err(raise("RuntimeError", "no interpreter on this thread"))),
+            }
+        }
+        // gh #340: _thread raw-primitive dispatch (stub module markers are
+        // "_thread.<fn>").
+        "_thread" => {
+            let interp = current_interp();
+            match interp {
+                Some(i) => crate::threading_call::call__thread(&i, fname, args, kwargs),
                 None => Some(Err(raise("RuntimeError", "no interpreter on this thread"))),
             }
         }
@@ -27874,8 +28411,45 @@ pub fn call_native(
         "string" => call_string(fname, args, kwargs),
         "textwrap" => call_textwrap(fname, args, kwargs),
         "collections" => call_collections(fname, args, kwargs),
+        // gh #276: _collections._count_elements — the vendored real
+        // collections.py overwrites its own pure-Python _count_elements def
+        // with `from _collections import _count_elements`; the C helper must
+        // actually tally (Counter.update self-update path calls it).
+        "_collections" => call__collections(fname, args, kwargs),
         "json" => call_json(fname, args, kwargs),
         "os" => call_os(fname, args, kwargs),
+        // gh #339: the posix face's callables ride call_os's dispatch (same
+        // C-callable band; the splitroot/_fcopyfile rows live there).
+        "posix" => call_os(fname, args, kwargs),
+        // gh #346: faulthandler's delegating markers — dispatch to the
+        // parked no-op bodies (zero-arg calls miss the marker_obj unwrap in
+        // call_native_marker_impl's delegate arm).
+        "faulthandler" => {
+            if let Some(mv) = crate::importer::sys_modules_get("faulthandler") {
+                if let Value::Obj(mo) = &mv {
+                    if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                        // Unwrap the delegating marker to its parked no-op
+                        // body — calling the marker re-enters this dispatch.
+                        if let Some(marker) = ns.get(&s(fname)) {
+                            if let Value::Obj(mko) = &marker {
+                                if let Some(target) = mko
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&s("<delegate>"))
+                                {
+                                    return Some(crate::interp::call_value_pub2(
+                                        &target, args, kwargs,
+                                    ));
+                                }
+                            }
+                            return Some(crate::interp::call_value_pub2(&marker, args, kwargs));
+                        }
+                    }
+                }
+            }
+            None
+        }
         // T5 forkexec (gh #62): _posixsubprocess.fork_exec rides the same
         // dotted-marker dispatch.
         "_posixsubprocess" => call__posixsubprocess_full(fname, args, kwargs),
@@ -28262,6 +28836,25 @@ pub fn call_native(
             }
         }
         "str" | "list" | "dict" | "set" | "frozenset" | "tuple" | "bytes" | "int" => {
+            // gh #276: the TYPE-level classmethod form (dict.fromkeys(seq[,
+            // value])) carries NO self slot — args[0] IS the iterable. The
+            // bound instance form ({1:2}.fromkeys(x)) prepends self (mod_name
+            // "pydict" below). Route the class form's fromkeys directly.
+            if mod_name == "dict" && fname == "fromkeys" {
+                let Some(seq) = args.first() else {
+                    return Some(Err(raise("TypeError", "fromkeys expected iterable")));
+                };
+                let dflt = args.get(1).cloned().unwrap_or(Value::None);
+                let d = PyDict::new();
+                let keys = match snapshot(seq) {
+                    Ok(k) => k,
+                    Err(f) => return Some(Err(f)),
+                };
+                for k in keys {
+                    let _ = d.set(k, dflt.clone());
+                }
+                return Some(Ok(Value::Dict(d)));
+            }
             let tag = match mod_name {
                 "str" => "pystr",
                 "list" => "pylist",
@@ -31420,15 +32013,31 @@ pub fn call_builtin_values(
                         // updates module __dict__ with a members dict that
                         // can alias it) and every unittest/mock/inspect/
                         // dataclasses probe timing out at 240s.
+                        // gh #359 FB2: both branches now BUFFER into the
+                        // bulk face (hash per element, store in one batch).
+                        // Byte-exactness vs the old per-store loop: set()
+                        // errors were DISCARDED (`let _ =`), so an
+                        // unhashable source key was silently skipped —
+                        // mirrored by skipping hash failures here; the
+                        // fresh-buffer-then-flush order preserves first-
+                        // key-kept + insertion order, and the source never
+                        // mutates mid-iteration (borrow held / snapshot
+                        // taken), so a single flush is equivalent.
+                        let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
                         if std::ptr::eq(Arc::as_ptr(&o), Arc::as_ptr(d)) {
                             for (k, v) in o.items() {
-                                let _ = d.set(k, v);
+                                if let Ok(h) = PyDict::hash_key(&k) {
+                                    pairs.push((k, v, h));
+                                }
                             }
                         } else {
                             o.foreach(|k, v| {
-                                let _ = d.set(k.clone(), v.clone());
+                                if let Ok(h) = PyDict::hash_key(k) {
+                                    pairs.push((k.clone(), v.clone(), h));
+                                }
                             });
                         }
+                        d.insert_many_hashed(pairs);
                     }
                     Some(other) if dict_like_mapping(&other) => {
                         // CPython update(mapping): keys() + __getitem__
@@ -34564,16 +35173,22 @@ pub fn call_builtin_values(
                 // classmethod: dict.fromkeys(seq[, value]) — the seq is the
                 // "receiver" slot in the unbound path; the instance form
                 // ({1: 2}.fromkeys([3], 9)) ignores the mapping too.
-                let seq = match &recv {
-                    Value::Dict(_) => {
-                        a(1).ok_or_else(|| raise("TypeError", "fromkeys expected iterable"))?
-                    }
-                    _ => recv.clone(),
-                };
-                let dflt = if matches!(&recv, Value::Dict(_)) {
-                    a(2).unwrap_or(Value::None)
+                // gh #276: the CLASS form (dict.fromkeys(iter)) had recv =
+                // the dict TYPE — the old `_ => recv.clone()` bound seq to
+                // the Type object and died 'fromkeys expected iterable'.
+                // The class form carries NO self slot: seq = args[0].
+                let (seq, dflt) = if matches!(&recv, Value::Dict(_)) {
+                    // Bound form: self is prepended — seq/dflt shift by 1.
+                    (
+                        a(1).ok_or_else(|| raise("TypeError", "fromkeys expected iterable"))?,
+                        a(2).unwrap_or(Value::None),
+                    )
                 } else {
-                    a(1).unwrap_or(Value::None)
+                    // Class form: args[0] IS the iterable.
+                    (
+                        a(0).ok_or_else(|| raise("TypeError", "fromkeys expected iterable"))?,
+                        a(1).unwrap_or(Value::None),
+                    )
                 };
                 let d = PyDict::new();
                 for k in snapshot(&seq)? {
@@ -34582,19 +35197,21 @@ pub fn call_builtin_values(
                 Ok(Value::Dict(d))
             }
             ("pydict", "items") | ("pydict", "keys") | ("pydict", "values") => {
-                if let Value::Dict(d) = &recv {
-                    let items: Vec<(Value, Value)> = d.items();
-                    let payload = match fname {
-                        "keys" => items.into_iter().map(|(k, _)| k).collect(),
-                        "values" => items.into_iter().map(|(_, v)| v).collect(),
-                        _ => items.into_iter().map(|(k, v)| tuple(vec![k, v])).collect(),
-                    };
+                if matches!(&recv, Value::Dict(_)) {
+                    // gh #359 FI1: the view carries ONLY the live <dict>
+                    // back-pointer now — the eager `d.items()` snapshot +
+                    // tuple-per-pair mint at CALL time (the 237 ns/op flat
+                    // wall, tier-independent) is gone. repr/len/membership
+                    // already render from <dict> lazily (L05), and
+                    // native_iter pulls the epoch-validated cursor. The
+                    // payload Vec is dead for live views (make_dict_view_of
+                    // ignores it when <dict> is set).
                     let kind = match fname {
                         "keys" => "dict_keys",
                         "values" => "dict_values",
                         _ => "dict_items",
                     };
-                    return Ok(make_dict_view_of(kind, payload, Some(recv.clone())));
+                    return Ok(make_dict_view_of(kind, Vec::new(), Some(recv.clone())));
                 }
                 Err(raise(
                     "SystemError",
@@ -35699,10 +36316,38 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             // N clones at iter() time). CPython's values view is dynamic
             // and shares the keys view's boundary semantics; the cursor
             // is column-agnostic, so dict_cursor() stamps it.
-            if let (Some(Value::Dict(d)), "dict_values") = (&live, o.name.as_str()) {
-                return Some(crate::iter::PyIterator::new(
-                    crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
-                ));
+            // gh #359 FI1: the same lazy-cursor route now covers keys()
+            // (column twin of values) and items() (pair column + the
+            // REUSED result tuple, CPython's dict_itemiterator di_pair
+            // posture). The snapshot-vs-cursor boundary shift is toward
+            // CPython-exactness: mutating the dict mid-iteration of a
+            // LIVE view now raises `RuntimeError: dictionary changed size
+            // during iteration` at the next pull (the old eager snapshot
+            // silently iterated stale contents). CPython's own views are
+            // dynamic + raise; payload-only views (no <dict>, dead-code
+            // creator today) keep the old Seq-snapshot route below.
+            if let Some(Value::Dict(d)) = &live {
+                match o.name.as_str() {
+                    "dict_values" => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
+                        ));
+                    }
+                    "dict_keys" => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictCursor(d.clone(), d.dict_cursor()),
+                        ));
+                    }
+                    _ => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictItemsCursor(
+                                d.clone(),
+                                d.dict_cursor(),
+                                None,
+                            ),
+                        ));
+                    }
+                }
             }
             let payload = match live {
                 Some(Value::Dict(d)) => {
