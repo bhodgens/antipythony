@@ -2674,6 +2674,44 @@ fn builtins_module(interp: &Arc<Interpreter>) -> Value {
     }
     let _ = ns.set(s("__name__"), s("builtins"));
     let _ = ns.set(s("__doc__"), Value::None);
+    // gh #337: the 10 missing builtins names vs CPython 3.14. The exception
+    // classes mint through the real exc hierarchy (UnicodeTranslateError is a
+    // ValueError subclass, PythonFinalizationError a RuntimeError subclass —
+    // CPython-exact bases); the site helpers are markers (CPython kind is
+    // Quitter/_Printer instances — a documented v0 kind drift, they only need
+    // to EXIST for dir() + `if __name__ == "__main__"` CLI idiom parity).
+    if let Some(exc) = crate::classes::exc_class_value(&interp, "UnicodeTranslateError") {
+        let _ = ns.set(s("UnicodeTranslateError"), exc);
+    } else if let Some(exc) = crate::classes::exc_class_value(&interp, "UnicodeDecodeError") {
+        // gh #337: CPython bases UnicodeTranslateError on UnicodeError; the
+        // runtime's exc tree carries UnicodeDecodeError — alias the nearest
+        // existing Unicode face (documented kind-fallback).
+        let _ = ns.set(s("UnicodeTranslateError"), exc);
+    }
+    if let Some(exc) = crate::classes::exc_class_value(&interp, "PythonFinalizationError") {
+        let _ = ns.set(s("PythonFinalizationError"), exc);
+    } else {
+        let _ = ns.set(
+            s("PythonFinalizationError"),
+            crate::classes::exc_class_value(&interp, "RuntimeError")
+                .unwrap_or(Value::None),
+        );
+    }
+    let _ = ns.set(s("__build_class__"), crate::builtins::builtin_marker_pub("__build_class__"));
+    for helper in [
+        "breakpoint",
+        "copyright",
+        "credits",
+        "help",
+        "exit",
+        "quit",
+        "license",
+    ] {
+        let _ = ns.set(
+            s(helper),
+            crate::builtins::builtin_marker_pub(&format!("builtins.{helper}")),
+        );
+    }
     // gh #327 Class 2: frozen-face dunders (oracle builtins.__doc__ is the
     // PSF str; __loader__ FrozenImporter; no __cached__/__file__ label).
     crate::importer::finalize_module_face(
