@@ -3180,6 +3180,16 @@ pub fn call_method(
             // the `in` operator is now by construction).
             Some(crate::interp::contains(k, obj).map(Value::Bool))
         }
+        // gh #283: set/frozenset bound __contains__ (difflib's
+        // `isbjunk = self.bjunk.__contains__` Shape) had NO call arm —
+        // the bound marker fell through and the call died
+        // "'NoneType' object is not callable". Same membership engine
+        // as the `in` op (the Set arm: identity + NaN + rich-compare
+        // fallback).
+        (Value::Set(_), "__contains__") | (Value::Frozen(_), "__contains__") => {
+            let k = one_arg(args)?;
+            Some(crate::interp::contains(k, obj).map(Value::Bool))
+        }
         (Value::List(l), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(l.len() as i64)))),
         // gh #277 (en-route): bound dunder CALLS on builtin values —
         // l.__iter__() returned None (no arm), so dict(section) via the
