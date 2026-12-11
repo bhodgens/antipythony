@@ -25,7 +25,7 @@ use std::ffi::{c_char, c_int, c_void};
 
 use crate::capsule_ctx;
 use crate::ffi_types::PyObjPtr;
-use crate::state::{err_set, from_value, CeHandle, CePayload};
+use crate::state::{CeHandle, CePayload, err_set, from_value};
 use ap_obj::value::Value;
 
 // ---------------------------------------------------------------------------
@@ -159,11 +159,7 @@ pub unsafe extern "C" fn PyCapsule_IsValid(o: PyObjPtr, name: *const c_char) -> 
         )
     };
     let has = capsule_ctx::capsule_name_of(&v);
-    if has == want {
-        1
-    } else {
-        0
-    }
+    if has == want { 1 } else { 0 }
 }
 
 /// PyCapsule_GetPointer(capsule, name) — the pointer; on a name mismatch
@@ -300,7 +296,7 @@ unsafe extern "C" fn datetime_capi_stub() -> PyObjPtr {
 /// The process-lifetime synthesized block (minted once; the OnceLock IS the
 /// identity economy — every PyCapsule_Import("datetime.datetime_CAPI")
 /// in the process hands out the same pointer, exactly like CPython).
-fn datetime_capi_block() -> usize {
+pub fn datetime_capi_block() -> usize {
     *DATETIME_CAPI_BLOCK.get_or_init(|| {
         // SAFETY: a fixed-size leaked allocation; every slot is written
         // before any reader can observe the pointer (the OnceLock init
@@ -574,10 +570,6 @@ trait NonNullExt {
 
 impl NonNullExt for CeHandle {
     fn non_null(self) -> Option<Self> {
-        if self.is_null() {
-            None
-        } else {
-            Some(self)
-        }
+        if self.is_null() { None } else { Some(self) }
     }
 }

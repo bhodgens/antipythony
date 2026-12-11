@@ -23,15 +23,15 @@
 
 use std::sync::Arc;
 
+use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Value};
-use ap_obj::PyObject;
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter};
-use crate::interp::{exec_block, FnRegistry};
-use crate::{builtins, builtins_modules, Flow};
+use crate::interp::{FnRegistry, exec_block};
+use crate::{Flow, builtins, builtins_modules};
 
 type EResult = Result<Value, Flow>;
 
@@ -1475,7 +1475,32 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                             let (m, mns) = builtins_modules::new_module(name);
                             let _ = mns.set(s("__name__"), s(name));
                             for (k, v) in loaded.ns.items() {
+                                // gh #281: CPython's _datetime is the C accel
+                                // face — its module ns carries NO `sys` (the
+                                // pure-Python exec's `import sys` is a
+                                // _pydatetime-only binding). Dropping it here
+                                // keeps the `from _datetime import *` in
+                                // datetime.py from leaking `sys` onto the
+                                // datetime face (dir() parity).
+                                if matches!(&k, Value::Str(kv) if kv.as_str() == "sys") {
+                                    continue;
+                                }
                                 let _ = mns.set(k, v);
+                            }
+                            // gh #281: CPython's _datetime face carries the
+                            // datetime_CAPI PyCapsule (dir(_datetime) +
+                            // dir(datetime) parity; numpy's capsule import
+                            // reads the SAME synthesized block through the
+                            // ce seam, so the pointer here is the real
+                            // process-lifetime block, not a placeholder).
+                            {
+                                let ptr = ap_ce::exports_capsule::datetime_capi_block();
+                                let cap = crate::capsules::make_capsule_obj(
+                                    ptr,
+                                    Some("datetime.datetime_CAPI".to_string()),
+                                    0,
+                                );
+                                let _ = mns.set(s("datetime_CAPI"), cap);
                             }
                             *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(std::sync::Arc::new((*mns).clone()));
@@ -1858,6 +1883,44 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
     // face flips via is_cface_marker while behavior rides the vendored
     // bodies. (pickle has no native registry face, so augment_with_vendored
     // never runs for it — this is the hook at the vendored-import completion.)
+    // gh #282: the decimal module face is the vendored decimal.py wrapper
+    // (documented DEVIATIONS.toml deviation: the sys.modules rebind to
+    // _pydecimal is not honored by the import machinery). CPython's live
+    // face is the _decimal C accel, whose dir() carries the version attrs
+    // and NO wrapper-import privates. Post-exec fixup on every module
+    // object minted for this name (both the import-binding face and the
+    // sys.modules-registered face answer the fixup):
+    // - drop `_pydec_mod`/`_sys` (wrapper-only import aliases CPython's
+    //   C face never exposes);
+    // - add `__version__`/`__libmpdec_version__` (the _decimal C accel's
+    //   module attrs, oracle-probed 3.14.7: "1.70" / "4.0.1");
+    // - re-kind getcontext/localcontext/setcontext/IEEEContext as
+    //   builtin_function_or_method (CPython: the C accel's PyCFunctions;
+    //   the vendored bodies are pure-Python defs — call dispatch is
+    //   kind-agnostic, only the taxonomy surface flips).
+    if name == "decimal" {
+        let fixup = |mv: &Value| {
+            if let Value::Obj(mo) = mv {
+                if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    let _ = pns.pop(&s("_pydec_mod"));
+                    let _ = pns.pop(&s("_sys"));
+                    let _ = pns.set(s("__version__"), s("1.70"));
+                    let _ = pns.set(s("__libmpdec_version__"), s("4.0.1"));
+                    for fname in ["getcontext", "localcontext", "setcontext", "IEEEContext"] {
+                        if let Some(Value::Obj(fo)) = pns.get(&s(fname)) {
+                            if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                                fo.kind_override
+                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(m) = sys_modules_get(name) {
+            fixup(&m);
+        }
+    }
     if name == "pickle" {
         if let Some(Value::Obj(mo)) = sys_modules_get(name) {
             if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
