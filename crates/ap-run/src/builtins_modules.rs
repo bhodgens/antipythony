@@ -895,6 +895,18 @@ pub fn call_named_kw(
             }
         }
     }
+    // gh #334: the sqlite3 bound markers ("sqlite3.Connection.execute" over
+    // the receiver riding args[0]) dispatch before the generic name table.
+    #[cfg(not(target_arch = "wasm32"))]
+    if name.starts_with("sqlite3.Connection.") || name.starts_with("sqlite3.Cursor.") {
+        if let Some(Ok(v)) = crate::sqlite3_mod::call_sqlite3_method(name, args) {
+            return Ok(v);
+        }
+        return Err(raise(
+            "AttributeError",
+            format!("module 'sqlite3' has no attribute '{name}'"),
+        ));
+    }
     if let Some(v) = named_callables_get(name) {
         let interp = current_interp();
         let interp = match interp {
@@ -1167,6 +1179,11 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // T5-R2 restore: native _ctypes dlopen face; the vendored ctypes
         // shim imports RTLD_*/CDLL from it (CPython's thin-ctypes split).
         ("_ctypes", crate::ctypes_mod::build_ctypes),
+        // gh #334: the native sqlite3 DB-API face over rusqlite — the
+        // registry entry SHADOWS the vendored v0 shim (import behavior
+        // unchanged; native targets only, wasm keeps the .py shim).
+        #[cfg(not(target_arch = "wasm32"))]
+        ("sqlite3", crate::sqlite3_mod::build_sqlite3),
         ("marshal", build_marshal_stub),
         ("posix", build_os),
         ("codeop", build_codeop),
@@ -27845,6 +27862,10 @@ pub fn call_native(
             }
             crate::ctypes_mod::call_ctypes(fname, &a2)
         }
+        // gh #334: the native sqlite3 module-level markers (connect,
+        // complete_statement, register_adapter, Date/Time/Timestamp, ...).
+        #[cfg(not(target_arch = "wasm32"))]
+        "sqlite3" => crate::sqlite3_mod::call_sqlite3(fname, args, kwargs),
         "itertools" => call_itertools(fname, args, kwargs),
         "operator" => call_operator(fname, args, kwargs),
         "heapq" => call_heapq(fname, args, kwargs),
@@ -28297,6 +28318,26 @@ pub fn call_native_object(
         }
     }
     None
+}
+
+/// gh #334: dispatch a bound sqlite3 method marker (`conn.execute` mints a
+/// BoundMethod whose func marker carries <recv>/<mname>) — the call face.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn call_sqlite3_bound(marker: &ap_obj::Gc<PyObject>, args: &[Value]) -> Option<BResult> {
+    let (recv, mname) = {
+        let attrs = marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        (attrs.get(&s("<recv>")), attrs.get(&s("<mname>")))
+    };
+    let Some(Value::Obj(ro)) = recv else {
+        return None;
+    };
+    let Some(Value::Str(mv)) = mname else {
+        return None;
+    };
+    let mut full: Vec<Value> = Vec::with_capacity(args.len() + 1);
+    full.push(Value::Obj(ro.clone()));
+    full.extend_from_slice(args);
+    crate::sqlite3_mod::call_sqlite3_method(mv.as_str(), &full)
 }
 
 /// Attribute access on native objects (attrgetter/itemgetter/partial markers,
@@ -29555,6 +29596,130 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 // __ap_attr_err__ marker whose call raises with the dlerror
                 // text; dunders fall through to AttributeError at the caller).
                 "ctypes.CDLL" => crate::ctypes_mod::cdll_attr_pub(obj, name),
+                // gh #344: simple-CData instance surface — `.value` reads
+                // the stored C value (widths honored); a coercion error on
+                // read propagates as a raise.
+                "ctypes._SimpleCData" => match name {
+                    "value" => match crate::ctypes_mod::cdata_get_value(o) {
+                        Some(Ok(v)) => Some(v),
+                        Some(Err(_)) | None => None,
+                    },
+                    _ => None,
+                },
+                // gh #344: _FuncPtr instance surface — argtypes/restype
+                // readback (writes land on the marker attrs via the generic
+                // setattr path; CPython accepts any attr on function
+                // pointers).
+                "ctypes._FuncPtr" => match name {
+                    "argtypes" | "restype" | "__name__" => o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s(name)),
+                    // CPython func-ptrs carry the introspection quartet
+                    // (functools.update_wrapper walks __module__/__doc__/
+                    // __qualname__/__annotate__/__type_params__/__dict__ on
+                    // EVERY foreign function bound through CDLL attr
+                    // access). None/empty faces are the honest v0 posture
+                    // (CPython: __module__ == 'ctypes', __doc__ == None).
+                    "__module__" => Some(s("ctypes")),
+                    "__doc__" | "__qualname__" | "__annotate__" | "__type_params__" => {
+                        Some(Value::None)
+                    }
+                    "__dict__" => Some(Value::Dict(ap_obj::dict::PyDict::new())),
+                    _ => {
+                        // The generic BuiltinFn attr read arm answers from
+                        // o.attrs FIRST (classes.rs attr_get_opt's generic
+                        // Obj arm) — but this native_attr route is the
+                        // backstop for the attr_get Opaque early arms. Arg
+                        // config lands on attrs via the generic setattr
+                        // path; READ it here so argtypes/restype survive.
+                        let hit = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&s(name));
+                        hit
+                    }
+                },
+                // gh #334: sqlite3 Connection/Cursor attr reads — METHOD names
+                // mint a BoundMethod whose marker carries <recv>/<mname>
+                // (call_sqlite3_bound dispatches); DATA/property attrs answer
+                // computed values (rowcount/lastrowid/in_transaction/
+                // total_changes) or stored state.
+                #[cfg(not(target_arch = "wasm32"))]
+                "sqlite3.Connection" | "sqlite3.Cursor" => {
+                    const CONN_METHODS: &[&str] = &[
+                        "cursor", "execute", "executemany", "executescript", "commit",
+                        "rollback", "close", "interrupt", "iterdump", "backup", "blobopen",
+                        "serialize", "deserialize", "create_function", "create_aggregate",
+                        "create_collation", "create_window_function", "set_authorizer",
+                        "set_progress_handler", "set_trace_callback", "load_extension",
+                        "enable_load_extension", "setconfig", "getconfig", "setlimit",
+                        "getlimit",
+                    ];
+                    const CUR_METHODS: &[&str] = &[
+                        "execute", "executemany", "fetchone", "fetchmany", "fetchall",
+                        "close", "setinputsizes", "setoutputsizes",
+                    ];
+                    let is_conn = o.name == "sqlite3.Connection";
+                    let methods = if is_conn { CONN_METHODS } else { CUR_METHODS };
+                    if methods.contains(&name) {
+                        let mname = format!(
+                            "sqlite3.{}.{}",
+                            if is_conn { "Connection" } else { "Cursor" },
+                            name
+                        );
+                        let bm = PyObject::with_self(
+                            ap_obj::ObjKind::BoundMethod,
+                            mname.clone(),
+                            obj.clone(),
+                        );
+                        let m = marker(&mname);
+                        if let Value::Obj(mo) = &m {
+                            let mattrs = mo.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = mattrs.set(s("<recv>"), obj.clone());
+                            let _ = mattrs.set(s("<mname>"), s(name));
+                        }
+                        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
+                        Some(Value::Obj(bm))
+                    } else {
+                        match name {
+                            "rowcount" => {
+                                let (_, _, rc, _) = crate::sqlite3_mod::sqlite3_rows_of(o);
+                                Some(Value::Int(ap_obj::Int::from_i64(rc)))
+                            }
+                            "lastrowid" => {
+                                let (_, _, _, lr) = crate::sqlite3_mod::sqlite3_rows_of(o);
+                                Some(Value::Int(ap_obj::Int::from_i64(lr)))
+                            }
+                            "description" => o
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&s("description")),
+                            "arraysize" | "connection" | "row_factory" | "text_factory"
+                            | "isolation_level" => o
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&s(name)),
+                            "in_transaction" => {
+                                let dbid = crate::sqlite3_mod::sqlite3_dbid_of(o)?;
+                                Some(Value::Bool(crate::sqlite3_mod::conn_is_in_transaction(
+                                    dbid,
+                                )))
+                            }
+                            "total_changes" => {
+                                let dbid = crate::sqlite3_mod::sqlite3_dbid_of(o)?;
+                                Some(Value::Int(ap_obj::Int::from_i64(
+                                    crate::sqlite3_mod::conn_total_changes(dbid),
+                                )))
+                            }
+                            _ => None,
+                        }
+                    }
+                }
                 "textwrap.TextWrapper" if name == "wrap" => {
                     let mname = "textwrap.TextWrapper.wrap";
                     let bm = PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname, obj.clone());

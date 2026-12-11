@@ -63,6 +63,10 @@ pub mod sha256_x86_kernel;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
+/// gh #334: the sqlite3 DB-API face over rusqlite (native-only; wasm keeps
+/// the v0 shim — the bundled libsqlite3 cc build does not compile there).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sqlite3_mod;
 /// Leaf tier1-linecache: the embedded vendored_stdlib source store (the
 /// importer's standalone-binary fallback face; read side only).
 pub mod embedded_stdlib;

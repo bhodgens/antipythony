@@ -439,6 +439,25 @@ pub fn class_of_value(interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
         }
+        // gh #344: the _ctypes C-TYPE markers carry a CACHED class_ref (the
+        // synthesized payload base_type_ref mints) — type(Structure) reads
+        // through it so `type(Structure)` is the `type` CLASS VALUE and
+        // ctypes._endian's metaclass derivation sees a real type.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::BuiltinFn
+                && matches!(
+                    o.name.as_str(),
+                    "_ctypes._SimpleCData"
+                        | "_ctypes.Structure"
+                        | "_ctypes.Union"
+                        | "_ctypes.Array"
+                        | "_ctypes._Pointer"
+                        | "_ctypes.CFuncPtr"
+                        | "_ctypes.CField"
+                ) =>
+        {
+            base_type_ref(interp, v).ok().flatten()
+        }
         _ => None,
     }
 }
@@ -2245,6 +2264,52 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                     Value::Str(PyString::new("property")),
                 );
             }
+            Ok(Some(t))
+        }
+        // gh #344: the _ctypes C-TYPE markers (_SimpleCData/Structure/Union/
+        // Array/_Pointer/CFuncPtr/CField) are REAL type objects in CPython —
+        // the vendored ctypes.py subclasses them (class c_int(_SimpleCData))
+        // and ctypes._endian derives metaclasses from type(Structure).
+        // Synthesize the TypeRef CACHED on the marker (one payload per face);
+        // the instantiate hook routes subclass construction through the
+        // native cdata/funcptr faces.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::BuiltinFn
+                && matches!(
+                    o.name.as_str(),
+                    "_ctypes._SimpleCData"
+                        | "_ctypes.Structure"
+                        | "_ctypes.Union"
+                        | "_ctypes.Array"
+                        | "_ctypes._Pointer"
+                        | "_ctypes.CFuncPtr"
+                        | "_ctypes.CField"
+                ) =>
+        {
+            let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
+            if let Some(t) = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                return Ok(Some(t));
+            }
+            let flags = TypeFlags {
+                slots: None,
+                is_exception: false,
+                builtin_exc: false,
+            };
+            let t = TypeObject::create(
+                bare.clone(),
+                bare,
+                vec![object_class(interp)],
+                PyDict::new(),
+                flags,
+                None,
+            )
+            .map_err(|_| raise("TypeError", "cannot synthesize ctypes base class"))?;
+            *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
             Ok(Some(t))
         }
         // T1-d: catch-all — any remaining function-base (BuiltinFn or Function)
@@ -4328,13 +4393,28 @@ fn instance_attr(
     // and the re-entry looped to RecursionError.
     if !crate::interp::getattribute_no_hook_active() {
         if let Some((ga, _)) = t.lookup_with_owner("__getattr__") {
-            return call_value(
+            match call_value(
                 interp,
                 &module_frame(interp),
                 &ga,
                 &[obj.clone(), Value::Str(PyString::new(name))],
                 &[],
-            );
+            ) {
+                Ok(v) => return Ok(v),
+                Err(Flow::Raise(e)) if e.class == "AttributeError" => {
+                    // gh #344: mark that the user __getattr__ raised for
+                    // THIS name and record its message, so the generic
+                    // fallback re-raises the ORIGINAL text (CPython
+                    // semantics — the dlsym/dunder message survives).
+                    let msg = e.args.first().and_then(|v| match v {
+                        Value::Str(st) => Some(st.as_str().to_string()),
+                        _ => None,
+                    });
+                    crate::interp::getattr_raised_mark(name, &msg.unwrap_or_default());
+                    return Err(Flow::Raise(e));
+                }
+                Err(other) => return Err(other),
+            }
         }
     }
     // gh #260: __format__ answers on plain instances ONLY as a strict face —
@@ -4464,6 +4544,14 @@ fn instance_attr(
             }
         }
     }
+    // gh #344: a user __getattr__ that RAISED for this name must propagate
+    // ITS message (CPython semantics) — consume the mark and re-raise with
+    // the recorded text instead of the generic "'T' object has no attribute".
+    if let Some(msg) = crate::interp::getattr_raised_message(name) {
+        if !msg.is_empty() {
+            return Err(raise("AttributeError", msg));
+        }
+    }
     Err(raise(
         "AttributeError",
         format!("'{}' object has no attribute '{}'", t.name, name),
@@ -4514,6 +4602,23 @@ fn class_attr_get(
     t: &Arc<TypeRef>,
     name: &str,
 ) -> EResult {
+    // gh #344: ctypes simple-CData subclass classes carry the C-level
+    // param-protocol faces (from_param/set_type on pointers) — vendored
+    // ctypes.py's _reset_cache does POINTER(c_wchar).from_param =
+    // c_char_p.from_param. An inert identity classmethod is the honest
+    // v0 face (the C-level arg-conversion contract is a documented gap).
+    {
+        let is_cd = t
+            .mro
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == "_SimpleCData" || m.name == "_ctypes._SimpleCData");
+        if is_cd && (name == "from_param" || name == "set_type") {
+            let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "ctypes.from_param");
+            return Ok(Value::Obj(m));
+        }
+    }
     // type's own slots resolve FIRST (S-03-12: __name__, __bases__,
     // __mro__, __qualname__, __dict__ ...).
     match name {
@@ -6029,6 +6134,94 @@ pub fn instantiate(
             Some(std::sync::Arc::downgrade(t));
         *io.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(ns);
         return Ok(Value::Obj(io));
+    }
+    // gh #344: ctypes simple-CData subclasses (c_int/c_double/... from the
+    // vendored ctypes.py class bodies) construct through the native cdata
+    // face: the instance is an Opaque over the CVal registry with the
+    // SUBCLASS's name as the type (CPython: type(c_int(5)) is c_int, and
+    // its repr <c_int(5)> uses the subclass name). Detection: the MRO
+    // carries _SimpleCData (the _ctypes base).
+    let is_cdata_sub = t
+        .mro
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.name == "_SimpleCData" || m.name == "_ctypes._SimpleCData");
+    if is_cdata_sub {
+        let tname = t.name.clone();
+        let init_v = args.first();
+        return crate::ctypes_mod::make_cdata(&tname, init_v);
+    }
+    // gh #344: CFuncPtr subclasses (CFUNCTYPE(restype, *argtypes) prototypes,
+    // CDLL._FuncPtr). Construction with (function-address,) or (name, dll)
+    // parks the callable on an Opaque; CALLING the instance routes through
+    // the _FuncPtr call arm. No-arg prototype instantiation is inert.
+    let is_funcptr_sub = t
+        .mro
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.name == "CFuncPtr" || m.name == "_ctypes.CFuncPtr" || m.name == "_CFuncPtr");
+    if is_funcptr_sub {
+        let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "ctypes._FuncPtr");
+        if let Some(v) = args.first() {
+            // The vendored CDLL.__getitem__ constructs _FuncPtr((name, dll)).
+            // Resolve the symbol NOW (dlsym) so the instance carries the
+            // live <addr> + <sym> the call-through face reads; the dll
+            // handle rides args[1].
+            if let Value::Tuple(t) = v {
+                let sym_name = match t.0.first() {
+                    Some(Value::Str(st)) => Some(st.as_str().to_string()),
+                    _ => None,
+                };
+                let handle = match t.0.get(1) {
+                    Some(Value::Obj(dll)) => dll
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("_handle")))
+                        .and_then(|hv| match hv {
+                            Value::Int(n) => n.to_i64().map(|x| x as u64),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let (Some(sym), Some(hkey)) = (sym_name, handle) {
+                    match crate::ctypes_mod::dlsym_pub(hkey, &sym) {
+                        Ok(addr) => {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = a.set(Value::Str(PyString::new("<sym>")), Value::Str(PyString::new(sym)));
+                            let _ = a.set(Value::Str(PyString::new("<addr>")), Value::Int(ap_obj::Int::from_i64(addr)));
+                        }
+                        Err(msg) => {
+                            // CPython's _FuncPtr((name, dll)) ctor raises
+                            // AttributeError with the dlsym text — the
+                            // CDLL.__getattr__ contract the t5_ctypes
+                            // differential pins (A2).
+                            let _ = o;
+                            return Err(raise("AttributeError", msg));
+                        }
+                    }
+                }
+            } else {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new("<proto_addr>")), v.clone());
+            }
+        }
+        // Inherit the class-level _argtypes_/_restype_ (CFUNCTYPE sets them).
+        for an in ["_argtypes_", "_restype_"] {
+            if let Some(cv) = t.dict.get(&Value::Str(PyString::new(an))) {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new(an)), cv.clone());
+            }
+        }
+        return Ok(Value::Obj(o));
     }
     // T1-d (attr/_make.py _make_attr_tuple_class + twisted
     // _DeprecatedProperty): tuple/list/set/str/dict/property subclasses

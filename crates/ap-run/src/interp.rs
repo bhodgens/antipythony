@@ -4595,6 +4595,11 @@ pub(crate) fn eval_expr(
                 // Flow-only inference).
                 let fv = w112_attr_fallback(&o, name);
                 let _ = fv;
+                let mark_msg = crate::interp::getattr_raised_message_pub(name);
+                let mark_msg = match mark_msg {
+                    Some(m) if !m.is_empty() => Some(m),
+                    _ => None,
+                };
                 let msg = match &o {
                     // CPython 3.14 module attr-miss wording (issue #8 family;
                     // pinned byte-exactly in tests/corpus/values/V070).
@@ -4621,7 +4626,14 @@ pub(crate) fn eval_expr(
                         );
                     }
                 }
-                raise("AttributeError", msg)
+                if let Some(m) = mark_msg {
+                    // gh #344: a user __getattr__ that RAISED for this name
+                    // must propagate ITS message (CPython semantics) — the
+                    // ctypes CDLL face pins the dlsym/dunder dialect here.
+                    raise("AttributeError", m)
+                } else {
+                    raise("AttributeError", msg)
+                }
             })
         }
         Expr::Subscript(obj, key, line) => {
@@ -10938,6 +10950,23 @@ fn call_value_inner_impl(
                 ap_obj::ObjKind::BoundMethod => {
                     // v0 builtin-method dispatch: (receiver, name) -> methods.
                     // User bound methods (02.03, func present) skip the table.
+                    // gh #334: the sqlite3 bound-method markers minted by
+                    // native_attr carry <recv>/<mname> on their func marker —
+                    // dispatch FIRST (func is Some, so the plain v0 route
+                    // below would take the user-method path).
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if o.name.starts_with("sqlite3.Connection.")
+                        || o.name.starts_with("sqlite3.Cursor.")
+                    {
+                        if let Some(Value::Obj(fm)) =
+                            o.func.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            if let Some(r) = crate::builtins_modules::call_sqlite3_bound(&fm, args)
+                            {
+                                return r;
+                            }
+                        }
+                    }
                     if o.func.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
                         if let Some(recv) = o
                             .self_value
@@ -11020,10 +11049,86 @@ fn call_value_inner_impl(
                 ap_obj::ObjKind::Opaque if o.name == "_weakref_token" => {
                     Ok(crate::gcsupport::weakref_call(o))
                 }
+                // gh #334: the sqlite3 Connection/Cursor Opaque CALL face —
+                // a direct call of the OBJECT is a CPython TypeError (the
+                // METHOD calls route through the BoundMethod arm). cfg-gated
+                // (wasm has no native sqlite3 face).
+                #[cfg(not(target_arch = "wasm32"))]
+                ap_obj::ObjKind::Opaque
+                    if o.name == "sqlite3.Connection" || o.name == "sqlite3.Cursor" =>
+                {
+                    Err(raise(
+                        "TypeError",
+                        format!("'{}' object is not callable", o.name),
+                    ))
+                }
                 // 02.04 completion: WeakMethod token call -> the bound method
                 // while the receiver lives, None after (C-22).
                 ap_obj::ObjKind::Opaque if o.name == "_weakmethod_token" => {
                     Ok(crate::gcsupport::weakmethod_call(o))
+                }
+                // gh #344: the dlsym'd _FuncPtr marker (Opaque "ctypes._FuncPtr"
+                // carrying <addr>/<argtypes>/<restype>) CALLS through the raw
+                // address when argtypes are bound (the C-shim face); without
+                // argtypes the loud v0 gap stays.
+                ap_obj::ObjKind::Opaque if o.name == "ctypes._FuncPtr" => {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let g = |k: &str| attrs.get(&Value::Str(PyString::new(k)));
+                    let addr = g("<addr>").and_then(|v| match v {
+                        Value::Int(n) => n.to_i64().map(|x| x as usize),
+                        _ => None,
+                    });
+                    let type_key = |v: &Value| -> Option<String> {
+                        match v {
+                            Value::Str(st) => Some(st.as_str().to_string()),
+                            Value::Obj(cv) => {
+                                Some(cv.name.rsplit('.').next().unwrap_or(&cv.name).to_string())
+                            }
+                            _ => None,
+                        }
+                    };
+                    let argtype_names: Vec<String> = match g("argtypes") {
+                        Some(Value::Tuple(t)) => t.0.iter().filter_map(type_key).collect(),
+                        _ => Vec::new(),
+                    };
+                    let restype_name = g("restype").and_then(|v| type_key(&v));
+                    let sym = g("<sym>")
+                        .map(|v| match v {
+                            Value::Str(st) => st.as_str().to_string(),
+                            _ => String::new(),
+                        })
+                        .unwrap_or_default();
+                    drop(attrs);
+                    match (addr, argtype_names.is_empty()) {
+                        (Some(addr), false) => {
+                            let kinds: Vec<crate::ctypes_mod::CKind> = argtype_names
+                                .iter()
+                                .filter_map(|tn| {
+                                    crate::ctypes_mod::type_info(tn).map(|ci| ci.kind)
+                                })
+                                .collect();
+                            if kinds.len() != argtype_names.len() {
+                                return Err(raise(
+                                    "NotImplementedError",
+                                    format!(
+                                        "ctypes: unsupported argtype in {argtype_names:?} (v0 face)"
+                                    ),
+                                ));
+                            }
+                            crate::ctypes_mod::call_func_ptr(
+                                addr,
+                                &kinds,
+                                args,
+                                restype_name.as_deref(),
+                            )
+                        }
+                        _ => Err(raise(
+                            "NotImplementedError",
+                            format!(
+                                "ctypes: calling native function {sym:?} without bound argtypes is not supported (v0 face)"
+                            ),
+                        )),
+                    }
                 }
                 // 02.04: functools.cmp_to_key wrapper called on an item —
                 // park the item and return the SAME wrapper (CPython's K
@@ -17614,6 +17719,32 @@ pub fn getattribute_no_hook_pop() {
 }
 pub fn getattribute_no_hook_active() -> bool {
     GETATTR_NO_HOOK.with(|c| c.get() > 0)
+}
+
+// gh #344: a USER __getattr__ that RAISED must propagate its own message
+// (CPython semantics; the ctypes CDLL face depends on it for the dlerror
+// dialect). instance_attr marks the (name, message) on the miss; the
+// interp attr-miss arm consumes the mark and re-raises the original.
+thread_local! {
+    static GETATTR_RAISED: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+pub fn getattr_raised_mark(name: &str, message: &str) {
+    GETATTR_RAISED.with(|m| {
+        m.borrow_mut()
+            .insert(name.to_string(), message.to_string());
+    });
+}
+pub fn getattr_raised_take(name: &str) -> bool {
+    GETATTR_RAISED.with(|m| m.borrow_mut().remove(name).is_some())
+}
+pub fn getattr_raised_message(name: &str) -> Option<String> {
+    GETATTR_RAISED.with(|m| m.borrow_mut().remove(name))
+}
+/// interp-internal caller variant (the raw-attr path at ~L4600 lives in the
+/// same crate but a different closure-inference domain; same storage).
+pub fn getattr_raised_message_pub(name: &str) -> Option<String> {
+    getattr_raised_message(name)
 }
 
 /// protocol, __getattr__ included (`self.missing` inside an fget resolves
