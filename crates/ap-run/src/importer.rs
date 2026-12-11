@@ -3181,6 +3181,12 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // builtins.rs ABC_META_FLAVORED_REPR name-match on the native
             // Type face.
             "WeakKeyDictionary",
+            // gh #324 (seam fix): WeakValueDictionary flips to the vendored
+            // class NOW that ref-subclass __new__ chains get token-backed
+            // instances (the __object_new2__ seam) — the vendored class
+            // stores real KeyedRef instances (wd.data["a"].key/.callable()
+            // surface, byte-exact vs the oracle).
+            "WeakValueDictionary",
             // NOTE: WeakMethod stays NATIVE — its vendored class calls
             // super().__call__() on the synthesized ref base which lacks
             // the super context ("super(): no arguments"; gc_differential

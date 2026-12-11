@@ -139,6 +139,12 @@ pub fn weakref_ref(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
         .get(1)
         .cloned()
         .or_else(|| kwarg_value(kwargs, "callback").cloned());
+    // gh #324: a ref SUBCLASS construction (vendored KeyedRef.__new__ /
+    // user `class KR(ref)`) reaches the seam as ref.__new__(cls, ob, cb) —
+    // register the weakref entry with the CALLER-SUPPLIED token (the
+    // allocated subclass instance) so the instance answers the callable-ref
+    // surface (x() -> referent) like a plain token.
+    let pre_token = kwarg_value(kwargs, "__ap_pre_token__").cloned();
     let target_addr = target_addr_of(target);
     // s016: interned Type objects (list, dict, ...) are NOT GC-tracked
     // (interp.type_objects holds them), so a weak token reports dead at the
@@ -155,7 +161,10 @@ pub fn weakref_ref(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
         Some(Value::Str(x)) if x.as_str() == "_weakref_proxy" => "_weakref_proxy",
         _ => "_weakref_token",
     };
-    let token = PyObject::new(ap_obj::ObjKind::Opaque, token_name);
+    let token = match pre_token {
+        Some(Value::Obj(t)) => t,
+        _ => PyObject::new(ap_obj::ObjKind::Opaque, token_name),
+    };
     let entry_index = ap_gc::weakref_entry_count();
     let wseq = ap_gc::weakref_next_seq();
     {

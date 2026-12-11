@@ -27886,6 +27886,52 @@ pub fn call_native(
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
     match mod_name {
+        // gh #324: the _weakref stub's dotted markers dispatch here.
+        // _remove_dead_weakref(d, key) is the GC-callback removal seam the
+        // vendored weakref.py binds as _atomic_removal: dict values are
+        // weakrefs; a DEAD ref's entry is removed, an ALIVE one stays, a
+        // non-weakref value raises the oracle's TypeError.
+        "_weakref" => {
+            if fname == "_remove_dead_weakref" {
+                let Some(d) = args.first().cloned() else {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "_remove_dead_weakref needs a mapping",
+                    )));
+                };
+                let key = args.get(1).cloned().unwrap_or(Value::None);
+                let wr = match &d {
+                    Value::Dict(dd) => dd.get(&key),
+                    _ => None,
+                };
+                let Some(Value::Obj(o)) = wr else {
+                    return Some(Err(raise("KeyError", "missing key")));
+                };
+                let dead = if o.name == "_weakref_token"
+                    || o.name == "_weakref_proxy"
+                    || o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("__ap_weakref_instance__")
+                        .is_some()
+                {
+                    // gh #324 seam: ref-SUBCLASS instances are token-backed
+                    // (the __object_new2__ seam parks <target_addr>/<target_seq>).
+                    crate::gcsupport::weakref_call(&o.clone()).type_name() == "NoneType"
+                } else {
+                    return Some(Err(raise("TypeError", "not a weakref")));
+                };
+                if dead {
+                    if let Value::Dict(dd) = &d {
+                        let _ = dd.pop(&key);
+                    }
+                }
+                return Some(Ok(Value::None));
+            }
+            // getweakrefcount/getweakrefs/proxy route through the module face.
+            return crate::gcsupport::call_weakref(fname, args, kwargs);
+        }
         // 02.07: threading + queue take the CURRENT interpreter handle.
         "threading" => {
             let interp = current_interp();

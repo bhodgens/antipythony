@@ -6995,6 +6995,18 @@ fn call_value_inner(
     result
 }
 
+/// gh #324: does this TypeObject's MRO carry the synthesized weakref `ref`
+/// base (gcsupport's Type face named "ref")? The vendored weakref.py
+/// subclasses (`KeyedRef(ref)`, `WeakMethod(ref)`) and user `class KR(ref)`
+/// synthesize it via the native-base rule; a ref-subclass __new__ chain must
+/// hand back a token-backed instance (see the __object_new2__ seam).
+fn ref_base_in_mro(t: &std::sync::Arc<ap_obj::classes::TypeRef>) -> bool {
+    if t.name == "ref" {
+        return false; // the exact ref Type constructs through call_type_ctor
+    }
+    t.mro.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|m| m.name == "ref")
+}
+
 fn call_value_inner_impl(
     interp: &Arc<Interpreter>,
     caller: &Arc<Frame>,
@@ -10232,6 +10244,46 @@ fn call_value_inner_impl(
                         if let Some(t) = crate::classes::type_of(interp, &subject) {
                             let obj = crate::classes::alloc_instance(&t);
                             park_str_payload_for(&t, &obj, args.get(1));
+                            // gh #324 seam: a ref-SUBCLASS __new__ chain
+                            // (vendored KeyedRef(ref) / user KR(ref)) ends
+                            // here — object.__new__ resolved from the
+                            // synthesized ref base. Register the real weakref
+                            // entry with the ALLOCATED INSTANCE as the token
+                            // (args[1] = target, args[2] = callback) so the
+                            // instance answers the callable-ref surface;
+                            // without this the instance loses the ref token
+                            // machinery (wd["a"] on a WeakValueDictionary
+                            // died: "'KeyedRef' object is not callable").
+                            if ref_base_in_mro(&t) {
+                                if let Value::Obj(io) = &obj {
+                                    let tval = args.get(1).cloned().unwrap_or(Value::None);
+                                    let cb = args.get(2).cloned().unwrap_or(Value::None);
+                                    let cb_arg = if cb.type_name() == "NoneType" {
+                                        None
+                                    } else {
+                                        Some(cb)
+                                    };
+                                    let mut a2 = vec![tval];
+                                    if let Some(c) = cb_arg {
+                                        a2.push(c);
+                                    }
+                                    a2.push(Value::Obj(io.clone())); // __ap_pre_token__
+                                    let kwargs2 = vec![(
+                                        "__ap_pre_token__".to_string(),
+                                        Value::Obj(io.clone()),
+                                    )];
+                                    let _ =
+                                        crate::gcsupport::weakref_ref(&a2, &kwargs2);
+                                    let _ = io
+                                        .attrs
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .set(
+                                            Value::Str(PyString::new("__ap_weakref_instance__")),
+                                            Value::Bool(true),
+                                        );
+                                }
+                            }
                             return Ok(obj);
                         }
                         return Ok(Value::None);
@@ -10241,7 +10293,39 @@ fn call_value_inner_impl(
                     if o.name == "__object_new2__" {
                         let subject = args.first().cloned().unwrap_or(Value::None);
                         if let Some(t) = crate::classes::type_of(interp, &subject) {
-                            return Ok(crate::classes::alloc_instance(&t));
+                            let obj = crate::classes::alloc_instance(&t);
+                            // gh #324 seam: same ref-subclass posture as the
+                            // payload-parking arm above.
+                            if ref_base_in_mro(&t) {
+                                if let Value::Obj(io) = &obj {
+                                    let tval = args.get(1).cloned().unwrap_or(Value::None);
+                                    let cb = args.get(2).cloned().unwrap_or(Value::None);
+                                    let cb_arg = if cb.type_name() == "NoneType" {
+                                        None
+                                    } else {
+                                        Some(cb)
+                                    };
+                                    let mut a2 = vec![tval];
+                                    if let Some(c) = cb_arg {
+                                        a2.push(c);
+                                    }
+                                    let kwargs2 = vec![(
+                                        "__ap_pre_token__".to_string(),
+                                        Value::Obj(io.clone()),
+                                    )];
+                                    let _ =
+                                        crate::gcsupport::weakref_ref(&a2, &kwargs2);
+                                    let _ = io
+                                        .attrs
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .set(
+                                            Value::Str(PyString::new("__ap_weakref_instance__")),
+                                            Value::Bool(true),
+                                        );
+                                }
+                            }
+                            return Ok(obj);
                         }
                         return Ok(Value::None);
                     }
@@ -10921,6 +11005,19 @@ fn call_value_inner_impl(
                     crate::classes::instantiate(interp, f, &t, args, kwargs)
                 }
                 ap_obj::ObjKind::UserInstance => {
+                    // gh #324: a ref-subclass instance (KeyedRef/WeakMethod/
+                    // user KR) IS a callable weak reference when the
+                    // __object_new2__ seam registered it — alive -> referent,
+                    // dead -> None (the _weakref_token arm's contract).
+                    if o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("__ap_weakref_instance__")
+                        .is_some()
+                    {
+                        return Ok(crate::gcsupport::weakref_call(o));
+                    }
                     // __call__ protocol (S-03-23): type lookup, not instance.
                     if let Some((cf, _)) = crate::classes::special_lookup(interp, f, "__call__") {
                         let mut full = vec![f.clone()];
