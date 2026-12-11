@@ -2204,13 +2204,6 @@ pub fn mint_instancemethod_block(func_block: CeHandle) -> CeHandle {
     raw as CeHandle
 }
 
-// ---------------------------------------------------------------------------
-// gh #347 build-gate stub REMOVED: the branch merged origin/main (d6955eb2),
-// whose exports_pyfunc carries the real foreign-fn doc readback face
-// (pycfunc_doc_for at :678, foreign_fn_blocks cache + block_registry def
-// readback) — the base-snapshot stub duplicated it (E0428).
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod t5cppfn_roundtrip {
     #[test]
