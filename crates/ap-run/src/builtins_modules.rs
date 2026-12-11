@@ -27844,6 +27844,15 @@ pub fn call_native(
                 None => Some(Err(raise("RuntimeError", "no interpreter on this thread"))),
             }
         }
+        // gh #340: _thread raw-primitive dispatch (stub module markers are
+        // "_thread.<fn>").
+        "_thread" => {
+            let interp = current_interp();
+            match interp {
+                Some(i) => crate::threading_call::call__thread(&i, fname, args, kwargs),
+                None => Some(Err(raise("RuntimeError", "no interpreter on this thread"))),
+            }
+        }
         "math" => call_math(fname, args, kwargs),
         // T5-R2 restore: native _ctypes markers (_ctypes.CDLL / dlopen /
         // dlsym / dlclose). torch calls CDLL(path, mode=ctypes.RTLD_GLOBAL)

@@ -2801,6 +2801,78 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     // through the normal Type-instantiate path (the dict __enter__/__exit__
     // markers ride), so the old ctor-routing marker is unnecessary here.
     let _ = ns.set(s("RLock"), lock_class_value.clone());
+    // gh #340: full CPython 3.14 _thread dir() face. Names whose BEHAVIOR is
+    // reachable on this engine (ident/native_id/stack_size/timeout/lock
+    // types) bind real dispatch; the raw-thread faces route through the
+    // threading scheduler via the "_thread" call_native arm; interpreter-
+    // internal names (main-interpreter identity, excepthook plumbing) are
+    // inert placeholders with correct kinds.
+    for f in [
+        "start_new_thread",
+        "start_new",
+        "start_joinable_thread",
+        "exit",
+        "exit_thread",
+        "interrupt_main",
+        "_count",
+        "_get_main_thread_ident",
+        "_get_name",
+        "set_name",
+        "get_native_id",
+        "stack_size",
+        "daemon_threads_allowed",
+        "_shutdown",
+        "_excepthook",
+        "_make_thread_handle",
+    ] {
+        let _ = ns.set(s(f), crate::builtins_modules::marker(&format!("_thread.{f}")));
+    }
+    // C-accel kind faces (CPython: builtin_function_or_method).
+    for f in ["exit", "get_native_id", "stack_size"] {
+        if let Value::Obj(o) = ns.get(&s(f)).unwrap_or(Value::None) {
+            o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(s("__ap_cfunc__"), Value::None);
+        }
+    }
+    // TIMEOUT_MAX: the CPython 9223372036.0 pin (same as threading).
+    let _ = ns.set(s("TIMEOUT_MAX"), Value::Float(9223372036.0));
+    // LockType == the lock type (CPython identity: _thread.LockType is
+    // _thread.lock); allocate() is the same ctor under the old name.
+    let _ = ns.set(s("LockType"), lock_class_value.clone());
+    // gh #340: CPython _thread.lock IS the lock type (dir kind "type").
+    let _ = ns.set(s("lock"), lock_class_value.clone());
+    // CPython: __package__ is '' for a top-level extension module.
+    let _ = ns.set(s("__package__"), s(""));
+    let alloc2 = crate::builtins_modules::marker("threading.Lock");
+    if let Value::Obj(oo) = &alloc2 {
+        oo.attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s("__ap_cfunc__"), Value::None);
+    }
+    let _ = ns.set(s("allocate"), alloc2);
+    // error: CPython _thread.error IS RuntimeError (identity).
+    if let Some(ev) = crate::classes::exc_class_value(interp, "RuntimeError") {
+        let _ = ns.set(s("error"), ev);
+    }
+    // _ExceptHookArgs / _ThreadHandle / _local / _is_main_interpreter /
+    // _NAME_MAXLEN — namespace/type placeholders with correct kinds.
+    let _ = ns.set(
+        s("_ExceptHookArgs"),
+        crate::builtins_modules::interned_type_pub("ExceptHookArgs"),
+    );
+    let _ = ns.set(
+        s("_ThreadHandle"),
+        crate::builtins_modules::interned_type_pub("_ThreadHandle"),
+    );
+    let _ = ns.set(s("_local"), crate::builtins_modules::interned_type_pub("local"));
+    let _ = ns.set(
+        s("_is_main_interpreter"),
+        crate::builtins_modules::marker("_thread._is_main_interpreter"),
+    );
+    let _ = ns.set(s("_NAME_MAXLEN"), crate::builtins_modules::i(64));
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -3381,7 +3453,7 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 // C faces onto the surviving ns post-share (the cfunc
                 // markers dispatch to the same call_heapq surface the
                 // native module used, so behavior is identical).
-                if name == "heapq" {
+if name == "heapq" {
                     for n in [
                         "heappush",
                         "heappop",
