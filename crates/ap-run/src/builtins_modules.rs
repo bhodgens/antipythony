@@ -28142,6 +28142,35 @@ pub fn call_native(
         // gh #339: the posix face's callables ride call_os's dispatch (same
         // C-callable band; the splitroot/_fcopyfile rows live there).
         "posix" => call_os(fname, args, kwargs),
+        // gh #346: faulthandler's delegating markers — dispatch to the
+        // parked no-op bodies (zero-arg calls miss the marker_obj unwrap in
+        // call_native_marker_impl's delegate arm).
+        "faulthandler" => {
+            if let Some(mv) = crate::importer::sys_modules_get("faulthandler") {
+                if let Value::Obj(mo) = &mv {
+                    if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                        // Unwrap the delegating marker to its parked no-op
+                        // body — calling the marker re-enters this dispatch.
+                        if let Some(marker) = ns.get(&s(fname)) {
+                            if let Value::Obj(mko) = &marker {
+                                if let Some(target) = mko
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&s("<delegate>"))
+                                {
+                                    return Some(crate::interp::call_value_pub2(
+                                        &target, args, kwargs,
+                                    ));
+                                }
+                            }
+                            return Some(crate::interp::call_value_pub2(&marker, args, kwargs));
+                        }
+                    }
+                }
+            }
+            None
+        }
         // T5 forkexec (gh #62): _posixsubprocess.fork_exec rides the same
         // dotted-marker dispatch.
         "_posixsubprocess" => call__posixsubprocess_full(fname, args, kwargs),

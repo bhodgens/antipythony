@@ -3156,8 +3156,8 @@ path = "faulthandler.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "9ea6ae79a17075bd4d88ba2bc5531c83910f01a37202b2500d01c6325f1a3f93"
-note = "antipythony deviation shim with no CPython counterpart: faulthandler stub (v0); native traceback dump is inert under our runtime. pytest imports it for the faulthandler plugin; names provided as no-ops."
+deviated_sha256 = "960637192d3152859fc8032b739afc6ec2e7df9352fd97e1cbcb388f69b9eca0"
+note = "antipythony deviation shim with no CPython counterpart: faulthandler stub (v0); native traceback dump is inert under our runtime. pytest imports it for the faulthandler plugin; names provided as no-ops. gh #346: carries the full oracle dir() surface (7 private rows added, no __all__) and stateful enable/is_enabled; kind flips (function -> builtin_function_or_method) ride the delegating-marker rebind at vendored-import completion."
 
 
 [[file]]

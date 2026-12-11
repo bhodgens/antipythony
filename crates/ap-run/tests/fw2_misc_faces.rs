@@ -113,6 +113,23 @@ print(os.path.join("a", "b"))
         "256\nFalse False False\nTrue 8 29\nposix ('', '/', 'usr/local/bin')\n('', '/', 'usr/local/bin') ('', '', 'rel/path')\nFalse False True\nTrue True True\na/b\n",
         0,
     ),
+    // ---------------- gh #346: misc small-face remainder ----------------
+    (
+        "misc_346_faces",
+        r#"
+import gc, time, marshal, atexit, faulthandler, _ast, _weakref
+import xmlrpc.client, gzip, pydoc
+print(type(gc.get_count).__name__, type(time.time).__name__, type(marshal.dumps).__name__, type(atexit.register).__name__)
+print(type(faulthandler.dump_traceback).__name__, type(faulthandler._sigabrt).__name__)
+print(faulthandler.dump_traceback(), faulthandler.enable(), faulthandler.is_enabled())
+print(type(_weakref.ReferenceType).__name__, type(_weakref.ProxyType).__name__, type(_weakref.CallableProxyType).__name__)
+print(hasattr(_ast, "TypeIgnore"), hasattr(_ast, "type_param"), hasattr(_ast, "NodeVisitor"), hasattr(_ast, "walk"))
+print(type(gzip.GzipFile).__name__, type(xmlrpc.client.GzipDecodedResponse).__name__)
+print(type(pydoc.deque).__name__)
+"#,
+        "builtin_function_or_method builtin_function_or_method builtin_function_or_method builtin_function_or_method\nbuiltin_function_or_method builtin_function_or_method\nNone None True\ntype type type\nTrue True False False\nABCMeta ABCMeta\ntype\n",
+        0,
+    ),
 ];
 
 fn run_engine(src: &str) -> (String, String, i32) {

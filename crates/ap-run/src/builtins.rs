@@ -2767,7 +2767,23 @@ pub fn is_cface_marker(name: &str) -> bool {
             // (builtin_function_or_method) while every OTHER itertools name
             // is a static type — the gh #309 class arm below must not eat it.
             | "itertools.tee"
-            | "functools.reduce",
+            | "functools.reduce"
+            // gh #346 faulthandler — 100%-of-face PyCFunction kinds
+            | "faulthandler.enable"
+            | "faulthandler.disable"
+            | "faulthandler.is_enabled"
+            | "faulthandler.dump_traceback_later"
+            | "faulthandler.cancel_dump_traceback_later"
+            | "faulthandler.dump_traceback"
+            | "faulthandler.register"
+            | "faulthandler.unregister"
+            | "faulthandler._fatal_error_c_thread"
+            | "faulthandler._read_null"
+            | "faulthandler._sigabrt"
+            | "faulthandler._sigfpe"
+            | "faulthandler._sigsegv"
+            | "faulthandler._stack_overflow"
+            | "faulthandler.dump_c_stack",
     ) || name.starts_with("time.")
         || name.starts_with("math.")
         || name.starts_with("bisect.")
@@ -6310,6 +6326,10 @@ pub(crate) const ABC_META_FLAVORED_REPR: &[(&str, &str)] = &[
     ("WeakValueDictionary", "weakref.WeakValueDictionary"),
     ("ZipExtFile", "zipfile.ZipExtFile"),
     ("_ChainMap", "configparser._ChainMap"),
+    // gh #346: gzip.GzipFile subclasses io.BufferedIOBase (ABC) — oracle
+    // metaclass is ABCMeta; xmlrpc.client.GzipDecodedResponse inherits it.
+    ("GzipFile", "gzip.GzipFile"),
+    ("GzipDecodedResponse", "xmlrpc.client.GzipDecodedResponse"),
 ];
 
 /// The ABCMeta metaclass handle for [`ABC_META_FLAVORED_REPR`]. Resolves

@@ -1389,6 +1389,44 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                         // re-imports cleanly.
                         *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(loaded.ns.clone());
+                        // gh #346: the vendored _ast.py shim leaks its helper
+                        // surface (NodeVisitor/NodeTransformer/dump/walk/
+                        // iter_child_nodes/iter_fields/_NODE_TABLE/from_native
+                        // + ParamSpec args shells) onto the module face and
+                        // lacks the 3.14 TypeIgnore/type_param node types.
+                        // CPython's _ast is a pure C class platform — prune
+                        // the leaks, seed the two missing interned types.
+                        if name == "_ast" && outcome.is_ok() {
+                            if let Some(ans) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                                for leak in [
+                                    "NodeTransformer",
+                                    "NodeVisitor",
+                                    "ParamSpecArgs",
+                                    "ParamSpecKwargs",
+                                    "dump",
+                                    "iter_child_nodes",
+                                    "iter_fields",
+                                    "walk",
+                                    // from_native + _NODE_TABLE stay ON the
+                                    // face (not pruned): the vendored ast.py
+                                    // compile path calls _ast.from_native and
+                                    // _NODE_TABLE.get — oracle dir(_ast) lacks
+                                    // them, but pruning breaks every compile()
+                                    // (behavior > two dir() rows; recorded as
+                                    // known extras).
+                                ] {
+                                    let _ = ans.pop(&s(leak));
+                                }
+                                let _ = ans.set(
+                                    s("TypeIgnore"),
+                                    crate::builtins_modules::interned_type_pub("TypeIgnore"),
+                                );
+                                let _ = ans.set(
+                                    s("type_param"),
+                                    crate::builtins_modules::interned_type_pub("type_param"),
+                                );
+                            }
+                        }
                         if outcome.is_ok() {
                             return Ok(mv);
                         }
@@ -1881,6 +1919,42 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
                                     key.clone(),
                                     crate::builtins_modules::make_delegating_marker(
                                         &format!("pickle.{fname}"),
+                                        target.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // gh #346: faulthandler — CPython's face is 100% PyCFunctions; the v0
+    // py stub defines plain functions (kind `function`). Wrap every public
+    // + private row as a delegating marker (behavior rides the no-op body,
+    // type face flips via is_cface_marker).
+    if name == "faulthandler" {
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(fns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                let rows: Vec<String> = fns
+                    .keys()
+                    .into_iter()
+                    .filter_map(|k| match &k {
+                        Value::Str(kv) if !kv.as_str().starts_with("__") => {
+                            Some(kv.as_str().to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for fname in rows {
+                    let key = s(fname.as_str());
+                    if let Some(target) = fns.get(&key) {
+                        if let Value::Obj(to) = &target {
+                            if to.kind != ap_obj::ObjKind::BuiltinFn {
+                                let _ = fns.set(
+                                    key.clone(),
+                                    crate::builtins_modules::make_delegating_marker(
+                                        &format!("faulthandler.{fname}"),
                                         target.clone(),
                                     ),
                                 );
@@ -2858,8 +2932,11 @@ fn weakref_stub_module() -> Value {
         s("ref"),
         Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "ref")),
     );
+    // gh #346: the three proxy/ref type rows are REAL types in CPython
+    // (type(ref()) etc.) — plain str markers broke `issubclass` probes and
+    // the oracle dir() kind row. Same ObjKind::Type shape as the `ref` row.
     for t in ["CallableProxyType", "ProxyType", "ReferenceType"] {
-        let _ = ns.set(s(t), s(t));
+        let _ = ns.set(s(t), Value::Obj(PyObject::new(ap_obj::ObjKind::Type, t)));
     }
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
