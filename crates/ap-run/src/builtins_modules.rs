@@ -3395,6 +3395,85 @@ fn build_colorize(_i: &crate::frame::Interpreter) -> Value {
     fn1(&ns, "_colorize", "get_theme_no_color");
     fn1(&ns, "_colorize", "decolor");
     fn1(&ns, "_colorize", "colorize");
+    // gh #336 (doctest import chain): vendored doctest imports
+    // `from _colorize import ANSIColors`. CPython's class carries the full
+    // ANSI escape table; the no-color v0 theme answers the empty string for
+    // every code (the same inert-theme posture as get_theme above).
+    if let Some(interp) = current_interp() {
+        let t = ap_obj::classes::TypeObject::create(
+            "ANSIColors".to_string(),
+            "_colorize.ANSIColors".to_string(),
+            vec![crate::classes::object_class(&interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        )
+        .expect("_colorize.ANSIColors mro");
+        let codes: &[(&str, &str)] = &[
+            ("BOLD", "\u{1b}[1m"),
+            ("RESET", "\u{1b}[0m"),
+            ("BLACK", "\u{1b}[30m"),
+            ("RED", "\u{1b}[31m"),
+            ("GREEN", "\u{1b}[32m"),
+            ("YELLOW", "\u{1b}[33m"),
+            ("BLUE", "\u{1b}[34m"),
+            ("MAGENTA", "\u{1b}[35m"),
+            ("CYAN", "\u{1b}[36m"),
+            ("WHITE", "\u{1b}[37m"),
+            ("GREY", "\u{1b}[90m"),
+            ("INTENSE_BLACK", "\u{1b}[90m"),
+            ("INTENSE_RED", "\u{1b}[91m"),
+            ("INTENSE_GREEN", "\u{1b}[92m"),
+            ("INTENSE_YELLOW", "\u{1b}[93m"),
+            ("INTENSE_BLUE", "\u{1b}[94m"),
+            ("INTENSE_MAGENTA", "\u{1b}[95m"),
+            ("INTENSE_CYAN", "\u{1b}[96m"),
+            ("INTENSE_WHITE", "\u{1b}[97m"),
+            ("BACKGROUND_BLACK", "\u{1b}[40m"),
+            ("BACKGROUND_RED", "\u{1b}[41m"),
+            ("BACKGROUND_GREEN", "\u{1b}[42m"),
+            ("BACKGROUND_YELLOW", "\u{1b}[43m"),
+            ("BACKGROUND_BLUE", "\u{1b}[44m"),
+            ("BACKGROUND_MAGENTA", "\u{1b}[45m"),
+            ("BACKGROUND_CYAN", "\u{1b}[46m"),
+            ("BACKGROUND_WHITE", "\u{1b}[47m"),
+            ("INTENSE_BACKGROUND_BLACK", "\u{1b}[100m"),
+            ("INTENSE_BACKGROUND_RED", "\u{1b}[101m"),
+            ("INTENSE_BACKGROUND_GREEN", "\u{1b}[102m"),
+            ("INTENSE_BACKGROUND_YELLOW", "\u{1b}[103m"),
+            ("INTENSE_BACKGROUND_BLUE", "\u{1b}[104m"),
+            ("INTENSE_BACKGROUND_MAGENTA", "\u{1b}[105m"),
+            ("INTENSE_BACKGROUND_CYAN", "\u{1b}[106m"),
+            ("INTENSE_BACKGROUND_WHITE", "\u{1b}[107m"),
+        ];
+        for (k, code) in codes {
+            let _ = t.dict.set(s(*k), s(*code));
+        }
+        for color in ["BLACK", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN", "WHITE"] {
+            let bold = format!("BOLD_{color}");
+            let num = match color {
+                "BLACK" => 30,
+                "RED" => 31,
+                "GREEN" => 32,
+                "YELLOW" => 33,
+                "BLUE" => 34,
+                "MAGENTA" => 35,
+                "CYAN" => 36,
+                _ => 37,
+            };
+            let _ = t.dict.set(s(&bold), s(format!("\u{1b}[1;{num}m").as_str()));
+        }
+        let _ = t.dict.set(s("__module__"), s("_colorize"));
+        let cls = ap_obj::classes::make_class_value(t);
+        let _ = ns.set(s("ANSIColors"), cls.clone());
+        // NoColors = ANSIColors(): a plain instance (all attrs answer the
+        // class-level codes; the no-color face keeps them for API parity).
+        let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "ANSIColors");
+        *inst.type_ref.write().unwrap_or_else(|p| p.into_inner()) =
+            Some(std::sync::Weak::new());
+        let _ = ns.set(s("NoColors"), Value::Obj(inst));
+        let _ = interp;
+    }
     finish(m, ns)
 }
 
