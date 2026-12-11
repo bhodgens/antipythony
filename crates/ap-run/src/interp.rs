@@ -11558,6 +11558,13 @@ fn call_type_ctor(
         return crate::builtins_modules::call_native("itertools", "batched", args, kwargs)
             .unwrap_or_else(|| Ok(Value::None));
     }
+    // gh #288: hashlib.blake2b/blake2s are CLASSES (`<class '_blake2.…'>`);
+    // the interned Type face calls route into the existing call_hashlib
+    // ctor arms (keyed dispatch — the face kind changed, not the engine).
+    if name == "blake2b" || name == "blake2s" {
+        return crate::builtins_modules::call_hashlib(name, args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
     // gh #326: zlib._ZlibDecompressor(wbits) — the streaming decompressor
     // TYPE; construction mints the Opaque instance over the flate2 state.
     if name == "_ZlibDecompressor" {

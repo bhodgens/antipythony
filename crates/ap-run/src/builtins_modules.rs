@@ -20761,6 +20761,12 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     // (adapted from RustPython crates/stdlib/src/hashlib.rs HASH_ALGORITHMS,
     // MIT — the algorithm layer only; the PyHasher object model is excluded
     // per the needs-redesign list). new() resolves by name like CPython.
+    // gh #288 (kind faces): the C-digest constructors (md5/sha1/sha2/sha3/
+    // shake) stay default BuiltinFn markers — that kind reports
+    // builtin_function_or_method, the oracle kind for the _hashlib-backed
+    // faces. `new` and `file_digest` are DEFS in CPython's hashlib.py
+    // (kind `function`) — the marker keeps the call dispatch while
+    // kind_override=2 re-types the face.
     for n in [
         "md5",
         "sha1",
@@ -20774,12 +20780,82 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
         "sha3_512",
         "shake_128",
         "shake_256",
-        "blake2b",
-        "blake2s",
         "new",
     ] {
         fn1(&ns, "hashlib", n);
     }
+    // gh #288: blake2b/blake2s are CLASSES in CPython (`<class
+    // '_blake2.blake2b'>`, OpenSSL/_blake2-backed). The interned Type face
+    // carries the bare __name__ + the qualified repr; calls route through
+    // call_type_ctor's blake2b/blake2s arm into call_hashlib (same ctor
+    // surface the fn markers used — keyed dispatch, face kind only).
+    for n in ["_blake2.blake2b", "_blake2.blake2s"] {
+        let _ = ns.set(s(n.rsplit('.').next().unwrap_or(n)), interned_type_pub(n));
+    }
+    // gh #208 landed the KDF + file-digest surface; gh #288 re-faces it:
+    // file_digest is a DEF in hashlib.py (`function`), pbkdf2_hmac/scrypt
+    // are _hashlib C faces (default BuiltinFn kind is the oracle kind).
+    for n in ["pbkdf2_hmac", "scrypt", "file_digest"] {
+        fn1(&ns, "hashlib", n);
+    }
+    for n in ["new", "file_digest"] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            fo.kind_override
+                .store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // gh #288: the hashlib.py-private faces + __all__. __all__ is the
+    // oracle's exact list (python3.14.7); the private helpers report the
+    // module-body kinds (set / dict / function). _hashlib binds the REAL
+    // registry module (CPython: hashlib imports it; identity matters for
+    // hmac's `import _hashlib as _hashopenssl` probes).
+    if let Some(interp) = current_interp() {
+        if let Ok(hv) = crate::importer::import_module(&interp, "_hashlib") {
+            let _ = ns.set(s("_hashlib"), hv);
+        }
+    }
+    {
+        let blake_names: Vec<Value> = ["blake2b", "blake2s"].iter().map(|n| s(*n)).collect();
+        let block_ctor = Value::Set(frozenset_of(blake_names.clone()));
+        let _ = ns.set(s("__block_openssl_constructor"), block_ctor);
+        let cache = PyDict::new_unregistered();
+        for n in ["blake2b", "blake2s"] {
+            let _ = cache.set(s(n), interned_type_pub(&format!("_blake2.{n}")));
+        }
+        let cache = Value::Dict(std::sync::Arc::new(cache));
+        let _ = ns.set(s("__builtin_constructor_cache"), cache);
+    }
+    fn1(&ns, "hashlib", "__get_builtin_constructor");
+    if let Some(Value::Obj(fo)) = ns.get(&s("__get_builtin_constructor")) {
+        fo.kind_override
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+    // gh #288: __all__ is the oracle's exact list.
+    let all_names: Vec<Value> = [
+        "algorithms_available",
+        "algorithms_guaranteed",
+        "blake2b",
+        "blake2s",
+        "file_digest",
+        "md5",
+        "new",
+        "pbkdf2_hmac",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha3_224",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+        "sha512",
+        "shake_128",
+        "shake_256",
+    ]
+    .iter()
+    .map(|n| s(*n))
+    .collect();
+    let _ = ns.set(s("__all__"), tuple(all_names));
     // CPython 3.14: algorithms_guaranteed is a set of the always-present
     // names; algorithms_available is OpenSSL's list (superset). We pin both
     // to the exact set python3.14.7-darwin reports as guaranteed; available
@@ -20804,12 +20880,6 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     .iter()
     .map(|n| s(*n))
     .collect();
-    // gh #208: the KDF + file-digest surface (CPython 3.14 hashlib module
-    // face; pbkdf2_hmac/scrypt land in _hashlib on CPython, file_digest in
-    // hashlib.py — all three are plain module attributes either way).
-    for n in ["pbkdf2_hmac", "scrypt", "file_digest"] {
-        fn1(&ns, "hashlib", n);
-    }
     ns_const(
         &ns,
         "algorithms_guaranteed",
