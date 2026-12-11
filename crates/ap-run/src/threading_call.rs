@@ -1963,11 +1963,28 @@ pub fn build_queue_module(interp: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in ["heappop", "heappush"] {
-        let _ = ns.set(
-            s(n),
-            crate::builtins_modules::marker(&format!("queue.{n}")),
-        );
+    // gh #304: heappush/heappop keep the C builtin face (queue.py imports
+    // them from heapq); `time` is the C builtin monotonic via the
+    // `from time import monotonic as time` rebind (was missing entirely).
+    if let Some(p) = crate::builtins_modules::get_or_make_module_cached("heapq") {
+        if let Value::Obj(co) = &p {
+            if let Some(cns) = &*co.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for n in ["heappop", "heappush"] {
+                    if let Some(f) = cns.get(&s(n)) {
+                        let _ = ns.set(s(n), f.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(p) = crate::builtins_modules::get_or_make_module_cached("time") {
+        if let Value::Obj(co) = &p {
+            if let Some(cns) = &*co.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(f) = cns.get(&s("monotonic")) {
+                    let _ = ns.set(s("time"), f.clone());
+                }
+            }
+        }
     }
     let _ = ns.set(
         s("__all__"),
