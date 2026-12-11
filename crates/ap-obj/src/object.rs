@@ -646,9 +646,7 @@ impl PyObject {
             // gh #316 face: C-function face markers render CPython's
             // `<built-in function NAME>`; the struct.Struct class-face
             // marker renders the qualified class repr.
-            ObjKind::BuiltinFn
-                if self.name.starts_with("__ap_cfn__.") =>
-            {
+            ObjKind::BuiltinFn if self.name.starts_with("__ap_cfn__.") => {
                 let bare = self
                     .name
                     .rsplit_once('.')

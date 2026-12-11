@@ -23,15 +23,15 @@
 
 use std::sync::Arc;
 
+use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Value};
-use ap_obj::PyObject;
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter};
-use crate::interp::{exec_block, FnRegistry};
-use crate::{builtins, builtins_modules, Flow};
+use crate::interp::{FnRegistry, exec_block};
+use crate::{Flow, builtins, builtins_modules};
 
 type EResult = Result<Value, Flow>;
 

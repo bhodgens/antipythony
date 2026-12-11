@@ -25,7 +25,7 @@ use std::ffi::{c_char, c_int, c_void};
 
 use crate::capsule_ctx;
 use crate::ffi_types::PyObjPtr;
-use crate::state::{err_set, from_value, CeHandle, CePayload};
+use crate::state::{CeHandle, CePayload, err_set, from_value};
 use ap_obj::value::Value;
 
 // ---------------------------------------------------------------------------
@@ -159,11 +159,7 @@ pub unsafe extern "C" fn PyCapsule_IsValid(o: PyObjPtr, name: *const c_char) -> 
         )
     };
     let has = capsule_ctx::capsule_name_of(&v);
-    if has == want {
-        1
-    } else {
-        0
-    }
+    if has == want { 1 } else { 0 }
 }
 
 /// PyCapsule_GetPointer(capsule, name) — the pointer; on a name mismatch
@@ -574,10 +570,6 @@ trait NonNullExt {
 
 impl NonNullExt for CeHandle {
     fn non_null(self) -> Option<Self> {
-        if self.is_null() {
-            None
-        } else {
-            Some(self)
-        }
+        if self.is_null() { None } else { Some(self) }
     }
 }
