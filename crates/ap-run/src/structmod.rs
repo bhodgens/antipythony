@@ -6,6 +6,7 @@
 //! beyond the fixed-width scalar formats. Wire formats: big-endian default
 //! (`>`/`!`/`@`/`=`), `<` little-endian; scalars b/B/h/H/i/I/l/L/q/Q/?/x.
 
+use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Tuple, Value};
 
@@ -704,7 +705,62 @@ pub(crate) fn struct_ctor(args: &[Value]) -> Option<crate::builtins_modules::BRe
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "struct.Struct");
     {
         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = attrs.set(s("<fmt>"), Value::Str(PyString::new(fmt)));
+        let _ = attrs.set(s("<fmt>"), Value::Str(PyString::new(fmt.clone())));
+        // gh #316 (Struct class face): park a REAL "Struct" TypeRef on the
+        // instance (class_ref) — type(st)/st.__class__/type_of consult it
+        // the same way stream Opaques do (CPython: type(Struct('<iH')) is
+        // _struct.Struct, __name__ "Struct", __module__ "_struct").
+        if let Some(interp) = crate::builtins_modules::current_interp() {
+            thread_local! {
+                static STRUCT_TY: std::cell::RefCell<Option<std::sync::Arc<ap_obj::classes::TypeObject>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let ty = STRUCT_TY.with(|c| {
+                let mut b = c.borrow_mut();
+                if b.is_none() {
+                    let t = ap_obj::classes::TypeObject::create(
+                        "Struct".to_string(),
+                        "Struct".to_string(),
+                        vec![crate::classes::object_class(&interp)],
+                        PyDict::new(),
+                        ap_obj::classes::TypeFlags::default(),
+                        None,
+                    )
+                    .expect("Struct class mro");
+                    let _ = t.dict.set(
+                        Value::Str(PyString::new("__module__")),
+                        Value::Str(PyString::new("_struct")),
+                    );
+                    // CPython reprs the class <class '_struct.Struct'> —
+                    // mint the class VALUE now (set-once back-pointer) and
+                    // park the repr on it.
+                    let cv = ap_obj::classes::make_class_value(t.clone());
+                    if let Value::Obj(cvo) = &cv {
+                        *cvo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some("<class '_struct.Struct'>".to_string());
+                    }
+                    *b = Some(t);
+                }
+                b.clone().unwrap()
+            });
+            *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(ty);
+        }
+        // CPython-exact repr `Struct('<iH>')` — park it on the instance so
+        // the default object repr never leaks.
+        let fmt_disp = fmt
+            .chars()
+            .flat_map(|c| {
+                // CPython reprs the format via Python str repr (single
+                // quotes; escape backslash and quote).
+                match c {
+                    '\\' => vec!['\\', '\\'],
+                    '\'' => vec!['\\', '\''],
+                    other => vec![other],
+                }
+            })
+            .collect::<String>();
+        *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(format!("Struct('{fmt_disp}')"));
     }
     Some(Ok(Value::Obj(o)))
 }
