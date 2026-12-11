@@ -982,6 +982,9 @@ class ZipExtFile(io.BufferedIOBase):
         self._readbuffer = b''
         self._offset = 0
 
+        # gh #325: CPython's io.IOBase.__new__ seeds closed=False (see the
+        # _ZipWriteFile note).
+        self.closed = False
         self.newlines = None
 
         self.mode = mode
@@ -1299,6 +1302,10 @@ class ZipExtFile(io.BufferedIOBase):
 
 class _ZipWriteFile(io.BufferedIOBase):
     def __init__(self, zf, zinfo, zip64):
+        # gh #325: CPython's io.IOBase.__new__ seeds closed=False for every
+        # io object; our io base lacks the attr, so write()/close() guards
+        # raised AttributeError (masked as the _writing ValueError).
+        self.closed = False
         self._zinfo = zinfo
         self._zip64 = zip64
         self._zipfile = zf

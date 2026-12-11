@@ -4668,6 +4668,18 @@ fn class_attr_get(
             // _DeprecateByteStringMeta (vendored _collections_abc) to type —
             // its __instancecheck__ (the ByteString deprecation hook) then
             // never resolved.
+            // gh #325/#317 face: classes subclassing the io ABC bases
+            // (zipfile.ZipExtFile/_ZipWriteFile, tempfile.SpooledTemporaryFile)
+            // have ABCMeta as their metaclass in CPython — C.__class__ (and
+            // type(C)) answers ABCMeta.
+            if t.mro.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m.name.as_str(),
+                    "BufferedIOBase" | "IOBase" | "RawIOBase" | "TextIOBase"
+                )
+            }) {
+                return Ok(crate::builtins_modules::interned_type_pub("ABCMeta"));
+            }
             let meta = t
                 .metaclass
                 .read()
