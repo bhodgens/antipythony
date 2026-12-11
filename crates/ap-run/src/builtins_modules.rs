@@ -934,6 +934,23 @@ pub fn call_named_kw(
             }
         }
     }
+    // gh #332 (ElementTree._get_writer): the TextIOWrapper.detach bound
+    // marker — route to the call_io detach arm (an inert v0 no-op).
+    if name == "TextIOWrapper.detach" {
+        return call_io("detach", args, kwargs).unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #332: the pyexpat parser bound markers ("pyexpat.xmlparser.Parse"
+    // over the receiver riding args[0]) dispatch before the generic name
+    // table.
+    if name.starts_with("pyexpat.xmlparser.") {
+        if let Some(Ok(v)) = crate::pyexpat_mod::call_pyexpat_method(name, args) {
+            return Ok(v);
+        }
+        return Err(raise(
+            "AttributeError",
+            format!("module 'pyexpat' has no attribute '{name}'"),
+        ));
+    }
     // gh #334: the sqlite3 bound markers ("sqlite3.Connection.execute" over
     // the receiver riding args[0]) dispatch before the generic name table.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1241,6 +1258,10 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // unchanged; native targets only, wasm keeps the .py shim).
         #[cfg(not(target_arch = "wasm32"))]
         ("sqlite3", crate::sqlite3_mod::build_sqlite3),
+        // gh #332: the pyexpat XML parser engine over quick-xml — the
+        // registry entry SHADOWS the vendored pyexpat.py raise-shim (import
+        // behavior unchanged; ElementTree/minidom parse paths now real).
+        ("pyexpat", crate::pyexpat_mod::build_pyexpat),
         ("marshal", build_marshal_stub),
         // gh #339: the real posix face (os.py-shim rows pruned; build_os
         // remains the "os" builder). See build_posix's doc comment.
@@ -1874,7 +1895,10 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
             .unwrap_or_else(|p| p.into_inner())
             .set(s("<int_value>"), i(0));
         if let Some(interp) = current_interp() {
-            if let Some(t) = crate::classes::type_of(&interp, &ns.get(&s("_ZeroSentinel")).unwrap_or(Value::None)) {
+            if let Some(t) = crate::classes::type_of(
+                &interp,
+                &ns.get(&s("_ZeroSentinel")).unwrap_or(Value::None),
+            ) {
                 *(inst.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t);
             }
         }
@@ -1906,7 +1930,8 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
         "purge",
     ] {
         if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
-            fo.kind_override.store(2, std::sync::atomic::Ordering::Relaxed);
+            fo.kind_override
+                .store(2, std::sync::atomic::Ordering::Relaxed);
         }
     }
     let face = finish(m.clone(), ns.clone());
@@ -1929,7 +1954,13 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // carries the CPython-exact MAGIC the vendored _compiler asserts.
     let vendored = crate::embedded_stdlib::build_time_vendored_dir();
     if let Some(interp) = current_interp() {
-        for sub in ["re._casefix", "re._constants", "re._parser", "re._compiler", "_sre"] {
+        for sub in [
+            "re._casefix",
+            "re._constants",
+            "re._parser",
+            "re._compiler",
+            "_sre",
+        ] {
             let sub_v = match crate::importer::import_module(&interp, sub) {
                 Ok(v) => v,
                 Err(_) => {
@@ -1938,10 +1969,7 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
                     // face (kind module; the re face binds it by name).
                     let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
                     let (sm, sns) = new_module(&format!("re.{attr}"));
-                    let _ = sns.set(
-                        s("__path__"),
-                        list(vec![s(format!("{vendored}/re"))]),
-                    );
+                    let _ = sns.set(s("__path__"), list(vec![s(format!("{vendored}/re"))]));
                     if attr == "_constants" {
                         // CPython-exact core consts (the vendored _compiler
                         // asserts _sre.MAGIC == MAGIC == 20230612).
@@ -2883,19 +2911,222 @@ pub fn call_tokenize(fname: &str, _args: &[Value], _kwargs: &[(String, Value)]) 
 // setDefaultIntHandler extra) moved to signal_mod.rs — real libc calls,
 // byte-exact dir(_signal) vs CPython 3.14 darwin.
 
-/// 02.03b-fix: marshal C surface — importlib pyc paths only; v0 has no
-/// bytecode serialization, so loads/dumps raise (never on the import gate
-/// path, which compiles from source).
+/// gh #335: the marshal face — the v0 tagged-dialect engine (dumps/loads/
+/// dump/load roundtrip; see the dispatch arm). The CPython WIRE format
+/// needs the bytecode serialization model (the honest follow-up); the
+/// in-runtime roundtrip contract is what the stdlib consumers need.
 fn build_marshal_stub(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("marshal");
     for n in ["loads", "dumps", "dump", "load", "version"] {
         if n == "version" {
-            ns_const(&ns, "version", i(4));
+            // CPython 3.14: marshal.version == 5 (the 3.14 wire version).
+            ns_const(&ns, "version", i(5));
         } else {
             fn1(&ns, "marshal", n);
         }
     }
     finish(m, ns)
+}
+
+// ---------------------------------------------------------------------------
+// gh #335: the marshal v0 engine (tagged dialect; see the dispatch note).
+// ---------------------------------------------------------------------------
+
+fn marshal_v0_dump(v: &Value) -> BResult {
+    let mut out: Vec<u8> = Vec::new();
+    marshal_dump_inner(v, &mut out, 0)?;
+    Ok(Value::Bytes(Gc::new(out)))
+}
+
+fn marshal_dump_inner(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Flow> {
+    if depth > 64 {
+        return Err(raise("ValueError", "maximum recursion depth exceeded"));
+    }
+    match v {
+        Value::None => out.push(b'N'),
+        Value::Bool(b) => out.push(if *b { b'T' } else { b'F' }),
+        Value::Int(n) => {
+            out.push(b'i');
+            out.extend_from_slice(&n.to_i64().unwrap_or(0).to_le_bytes());
+        }
+        Value::Float(f) => {
+            out.push(b'f');
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        Value::Str(x) => {
+            out.push(b's');
+            let b = x.as_str().as_bytes();
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        Value::Bytes(b) => {
+            out.push(b'b');
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        Value::List(l) => {
+            out.push(b'l');
+            out.extend_from_slice(&(l.len() as u64).to_le_bytes());
+            for item in l.items().iter() {
+                marshal_dump_inner(item, out, depth + 1)?;
+            }
+        }
+        Value::Tuple(t) => {
+            out.push(b't');
+            out.extend_from_slice(&(t.0.len() as u64).to_le_bytes());
+            for item in &t.0 {
+                marshal_dump_inner(item, out, depth + 1)?;
+            }
+        }
+        Value::Dict(d) => {
+            out.push(b'd');
+            out.extend_from_slice(&(d.len() as u64).to_le_bytes());
+            for (k, val) in d.items() {
+                marshal_dump_inner(&k, out, depth + 1)?;
+                marshal_dump_inner(&val, out, depth + 1)?;
+            }
+        }
+        // The compile()-marker code object roundtrips via co_source.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Namespace
+                && o.name == "<code>"
+                && o.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("co_source")))
+                    .is_some() =>
+        {
+            out.push(b'C');
+            let src_ = match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("co_source")))
+            {
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                _ => String::new(),
+            };
+            let b = src_.as_bytes();
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        other => {
+            return Err(raise(
+                "ValueError",
+                format!("unmarshallable object: {}", other.type_name()),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn marshal_v0_load(data: &[u8]) -> BResult {
+    let mut pos = 0usize;
+    let v = marshal_load_inner(data, &mut pos, 0)?;
+    Ok(v)
+}
+
+fn marshal_load_inner(data: &[u8], pos: &mut usize, depth: usize) -> Result<Value, Flow> {
+    if depth > 64 {
+        return Err(raise("ValueError", "maximum recursion depth exceeded"));
+    }
+    let tag = *data
+        .get(*pos)
+        .ok_or_else(|| raise("EOFError", "EOF read where object expected"))?;
+    *pos += 1;
+    let take_u64 = |data: &[u8], pos: &mut usize| -> Result<u64, Flow> {
+        if *pos + 8 > data.len() {
+            return Err(raise("EOFError", "EOF read where object expected"));
+        }
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&data[*pos..*pos + 8]);
+        *pos += 8;
+        Ok(u64::from_le_bytes(b))
+    };
+    match tag {
+        b'N' => Ok(Value::None),
+        b'T' => Ok(Value::Bool(true)),
+        b'F' => Ok(Value::Bool(false)),
+        b'i' => {
+            if *pos + 8 > data.len() {
+                return Err(raise("EOFError", "EOF read where object expected"));
+            }
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&data[*pos..*pos + 8]);
+            *pos += 8;
+            Ok(Value::Int(ap_obj::Int::from_i64(i64::from_le_bytes(b))))
+        }
+        b'f' => {
+            if *pos + 8 > data.len() {
+                return Err(raise("EOFError", "EOF read where object expected"));
+            }
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&data[*pos..*pos + 8]);
+            *pos += 8;
+            Ok(Value::Float(f64::from_le_bytes(b)))
+        }
+        b's' => {
+            let n = take_u64(data, pos)? as usize;
+            if *pos + n > data.len() {
+                return Err(raise("EOFError", "EOF read where object expected"));
+            }
+            let sv = String::from_utf8_lossy(&data[*pos..*pos + n]).into_owned();
+            *pos += n;
+            Ok(s(&sv))
+        }
+        b'b' => {
+            let n = take_u64(data, pos)? as usize;
+            if *pos + n > data.len() {
+                return Err(raise("EOFError", "EOF read where object expected"));
+            }
+            let b = data[*pos..*pos + n].to_vec();
+            *pos += n;
+            Ok(Value::Bytes(Gc::new(b)))
+        }
+        b'l' => {
+            let n = take_u64(data, pos)? as usize;
+            let mut items: Vec<Value> = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(marshal_load_inner(data, pos, depth + 1)?);
+            }
+            Ok(Value::List(PyList::from_vec(items)))
+        }
+        b't' => {
+            let n = take_u64(data, pos)? as usize;
+            let mut items: Vec<Value> = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(marshal_load_inner(data, pos, depth + 1)?);
+            }
+            Ok(Value::Tuple(Gc::new(Tuple(items))))
+        }
+        b'd' => {
+            let n = take_u64(data, pos)? as usize;
+            let d = PyDict::new();
+            for _ in 0..n {
+                let k = marshal_load_inner(data, pos, depth + 1)?;
+                let val = marshal_load_inner(data, pos, depth + 1)?;
+                let _ = d.set(k, val);
+            }
+            Ok(Value::Dict(d))
+        }
+        b'C' => {
+            let n = take_u64(data, pos)? as usize;
+            if *pos + n > data.len() {
+                return Err(raise("EOFError", "EOF read where object expected"));
+            }
+            let src_ = String::from_utf8_lossy(&data[*pos..*pos + n]).into_owned();
+            *pos += n;
+            // Rebuild the code marker through compile() (co_source carry).
+            let interp = current_interp().ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
+            crate::builtins::call_builtin(
+                &interp,
+                "compile",
+                &[s(&src_), s("<marshal>"), s("exec")],
+                &[],
+            )
+        }
+        _ => Err(raise("ValueError", "bad marshal data")),
+    }
 }
 
 /// 02.03b-fix: `_io` C surface — importlib._bootstrap_external imports it;
@@ -3001,7 +3232,12 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in ["simplefilter", "filterwarnings", "resetwarnings", "_filters_version"] {
+    for n in [
+        "simplefilter",
+        "filterwarnings",
+        "resetwarnings",
+        "_filters_version",
+    ] {
         // gh #323: names already filled from _py_warnings (shared state /
         // delegating markers) must NOT be shadowed by fn1 stubs — the
         // oracle face for defaultaction/onceregistry is the REAL str/dict
@@ -3016,10 +3252,7 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
     // NOT be fn1 stubs (a stub here became warn_explicit's fallback action
     // and raised "Unrecognized action (<built-in function _defaultaction>)").
     let _ = ns.set(s("_defaultaction"), s("default"));
-    let _ = ns.set(
-        s("_onceregistry"),
-        Value::Dict(PyDict::new()),
-    );
+    let _ = ns.set(s("_onceregistry"), Value::Dict(PyDict::new()));
     // C-accel lock pair: real held-state (reentrancy-tolerant counter).
     fn1(&ns, "_warnings", "_acquire_lock");
     fn1(&ns, "_warnings", "_release_lock");
@@ -3233,10 +3466,7 @@ fn call__uuid(name: &str, args: &[Value]) -> Option<BResult> {
     }
     let _ = args;
     let b = sysrandom_urandom(16);
-    Some(Ok(tuple(vec![
-        Value::Bytes(Gc::new(b)),
-        Value::None,
-    ])))
+    Some(Ok(tuple(vec![Value::Bytes(Gc::new(b)), Value::None])))
 }
 
 /// 02.03b-fix: `_ast` name-surface — ast.py imports the C accel module for
@@ -3411,8 +3641,14 @@ fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     // them into the module face and namedtuple's generated class body CALLS
     // _tuplegetter(index, doc)); _count_elements stays a C function.
     let _ = ns.set(s("deque"), interned_type_pub("deque"));
-    let _ = ns.set(Value::Str(PyString::new("OrderedDict")), interned_type_pub("OrderedDict"));
-    let _ = ns.set(Value::Str(PyString::new("defaultdict")), interned_type_pub("defaultdict"));
+    let _ = ns.set(
+        Value::Str(PyString::new("OrderedDict")),
+        interned_type_pub("OrderedDict"),
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("defaultdict")),
+        interned_type_pub("defaultdict"),
+    );
     for n in ["_deque_iterator", "_deque_reverse_iterator", "_tuplegetter"] {
         let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
     }
@@ -3536,7 +3772,9 @@ fn build_colorize(_i: &crate::frame::Interpreter) -> Value {
         for (k, code) in codes {
             let _ = t.dict.set(s(*k), s(*code));
         }
-        for color in ["BLACK", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN", "WHITE"] {
+        for color in [
+            "BLACK", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN", "WHITE",
+        ] {
             let bold = format!("BOLD_{color}");
             let num = match color {
                 "BLACK" => 30,
@@ -3556,8 +3794,7 @@ fn build_colorize(_i: &crate::frame::Interpreter) -> Value {
         // NoColors = ANSIColors(): a plain instance (all attrs answer the
         // class-level codes; the no-color face keeps them for API parity).
         let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "ANSIColors");
-        *inst.type_ref.write().unwrap_or_else(|p| p.into_inner()) =
-            Some(std::sync::Weak::new());
+        *inst.type_ref.write().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Weak::new());
         let _ = ns.set(s("NoColors"), Value::Obj(inst));
         let _ = interp;
     }
@@ -6902,15 +7139,10 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                 // the dispatch arm splits on '.' per component.
                 let ag = marker(&format!("<attrgetter:{}/>", attrs.join(",")));
                 if let Value::Obj(ao) = &ag {
-                    let args_repr: Vec<String> = attrs
-                        .iter()
-                        .map(|a| format!("'{a}'"))
-                        .collect::<Vec<_>>();
+                    let args_repr: Vec<String> =
+                        attrs.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>();
                     *ao.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some(format!(
-                            "operator.attrgetter({})",
-                            args_repr.join(", ")
-                        ));
+                        Some(format!("operator.attrgetter({})", args_repr.join(", ")));
                 }
                 Ok(ag)
             }
@@ -7320,7 +7552,8 @@ pub fn call_heapq(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                     std::cmp::Ordering::Less
                 } else if py_eq(&a.0, &b.0) {
                     // STABLE: ties keep iteration order (decorated index).
-                    return a.1
+                    return a
+                        .1
                         .as_int()
                         .and_then(|i| i.to_i64())
                         .cmp(&b.1.as_int().and_then(|i| i.to_i64()));
@@ -9916,7 +10149,11 @@ fn set_deque_items(v: &Value, mut items: Vec<Value>, maxlen: Option<i64>) -> Res
 /// tally (Counter.update's self-update path calls it). `_tuplegetter` is a
 /// TYPE whose ctor routes through call_type_ctor (interp.rs); the deque
 /// iterator types are kind-row faces only.
-pub fn call__collections(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+pub fn call__collections(
+    name: &str,
+    args: &[Value],
+    _kwargs: &[(String, Value)],
+) -> Option<BResult> {
     if name != "_count_elements" {
         return None;
     }
@@ -12452,41 +12689,43 @@ fn build_posix(_i: &crate::frame::Interpreter) -> Value {
             // byte-exact).
             let _ = ns.set(
                 s("_have_functions"),
-                list(vec![
-                    "HAVE_FACCESSAT",
-                    "HAVE_FCHDIR",
-                    "HAVE_FCHMOD",
-                    "HAVE_FCHMODAT",
-                    "HAVE_FCHOWN",
-                    "HAVE_FCHOWNAT",
-                    "HAVE_FDOPENDIR",
-                    "HAVE_FPATHCONF",
-                    "HAVE_FSTATAT",
-                    "HAVE_FSTATVFS",
-                    "HAVE_FTRUNCATE",
-                    "HAVE_FUTIMENS",
-                    "HAVE_FUTIMES",
-                    "HAVE_LINKAT",
-                    "HAVE_LCHFLAGS",
-                    "HAVE_LCHMOD",
-                    "HAVE_LCHOWN",
-                    "HAVE_LSTAT",
-                    "HAVE_LUTIMES",
-                    "HAVE_MKDIRAT",
-                    "HAVE_MKFIFOAT",
-                    "HAVE_MKNODAT",
-                    "HAVE_OPENAT",
-                    "HAVE_READLINKAT",
-                    "HAVE_RENAMEAT",
-                    "HAVE_SYMLINKAT",
-                    "HAVE_UNLINKAT",
-                    "HAVE_UTIMENSAT",
-                    "HAVE_PTSNAME_R",
-                ]
-                .iter()
-                .map(|n| s(*n))
-                .collect(),
-            ));
+                list(
+                    vec![
+                        "HAVE_FACCESSAT",
+                        "HAVE_FCHDIR",
+                        "HAVE_FCHMOD",
+                        "HAVE_FCHMODAT",
+                        "HAVE_FCHOWN",
+                        "HAVE_FCHOWNAT",
+                        "HAVE_FDOPENDIR",
+                        "HAVE_FPATHCONF",
+                        "HAVE_FSTATAT",
+                        "HAVE_FSTATVFS",
+                        "HAVE_FTRUNCATE",
+                        "HAVE_FUTIMENS",
+                        "HAVE_FUTIMES",
+                        "HAVE_LINKAT",
+                        "HAVE_LCHFLAGS",
+                        "HAVE_LCHMOD",
+                        "HAVE_LCHOWN",
+                        "HAVE_LSTAT",
+                        "HAVE_LUTIMES",
+                        "HAVE_MKDIRAT",
+                        "HAVE_MKFIFOAT",
+                        "HAVE_MKNODAT",
+                        "HAVE_OPENAT",
+                        "HAVE_READLINKAT",
+                        "HAVE_RENAMEAT",
+                        "HAVE_SYMLINKAT",
+                        "HAVE_UNLINKAT",
+                        "HAVE_UTIMENSAT",
+                        "HAVE_PTSNAME_R",
+                    ]
+                    .iter()
+                    .map(|n| s(*n))
+                    .collect(),
+                ),
+            );
             // Mutations above run through PyDict's interior-mutability API
             // (set/pop take &self) — the Arc'd ns IS the live module_ns.
         }
@@ -13500,11 +13739,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                         } else {
                             (sp[..2].to_string(), sp[2..].to_string())
                         };
-                        Ok(tuple(vec![
-                            s(""),
-                            s(root),
-                            s(tail),
-                        ]))
+                        Ok(tuple(vec![s(""), s(root), s(tail)]))
                     }
                 }
             }
@@ -14302,7 +14537,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // and os.rmdir(name, dir_fd=dirfd); the old arms ignored dir_fd
             // and resolved the name against the CWD (ENOTEMPTY cascade).
             "remove" | "unlink" | "rmdir" => {
-                let path = str_arg(required(args, name)?, name)?;
+                let path = match required(args, name)? {
+                    Value::Bytes(b) => String::from_utf8_lossy(b).to_string(),
+                    v => str_arg(v, name)?,
+                };
                 let dfd = match kw(_kwargs, "dir_fd") {
                     Some(v) if !matches!(v, Value::None) => as_int_i64(&v)? as i32,
                     _ => libc::AT_FDCWD,
@@ -14380,13 +14618,19 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(v)
             }
             "rename" | "replace" => {
-                let a = str_arg(required(args, name)?, name)?;
-                let b = str_arg(
-                    args.get(1).ok_or_else(|| {
-                        raise("TypeError", format!("{name}() missing required argument"))
-                    })?,
-                    name,
-                )?;
+                // gh #335 (dbm.dumb._commit): bytes paths are legal.
+                let path_v = |v: Option<&Value>| -> Result<String, Flow> {
+                    match v {
+                        Some(Value::Bytes(b)) => Ok(String::from_utf8_lossy(b).to_string()),
+                        Some(v) => str_arg(v, name),
+                        None => Err(raise(
+                            "TypeError",
+                            format!("{name}() missing required argument"),
+                        )),
+                    }
+                };
+                let a = path_v(required(args, name).ok())?;
+                let b = path_v(args.get(1))?;
                 std::fs::rename(&a, &b).map_err(|e| os_error(&a, &e))?;
                 Ok(Value::None)
             }
@@ -14852,7 +15096,11 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             }
             // T2 (pytest tmp_path): chmod/lchmod family — libc calls.
             "chmod" | "lchmod" => {
-                let p = str_arg(required(args, name)?, name)?;
+                // gh #335 (dbm.dumb._chmod): bytes paths are legal.
+                let p = match required(args, name)? {
+                    Value::Bytes(b) => String::from_utf8_lossy(b).to_string(),
+                    v => str_arg(v, name)?,
+                };
                 let mode = match args.get(1) {
                     Some(v) => as_int_i64(v)?,
                     None => 0o644,
@@ -15909,6 +16157,11 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
 /// scan entries carry `path` but no `__fspath__`) to os.path.join and
 /// friends; CPython's DirEntry IS a path-like.
 fn path_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
+    // gh #335 (dbm.whichdb): bytes paths are legal (CPython open(2) semantics
+    // — os.fsencode results round-trip).
+    if let Value::Bytes(b) = v {
+        return Ok(b.to_vec());
+    }
     match str_arg_wtf8(v, fname) {
         Ok(b) => Ok(b),
         Err(e) => {
@@ -23437,7 +23690,9 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
         // unchanged.
         for t in ["kqueue", "kevent"] {
             let tv = crate::builtins::interned_type(
-                current_interp().as_ref().expect("select build outside a run"),
+                current_interp()
+                    .as_ref()
+                    .expect("select build outside a run"),
                 t,
             );
             let _ = ns.set(s(t), tv);
@@ -27733,6 +27988,17 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     .unwrap_or_else(|| "utf-8".to_string());
                 let (data, _, _) = stream_parts(inner)?;
                 let out = make_stream("TextIOWrapper", data, Some(enc));
+                // gh #332 (ElementTree.write): CPython's TextIOWrapper writes
+                // THROUGH to the wrapped stream — ET.tostring serializes into
+                // a BytesIO via TextIOWrapper then reads BytesIO.getvalue().
+                // Park the inner stream so the write arm propagates.
+                if let Value::Obj(dst) = &out {
+                    let _ = dst
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<textio_inner>"), inner.clone());
+                }
                 if let Value::Obj(oobj) = &out {
                     let attrs = oobj.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     // T5 forkexec (gh #62): subprocess._communicate's
@@ -27945,18 +28211,26 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 // carries a real fd for fileno()/dup2()-based capture.
                 if let Value::Obj(o) = &st {
                     if let Ok(cp) = std::ffi::CString::new(path.clone()) {
-                        let flags = if mode.contains('w') {
+                        // gh #335 (dbm.dumb 'rb+'): '+' modes are WRITABLE —
+                        // open O_RDWR (O_RDONLY made every write-through fail
+                        // with EBADF) and park the path for the write arm's
+                        // position-write path.
+                        let flags = if mode.contains('+') {
+                            libc::O_RDWR
+                        } else if mode.contains('w') {
                             libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC
                         } else {
                             libc::O_RDONLY
                         };
                         // SAFETY: open(2) with a live NUL-terminated CString, validated flag bits and a mode constant; the fd is stored unchecked (negative fd tolerated here).
                         let fd = unsafe { libc::open(cp.as_ptr(), flags, 0o600) };
-                        let _ = o
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .set(s("<fd>"), i(fd as i64));
+                        {
+                            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = attrs.set(s("<fd>"), i(fd as i64));
+                            if mode.contains('+') {
+                                let _ = attrs.set(s("<path>"), s(path.clone()));
+                            }
+                        }
                     }
                 }
                 Ok(st)
@@ -28073,6 +28347,11 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 stream_set_pos(v, pos + consumed);
                 Ok(Value::List(ap_obj::value::PyList::from_vec(lines)))
             }
+            // gh #332 (ElementTree._get_writer): TextIOWrapper.detach —
+            // contextlib.ExitStack's close callback detaches the wrapper
+            // from the wrapped stream. v0: a no-op (the wrapper is a plain
+            // object; nothing to disown).
+            "detach" => Ok(Value::None),
             "read_legacy" => {
                 let v = required(args, "read")?;
                 let (data, pos, _) = stream_parts(v)?;
@@ -28229,25 +28508,82 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         }
                     };
                     let _ = attrs.set(s("<pos>"), i(pos as i64));
-                    // T2 (capsys): fd-backed streams write through to
-                    // the real fd (the buffer stays for readback). Note the
-                    // fast path may have MOVED payload into the buffer —
-                    // the fd write reads len from the pre-computed n.
-                    let fdv = attrs.get(&s("<fd>"));
+                    // gh #332 (ElementTree.write): a TextIOWrapper with a
+                    // parked inner stream writes THROUGH — the wrapper's own
+                    // <buf> is scratch; the inner BytesIO's <buf> is what
+                    // getvalue() reads.
+                    let textio_inner = attrs.get(&s("<textio_inner>"));
+                    // gh #335 (dbm.dumb 'rb+' streams): a PATH-backed stream
+                    // with no <fd> must write THROUGH at its position (the
+                    // close() wholesale write would truncate 'rb+' appends).
+                    let path_v = attrs.get(&s("<path>"));
+                    let has_fd = attrs.get(&s("<fd>")).is_some();
+                    let cur_pos = attrs
+                        .get(&s("<pos>"))
+                        .map(|v| as_int_i64(&v).unwrap_or(0))
+                        .unwrap_or(0);
                     drop(attrs);
-                    if let Some(fdv) = fdv {
-                        let fd = as_int_i64(&fdv)? as i32;
-                        // SAFETY: write(2) loop over the live payload buffer: buf.add(off) stays within ptr..ptr+len while off < len, and off advances by the checked return count.
-                        unsafe {
-                            let mut off = 0usize;
-                            let buf = payload.as_ptr();
-                            while off < payload.len() {
-                                let w =
-                                    libc::write(fd, buf.add(off) as *const _, payload.len() - off);
-                                if w <= 0 {
-                                    break;
+                    if let Some(inner_v) = textio_inner {
+                        if let Value::Obj(io_obj) = &inner_v {
+                            let a2 = io_obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = a2.set(s("<buf>"), Value::Bytes(Gc::new(payload.clone())));
+                            let _ = a2.set(s("<pos>"), i(payload.len() as i64));
+                        }
+                        return Ok(i(if is_bytes_stream {
+                            n as i64
+                        } else {
+                            ap_obj::wtf8::cp_len(&payload) as i64
+                        }));
+                    }
+                    if let Some(Value::Str(p)) = path_v {
+                        if !has_fd {
+                            use std::io::{Seek, SeekFrom, Write};
+                            if let Ok(mut f) =
+                                std::fs::OpenOptions::new().write(true).open(p.as_str())
+                            {
+                                let _ = f.seek(SeekFrom::Start(cur_pos as u64));
+                                let _ = f.write_all(&payload);
+                                let _ = f.flush();
+                            }
+                        }
+                        return Ok(i(if is_bytes_stream {
+                            n as i64
+                        } else {
+                            ap_obj::wtf8::cp_len(&payload) as i64
+                        }));
+                    }
+                    // T2 (capsys): fd-backed streams write through to the
+                    // real fd. NOTE: the fast path may have MOVED payload
+                    // into the buffer — the fd write uses the pre-computed n.
+                    if has_fd {
+                        if let Some(fdv) = {
+                            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            attrs.get(&s("<fd>"))
+                        } {
+                            let fd = as_int_i64(&fdv)? as i32;
+                            // gh #335 (dbm.dumb): sync the fd offset with the
+                            // STREAM position (seek(0, 2) + write must land at
+                            // EOF — libc::write uses the fd's own offset).
+                            // SAFETY: lseek(2) on a live fd; rc ignored (the
+                            // write below reports any real error).
+                            unsafe {
+                                libc::lseek(fd, cur_pos as libc::off_t, libc::SEEK_SET);
+                            }
+                            // SAFETY: write(2) loop over the live payload buffer.
+                            unsafe {
+                                let mut off = 0usize;
+                                let buf = payload.as_ptr();
+                                while off < payload.len() {
+                                    let w = libc::write(
+                                        fd,
+                                        buf.add(off) as *const _,
+                                        payload.len() - off,
+                                    );
+                                    if w <= 0 {
+                                        break;
+                                    }
+                                    off += w as usize;
                                 }
-                                off += w as usize;
                             }
                         }
                     }
@@ -28270,12 +28606,10 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             // AttributeError 'object' object has no attribute 'seekable'.
             // The io.<pred> attr markers (make_stream) bind without self —
             // empty args is the BytesIO route, always seekable.
-            "seekable" => {
-                match args.first() {
-                    Some(Value::Obj(_)) | None => Ok(Value::Bool(true)),
-                    _ => Ok(Value::Bool(false)),
-                }
-            }
+            "seekable" => match args.first() {
+                Some(Value::Obj(_)) | None => Ok(Value::Bool(true)),
+                _ => Ok(Value::Bool(false)),
+            },
             "seek" => {
                 let v = required(args, "seek")?;
                 let off = args
@@ -29081,8 +29415,7 @@ pub fn call_native(
                 };
                 let dead = if o.name == "_weakref_token"
                     || o.name == "_weakref_proxy"
-                    || o
-                        .attrs
+                    || o.attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .get_str("__ap_weakref_instance__")
@@ -29146,6 +29479,11 @@ pub fn call_native(
         // complete_statement, register_adapter, Date/Time/Timestamp, ...).
         #[cfg(not(target_arch = "wasm32"))]
         "sqlite3" => crate::sqlite3_mod::call_sqlite3(fname, args, kwargs),
+        // gh #332: the pyexpat module calls (ParserCreate/ErrorString).
+        "pyexpat" => crate::pyexpat_mod::call_pyexpat(fname, args, kwargs),
+        // gh #332: the pyexpat parser-object bound methods (Parse/
+        // ParseFile/... ride the dotted marker).
+        "pyexpat.xmlparser" => crate::pyexpat_mod::call_pyexpat_method(fname, args),
         "itertools" => call_itertools(fname, args, kwargs),
         "operator" => call_operator(fname, args, kwargs),
         "heapq" => call_heapq(fname, args, kwargs),
@@ -29325,17 +29663,83 @@ pub fn call_native(
         "_tokenize" => call_tokenize(fname, args, kwargs),
         // gh #220: the _signal face dispatch (signal_mod.rs — real libc).
         "_signal" => crate::builtins_modules::signal_mod::call__signal(fname, args),
-        // 02.03b-fix: marshal — v0 has no pyc model.
+        // gh #335: the marshal v0 engine — a self-consistent tagged dialect
+        // (None/bool/int/float/str/bytes/list/tuple/dict + code-marker
+        // roundtrip via co_source). NOT the CPython wire format (that needs
+        // the bytecode serialization model — the honest follow-up); the
+        // gate is dumps/loads ROUNDTRIP equality inside this runtime, which
+        // CPython's own marshal only guarantees intra-version anyway.
         "marshal" => {
-            let r: BResult = match fname {
-                "loads" => Err(raise("ValueError", "marshal loads unsupported in v0")),
-                "dumps" | "dump" => Ok(Value::None),
-                "load" => Err(raise("EOFError", "marshal load unsupported in v0")),
-                _ => Err(raise(
-                    "AttributeError",
-                    format!("module 'marshal' has no attribute '{}'", fname),
-                )),
-            };
+            let r: BResult = (|| {
+                match fname {
+                    "dumps" => {
+                        let v = required(args, "dumps")?;
+                        marshal_v0_dump(v)
+                    }
+                    "dump" => {
+                        // dump(value, f): serialize and f.write(bytes).
+                        let v = required(args, "dump")?;
+                        let f = args.get(1).ok_or_else(|| {
+                            raise("TypeError", "dump() missing required argument 'file'")
+                        })?;
+                        let data = match marshal_v0_dump(v)? {
+                            Value::Bytes(b) => (*b).clone(),
+                            _ => return Err(raise("ValueError", "bad marshal data")),
+                        };
+                        let interp = current_interp()
+                            .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
+                        let write = crate::interp::attr_get_public(&interp.rc(), f, "write")?
+                            .ok_or_else(|| {
+                                raise("TypeError", "dump() argument 2 must have a write() method")
+                            })?;
+                        crate::interp::call_value_pub(
+                            &interp.rc(),
+                            &write,
+                            &[Value::Bytes(Gc::new(data))],
+                            &[],
+                        )?;
+                        Ok(Value::None)
+                    }
+                    "loads" => {
+                        let v = required(args, "loads")?;
+                        let data = match v {
+                            Value::Bytes(b) => b.to_vec(),
+                            Value::Str(x) => x.as_str().as_bytes().to_vec(),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "loads() argument must be bytes, not {}",
+                                        other.type_name()
+                                    ),
+                                ))
+                            }
+                        };
+                        marshal_v0_load(&data)
+                    }
+                    "load" => {
+                        // load(f): f.read() to EOF, then loads.
+                        let f = required(args, "load")?;
+                        let interp = current_interp()
+                            .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
+                        let read = crate::interp::attr_get_public(&interp.rc(), f, "read")?
+                            .ok_or_else(|| {
+                                raise("TypeError", "load() argument must have a read() method")
+                            })?;
+                        let data = crate::interp::call_value_pub(&interp.rc(), &read, &[], &[])?;
+                        let bytes = match data {
+                            Value::Bytes(b) => b.to_vec(),
+                            Value::Str(x) => x.as_str().as_bytes().to_vec(),
+                            _ => return Err(raise("ValueError", "bad marshal data")),
+                        };
+                        marshal_v0_load(&bytes)
+                    }
+                    _ => Err(raise(
+                        "AttributeError",
+                        format!("module 'marshal' has no attribute '{fname}'"),
+                    )),
+                }
+            })();
             Some(r)
         }
         // 02.03b-fix: _warnings C surface — inert v0 stubs (the real
@@ -30290,6 +30694,22 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #332 (ElementTree._get_writer): TextIOWrapper.detach —
+        // contextlib.ExitStack's close callback reads it OFF the wrapper
+        // (an attribute read before any call). v0: an inert bound no-op.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "TextIOWrapper" && name == "detach" {
+            let bm = PyObject::with_self(ap_obj::ObjKind::BoundMethod, "io.detach", obj.clone());
+            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker("io.detach"));
+            return Some(Value::Obj(bm));
+        }
+        // gh #332: the pyexpat parser-object surface — Parse/ParseFile/...
+        // bind as dotted BoundMethod markers (call_pyexpat_method
+        // dispatches); the handler attributes (StartElementHandler etc)
+        // and flags ride the stored attrs (Python `parser.X = fn` writes
+        // them through the ordinary setattr path).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "pyexpat.xmlparser" {
+            return crate::pyexpat_mod::pyexpat_attr(obj, o, name);
+        }
         // gh #303: PickleBuffer instance surface — raw reads the (unreleased)
         // buffer; getbuffer/release/close/__enter__/__exit__ bind as bound
         // markers dispatching through call_pickle_buffer_method.
@@ -31034,17 +31454,42 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 #[cfg(not(target_arch = "wasm32"))]
                 "sqlite3.Connection" | "sqlite3.Cursor" => {
                     const CONN_METHODS: &[&str] = &[
-                        "cursor", "execute", "executemany", "executescript", "commit",
-                        "rollback", "close", "interrupt", "iterdump", "backup", "blobopen",
-                        "serialize", "deserialize", "create_function", "create_aggregate",
-                        "create_collation", "create_window_function", "set_authorizer",
-                        "set_progress_handler", "set_trace_callback", "load_extension",
-                        "enable_load_extension", "setconfig", "getconfig", "setlimit",
+                        "cursor",
+                        "execute",
+                        "executemany",
+                        "executescript",
+                        "commit",
+                        "rollback",
+                        "close",
+                        "interrupt",
+                        "iterdump",
+                        "backup",
+                        "blobopen",
+                        "serialize",
+                        "deserialize",
+                        "create_function",
+                        "create_aggregate",
+                        "create_collation",
+                        "create_window_function",
+                        "set_authorizer",
+                        "set_progress_handler",
+                        "set_trace_callback",
+                        "load_extension",
+                        "enable_load_extension",
+                        "setconfig",
+                        "getconfig",
+                        "setlimit",
                         "getlimit",
                     ];
                     const CUR_METHODS: &[&str] = &[
-                        "execute", "executemany", "fetchone", "fetchmany", "fetchall",
-                        "close", "setinputsizes", "setoutputsizes",
+                        "execute",
+                        "executemany",
+                        "fetchone",
+                        "fetchmany",
+                        "fetchall",
+                        "close",
+                        "setinputsizes",
+                        "setoutputsizes",
                     ];
                     let is_conn = o.name == "sqlite3.Connection";
                     let methods = if is_conn { CONN_METHODS } else { CUR_METHODS };

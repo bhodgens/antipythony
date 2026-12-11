@@ -69,10 +69,6 @@ pub mod sha256_x86_kernel;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
-/// gh #334: the sqlite3 DB-API face over rusqlite (native-only; wasm keeps
-/// the v0 shim — the bundled libsqlite3 cc build does not compile there).
-#[cfg(not(target_arch = "wasm32"))]
-pub mod sqlite3_mod;
 /// Leaf tier1-linecache: the embedded vendored_stdlib source store (the
 /// importer's standalone-binary fallback face; read side only).
 pub mod embedded_stdlib;
@@ -92,6 +88,10 @@ pub mod locale_face;
 pub mod lxml;
 pub mod mbc;
 pub mod methods;
+/// gh #332: the pyexpat XML parser engine over quick-xml (ElementTree/
+/// minidom parse paths; the C-extension face the vendored pyexpat.py
+/// raise-shim stood in for).
+pub mod pyexpat_mod;
 pub mod rss_guard;
 pub mod runtime_state;
 pub mod scheduler;
@@ -99,6 +99,10 @@ pub mod send_value;
 pub mod simd_encode;
 pub mod simd_split;
 pub mod sortcmp;
+/// gh #334: the sqlite3 DB-API face over rusqlite (native-only; wasm keeps
+/// the v0 shim — the bundled libsqlite3 cc build does not compile there).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sqlite3_mod;
 pub mod sre;
 pub mod sre_tables;
 pub mod structmod;

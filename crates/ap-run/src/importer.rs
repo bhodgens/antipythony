@@ -23,15 +23,15 @@
 
 use std::sync::Arc;
 
-use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Value};
+use ap_obj::PyObject;
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter};
-use crate::interp::{FnRegistry, exec_block};
-use crate::{Flow, builtins, builtins_modules};
+use crate::interp::{exec_block, FnRegistry};
+use crate::{builtins, builtins_modules, Flow};
 
 type EResult = Result<Value, Flow>;
 
@@ -1397,7 +1397,9 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                         // CPython's _ast is a pure C class platform — prune
                         // the leaks, seed the two missing interned types.
                         if name == "_ast" && outcome.is_ok() {
-                            if let Some(ans) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                            if let Some(ans) =
+                                &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner())
+                            {
                                 for leak in [
                                     "NodeTransformer",
                                     "NodeVisitor",
@@ -2211,13 +2213,19 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
             &[
                 "CMSG_LEN", "CMSG_SPACE", "close", "dup", "getdefaulttimeout",
                 "gethostbyaddr", "gethostbyname", "gethostbyname_ex", "gethostname",
-                "getprotobyname", "getservbyname", "getservbyport",
-                "htonl", "htons", "if_nameindex",
+                "getnameinfo", "getprotobyname", "getservbyname", "getservbyport",
+                "htonl", "htons", "if_indextoname", "if_nameindex", "if_nametoindex",
                 "inet_aton", "inet_ntoa", "inet_ntop", "inet_pton", "ntohl", "ntohs",
                 "setdefaulttimeout", "sethostname",
             ]
         } else {
-            &["RAND_add", "RAND_bytes", "RAND_status", "_nid2obj", "_txt2obj"]
+            &[
+                "RAND_add",
+                "RAND_bytes",
+                "RAND_status",
+                "_nid2obj",
+                "_txt2obj",
+            ]
         };
         // gh #338 deep band: these names now dispatch through the REAL
         // _socket face (call_socket_band over darwin libc). The shim's
@@ -2247,6 +2255,27 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
                     // Stamp the EXISTING shim function (replacing it would
                     // drop the Python call target — the shim's body IS the
                     // behavior; only the type()/repr() face changes).
+                    if let Some(Value::Obj(fn_obj)) = ns.get(&s(n)) {
+                        fn_obj
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("__ap_cfunc__"), Value::None);
+                    }
+                }
+            }
+        }
+    }
+    // gh #332: the ElementTree C-accel band — CPython's SubElement comes
+    // from _elementtree (builtin_function_or_method); the vendored body
+    // defines it as a Python function, so re-stamp the cfunc kind
+    // post-exec (call target unchanged). _looks_like_prefix_name stays a
+    // residual (CPython kind builtin_method — a C-accel BOUND method, not
+    // stampable via the cfunc seam).
+    if r.is_ok() && name == "xml.etree.ElementTree" {
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for n in ["SubElement"] {
                     if let Some(Value::Obj(fn_obj)) = ns.get(&s(n)) {
                         fn_obj
                             .attrs
@@ -2904,11 +2933,22 @@ fn builtins_module(interp: &Arc<Interpreter>) -> Value {
     } else {
         let _ = ns.set(
             s("PythonFinalizationError"),
-            crate::classes::exc_class_value(&interp, "RuntimeError")
-                .unwrap_or(Value::None),
+            crate::classes::exc_class_value(&interp, "RuntimeError").unwrap_or(Value::None),
         );
     }
-    let _ = ns.set(s("__build_class__"), crate::builtins::builtin_marker_pub("__build_class__"));
+    let _ = ns.set(
+        s("__build_class__"),
+        crate::builtins::builtin_marker_pub("__build_class__"),
+    );
+    // gh #333: CodeType — CPython exposes the code type as a builtin name
+    // (types.CodeType IS builtins.CodeType); unittest.mock probes
+    // `inspect.signature(partial(CodeType.__init__, None))` and
+    // `dir(CodeType)` at module scope. The face IS the interned "code"
+    // type (type(compile(...)) is CodeType, CPython identity).
+    let _ = ns.set(
+        s("CodeType"),
+        crate::builtins_modules::interned_type_pub("code"),
+    );
     for helper in [
         "breakpoint",
         "copyright",
@@ -3040,7 +3080,10 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
         "_excepthook",
         "_make_thread_handle",
     ] {
-        let _ = ns.set(s(f), crate::builtins_modules::marker(&format!("_thread.{f}")));
+        let _ = ns.set(
+            s(f),
+            crate::builtins_modules::marker(&format!("_thread.{f}")),
+        );
     }
     // C-accel kind faces (CPython: builtin_function_or_method).
     for f in ["exit", "get_native_id", "stack_size"] {
@@ -3082,7 +3125,10 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
         s("_ThreadHandle"),
         crate::builtins_modules::interned_type_pub("_ThreadHandle"),
     );
-    let _ = ns.set(s("_local"), crate::builtins_modules::interned_type_pub("local"));
+    let _ = ns.set(
+        s("_local"),
+        crate::builtins_modules::interned_type_pub("local"),
+    );
     let _ = ns.set(
         s("_is_main_interpreter"),
         crate::builtins_modules::marker("_thread._is_main_interpreter"),
@@ -3690,7 +3736,7 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 // C faces onto the surviving ns post-share (the cfunc
                 // markers dispatch to the same call_heapq surface the
                 // native module used, so behavior is identical).
-if name == "heapq" {
+                if name == "heapq" {
                     for n in [
                         "heappush",
                         "heappop",
@@ -3740,8 +3786,7 @@ if name == "heapq" {
                 if name == "collections" {
                     if let Some(Value::Obj(fo)) = loaded.ns.get(&s("namedtuple")) {
                         if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
-                            let marker =
-                                crate::builtins_modules::marker("collections.namedtuple");
+                            let marker = crate::builtins_modules::marker("collections.namedtuple");
                             if let Value::Obj(mo3) = &marker {
                                 mo3.kind_override
                                     .store(2, std::sync::atomic::Ordering::Relaxed);

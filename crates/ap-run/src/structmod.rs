@@ -319,15 +319,21 @@ fn unpack_bytes(fmt: &str, data: &[u8]) -> BResultV<Value> {
 }
 
 fn strip_order(fmt: &str) -> (&str, bool) {
+    // Second element = STANDARD size mode (CPython: '<', '=', '>' and '!'
+    // switch every code to its STANDARD size — calcsize("<l") == 4 while
+    // calcsize("l"/"@l") == 8 on LP64; gh #335 wave.py struct.pack('<L4s…')
+    // died on the 8-byte native 'L').
     if let Some(rest) = fmt.strip_prefix('<') {
         (rest, true)
+    } else if fmt.starts_with('=') || fmt.starts_with('>') || fmt.starts_with('!') {
+        (fmt.trim_start_matches(['=', '>', '!']), true)
     } else {
-        (fmt.trim_start_matches(['@', '=', '>', '!']), false)
+        (fmt.trim_start_matches('@'), false)
     }
 }
 
 fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
-    let (f, _) = strip_order(fmt);
+    let (f, std_size) = strip_order(fmt);
     let mut total = 0usize;
     let mut chars = f.chars().peekable();
     loop {
@@ -360,10 +366,18 @@ fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
             'x' | 'b' | 'B' | 'c' | '?' => 1usize,
             'h' | 'H' => 2,
             // gh #344 (host-truth fix): on darwin/arm64 (LP64) `long` is 8
-            // bytes — the CPython oracle pins calcsize("l"/"L") == 8 and the
-            // vendored ctypes _check_size(c_long) asserts against it. The
-            // old 4 made ctypes.c_long/c_ulong constructions SystemError.
-            'l' | 'L' => 8,
+            // bytes NATIVE (no prefix or '@') — the CPython oracle pins
+            // calcsize("l"/"L") == 8 and the vendored ctypes
+            // _check_size(c_long) asserts against it. STANDARD byte-order
+            // prefixes ('<'/'='/'>'/'!') use the 4-byte standard size
+            // (gh #335: wave.py struct.pack('<L4s…')).
+            'l' | 'L' => {
+                if std_size {
+                    4
+                } else {
+                    8
+                }
+            }
             'i' | 'I' | 'f' => 4,
             'q' | 'Q' | 'd' | 'n' | 'N' => 8,
             // gh #344: the ctypes complex codes (ctypes.c_double_complex's
@@ -388,12 +402,19 @@ fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
     Ok(Value::Int(ap_obj::Int::from_i64(total as i64)))
 }
 
-fn scalar_width(c: char) -> Option<usize> {
+fn scalar_width(c: char, std_size: bool) -> Option<usize> {
     match c {
         'b' | 'B' | '?' | 'c' => Some(1usize),
         'h' | 'H' => Some(2),
         // gh #344: LP64 darwin/arm64 — long is 8 (CPython oracle calcsize).
-        'l' | 'L' => Some(8),
+        // gh #335: '<'/'='/'>'/'!' switch to STANDARD sizes — 'l'/'L' are 4.
+        'l' | 'L' => {
+            if std_size {
+                Some(4)
+            } else {
+                Some(8)
+            }
+        }
         'i' | 'I' | 'f' => Some(4),
         'q' | 'Q' | 'd' | 'n' | 'N' => Some(8),
         _ => None,
@@ -495,7 +516,7 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                     }
                 }
                 _ => {
-                    let width = match scalar_width(c) {
+                    let width = match scalar_width(c, little) {
                         Some(w) => w,
                         None => {
                             // Issue #4 (umbrella): CPython wording.
@@ -634,7 +655,7 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                 off += 1;
                 continue;
             }
-            let width = match scalar_width(c) {
+            let width = match scalar_width(c, little) {
                 Some(w) => w,
                 None => {
                     // Issue #4 (umbrella): CPython wording.

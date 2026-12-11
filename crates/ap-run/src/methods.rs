@@ -3,12 +3,12 @@
 //! (`__len__`, `__bool__`, `__str__`, `__repr__` — the V048/V050/V066/f12
 //! surface; the full class model is 02.03).
 
-use crate::Flow;
 use crate::exc_hier::ExceptionValue;
 use crate::frame::Interpreter;
+use crate::Flow;
 
-use ap_obj::int::{Gc, Int};
 use ap_obj::dict::PyDict;
+use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
 pub type MResult = Result<Value, Flow>;
@@ -55,7 +55,11 @@ pub fn slice_indices(
             if v < 0 {
                 (v + len).max(if step < 0 { -1 } else { 0 })
             } else if v > len {
-                if step < 0 { len - 1 } else { len }
+                if step < 0 {
+                    len - 1
+                } else {
+                    len
+                }
             } else {
                 v
             }
@@ -73,7 +77,11 @@ pub fn slice_indices(
             if v < 0 {
                 (v + len).max(if step < 0 { -1 } else { 0 })
             } else if v > len {
-                if step < 0 { len - 1 } else { len }
+                if step < 0 {
+                    len - 1
+                } else {
+                    len
+                }
             } else {
                 v
             }
@@ -2177,7 +2185,19 @@ pub fn call_method(
                 .unwrap_or(false);
             if has_dict_base {
                 if let Some(d) = crate::classes::dict_backing(obj) {
-                    let k = one_arg(args)?.clone();
+                    // gh #333: the UNBOUND form (dict.__getitem__(d, k) —
+                    // logging.config's ConvertingDict.__getitem__) carries
+                    // the receiver in args[0] AND the receiver param —
+                    // one_arg then read the receiver as the key and the
+                    // lookup KeyError'd on the instance. Shape-disambiguate:
+                    // unbound getitem/delitem = 2 args, setitem = 3.
+                    let unbound = match name {
+                        "__setitem__" => args.len() >= 3,
+                        "__getitem__" | "__delitem__" => args.len() >= 2,
+                        _ => false,
+                    };
+                    let args_eff: &[Value] = if unbound { &args[1..] } else { args };
+                    let k = one_arg(args_eff)?.clone();
                     match name {
                         "__setitem__" => {
                             let v = args.get(1).cloned().unwrap_or(Value::None);
@@ -3294,6 +3314,44 @@ pub fn call_method(
         // the receiver; calling it needs a call arm. CPython: dict.__len__
         // is the same slot len() uses.
         (Value::Dict(d), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(d.len() as i64)))),
+        // gh #333: the UNBOUND descriptor form — dict.__getitem__(d, k)
+        // binds the dict TYPE as the receiver (see the interp descriptor
+        // arm); the REAL dict rides args[0].
+        (Value::Obj(o), "__getitem__")
+            if o.kind == ap_obj::ObjKind::Type && o.name == "dict" =>
+        {
+            let recv = match args.first() {
+                Some(v) => v,
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "unbound __getitem__ needs a dict argument",
+                    )))
+                }
+            };
+            let k = match args.get(1) {
+                Some(v) => v,
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "__getitem__ expected 2 arguments, got 1",
+                    )))
+                }
+            };
+            let d = match crate::classes::dict_backing(recv) {
+                Some(d) => d,
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!("'{}' object is not subscriptable", recv.type_name()),
+                    )))
+                }
+            };
+            match d.get(k) {
+                Some(v) => Some(Ok(v)),
+                None => Some(Err(raise("KeyError", format!("{k:?}")))),
+            }
+        }
         (Value::Dict(d), "__getitem__") => {
             let k = one_arg(args)?;
             match d.get(k) {
