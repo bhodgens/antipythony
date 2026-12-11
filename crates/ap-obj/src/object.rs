@@ -200,6 +200,21 @@ impl PyObject {
 
     /// The Python type name this object reports (`type(v).__name__`).
     pub fn type_name(&self) -> String {
+        // gh #318/#319/#292/#304/#325 fleet: C-level module functions
+        // (cfunc1 markers AND Python functions stamped `__ap_cfunc__` by
+        // vendored stdlib face-fixups) type as builtin_function_or_method
+        // everywhere the generic name is consulted. Functions stamped
+        // `__ap_mwrapper__` (inspect slot-wrapper getset face) answer
+        // method-wrapper. PYTHON functions without a stamp keep "function".
+        if matches!(self.kind, ObjKind::Function | ObjKind::BuiltinFn) {
+            let attrs = self.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if attrs.get_str("__ap_cfunc__").is_some() {
+                return "builtin_function_or_method".to_string();
+            }
+            if attrs.get_str("__ap_mwrapper__").is_some() {
+                return "method-wrapper".to_string();
+            }
+        }
         match self.kind {
             ObjKind::Function | ObjKind::BuiltinFn => "function".to_string(),
             ObjKind::BoundMethod => "method".to_string(),

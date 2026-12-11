@@ -10039,8 +10039,35 @@ fn call_value_inner_impl(
                         }
                     }
                     if o.name.starts_with("__ap_") || o.name == "__dict__new__" {
+                        // gh #325: io ABC base protocol markers — close/flush
+                        // are no-ops at the BASE level (the subclass's
+                        // override does the real work), __enter__ returns
+                        // self, __exit__ CALLS self.close() (CPython
+                        // IOBase.__exit__ semantics) then returns False.
+                        if let Some(rest) = o.name.strip_prefix("__ap_io_base_") {
+                            return match rest {
+                                "enter__" => Ok(args.first().cloned().unwrap_or(Value::None)),
+                                "exit__" => {
+                                    if let Some(recv) = args.first() {
+                                        if let Ok(Some(close_fn)) =
+                                            attr_get_public(interp, recv, "close")
+                                        {
+                                            call_value_pub(interp, &close_fn, &[], &[])?;
+                                        }
+                                    }
+                                    Ok(Value::Bool(false))
+                                }
+                                _ => Ok(Value::None),
+                            };
+                        }
                         return builtins::call_builtin(interp, &o.name, args, kwargs);
                     }
+                    // gh #291: itertools.starmap is a TYPE in CPython (its
+                    // module attr is the starmap type object, not a plain
+                    // marker fn) — type(itertools.starmap).__name__ ==
+                    // "starmap". The fn1 marker's dotted dispatch still
+                    // serves calls; the type() face comes from the
+                    // name-routed arms.
                     builtins::call_builtin(interp, &o.name, args, kwargs)
                 }
                 ap_obj::ObjKind::Function => call_function(interp, o, args, kwargs),
@@ -10245,6 +10272,18 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, "itemgetter"));
                                     }
+                                    // gh #292: attrgetter instances report the C type face
+                                    // (same posture as the itemgetter sibling above).
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && so.name.starts_with("<attrgetter:")
+                                    {
+                                        return Ok(builtins::interned_type(interp, "attrgetter"));
+                                    }
+                                    // gh #317: _thread lock instances report
+                                    // 'lock' (tempfile._once_lock rides).
+                                    if so.kind == ap_obj::ObjKind::Opaque && so.name == "lock" {
+                                        return Ok(builtins::interned_type(interp, "lock"));
+                                    }
                                     if so.kind == ap_obj::ObjKind::Opaque && so.name == "super" {
                                         return Ok(builtins::interned_type(interp, "super"));
                                     }
@@ -10311,6 +10350,18 @@ fn call_value_inner_impl(
                                         let is_instance = matches!(subject, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance);
                                         if is_instance {
                                             return Ok(crate::classes::class_value_for_public(&ct));
+                                        }
+                                        // gh #325/#317 face: io-ABC-derived
+                                        // classes (zipfile.ZipExtFile/
+                                        // _ZipWriteFile, tempfile.
+                                        // SpooledTemporaryFile) have ABCMeta.
+                                        if ct.mro.lock().unwrap().iter().any(|m| {
+                                            m.name.ends_with("BufferedIOBase")
+                                                || m.name.ends_with("IOBase")
+                                                || m.name.ends_with("RawIOBase")
+                                                || m.name.ends_with("TextIOBase")
+                                        }) {
+                                            return Ok(builtins::interned_type(interp, "ABCMeta"));
                                         }
                                         let meta = ct
                                             .metaclass
@@ -10393,6 +10444,18 @@ fn call_value_inner_impl(
                                                         "CDLL".to_string()
                                                     } else if o.name == "ctypes._FuncPtr" {
                                                         "_FuncPtr".to_string()
+                                                    } else if o.name == "starmap" {
+                                                        // gh #291: the starmap
+                                                        // instance's type is the
+                                                        // QUALIFIED interned
+                                                        // "itertools.starmap"
+                                                        // (repr <class
+                                                        // 'itertools.starmap'>).
+                                                        let t = builtins::interned_type(
+                                                            interp,
+                                                            "itertools.starmap",
+                                                        );
+                                                        return Ok(t);
                                                     } else {
                                                         o.name.as_str().to_string()
                                                     }
@@ -11031,6 +11094,27 @@ fn call_type_ctor(
     // NamedTuple instance shape os.get_terminal_size returns).
     if name == "terminal_size" {
         return crate::builtins_modules::call_os("terminal_size", args, &[])
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #291: itertools.starmap is a TYPE attr in CPython (not a marker
+    // fn) — the interned "itertools.starmap" Type CALLS as the factory
+    // (starmap(func, iterable)); route through the itertools surface.
+    // NOTE: the interned Type object's NAME is the BARE last component
+    // ("starmap" — interned_type's obj_name rule), so the bare name is the
+    // routing key here.
+    if name == "itertools.starmap" || name == "starmap" {
+        return crate::builtins_modules::call_itertools("starmap", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #292: operator.attrgetter/itemgetter/methodcaller are C TYPES;
+    // the interned bare-name Types CALL as factories.
+    if matches!(name, "attrgetter" | "itemgetter" | "methodcaller") {
+        return crate::builtins_modules::call_operator(name, args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #304: collections.deque is the C deque type.
+    if name == "deque" {
+        return crate::builtins_modules::call_collections("deque", args, kwargs)
             .unwrap_or_else(|| Ok(Value::None));
     }
     // 02.08-c fix: string.Formatter / string.Template — the native string
@@ -15624,8 +15708,21 @@ fn class_protocol_builtin(
                         let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                         return Some(Ok(crate::builtins::interned_type(interp, &bare)));
                     }
+                    // gh #317: _thread lock instances report 'lock'
+                    // (CPython 3.14 _thread.lock; tempfile._once_lock rides).
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "lock" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "lock")));
+                    }
                     if o.kind == ap_obj::ObjKind::Iterator {
-                        let t = crate::builtins::interned_type(interp, &o.name);
+                        // gh #291: the starmap instance's type is the
+                        // QUALIFIED interned "itertools.starmap" (repr
+                        // <class 'itertools.starmap'>, CPython posture).
+                        let tname = if o.name == "starmap" {
+                            "itertools.starmap"
+                        } else {
+                            o.name.as_str()
+                        };
+                        let t = crate::builtins::interned_type(interp, tname);
                         return Some(Ok(t));
                     }
                     // s016: dict views report dict_keys/values/items — the
@@ -15713,6 +15810,12 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, "itemgetter");
                         return Some(Ok(t));
                     }
+                    // gh #292: attrgetter instances report the C type face
+                    // (same posture as the itemgetter/methodcaller siblings).
+                    if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<attrgetter:") {
+                        let t = crate::builtins::interned_type(interp, "attrgetter");
+                        return Some(Ok(t));
+                    }
                     // 02.07: threading objects report their <class> attr
                     // (type(me).__name__ == "_MainThread" — T108).
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
@@ -15769,6 +15872,16 @@ fn class_protocol_builtin(
                             crate::builtins::interned_type(interp, "builtin_function_or_method");
                         return Some(Ok(t));
                     }
+                    // gh #318/#319/#292/#304/#325 fleet: the module-face
+                    // C-helper markers minted via cfunc1 report
+                    // builtin_function_or_method, not "function".
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && crate::builtins_modules::is_cfunc_marker(&o)
+                    {
+                        let t =
+                            crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
                 }
             }
             let v = args.first()?;
@@ -15791,6 +15904,10 @@ fn class_protocol_builtin(
                 // report their CPython type names.
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<itemgetter:") {
                     return Some(Ok(Value::Str(PyString::new("itemgetter"))));
+                }
+                // gh #292: attrgetter markers report the CPython type name.
+                if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<attrgetter:") {
+                    return Some(Ok(Value::Str(PyString::new("attrgetter"))));
                 }
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<methodcaller:") {
                     // 02.08 gap re-verify (issue #19): type(mc).__name__ is the
@@ -17904,6 +18021,9 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             | "dict_keys"
                             | "dict_values"
                             | "dict_items"
+                            // gh #317: _thread lock instances report
+                            // CPython's 'lock' (tempfile._once_lock rides).
+                            | "lock"
                     ) =>
             {
                 // ppfix-random: the class value is the dotted marker; the
@@ -17920,6 +18040,12 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<itemgetter:") =>
             {
                 "itemgetter"
+            }
+            // gh #292: attrgetter markers report their CPython class name.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<attrgetter:") =>
+            {
+                "attrgetter"
             }
             // T5 openfd (gh #57): io.open(fd) streams report their REAL io
             // class via __class__/type() (CPython type(open(0)) is
@@ -17951,6 +18077,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // 02.08 gap re-verify (issue #19): bare class name (qualified
                 // form is only the repr).
                 "methodcaller"
+            }
+            // gh #318/#319/#292/#304/#325 fleet: cfunc1-minted C-level module
+            // functions answer __class__ with the interned
+            // builtin_function_or_method type.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && crate::builtins_modules::is_cfunc_marker(o) =>
+            {
+                "builtin_function_or_method"
             }
             other => other.type_name(),
         };

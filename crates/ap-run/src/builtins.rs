@@ -2606,6 +2606,19 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                     {
+                        // gh #325/#317 face: classes subclassing the io ABC
+                        // bases (zipfile.ZipExtFile/_ZipWriteFile,
+                        // tempfile.SpooledTemporaryFile) have ABCMeta as
+                        // their metaclass in CPython — type(C) answers
+                        // ABCMeta, not type.
+                        if t.mro.lock().unwrap().iter().any(|m| {
+                            m.name.ends_with("BufferedIOBase")
+                                || m.name.ends_with("IOBase")
+                                || m.name.ends_with("RawIOBase")
+                                || m.name.ends_with("TextIOBase")
+                        }) {
+                            return Ok(interned_type(interp, "ABCMeta"));
+                        }
                         if let Some(cv) = t
                             .class_value
                             .read()
@@ -2641,6 +2654,36 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 }
             }
             let name = match v {
+                // gh #318/#319/#292 fleet: C-level module functions minted
+                // via cfunc1 (time/timeit/tokenize/queue/zipfile/keyword
+                // faces) type as builtin_function_or_method — the
+                // BuiltinFn marker's default says "function" (the PYTHON
+                // function type). Attr-gated so plain markers keep the
+                // function face.
+                // gh #319 face-fixup: a PYTHON Function stamped __ap_cfunc__
+                // by a vendored stdlib face-fixup (codecs.lookup) answers the
+                // C kind too.
+                Value::Obj(o)
+                    if matches!(
+                        o.kind,
+                        ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
+                    ) && crate::builtins_modules::is_cfunc_marker(o) =>
+                {
+                    "builtin_function_or_method".to_string()
+                }
+                // gh #292 face-fixup: a Function stamped __ap_mwrapper__
+                // (inspect._static_getmro/_get_dunder_dict_of_class) answers
+                // CPython's method-wrapper kind.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Function
+                        && o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_str("__ap_mwrapper__")
+                            .is_some() =>
+                {
+                    "method-wrapper".to_string()
+                }
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => o.name.clone(),
                 // gh #249 (S2 restore): type(mv).__name__ == "memoryview" —
                 // the Opaque arm above reports "object" for generic Opaques;
@@ -2721,6 +2764,10 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // generic Opaque fallthrough would flatten it to
                     // PyObject::type_name() == "object".
                     "memoryview" => "memoryview".to_string(),
+                    // gh #317: _thread.allocate_lock() instances report
+                    // CPython's 'lock' (3.14 _thread.lock face); vendored
+                    // tempfile._once_lock rides this face.
+                    "lock" => "lock".to_string(),
                     "uname_result" | "stat_result" | "statvfs_result" | "struct_time"
                     | "bytearray"
                     // ppfix-random: Random instances report "Random".
@@ -5265,6 +5312,15 @@ pub fn install_builtins(interp: &Interpreter) {
             Value::Str(PyString::new("__module__")),
             Value::Str(PyString::new("builtins")),
         );
+        // gh #318/#319/#292/#304/#325 fleet: native builtins ARE C
+        // functions — type(open) is builtin_function_or_method in CPython.
+        // Vendored-module rebinds (`_globals = globals` in timeit.py,
+        // `_builtin_open = open` in tokenize.py) carry the face along.
+        let _ = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(Value::Str(PyString::new("__ap_cfunc__")), Value::None);
         let _ = b.set(Value::Str(PyString::new(*n)), Value::Obj(o));
     }
     // Class-statement keyword marker (lowering: `__ap_classkw__.<name>(v)`).
@@ -5470,6 +5526,56 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
                 )),
             );
         }
+        let v = ap_obj::classes::make_class_value(t);
+        interp
+            .type_objects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), v.clone());
+        return v;
+    }
+    // gh #325 (zipfile._ZipWriteFile.close → super().close()) + the `with`
+    // protocol on io ABC instances: the interned io ABC types carry
+    // no-op protocol markers — BufferedIOBase.close() answers None (the
+    // subclass's close does the real work), __enter__ returns self,
+    // __exit__ calls self.close() then returns False. Marker calls route
+    // via interp's "__ap_io_base_" arm.
+    if matches!(
+        name,
+        "IOBase" | "RawIOBase" | "BufferedIOBase" | "TextIOBase"
+    ) {
+        let t = ap_obj::classes::TypeObject::create(
+            name.to_string(),
+            name.to_string(),
+            vec![crate::classes::object_class(interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        )
+        .expect("io abc mro");
+        for m in ["close", "flush"] {
+            let _ = t.dict.set(
+                Value::Str(PyString::new(m)),
+                Value::Obj(ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("__ap_io_base_{m}__"),
+                )),
+            );
+        }
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__enter__")),
+            Value::Obj(ap_obj::PyObject::new(
+                ap_obj::ObjKind::BuiltinFn,
+                "__ap_io_base_enter__",
+            )),
+        );
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__exit__")),
+            Value::Obj(ap_obj::PyObject::new(
+                ap_obj::ObjKind::BuiltinFn,
+                "__ap_io_base_exit__",
+            )),
+        );
         let v = ap_obj::classes::make_class_value(t);
         interp
             .type_objects
@@ -5828,6 +5934,12 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
                                     "NSIG" | "O_NOINHERIT" | "O_TEMPORARY" | "PRIO_TTY" | "pipe2"
                                 ))
                         {
+                            continue;
+                        }
+                        // gh #291/#317: the runtime-internal vendored-augment
+                        // marker must not surface in dir() (CPython carries
+                        // no such name).
+                        if x.as_str() == "_ap_vendored_augmented" {
                             continue;
                         }
                         names.push(x.as_str().to_string());
