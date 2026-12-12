@@ -1324,6 +1324,28 @@ pub fn exec_class_def(
         use crate::runtime_state as rs;
         rs::with_active_mut(rs::CURRENT_CLASS_NS_T_acc(), |c| *c = Some(ns.clone()));
     }
+    // gh #379: CPython binds the class-body DOCSTRING (first statement is a
+    // bare string constant) to `ns["__doc__"]` BEFORE the body runs —
+    // email/_policybase.py's @_{extend,append}_docstrings decorators read
+    // `attr.__doc__` on every class-dict value (incl. `HeaderRegistry()`
+    // instances) and EmailPolicy's `"""+` marker docstring; with the entry
+    // missing, instance __doc__ reads AttributeError'd and the whole
+    // email.policy import died. Stmt::Line markers interleave — scan past
+    // them (same shape as the function __doc__ mint in interp.rs).
+    {
+        let doc = c.body.iter().find_map(|st| match st {
+            ap_ir::Stmt::ExprStmt(ap_ir::Expr::LitStr(s)) => Some(s.clone()),
+            _ => None,
+        });
+        if let Some(doc) = doc {
+            if ns.get(&Value::Str(PyString::new("__doc__"))).is_none() {
+                let _ = ns.set(
+                    Value::Str(PyString::new("__doc__")),
+                    Value::Str(PyString::new(doc)),
+                );
+            }
+        }
+    }
     let body_res = exec_block(interp, &class_frame, &c.body, reg);
     {
         use crate::runtime_state as rs;
@@ -4655,6 +4677,15 @@ fn instance_attr(
         if !msg.is_empty() {
             return Err(raise("AttributeError", msg));
         }
+    }
+    // gh #379: `instance.__doc__` on a class with NO docstring anywhere in
+    // its MRO resolves through object to None (CPython: instances inherit
+    // type.__doc__; no entry = None, NOT AttributeError).
+    // email/contentmanager.py's ContentManager has no docstring and
+    // _policybase._extend_docstrings reads attr.__doc__ on the
+    // ContentManager() instance the policy carries.
+    if name == "__doc__" {
+        return Ok(Value::None);
     }
     Err(raise(
         "AttributeError",

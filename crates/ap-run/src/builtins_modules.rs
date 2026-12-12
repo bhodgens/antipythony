@@ -1201,6 +1201,13 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // it; `re._sre` is a module attr on CPython's face).
         ("_sre", build__sre),
         ("_collections", build__collections),
+        // gh #376/#377/#378: the C-accel name surfaces (_heapq/_functools/
+        // _operator) — importability + oracle kinds; behavior dispatches
+        // through the parent-module surfaces (call_heapq/call_functools/
+        // call_operator).
+        ("_heapq", build__heapq),
+        ("_functools", build__functools),
+        ("_operator", build__operator),
         ("_colorize", build_colorize),
         ("_codecs", build_codecs),
         // Issue #13: native multibyte CJK codecs (cp932/big5/euc_*/gb*/hz/
@@ -1568,6 +1575,15 @@ fn native_module_doc(name: &str) -> Option<&'static str> {
         "locale" => "Locale support module.\n",
         "codeop" => "Utilities to compile possibly incomplete Python source code.\n",
         "heapq" => "Heap queue algorithm (a.k.a. priority queue).\n",
+        // gh #376/#377/#378: the C-accel faces' verbatim module __doc__
+        // (CPython 3.14.7 oracle).
+        "_heapq" => {
+            "Heap queue algorithm (a.k.a. priority queue).\n\nHeaps are arrays for which a[k] <= a[2*k+1] and a[k] <= a[2*k+2] for\nall k, counting elements from 0.  For the sake of comparison,\nnon-existing elements are considered to be infinite.  The interesting\nproperty of a heap is that a[0] is always its smallest element.\n\nUsage:\n\nheap = []            # creates an empty heap\nheappush(heap, item) # pushes a new item on the heap\nitem = heappop(heap) # pops the smallest item from the heap\nitem = heap[0]       # smallest item on the heap without popping it\nheapify(x)           # transforms list into a heap, in-place, in linear time\nitem = heapreplace(heap, item) # pops and returns smallest item, and adds\n                               # new item; the heap size is unchanged\n\nOur API differs from textbook heap algorithms as follows:\n\n- We use 0-based indexing.  This makes the relationship between the\n  index for a node and the indexes for its children slightly less\n  obvious, but is more suitable since Python uses 0-based indexing.\n\n- Our heappop() method returns the smallest item, not the largest.\n\nThese two make it possible to view the heap as a regular Python list\nwithout surprises: heap[0] is the smallest item, and heap.sort()\nmaintains the heap invariant!\n"
+        }
+        "_functools" => "Tools that operate on functions.",
+        "_operator" => {
+            "Operator interface.\n\nThis module exports a set of functions implemented in C corresponding\nto the intrinsic operators of Python.  For example, operator.add(x, y)\nis equivalent to the expression x+y.  The function names are those\nused for special methods; variants without leading and trailing\n'__' are also provided for convenience."
+        }
         "itertools" => "Functional tools for creating and using iterators.\n",
         "collections" => {
             "This module implements specialized container datatypes providing\nalternatives to Python's general purpose built-in containers, dict,\nlist, set, and tuple.\n"
@@ -3700,6 +3716,277 @@ fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     fn1(&ns, "_collections", "_count_elements");
     // CPython dunder quartet on the _collections face (new_module supplies
     // it now — keep the explicit sets for builders that bypass new_module).
+    finish(m, ns)
+}
+
+/// gh #376: the _heapq C-accel face. CPython's heapq.py ends with
+/// `try: from _heapq import * except ImportError: pass` — the C module
+/// re-exports the 10 heap primitives (merge/nlargest/nsmallest stay
+/// Python-side in 3.14) as builtin_function_or_method. The markers carry
+/// "heapq.<n>" names so calls dispatch through the SAME call_heapq surface
+/// the heapq face uses (gh #304 posture: identical behavior, only the
+/// importable name is new).
+#[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
+fn build__heapq(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_heapq");
+    // gh #242 posture: the module __doc__ rides the curated docstring table
+    // (native_module_doc already carries the _heapq verbatim text via the
+    // "heapq" row's C sibling — seed it explicitly for this face).
+    for n in [
+        "heappush",
+        "heappop",
+        "heapify",
+        "heapreplace",
+        "heappushpop",
+        "heapify_max",
+        "heappop_max",
+        "heappush_max",
+        "heappushpop_max",
+        "heapreplace_max",
+    ] {
+        cfunc1(&ns, "heapq", n);
+    }
+    // CPython 3.14 _heapq.__about__ (the C module's about banner).
+    ns_const(&ns, "__about__", s("(see heapq.py)"));
+    finish(m, ns)
+}
+
+// gh #377: the _functools C-accel face. CPython 3.14's _functools is a
+// BUILTIN module (no __file__) carrying reduce/cmp_to_key (C functions),
+// partial + _lru_cache_wrapper (C types) and the Placeholder/_PlaceholderType
+// pair. Vendored functools.py's `from _functools import ...` arms (lines
+// 235/447/730/1183) now bind the REAL C faces instead of silently keeping
+// the Python fallbacks — and the fw3-xml-test leaf's functools re-exec
+// recursion (minidom blocker) unblocks with it. reduce/cmp_to_key markers
+// use "functools.<n>" names so calls ride call_functools; partial rides the
+// interned functools.partial type (call dispatch + repr live there).
+#[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
+fn build__functools(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_functools");
+    // gh #377 identity: CPython's functools.reduce IS _functools.reduce
+    // (the vendored functools wholesale exec re-exports the C face). When
+    // the functools face built first, its rows are THE C faces — copy them;
+    // otherwise mint (and build_functools copies back from here).
+    let copy_from_functools = |names: &[&str], ns: &Gc<PyDict>| -> bool {
+        if let Some(Value::Obj(mo)) = crate::importer::sys_modules_get("functools") {
+            if let Some(ns2) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                let mut any = false;
+                for n in names {
+                    if let Some(v) = ns2.get(&s(*n)) {
+                        let _ = ns.set(s(*n), v.clone());
+                        any = true;
+                    }
+                }
+                return any;
+            }
+        }
+        false
+    };
+    let copied = copy_from_functools(&["reduce", "Placeholder", "_PlaceholderType"], &ns);
+    if !copied {
+        fn1(&ns, "functools", "reduce");
+    }
+    // NOTE (gh #377, recorded divergence): CPython's _functools also carries
+    // `partial` / `cmp_to_key` / `_lru_cache_wrapper`. Those rows are
+    // DELIBERATELY ABSENT here: the vendored functools.py's
+    // `from _functools import ...` arms would rebind them away from the
+    // vendored Python implementations the engine's surfaces run on —
+    // partial-OBJECT machinery lives in call_functools (not the interned
+    // type), cmp_to_key's class-K wrapper needs the Python def (a marker
+    // rebinding broke sorted(key=cmp_to_key(..)) — probe 2026-12-12), and
+    // the Python _lru_cache_wrapper is what the whole lru_cache surface
+    // (fnmatch/fractions/glob/inspect/ipaddress) runs on. Import failure
+    // keeps the vendored fallbacks — behavior > three dir() rows (same
+    // posture as the _ast.py known-extras note).
+    // Placeholder: the SAME Opaque mint the functools face uses. Identity
+    // with functools.Placeholder: whichever face builds FIRST mints, and
+    // build_functools prefers the _functools face's rows when they exist
+    // (and this builder copies back when functools got there first).
+    let ph = PyObject::new(ap_obj::ObjKind::Opaque, "functools.Placeholder");
+    *ph.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some("functools.Placeholder".to_string());
+    ns_const(&ns, "Placeholder", Value::Obj(ph));
+    let _ = ns.set(
+        s("_PlaceholderType"),
+        interned_type_pub("functools._PlaceholderType"),
+    );
+    // CPython's _functools is a BUILTIN module (BuiltinImporter, origin
+    // "built-in") — NO __file__ on the face (oracle: getattr raises
+    // AttributeError; dir() has no __file__ row). Drop new_module's seed.
+    {
+        let _ = ns.pop(&s("__file__"));
+    }
+    finish(m, ns)
+}
+
+/// gh #378: the _operator C-accel face. CPython 3.14's _operator is a
+/// BUILTIN module mirroring the operator.py C re-export band (the vendored
+/// operator.py IS `from _operator import *` in CPython; our tree has no
+/// vendored operator.py — the native operator face IS the C face). The
+/// markers carry "operator.<n>" names so calls dispatch through
+/// call_operator; attrgetter/itemgetter/methodcaller are the SAME interned
+/// C types the operator face binds (identity: operator.attrgetter IS
+/// _operator.attrgetter, per the 3.14.7 oracle).
+#[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
+fn build__operator(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_operator");
+    // gh #292: the getter trio is C TYPES — the SAME interned types the
+    // operator face binds (identity: operator.attrgetter IS
+    // _operator.attrgetter). When the operator face built first, copy its
+    // rows verbatim (the interned-type cache mint proved unstable across
+    // builders); otherwise bind the interned types directly.
+    let trio: [&str; 3] = ["attrgetter", "itemgetter", "methodcaller"];
+    let mut trio_copied = false;
+    if let Some(Value::Obj(omo)) = crate::importer::sys_modules_get("operator") {
+        if let Some(ons) = &*omo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            for n in trio {
+                if let Some(v) = ons.get(&s(n)) {
+                    let _ = ns.set(s(n), v.clone());
+                    trio_copied = true;
+                }
+            }
+        }
+    }
+    if !trio_copied {
+        for n in trio {
+            let _ = ns.set(s(n), interned_type_pub(&format!("operator.{n}")));
+        }
+    }
+    // gh #378 identity: mirror the operator face's C-fn rows so
+    // `operator.add is _operator.add` (oracle-true). Same copy posture.
+    let mut fns_copied = false;
+    if let Some(Value::Obj(omo)) = crate::importer::sys_modules_get("operator") {
+        if let Some(ons) = &*omo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            for n in [
+                "add",
+                "and_",
+                "concat",
+                "contains",
+                "countOf",
+                "call",
+                "delitem",
+                "eq",
+                "floordiv",
+                "ge",
+                "getitem",
+                "gt",
+                "iadd",
+                "iand",
+                "iconcat",
+                "ifloordiv",
+                "ilshift",
+                "imatmul",
+                "imod",
+                "imul",
+                "index",
+                "indexOf",
+                "inv",
+                "invert",
+                "ior",
+                "ipow",
+                "irshift",
+                "is_",
+                "is_not",
+                "is_none",
+                "is_not_none",
+                "isub",
+                "itruediv",
+                "ixor",
+                "le",
+                "length_hint",
+                "lshift",
+                "lt",
+                "matmul",
+                "mod",
+                "mul",
+                "ne",
+                "neg",
+                "not_",
+                "or_",
+                "pos",
+                "pow",
+                "rshift",
+                "setitem",
+                "sub",
+                "truediv",
+                "xor",
+                "abs",
+            ] {
+                if let Some(v) = ons.get(&s(n)) {
+                    let _ = ns.set(s(n), v.clone());
+                    fns_copied = true;
+                }
+            }
+        }
+    }
+    if !fns_copied {
+        for n in [
+            "add",
+            "and_",
+            "concat",
+            "contains",
+            "countOf",
+            "call",
+            "delitem",
+            "eq",
+            "floordiv",
+            "ge",
+            "getitem",
+            "gt",
+            "iadd",
+            "iand",
+            "iconcat",
+            "ifloordiv",
+            "ilshift",
+            "imatmul",
+            "imod",
+            "imul",
+            "index",
+            "indexOf",
+            "inv",
+            "invert",
+            "ior",
+            "ipow",
+            "irshift",
+            "is_",
+            "is_not",
+            "is_none",
+            "is_not_none",
+            "isub",
+            "itruediv",
+            "ixor",
+            "le",
+            "length_hint",
+            "lshift",
+            "lt",
+            "matmul",
+            "mod",
+            "mul",
+            "ne",
+            "neg",
+            "not_",
+            "or_",
+            "pos",
+            "pow",
+            "rshift",
+            "setitem",
+            "sub",
+            "truediv",
+            "xor",
+            "abs",
+        ] {
+            fn1(&ns, "operator", n);
+        }
+    }
+    // _compare_digest rides the hashlib face's dispatch (the _hashlib /
+    // operator._compare_digest C pair).
+    fn1(&ns, "_operator", "_compare_digest");
+    // CPython's _operator is a BUILTIN module (BuiltinImporter, origin
+    // "built-in") — NO __file__ on the face (oracle dir() has no
+    // __file__ row). Drop new_module's seed.
+    {
+        let _ = ns.pop(&s("__file__"));
+    }
     finish(m, ns)
 }
 
@@ -7786,6 +8073,25 @@ pub fn call_bisect(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
 
 fn build_functools(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("functools");
+    // gh #377 identity: when the _functools C face built first, its
+    // reduce/cmp_to_key rows are the shared C faces — copy them so
+    // `functools.reduce is _functools.reduce` (oracle-true). The vendored
+    // wholesale exec re-binds these from `from _functools import ...` arms
+    // afterwards anyway (it now resolves), so this pre-seed keeps identity
+    // when the vendored exec's try/except keeps the Python fallback.
+    if let Some(Value::Obj(fmo)) = crate::importer::sys_modules_get("_functools") {
+        if let Some(fns) = &*fmo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            // partial/_lru_cache_wrapper stay EXCLUDED (see the
+            // build__functools divergence note: rebinding them from the
+            // C face breaks the vendored partial-object machinery and the
+            // Python lru wrapper the lru_cache surface runs on).
+            for n in ["reduce", "Placeholder", "_PlaceholderType"] {
+                if let Some(v) = fns.get(&s(n)) {
+                    let _ = ns.set(s(n), v.clone());
+                }
+            }
+        }
+    }
     for n in [
         "reduce",
         "partial",
@@ -7829,12 +8135,28 @@ fn build_functools(_i: &crate::frame::Interpreter) -> Value {
     );
     ns_const(&ns, "WRAPPER_UPDATES", tuple(vec![s("__dict__")]));
     // s013: Placeholder sentinel (CPython: functools._PlaceholderType()).
-    {
+    // gh #377 identity: CPython's functools.Placeholder IS
+    // _functools.Placeholder — prefer the _functools face's rows when that
+    // face built first; this mint is the fallback (and _functools copies
+    // BACK from here when functools got there first).
+    let placeholder_pair = (|| -> Option<(Value, Value)> {
+        let fv = crate::importer::sys_modules_get("_functools")?;
+        if let Value::Obj(mo) = &fv {
+            let ns2 = mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+            let ns2 = ns2.as_ref()?;
+            let ph = ns2.get(&s("Placeholder"))?;
+            let pt = ns2.get(&s("_PlaceholderType"));
+            return Some((ph.clone(), pt.unwrap_or(Value::None)));
+        }
+        None
+    })();
+    let (ph, _pt) = placeholder_pair.unwrap_or_else(|| {
         let ph = PyObject::new(ap_obj::ObjKind::Opaque, "functools.Placeholder");
         *ph.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
             Some("functools.Placeholder".to_string());
-        ns_const(&ns, "Placeholder", Value::Obj(ph));
-    }
+        (Value::Obj(ph), Value::None)
+    });
+    ns_const(&ns, "Placeholder", ph);
     // s013: RLock — a real (no-op) lock ctor over the threading prim table.
     let _ = ns.set(s("RLock"), interned_type_pub("RLock"));
     // 02.08 (s013): CPython 3.14 has NO functools.CacheInfo (the audit
