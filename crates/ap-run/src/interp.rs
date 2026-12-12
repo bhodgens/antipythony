@@ -11052,8 +11052,23 @@ fn call_value_inner_impl(
                                 // read t.__class__ answers through) — covers
                                 // the case where the slot lookup itself hasn't
                                 // been primed yet.
-                                if let Some(t) = crate::classes::class_of_value(interp, subject) {
-                                    return Ok(crate::classes::class_value_for_public(&t));
+                                // gh #371 regression guard: gate this fallback
+                                // to struct_time subjects ONLY. Ungated, it
+                                // answered type() for EVERY class-payload
+                                // object and flipped the ABCMeta/EnumType
+                                // metaclass faces (gzip GzipFile, socket
+                                // MsgFlag/AddressInfo rows — caught by the
+                                // fw2_netio differential A/B).
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "struct_time"
+                                    {
+                                        if let Some(t) =
+                                            crate::classes::class_of_value(interp, subject)
+                                        {
+                                            return Ok(crate::classes::class_value_for_public(&t));
+                                        }
+                                    }
                                 }
                                 // gh #228: NamedTuple-kind instances with a
                                 // USER class payload (namedtuple subclasses —
