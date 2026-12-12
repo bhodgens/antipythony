@@ -8659,12 +8659,26 @@ fn call_value_inner_impl(
                         // int face and the "VALUE" string face. STRING (4) /
                         // FORWARDREF (3) raise NotImplementedError (oracle
                         // q6/q7: both formats NotImplementedError on modules).
+                        let fmt_int = match &fmt {
+                            Value::Int(i) => i.to_i64(),
+                            Value::Obj(io) => {
+                                let at = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                match at.get(&Value::Str(PyString::new("__ap_int__"))) {
+                                    Some(Value::Int(p)) => p.to_i64(),
+                                    _ => match at.get(&Value::Str(PyString::new("_value_"))) {
+                                        Some(Value::Int(p)) => p.to_i64(),
+                                        _ => None,
+                                    },
+                                }
+                            }
+                            _ => None,
+                        };
                         let fmt_is_value = matches!(&fmt, Value::Str(s) if s.as_str() == "VALUE")
-                            || matches!(&fmt, Value::Int(i) if i.to_i64() == Some(1));
-                        let fmt_unsupported = matches!(&fmt, Value::Int(i) if {
-                            let n = i.to_i64().unwrap_or(0);
+                            || fmt_int == Some(1);
+                        let fmt_unsupported = {
+                            let n = fmt_int.unwrap_or(0);
                             n == 3 || n == 4
-                        }) || matches!(&fmt, Value::Str(s) if s.as_str() == "STRING" || s.as_str() == "FORWARDREF");
+                        } || matches!(&fmt, Value::Str(s) if s.as_str() == "STRING" || s.as_str() == "FORWARDREF");
                         if fmt_unsupported {
                             return Err(raise("NotImplementedError", ""));
                         }
@@ -8682,35 +8696,84 @@ fn call_value_inner_impl(
                         // module ns — annotations resolve in module scope).
                         if let Value::Dict(md) = &recv {
                             if fmt_is_value {
-                                let mut out: Vec<(Value, Value)> = Vec::new();
+                                // gh #348 residual: CPython's module
+                                // __annotations__ dict IS the evaluated dict —
+                                // read/write identity persists (a user write
+                                // after a read stays visible). Evaluate each
+                                // SOURCE row IN PLACE (write-back) instead of
+                                // minting a fresh dict so the returned value is
+                                // the stored dict itself.
+                                // gh #348 residual: before the write-back,
+                                // snapshot the pristine SOURCE rows onto the
+                                // marker (__ap_source_anns__) — CPython keeps
+                                // source annotations separately from the
+                                // evaluated dict, and get_annotations(STRING)
+                                // still answers source strings AFTER a VALUE
+                                // read evaluated the dict (probed 3.14.7).
+                                {
+                                    let mut parts =
+                                        o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                                    let already =
+                                        parts.len() > 1 && matches!(parts[1], Value::Dict(_));
+                                    if !already {
+                                        let sd = PyDict::new();
+                                        for (k, av) in md.items() {
+                                            let _ = sd.set(k.clone(), av.clone());
+                                        }
+                                        if parts.len() > 1 {
+                                            parts[1] = Value::Dict(sd);
+                                        } else {
+                                            parts.push(Value::Dict(sd));
+                                        }
+                                    }
+                                }
+                                let mut rows: Vec<(Value, Value)> = Vec::new();
                                 for (k, av) in md.items() {
                                     if let Value::Str(sv) = &av {
                                         match crate::builtins::builtin_eval(
                                             interp,
                                             &[av.clone(), Value::Dict(caller.globals.clone())],
                                         ) {
-                                            Ok(ev) => out.push((k, ev)),
-                                            Err(_) => out.push((k, av.clone())),
+                                            Ok(ev) => rows.push((k.clone(), ev)),
+                                            Err(_) => rows.push((k.clone(), av.clone())),
                                         }
-                                    } else {
-                                        out.push((k, av.clone()));
                                     }
                                 }
-                                let nd = PyDict::new();
-                                for (k, av) in out {
-                                    let _ = nd.set(k, av);
+                                for (k, ev) in rows {
+                                    let _ = md.set(k, ev);
                                 }
-                                return Ok(Value::Dict(nd));
+                                // expose the source snapshot to the vendored
+                                // annotationlib gate (STRING/FORWARDREF faces)
+                                {
+                                    let parts =
+                                        o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                                    if let Some(Value::Dict(sd)) = parts.get(1) {
+                                        let mut am =
+                                            o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                        let _ = am.set(
+                                            Value::Str(PyString::new("__ap_source_anns__")),
+                                            Value::Dict(sd.clone()),
+                                        );
+                                    }
+                                }
                             }
                             return Ok(Value::Dict(md.clone()));
                         }
                         if let Value::Obj(ro) = &recv {
-                            if let Some(v) = ro
-                                .attrs
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get(&Value::Str(PyString::new("__annotations__")))
-                            {
+                            // gh #348 residual (pre-existing main hang): the
+                            // attrs MutexGuard temporary in the if-let condition
+                            // lives until the END of the if-let block — the VALUE
+                            // eval loop's attr_get(__globals__) fallthrough
+                            // re-locks the SAME object attrs and same-thread
+                            // deadlocks (fn.__annotate__(1) hangs forever).
+                            // Clone the anns value out; drop the guard first.
+                            let v = {
+                                let guard = ro.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                guard
+                                    .get(&Value::Str(PyString::new("__annotations__")))
+                                    .map(|val| val.clone())
+                            };
+                            if let Some(v) = v {
                                 if !fmt_is_value {
                                     return Ok(v.clone());
                                 }
@@ -22297,7 +22360,12 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // non-reentrant Mutex this frame already holds = same-thread
                 // deadlock (sampled: PC parked in make_union, RSS flat).
                 // Snapshot the needed values, drop the guard, then call.
-                let (ns_get, has_getattr, mn): (Option<Value>, Option<Value>, Option<Value>) = {
+                let (ns_get, ns_get_alias, has_getattr, mn): (
+                    Option<Value>,
+                    Option<Value>,
+                    Option<Value>,
+                    Option<Value>,
+                ) = {
                     let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(ns) = &*ns {
                         if name == "__dict__" {
@@ -22305,13 +22373,43 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         }
                         (
                             ns.get(&Value::Str(interned_str_ref(name))),
+                            // gh #348 residual: the PEP 649 module __annotate__
+                            // marker (VALUE-format route for __annotations__).
+                            ns.get(&Value::Str(PyString::new("__annotate__"))),
                             ns.get(&Value::Str(PyString::new("__getattr__"))),
                             ns.get(&Value::Str(PyString::new("__name__"))),
                         )
                     } else {
-                        (None, None, None)
+                        (None, None, None, None)
                     }
                 };
+                // gh #348 residual: CPython 3.14 answers module
+                // __annotations__ with EVALUATED objects (Format.VALUE) while
+                // the recorder stores SOURCE strings. Route the read through
+                // the module __annotate__ marker (VALUE format, Int(1)) — the
+                // marker arm evaluates rows IN PLACE (write-back) so the
+                // returned dict is the ns dict itself and user writes persist
+                // (oracle: m.__annotations__['z'] = dict survives re-reads).
+                // A module without the marker keeps raw rows (importer face).
+                if name == "__annotations__" {
+                    if let Some(Value::Obj(ma)) = &ns_get_alias {
+                        if ma.kind == ap_obj::ObjKind::BuiltinFn
+                            && crate::annotate_marker::is_annotate_marker(ma)
+                        {
+                            let interp2 = crate::builtins_modules::current_interp();
+                            if let Some(i2) = interp2 {
+                                if let Ok(r) = call_value_pub(
+                                    &i2,
+                                    ns_get_alias.as_ref().unwrap(),
+                                    &[Value::Int(ap_obj::Int::from_i64(1))],
+                                    &[],
+                                ) {
+                                    return Ok(Some(r));
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(v) = ns_get {
                     return Ok(Some(v));
                 }

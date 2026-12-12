@@ -5,9 +5,14 @@ import types
 
 
 class Format(enum.IntEnum):
+    # gh #348 residual: member values are byte-pinned to CPython 3.14
+    # (annotationlib.Format) — VALUE_WITH_FAKE_GLOBALS exists between VALUE
+    # and FORWARDREF and STRING sorts LAST (probed 3.14.7: list(Format) ->
+    # VALUE=1, VALUE_WITH_FAKE_GLOBALS=2, FORWARDREF=3, STRING=4).
     VALUE = 1
-    FORWARDREF = 2
-    STRING = 3
+    VALUE_WITH_FAKE_GLOBALS = 2
+    FORWARDREF = 3
+    STRING = 4
 
 
 class ForwardRef:
@@ -147,10 +152,46 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
             if callable(mod_annotate) and repr(mod_annotate).startswith(
                 "<function __annotate__"
             ):
-                try:
-                    res = mod_annotate(
-                        format if format is not None else annotation_format
+                _fmt_eff = format if format is not None else annotation_format
+                # gh #348 residual: CPython keeps the SOURCE annotations
+                # separately from the evaluated dict — get_annotations(STRING)
+                # answers source strings even AFTER a VALUE read evaluated the
+                # dict, and FORWARDREF evals the source names against the
+                # module globals (probed 3.14.7). The callable itself raises
+                # NotImplementedError for both; the module face answers from
+                # the marker's pristine source snapshot (__ap_source_anns__)
+                # instead. VWFG (2) needs an owner argument — ValueError.
+                if _fmt_eff == 2 or getattr(_fmt_eff, "value", None) == 2:
+                    raise ValueError(
+                        "format must be Format.VALUE, Format.FORWARDREF or"
+                        " Format.STRING"
                     )
+                if _fmt_eff == 4 or getattr(_fmt_eff, "value", None) == 4:
+                    _src = None
+                    try:
+                        _src = getattr(mod_annotate, "__ap_source_anns__", None)
+                    except Exception:
+                        _src = None
+                    if isinstance(_src, dict):
+                        return dict(_src)
+                if _fmt_eff == 3 or getattr(_fmt_eff, "value", None) == 3:
+                    # FORWARDREF answers the LIVE annotations dict with every
+                    # remaining SOURCE row eval'd against the module globals
+                    # (oracle: post-hoc user rows survive, probed 3.14.7).
+                    if own is not None:
+                        _mdict = getattr(obj, "__dict__", None) or {}
+                        _out = {}
+                        for _k, _v in own.items():
+                            if isinstance(_v, str):
+                                try:
+                                    _out[_k] = eval(_v, dict(_mdict))
+                                except Exception:
+                                    _out[_k] = _v
+                            else:
+                                _out[_k] = _v
+                        return _out
+                try:
+                    res = mod_annotate(_fmt_eff)
                     if isinstance(res, dict):
                         return res
                 except Exception:
