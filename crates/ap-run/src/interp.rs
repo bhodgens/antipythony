@@ -13077,9 +13077,13 @@ fn call_function(
     let eff = crate::jit_hook::effective_tier(&entry);
     // gh #358 PA-lite: call-entry trip point. Bumped AFTER this call's
     // tier resolved — the trip promotes SUBSEQUENT calls (plan §1.2:
-    // "set the entry's resolved tier for subsequent calls"). Zero cost
-    // when the kill-switch or an explicit tier pins the gate off.
-    crate::jit_hook::auto_promote_note_call(&def);
+    // "set the entry's resolved tier for subsequent calls"). Lambdas are
+    // excluded: their body bypasses the tier dispatch arms entirely
+    // (eval_expr inline), so pinning one would be a vacuous no-op count.
+    // Zero cost when the kill-switch or an explicit tier pins the gate off.
+    if lambda_body.is_none() {
+        crate::jit_hook::auto_promote_note_call(&def);
+    }
     // Only overridden functions are counted in the seam's per-tier exec
     // table — the thread worker / unrelated defs run at their own tier and
     // must not pollute the mixed-chain exercise proof.
