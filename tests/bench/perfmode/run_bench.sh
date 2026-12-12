@@ -7,7 +7,7 @@ WT="$1"; TD="$2"
 BIN="$TD/release/antipythony"
 FENCE="$HOME/.hermes/skills/software-development/antipythany/scripts/fence-run.sh"
 PY=/opt/homebrew/bin/python3.14
-SHAPES="intsum intmul loop3d widen divmod"
+SHAPES="intsum intmul loop3d widen divmod smi_calls widened_calls widened_calls_big"
 OUT="$WT/tests/bench/perfmode/results.tsv"
 : > "$OUT"
 echo -e "shape\tconfig\tseconds\tload" >> "$OUT"
