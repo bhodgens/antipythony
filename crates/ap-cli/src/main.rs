@@ -47,6 +47,7 @@ fn usage() -> i32 {
          \x20 run [--no-cache] <file.py>  execute (fetched deps join sys.path)\n\
          \x20 build <file.py> [-o out]    write the cached build artifact\n\
          \x20 build --wasm <file.py>       emit <stem>.wasm (Plan 03 backend)\n\
+         \x20 build --pyc <file.py>        emit a CPython-3.14-loadable <stem>.pyc (#351)\n\
          \x20 build --hybrid <file.py>     native binary + embedded wasm payload (04.05)\n\
          \x20 build-ext <src.c> [-o out.so] [--emit-header]   compile a C extension against the antipythony headers (10.03)\n\
          \x20 host <module.wasm> [args]    run a .wasm via the built-in ap-host\n\
@@ -581,6 +582,7 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
     let mut target: Option<ap_codegen_native::aot::AotTarget> = None;
     let mut wasm = false;
     let mut hybrid = false;
+    let mut pyc = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -588,6 +590,12 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
             // native AoT flags by inspection (-o/--target/--wasm parsing).
             "--wasm" => {
                 wasm = true;
+                i += 1;
+                continue;
+            }
+            // #351: the CPython-3.14 .pyc distribution shape.
+            "--pyc" => {
+                pyc = true;
                 i += 1;
                 continue;
             }
@@ -651,6 +659,26 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
     // a guard placed inside the hybrid branch below is unreachable.
     if wasm && hybrid {
         return Err("antipythony: build: --hybrid and --wasm are mutually exclusive".to_string());
+    }
+    if pyc && (wasm || hybrid) {
+        return Err(
+            "antipythony: build: --pyc is mutually exclusive with --wasm/--hybrid".to_string(),
+        );
+    }
+
+    // ---- #351: the CPython-3.14 .pyc distribution shape ----
+    if pyc {
+        let source = std::fs::read_to_string(&path)
+            .map_err(|e| format!("antipythony: cannot read {path}: {e}"))?;
+        let out_path = out.unwrap_or_else(|| {
+            Path::new(&path)
+                .file_stem()
+                .map(|s| PathBuf::from(s).with_extension("pyc"))
+                .unwrap_or_else(|| PathBuf::from("app.pyc"))
+        });
+        ap_cli::pyc::build_pyc(&source, &path, &out_path)?;
+        println!("built {} (pyc)", out_path.display());
+        return Ok(0);
     }
 
     // ---- 04.04: the wasm distribution shape ----

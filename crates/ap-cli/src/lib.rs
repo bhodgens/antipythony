@@ -5,4 +5,5 @@
 pub mod build;
 pub mod hybrid;
 pub mod notices;
+pub mod pyc;
 pub mod wasm;
