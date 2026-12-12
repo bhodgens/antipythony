@@ -2919,6 +2919,30 @@ pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: us
     raw as CeHandle
 }
 
+/// GH #93: seed the tp_getattro/@0x90 word of a FromSpec heaptype BLOCK
+/// with the spec's Py_tp_getattr slot fn (CPython's FromSpec contract: the
+/// slot lands in the type block's tp_getattro). A foreign C-side walk of
+/// the block (PyTypeObject layout) therefore sees the extension's own
+/// getter, not the zeroed word.
+///
+/// # Safety
+/// FFI-adjacent: `block` must be a live minted FromSpec heaptype block
+/// (the mint's own return); the store is a single in-bounds word write at
+/// the documented tp_getattro offset.
+pub fn seed_fromspec_getattro(block: CeHandle, getattr: crate::ffi_types::PyCFunctionRaw) {
+    if (block as usize) < 0x1000 {
+        return;
+    }
+    // SAFETY: block is the live minted allocation (BLOCK_BYTES + 64 covers
+    // +0x90); single unaligned word store at the documented slot offset.
+    unsafe {
+        std::ptr::write_unaligned(
+            (block as usize + 0x90) as *mut u64,
+            getattr as *const () as u64,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // T5-PYIDENT (gh #87/95): the identity-preserving handle<->Value bridge pins.
 //
