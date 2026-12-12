@@ -2587,6 +2587,23 @@ fn emit_fastpath_body(
                     let v = fb.inst_results(call)[0];
                     let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
                     guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b, &flush_ctx);
+                    // gh #383 (strict mode ONLY): the widened seam serves
+                    // the FULL i64 value domain, but the strict-mode
+                    // typed BinOps downstream carry the "operands ≤2^59,
+                    // cannot wrap" contract — a near-2^63 dict value
+                    // entering an Add/Sub would iadd-wrap silently back
+                    // into the smi band (a Class S wrong VALUE, not a
+                    // repr drift), and i64::MIN //-1 would trap sdiv.
+                    // Gate the widened load itself: out-of-smi-range
+                    // values → twin continuation (exact bigint recompute
+                    // there). Perf mode is UNCHANGED — its P1 contract
+                    // already runs the overflow-checked i64 ops with the
+                    // full-i64 register domain, and re-running the gate
+                    // here would re-thrash the p09 2^62-value shape the
+                    // Stage B' widening exists to serve.
+                    if !crate::perf_mode_flags::enabled() {
+                        check_smi_range_or_tail(fb, v, tail, ctx_ptr, helpers, b, &flush_ctx);
+                    }
                     store_ssa_temp(dst.0, v);
                 }
                 Inst::StoreSubscript(obj, k, v) => {
