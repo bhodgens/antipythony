@@ -153,6 +153,13 @@ pub struct Frame {
     /// stacklevel walk attributed exec-frame warnings to the CALLER's file.
     /// None everywhere except exec frames.
     pub exec_co_filename: std::cell::RefCell<Option<String>>,
+    /// gh #358 PA-lite: the code-object identity (`Arc<FnDef>` pointer)
+    /// for loop back-edge promotion counting. 0 = module / comprehension /
+    /// class frames (never counted — no FnEntry dispatch exists for them,
+    /// which is exactly why dict.build comp pseudo-frames are unaffected,
+    /// gh #362). Separate from `fn_key` (the ce_bridge PyCode_Addr2Line
+    /// stamp, generator frames only) to leave that contract untouched.
+    pub promo_key: std::cell::Cell<usize>,
     /// Issue #66: single-slot GLOBALS read cache (the tree-tier twin of the
     /// bytecode tier's fp-inlinecache global entry). Hot loops re-read the
     /// same 1-2 globals (the dict, the iterable) per step; the full probe
@@ -215,6 +222,7 @@ impl Frame {
             declared_nonlocals: empty_declared(),
             qualname: "<module>".to_string(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: true,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
@@ -255,6 +263,7 @@ impl Frame {
             declared_nonlocals,
             qualname: qualname.to_string(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
@@ -286,6 +295,7 @@ impl Frame {
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
@@ -329,6 +339,7 @@ impl Frame {
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),

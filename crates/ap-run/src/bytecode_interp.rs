@@ -965,6 +965,24 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
     if !family_ok {
         return None;
     }
+    // gh #358 PA-lite follow-on (found by promotion on the DEFAULT path;
+    // the same divergence exists on `APX_TIER=bytecode` since fp-calls):
+    // the numbers-tower GETSET members answer VALUES in the tree route's
+    // value layer (builtins_modules.rs — CPython numerator/denominator/
+    // real/imag are getset descriptors, not methods), and that value arm
+    // runs BEFORE the mint-gate table. A fast-mint here would preempt it
+    // and hand back a BoundMethod marker — a WRONG VALUE, not a wrong
+    // route. Skip the getsets entirely; the full attr_get below owns them
+    // and returns the tree-exact int/float.
+    if matches!(
+        (obj, name),
+        (
+            Value::Int(_) | Value::Bool(_),
+            "real" | "imag" | "numerator" | "denominator"
+        ) | (Value::Float(_), "real" | "imag")
+    ) {
+        return None;
+    }
     // CPython identity pin: a fresh BoundMethod per read (d.get is d.get
     // is False) — never memoize. Same mint site as the walk's arm.
     // Mint name: the walk's arm answers the value-table families with the
