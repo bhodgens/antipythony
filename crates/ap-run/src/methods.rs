@@ -2387,9 +2387,24 @@ pub fn call_method(
                 // (index + type_name message) is identical.
                 let mut total = 0usize;
                 let mut all_ascii = s.is_ascii();
+                let mut lone: Option<&Gc<PyString>> = None;
                 for (n, p) in items.iter().enumerate() {
                     match p {
                         Value::Str(x) => {
+                            // gh #366 (J2): single-piece join — CPython's
+                            // str_join returns the lone piece ITSELF
+                            // (PyUnicode_JoinUnicode: seqlen == 1 ->
+                            // return the item with a refcount bump, no
+                            // copy, no new object). Mirror the identity:
+                            // only fire when the separator contributes
+                            // zero pieces besides the one (total is the
+                            // item's own length), and the piece is a
+                            // plain str (a str-subclass item goes through
+                            // the copy like CPython's exact-unicode
+                            // check: _PyUnicode_GetExactChecked → copy).
+                            if n == 0 {
+                                lone = Some(x);
+                            }
                             total += x.as_bytes().len();
                             all_ascii &= x.is_ascii();
                         }
@@ -2403,6 +2418,16 @@ pub fn call_method(
                                 ),
                             )));
                         }
+                    }
+                }
+                // J2 early-return: exactly one item, plain str — return
+                // the same Value (identity preserved, `r is item`), no
+                // writer pass, no mint. CPython quirk preserved: a
+                // non-empty separator with a 1-item list still returns
+                // the item alone (the separator never appears).
+                if items.len() == 1 {
+                    if let Some(x) = lone {
+                        return Some(Ok(Value::Str(x.clone())));
                     }
                 }
                 return Some(Ok(str_join_writer_items(s, &items, total, all_ascii)));
