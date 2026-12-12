@@ -495,6 +495,10 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
                     return false;
                 }
             }
+            // gh #359: a global-declared store is region-INELIGIBLE — the
+            // store must land in the globals dict at the store point (the
+            // host seam), never inside a typed region's buffered slot view.
+            Inst::StoreGlobal(..) => return false,
             Inst::StoreLocal(s, _) => {
                 if !temp_unboxable(info, *s) {
                     return false;

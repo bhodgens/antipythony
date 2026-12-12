@@ -565,6 +565,8 @@ fn temps_of(inst: &crate::cfg::Inst) -> Vec<TempId> {
             r
         }
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
+        // gh #359: StoreGlobal reads its value temp only (writes the dict).
+        Inst::StoreGlobal(_, v) => vec![*v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::MatchExc(_, _, d) => vec![*d],
         Inst::StageExc(d) => vec![*d],

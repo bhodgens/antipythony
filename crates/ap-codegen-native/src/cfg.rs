@@ -73,6 +73,16 @@ pub enum Inst {
     /// Name resolution happens at runtime through the frame/global path
     /// (pon LoadGlobal analogue) — the tier-0 hook records the operand tag.
     LoadGlobal(String, TempId),
+    /// gh #359: store a temp into a GLOBAL-DECLARED name (`global x; x = v`).
+    /// The host helper runs the tree-walker's exact `store_name` chain
+    /// (declared-global → the frame's globals dict) so the store is visible
+    /// to every nested call DURING the body — the old lowering routed the
+    /// store to a plain local slot and only flushed it at fn exit, which
+    /// made in-body nested calls (comp pseudo-frames over module globals)
+    /// observe the pre-call dict state (the adaptive-tier comp anomaly).
+    /// Boxed protocol; region-ineligible (a global store must not be
+    /// buffered by a typed region).
+    StoreGlobal(String, TempId),
     /// Binary op through ap-obj (`ops::binop`).
     BinOp(BinOp, TempId, TempId, TempId),
     /// `x op= e` (P09 tier-1 Stage B): the AUGMENTED assignment VALUE op.
@@ -358,6 +368,14 @@ struct Lowerer<'a> {
     /// bare `raise` is then `RuntimeError: No active exception to
     /// reraise`.
     inflight_slot: Option<TempId>,
+    /// gh #359: the fn's declared-global NAMES (`global x` at any nesting
+    /// level). A store to one of these lowers as `StoreGlobal` (the host
+    /// helper writes the globals dict at the store point) and a read as
+    /// `LoadGlobal` — never a plain local slot. The old shape treated the
+    /// name as a local and only synced the slot into the frame at fn exit,
+    /// leaving nested in-body calls observing the stale pre-call global
+    /// (the adaptive comp pseudo-frame anomaly).
+    declared_globals: std::collections::BTreeSet<String>,
     /// hp-forloop: open loop contexts (innermost last) — the break/continue
     /// jump targets. `cont` is the block the continue edge jumps to (the
     /// loop's step/head block); `brk` is the block the break edge jumps to
@@ -428,6 +446,7 @@ impl<'a> Lowerer<'a> {
             cur: BlockId(u32::MAX), // set by lower_body's entry block
             regions: Vec::new(),
             inflight_slot: None,
+            declared_globals: collect_declared_globals(fn_def),
             loops: Vec::new(),
             cleanups: Vec::new(),
             subst_name: None,
@@ -1004,7 +1023,11 @@ impl<'a> Lowerer<'a> {
                         // lower_expr::Name uses, S-02-1; an UNBOUND name
                         // resolves as a global read and raises NameError
                         // from the helper exactly like tier-0).
-                        let cur_t = if self.locals.contains_key(n) {
+                        // gh #359: a global-declared name is NOT a local —
+                        // read/store through the global seams (see
+                        // assign_target).
+                        let is_global = self.declared_globals.contains(n);
+                        let cur_t = if self.locals.contains_key(n) && !is_global {
                             let l = self.local(n);
                             let t = self.temp();
                             self.push_inst(Inst::LoadLocal(l, t));
@@ -1043,8 +1066,14 @@ impl<'a> Lowerer<'a> {
                         let ap_ir::item::Target::Name(n) = target else {
                             unreachable!("store_target None implies Name target");
                         };
-                        let l = self.local(n);
-                        self.push_inst(Inst::StoreLocal(res_t, l));
+                        // gh #359: global-declared name → StoreGlobal (the
+                        // store lands in the globals dict at this point).
+                        if self.declared_globals.contains(n) {
+                            self.push_inst(Inst::StoreGlobal(n.clone(), res_t));
+                        } else {
+                            let l = self.local(n);
+                            self.push_inst(Inst::StoreLocal(res_t, l));
+                        }
                     }
                     Some(t) => self.assign_target(&t, res_t)?,
                 }
@@ -1460,6 +1489,15 @@ impl<'a> Lowerer<'a> {
     fn assign_target(&mut self, target: &Target, v: TempId) -> Result<(), CodegenError> {
         match target {
             Target::Name(n) => {
+                // gh #359: a global-declared name stores through the host
+                // store_global seam (the tree-walker's exact store_name
+                // chain → the globals dict) at the STORE POINT, never a
+                // plain local slot — the exit-slot sync alone left nested
+                // in-body calls observing the stale pre-call global.
+                if self.declared_globals.contains(n) {
+                    self.push_inst(Inst::StoreGlobal(n.clone(), v));
+                    return Ok(());
+                }
                 let l = self.local(n);
                 self.push_inst(Inst::StoreLocal(v, l));
             }
@@ -1487,7 +1525,11 @@ impl<'a> Lowerer<'a> {
         match e {
             Expr::Name(n) => {
                 let t = self.temp();
-                if self.locals.contains_key(n) {
+                // gh #359: a global-declared name reads through LoadGlobal
+                // even when a same-named local slot was created by the
+                // pre-fix store path — the name is not a local of this
+                // scope (Python scoping: `global x` excludes it).
+                if self.locals.contains_key(n) && !self.declared_globals.contains(n) {
                     let l = self.local(n);
                     self.push_inst(Inst::LoadLocal(l, t));
                 } else {
@@ -1916,39 +1958,46 @@ impl<'a> Lowerer<'a> {
 /// statement nesting level; the JIT global-store divergence the inline
 /// dictcomp arm must not un-mask lives in exactly those bodies).
 fn fn_declares_globals(fn_def: &FnDef) -> bool {
-    fn walk(stmts: &[Stmt]) -> bool {
+    !collect_declared_globals(fn_def).is_empty()
+}
+
+/// gh #359: the fn's declared-global names — `global x` at any statement
+/// nesting level. Stores to these names must lower as `StoreGlobal` (the
+/// host helper writes the globals dict at the store point) and reads as
+/// `LoadGlobal`; treating them as plain local slots deferred every global
+/// store to the fn-exit slot sync, so nested in-body calls observed the
+/// stale pre-call dict state (the adaptive comp pseudo-frame anomaly).
+fn collect_declared_globals(fn_def: &FnDef) -> std::collections::BTreeSet<String> {
+    fn walk(stmts: &[Stmt], out: &mut std::collections::BTreeSet<String>) {
         for s in stmts {
             match s {
-                Stmt::Global(_) => return true,
+                Stmt::Global(names) => out.extend(names.iter().cloned()),
                 Stmt::If(_, body, orelse) => {
-                    if walk(body) || walk(orelse) {
-                        return true;
-                    }
+                    walk(body, out);
+                    walk(orelse, out);
                 }
                 Stmt::For(_, _, body, orelse) => {
-                    if walk(body) || walk(orelse) {
-                        return true;
-                    }
+                    walk(body, out);
+                    walk(orelse, out);
                 }
                 Stmt::While(_, body, orelse) => {
-                    if walk(body) || walk(orelse) {
-                        return true;
-                    }
+                    walk(body, out);
+                    walk(orelse, out);
                 }
                 Stmt::Try(t) => {
-                    if walk(&t.body)
-                        || t.handlers.iter().any(|h| walk(&h.body))
-                        || walk(&t.finalbody)
-                    {
-                        return true;
+                    walk(&t.body, out);
+                    for h in &t.handlers {
+                        walk(&h.body, out);
                     }
+                    walk(&t.finalbody, out);
                 }
                 _ => {}
             }
         }
-        false
     }
-    walk(&fn_def.body.blocks)
+    let mut out = std::collections::BTreeSet::new();
+    walk(&fn_def.body.blocks, &mut out);
+    out
 }
 
 /// VERIFIER RULE: PopExcInfo on every exit edge of a protected region.

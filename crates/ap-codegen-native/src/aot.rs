@@ -162,6 +162,8 @@ fn temp_of_inst(i: &crate::cfg::Inst) -> crate::cfg::TempId {
             m
         }
         Inst::StoreAttr(_, _, v) => *v,
+        // gh #359: StoreGlobal's only temp operand is the value.
+        Inst::StoreGlobal(_, v) => *v,
         Inst::StoreSubscript(_, _, v) => *v,
         Inst::MatchExc(_, _, dst) => *dst,
         Inst::StageExc(dst) => *dst,

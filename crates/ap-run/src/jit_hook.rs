@@ -2603,10 +2603,27 @@ fn jit_store_attr(
 fn host_callbacks() -> HostCallbacks {
     HostCallbacks {
         load_global: jit_lookup_global,
+        store_global: jit_store_global,
         call: jit_call,
         load_attr: jit_load_attr,
         store_attr: jit_store_attr,
     }
+}
+
+/// gh #359: global-declared store — run the tree-walker's exact store_name
+/// chain against the EXECUTING function's frame. The cfg stage emits this
+/// only for names the body declared `global`, so store_name's
+/// declared-globals arm routes the value into frame.globals at the store
+/// point (byte-identical with the tree-walker; the fn-exit slot sync's
+/// re-store of the same value is a no-op).
+fn jit_store_global(ctx: &mut ExecCtx, name_idx: u32, v_slot: u32) -> Result<(), PyException> {
+    let name = host(ctx).names[name_idx as usize].clone();
+    let v = ctx.slots[v_slot as usize].clone();
+    let h = host(ctx);
+    let interp = h.interp.clone();
+    let frame = h.frame.clone();
+    let reg = crate::interp::current_registry_pub();
+    crate::interp::store_name(&interp, &frame, &name, v, &reg).map_err(flow_to_py)
 }
 
 // ===========================================================================

@@ -41,6 +41,11 @@ pub struct HostCallbacks {
     /// Resolve a global name (module globals → builtins chain, S-02-1).
     pub load_global:
         fn(ctx: &mut ExecCtx, slot: u32, name_idx: u32, dst_slot: u32) -> Result<(), PyException>,
+    /// gh #359: store a value into a global-DECLARED name (`global x; x = v`)
+    /// — runs the tree-walker's exact store_name chain so the store lands
+    /// in the globals dict at the store point (nested in-body calls see it
+    /// immediately; the exit-slot sync alone left them the stale value).
+    pub store_global: fn(ctx: &mut ExecCtx, name_idx: u32, v_slot: u32) -> Result<(), PyException>,
     /// Call a Python-visible callable (ap-run's frame machinery).
     pub call: CallCallback,
     /// Attribute load (S-03-9 getattribute/MRO/descriptor protocol).
@@ -549,6 +554,17 @@ pub extern "C" fn h_load_attr(
 #[export_name = "apjit_h_store_attr"]
 pub extern "C" fn h_store_attr(ctx: &mut ExecCtx, obj: u32, name_idx: u32, v: u32) -> HelperStatus {
     match (ctx.host.store_attr)(ctx, obj, name_idx, v) {
+        Ok(()) => 0,
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+/// gh #359: global-declared store — (ctx, name_idx, v_slot). The host
+/// callback runs the tree-walker's store_name chain (declared-global →
+/// the frame's globals dict) at the STORE POINT.
+#[export_name = "apjit_h_store_global"]
+pub extern "C" fn h_store_global(ctx: &mut ExecCtx, name_idx: u32, v: u32) -> HelperStatus {
+    match (ctx.host.store_global)(ctx, name_idx, v) {
         Ok(()) => 0,
         Err(e) => park_exc(ctx, e),
     }
