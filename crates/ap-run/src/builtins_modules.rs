@@ -13440,18 +13440,11 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
         ("O_ASYNC", libc::O_ASYNC as i64),
         ("O_DIRECTORY", libc::O_DIRECTORY as i64),
         ("O_DSYNC", libc::O_DSYNC as i64),
-        ("O_EVTONLY", libc::O_EVTONLY as i64),
-        ("O_EXEC", libc::O_EXEC as i64),
-        ("O_EXLOCK", libc::O_EXLOCK as i64),
         ("O_FSYNC", libc::O_FSYNC as i64),
         ("O_NDELAY", libc::O_NDELAY as i64),
         ("O_NOCTTY", libc::O_NOCTTY as i64),
         ("O_NOFOLLOW", libc::O_NOFOLLOW as i64),
-        ("O_NOFOLLOW_ANY", libc::O_NOFOLLOW_ANY as i64),
         ("O_NONBLOCK", libc::O_NONBLOCK as i64),
-        ("O_SEARCH", libc::O_SEARCH as i64),
-        ("O_SHLOCK", libc::O_SHLOCK as i64),
-        ("O_SYMLINK", libc::O_SYMLINK as i64),
         ("O_SYNC", libc::O_SYNC as i64),
         ("O_CLOEXEC", libc::O_CLOEXEC as i64),
         // POSIX_SPAWN_* (darwin spawn.h)
@@ -13498,6 +13491,23 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
     ];
     for (k, v) in consts {
         ns_const(ns, k, i(*v));
+    }
+    // gh #381: darwin-only O_* open(2) flags (fcntl.h) — Linux libc does not
+    // define them and CPython's linux os module does not export them, so the
+    // band is darwin-only. (O_EXEC/O_SEARCH: linux CPython has no os.O_EXEC/
+    // O_SEARCH; O_EVTONLY/O_EXLOCK/O_SHLOCK/O_SYMLINK/O_NOFOLLOW_ANY are
+    // BSD/darwin-only semantics.)
+    #[cfg(target_os = "macos")]
+    for (k, v) in [
+        ("O_EVTONLY", libc::O_EVTONLY as i64),
+        ("O_EXEC", libc::O_EXEC as i64),
+        ("O_EXLOCK", libc::O_EXLOCK as i64),
+        ("O_NOFOLLOW_ANY", libc::O_NOFOLLOW_ANY as i64),
+        ("O_SEARCH", libc::O_SEARCH as i64),
+        ("O_SHLOCK", libc::O_SHLOCK as i64),
+        ("O_SYMLINK", libc::O_SYMLINK as i64),
+    ] {
+        ns_const(ns, k, i(v));
     }
     // -- dir()-presence names ----------------------------------------------
     // KEPT: names CPython's dir(os) carries that the module surface must
@@ -15985,12 +15995,25 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     })?)? as u32;
                 let c = std::ffi::CString::new(p.clone())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
-                // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
-                let rc = unsafe { libc::chflags(c.as_ptr(), flags) };
-                if rc != 0 {
-                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                #[cfg(target_os = "macos")]
+                {
+                    // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
+                    let rc = unsafe { libc::chflags(c.as_ptr(), flags) };
+                    if rc != 0 {
+                        return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                    }
+                    Ok(Value::None)
                 }
-                Ok(Value::None)
+                #[cfg(not(target_os = "macos"))]
+                {
+                    // gh #381: linux has no chflags(2) (file attribute flags are
+                    // an ioctl FS_IOC_SETFLAGS surface CPython's linux os module
+                    // does not expose either) — report ENOSYS like a system
+                    // without the syscall, byte-plausible with the reference.
+                    let _ = c;
+                    let _ = flags;
+                    Err(raise("OSError", "[Errno 38] Function not implemented"))
+                }
             }
             _ => {
                 // F1 (mined-corpus finding): an armless-but-registered os
@@ -18315,6 +18338,23 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let py_uptime_raw: libc::clockid_t = 8;
                 let py_uptime_raw_approx: libc::clockid_t = 9;
                 let py_thread: libc::clockid_t = 16;
+                // gh #381: darwin-only clock ids (CLOCK_MONOTONIC_RAW_APPROX/
+                // CLOCK_UPTIME_RAW/CLOCK_UPTIME_RAW_APPROX do not exist in linux
+                // libc). The literal darwin syscall ids are used on linux so the
+                // dispatch SHAPE is identical; on linux these ids are simply
+                // unused (CPython-linux's table never references them).
+                #[cfg(target_os = "macos")]
+                let id_raw_approx: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW_APPROX;
+                #[cfg(target_os = "macos")]
+                let id_uptime_raw: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+                #[cfg(target_os = "macos")]
+                let id_uptime_raw_approx: libc::clockid_t = libc::CLOCK_UPTIME_RAW_APPROX;
+                #[cfg(not(target_os = "macos"))]
+                let id_raw_approx: libc::clockid_t = 5; // darwin CLOCK_MONOTONIC_RAW_APPROX
+                #[cfg(not(target_os = "macos"))]
+                let id_uptime_raw: libc::clockid_t = 8; // darwin CLOCK_UPTIME_RAW
+                #[cfg(not(target_os = "macos"))]
+                let id_uptime_raw_approx: libc::clockid_t = 9; // darwin CLOCK_UPTIME_RAW_APPROX
                 let secs = if id == libc::CLOCK_REALTIME
                     || id == libc::CLOCK_MONOTONIC
                     || id == libc::CLOCK_PROCESS_CPUTIME_ID
@@ -18324,9 +18364,9 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     // 1.0000000000000002e-06 on every darwin host.
                     1.0000000000000002e-06
                 } else if id == libc::CLOCK_MONOTONIC_RAW
-                    || id == libc::CLOCK_MONOTONIC_RAW_APPROX
-                    || id == libc::CLOCK_UPTIME_RAW
-                    || id == libc::CLOCK_UPTIME_RAW_APPROX
+                    || id == id_raw_approx
+                    || id == id_uptime_raw
+                    || id == id_uptime_raw_approx
                     || id == libc::CLOCK_THREAD_CPUTIME_ID
                 {
                     mach_timebase_tick_secs()
@@ -18692,6 +18732,7 @@ fn clock_errno_flow(fname: &str) -> Flow {
 
 /// Mach timebase tick as seconds (darwin CLOCK_*_RAW resolution,
 /// ~4.1666e-08 / 4.2e-08 depending on the report route).
+#[cfg(target_os = "macos")]
 fn mach_timebase_tick_secs() -> f64 {
     let mut numer: libc::mach_timebase_info_data_t =
         libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
@@ -18713,6 +18754,22 @@ fn mach_timebase_tick_secs() -> f64 {
         return res.tv_nsec as f64 / 1e9;
     }
     (numer.numer as f64 / numer.denom as f64 * 1000.0) / 1e9
+}
+
+/// gh #381 (linux): no mach timebase — linux CLOCK_*_RAW resolution comes
+/// straight from clock_getres(CLOCK_MONOTONIC_RAW) (1ns on mainline
+/// kernels); 1e-9 (the 1:1 nanosecond timebase) as the fallback.
+#[cfg(not(target_os = "macos"))]
+fn mach_timebase_tick_secs() -> f64 {
+    let mut res = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_getres(2) with a valid stack timespec.
+    if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_RAW, &mut res) } == 0 && res.tv_nsec > 0 {
+        return res.tv_nsec as f64 / 1e9;
+    }
+    1e-9
 }
 
 // libc does not export `altzone` on darwin (CPython's own pyconfig has
@@ -25030,14 +25087,21 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                     false => libc::AF_INET,
                 };
                 let mut host_buf = [0u8; libc::NI_MAXHOST as usize];
-                let mut serv_buf = [0u8; libc::NI_MAXSERV as usize];
+                let mut serv_buf = [0u8; AP_NI_MAXSERV as usize];
                 let rc = if family == libc::AF_INET {
                     let addr = host
                         .parse::<std::net::Ipv4Addr>()
                         .map_err(|_| gai_flow(libc::EAI_NONAME))?;
                     let sin = libc::sockaddr_in {
+                        // gh #381: sin_len is BSD/darwin-only (linux derives it
+                        // from family at the syscall boundary); sin_family is
+                        // u8 on darwin, sa_family_t (u16) on linux.
+                        #[cfg(target_os = "macos")]
                         sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
+                        #[cfg(target_os = "macos")]
                         sin_family: libc::AF_INET as u8,
+                        #[cfg(not(target_os = "macos"))]
+                        sin_family: libc::AF_INET as u16,
                         sin_port: port.to_be(),
                         sin_addr: libc::in_addr {
                             // getnameinfo reads sin_addr in network order;
@@ -25054,15 +25118,25 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                             host_buf.as_mut_ptr() as *mut libc::c_char,
                             libc::NI_MAXHOST,
                             serv_buf.as_mut_ptr() as *mut libc::c_char,
-                            libc::NI_MAXSERV,
+                            AP_NI_MAXSERV,
                             flags,
                         )
                     }
                 } else {
                     // v6 literal path: parse via inet_pton.
                     let mut ss: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-                    ss.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
-                    ss.sin6_family = libc::AF_INET6 as u8;
+                    #[cfg(target_os = "macos")]
+                    {
+                        ss.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        ss.sin6_family = libc::AF_INET6 as u8;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        ss.sin6_family = libc::AF_INET6 as u16;
+                    }
                     ss.sin6_port = port.to_be();
                     let pton_rc = unsafe {
                         inet_pton(
@@ -25081,7 +25155,7 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                             host_buf.as_mut_ptr() as *mut libc::c_char,
                             libc::NI_MAXHOST,
                             serv_buf.as_mut_ptr() as *mut libc::c_char,
-                            libc::NI_MAXSERV,
+                            AP_NI_MAXSERV,
                             flags,
                         )
                     }
@@ -25189,8 +25263,18 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         // v4 loopback -> the ::1 probe (same refusal
                         // semantics; the destination port is unchanged).
                         let mut ss: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-                        ss.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
-                        ss.sin6_family = libc::AF_INET6 as u8;
+                        #[cfg(target_os = "macos")]
+                        {
+                            ss.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            ss.sin6_family = libc::AF_INET6 as u8;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            ss.sin6_family = libc::AF_INET6 as u16;
+                        }
                         ss.sin6_port = (port as u16).to_be();
                         let pton_rc = unsafe {
                             inet_pton(
@@ -25210,8 +25294,18 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                     }
                     std::net::IpAddr::V6(v6) => {
                         let mut ss: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-                        ss.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
-                        ss.sin6_family = libc::AF_INET6 as u8;
+                        #[cfg(target_os = "macos")]
+                        {
+                            ss.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            ss.sin6_family = libc::AF_INET6 as u8;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            ss.sin6_family = libc::AF_INET6 as u16;
+                        }
                         ss.sin6_port = (port as u16).to_be();
                         let pton_rc = unsafe {
                             inet_pton(
@@ -25261,6 +25355,11 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
     })();
     Some(r)
 }
+
+/// gh #381: NI_MAXSERV is not exported by the linux libc crate (glibc's
+/// netdb.h defines it as 1025 — the POSIX-suggested value; darwin libc
+/// exports the same 1025, so one const serves both).
+const AP_NI_MAXSERV: libc::socklen_t = 1025;
 
 /// inet_ntop/inet_pton (extern-declared — the vendored libc crate does not
 /// expose them on darwin).

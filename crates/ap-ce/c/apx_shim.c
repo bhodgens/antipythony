@@ -610,30 +610,30 @@ PyObject *PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kw,
                                       const char *fmt, char **keywords,
                                       ...);
 
-static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
+static PyObject *apx_parse_one(char code, PyObject *item, va_list ap) {
     switch (code) {
     case 'O': {
-        PyObject **out = va_arg(*ap, PyObject **);
+        PyObject **out = va_arg(ap, PyObject **);
         *out = item;
         Py_RETURN_NONE;
     }
     case 'i':
     case 'l': {
-        long *out = va_arg(*ap, long *);
+        long *out = va_arg(ap, long *);
         long v = PyLong_AsLong(item);
         if (v == -1 && PyErr_Occurred()) return NULL;
         *out = v;
         Py_RETURN_NONE;
     }
     case 'n': {
-        Py_ssize_t *out = va_arg(*ap, Py_ssize_t *);
+        Py_ssize_t *out = va_arg(ap, Py_ssize_t *);
         long long v = PyLong_AsLongLong(item);
         if (v == -1 && PyErr_Occurred()) return NULL;
         *out = (Py_ssize_t)v;
         Py_RETURN_NONE;
     }
     case 'd': {
-        double *out = va_arg(*ap, double *);
+        double *out = va_arg(ap, double *);
         double v = PyFloat_AsDouble(item);
         if (v != v && PyErr_Occurred()) return NULL;
         *out = v;
@@ -642,7 +642,7 @@ static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
     case 's':
     case 'S':
     case 'U': {
-        char **out = va_arg(*ap, char **);
+        char **out = va_arg(ap, char **);
         Py_ssize_t size = 0;
         const char *s = PyUnicode_AsUTF8AndSize(item, &size);
         if (!s) return NULL;
@@ -674,8 +674,9 @@ static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
         if (c == '|') break; /* optional-marker: remaining may be absent */
         PyObject *item = PyTuple_GetItem(args, i);
         if (!item) return 0;
-        /* apx_parse_one consumes from the va_list via pointer. */
-        if (!apx_parse_one(c, item, &ap)) return 0;
+        /* apx_parse_one consumes from the va_list (by-value copy;
+           the walk advances monotonically so caller copies suffice). */
+        if (!apx_parse_one(c, item, ap)) return 0;
     }
     return 1;
 }
@@ -946,36 +947,36 @@ PyObject *PyUnicode_FromFormat(const char *fmt, ...) {
 /* ------------------------------------------------------------------ */
 /* Py_BuildValue: the {s:i}/(ii)/s/i/O family the demand exercises.    */
 /* ------------------------------------------------------------------ */
-static PyObject *apx_build_one(const char **p, va_list *ap) {
+static PyObject *apx_build_one(const char **p, va_list ap) {
     switch (**p) {
     case 'i':
     case 'b':
     case 'h':
         (*p)++;
-        return PyLong_FromLong(va_arg(*ap, int));
+        return PyLong_FromLong(va_arg(ap, int));
     case 'l':
         (*p)++;
-        return PyLong_FromLong(va_arg(*ap, long));
+        return PyLong_FromLong(va_arg(ap, long));
     case 'n':
         (*p)++;
-        return PyLong_FromSsize_t(va_arg(*ap, Py_ssize_t));
+        return PyLong_FromSsize_t(va_arg(ap, Py_ssize_t));
     case 'd':
     case 'f':
         (*p)++;
-        return PyFloat_FromDouble(va_arg(*ap, double));
+        return PyFloat_FromDouble(va_arg(ap, double));
     case 's':
         (*p)++;
-        return PyUnicode_FromString(va_arg(*ap, const char *));
+        return PyUnicode_FromString(va_arg(ap, const char *));
     case 'O':
         (*p)++;
-        return va_arg(*ap, PyObject *);
+        return va_arg(ap, PyObject *);
     case 'N':
         (*p)++;
-        return va_arg(*ap, PyObject *); /* steals: same handle face */
+        return va_arg(ap, PyObject *); /* steals: same handle face */
     case '#': {
         (*p)++;
-        const char *s = va_arg(*ap, const char *);
-        Py_ssize_t len = va_arg(*ap, Py_ssize_t);
+        const char *s = va_arg(ap, const char *);
+        Py_ssize_t len = va_arg(ap, Py_ssize_t);
         return PyUnicode_FromStringAndSize(s, len);
     }
     default:
@@ -997,7 +998,7 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
         int bad = 0;
         while (*p && *p != ')' && n < 32) {
             if (*p == ',' || *p == ' ') { p++; continue; }
-            PyObject *v = apx_build_one(&p, &ap);
+            PyObject *v = apx_build_one(&p, ap);
             if (!v) { bad = 1; break; }
             items[n++] = v;
         }
@@ -1015,9 +1016,9 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
         int bad = 0;
         while (*p && *p != '}') {
             if (*p == ',' || *p == ' ') { p++; continue; }
-            PyObject *k = apx_build_one(&p, &ap);
+            PyObject *k = apx_build_one(&p, ap);
             if (!k) { bad = 1; break; }
-            PyObject *v = apx_build_one(&p, &ap);
+            PyObject *v = apx_build_one(&p, ap);
             if (!v) { Py_DECREF(k); bad = 1; break; }
             if (PyDict_SetItem(d, k, v) != 0) {
                 Py_DECREF(k); Py_DECREF(v); bad = 1; break;
@@ -1028,7 +1029,7 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
         if (bad) { Py_DECREF(d); va_end(ap); return NULL; }
         r = d;
     } else {
-        r = apx_build_one(&fmt, &ap);
+        r = apx_build_one(&fmt, ap);
     }
     va_end(ap);
     return r;
