@@ -23582,7 +23582,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     }
                     "__getitem__" | "__len__" | "__iter__" | "__contains__" | "__next__"
                     | "__call__" | "__hash__" | "__eq__" | "__enter__" | "__exit__"
-                    | "__setitem__"
+                    | "__setitem__" | "__delitem__"
                     // T1-d: classmethods called on the TYPE (bytes.fromhex).
                     | "fromhex"
                         if o.kind == ap_obj::ObjKind::Type
@@ -23640,8 +23640,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // died exactly there). Bind the dict TYPE value;
                             // the call arms answer the unbound shape
                             // (args[0] = real dict receiver).
-                            let bind_self = if (name == "__getitem__" || name == "__setitem__")
-                                && o.kind == ap_obj::ObjKind::Type
+                            // gh #380: the WHOLE unbound dict-slot family
+                            // (__getitem__/__setitem__/__delitem__/
+                            // __contains__) binds the dict TYPE — binding
+                            // the fresh probe instance made
+                            // dict.__contains__(d, k) look the RECEIVER up
+                            // as a key inside the empty probe dict.
+                            let bind_self = if matches!(
+                                name,
+                                "__getitem__" | "__setitem__" | "__delitem__" | "__contains__"
+                            ) && o.kind == ap_obj::ObjKind::Type
                                 && o.name == "dict"
                             {
                                 Value::Obj(o.clone())

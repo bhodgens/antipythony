@@ -3317,7 +3317,18 @@ pub fn call_method(
         // gh #333: the UNBOUND descriptor form — dict.__getitem__(d, k)
         // binds the dict TYPE as the receiver (see the interp descriptor
         // arm); the REAL dict rides args[0].
-        (Value::Obj(o), "__getitem__")
+        // gh #380: this is the CLASS of call sites, not one name —
+        // gh #331/gh #333 landed __getitem__ alone and the sibling unbound
+        // dict.__setitem__/__delitem__/__contains__ fetches still died
+        // ('NoneType' object is not callable / silently no-op'd) for
+        // dict-SUBCLASS receivers (SimpleCookie.__set does
+        // dict.__setitem__(self, key, M)). One arm answers the whole
+        // family: receiver = args[0], backing via dict_backing (which
+        // accepts a plain Dict payload AND a UserInstance __ap_dict__).
+        (
+            Value::Obj(o),
+            "__getitem__" | "__setitem__" | "__delitem__" | "__contains__",
+        )
             if o.kind == ap_obj::ObjKind::Type && o.name == "dict" =>
         {
             let recv = match args.first() {
@@ -3325,7 +3336,7 @@ pub fn call_method(
                 None => {
                     return Some(Err(raise(
                         "TypeError",
-                        "unbound __getitem__ needs a dict argument",
+                        "unbound dict slot needs a dict argument",
                     )))
                 }
             };
@@ -3334,7 +3345,7 @@ pub fn call_method(
                 None => {
                     return Some(Err(raise(
                         "TypeError",
-                        "__getitem__ expected 2 arguments, got 1",
+                        format!("{} expected 2 arguments, got 1", name),
                     )))
                 }
             };
@@ -3347,9 +3358,40 @@ pub fn call_method(
                     )))
                 }
             };
-            match d.get(k) {
-                Some(v) => Some(Ok(v)),
-                None => Some(Err(raise("KeyError", format!("{k:?}")))),
+            match name {
+                "__getitem__" => match d.get(k) {
+                    Some(v) => Some(Ok(v)),
+                    None => Some(Err(raise("KeyError", format!("{k:?}")))),
+                },
+                "__setitem__" => {
+                    let v = args.get(2).cloned().unwrap_or(Value::None);
+                    let existed = d.contains_key(k);
+                    match d.set(k.clone(), v.clone()) {
+                        Ok(_) => {
+                            crate::weakrefs::fire_dict_watch(
+                                &Value::Dict(d.clone()),
+                                Some(k),
+                                Some(&v),
+                                if existed { 1 } else { 0 },
+                            );
+                            Some(Ok(Value::None))
+                        }
+                        Err(f) => Some(Err(Flow::from_py(f))),
+                    }
+                }
+                "__delitem__" => match d.pop(k) {
+                    Some(_) => {
+                        crate::weakrefs::fire_dict_watch(
+                            &Value::Dict(d.clone()),
+                            Some(k),
+                            None,
+                            2,
+                        );
+                        Some(Ok(Value::None))
+                    }
+                    None => Some(Err(raise("KeyError", format!("{k:?}")))),
+                },
+                _ => Some(crate::interp::contains(k, &Value::Dict(d.clone())).map(Value::Bool)),
             }
         }
         (Value::Dict(d), "__getitem__") => {

@@ -6848,7 +6848,12 @@ pub fn is_dict_derived(t: &Arc<TypeRef>) -> bool {
 /// The backing dict of a dict-derived instance (None for other values).
 pub fn dict_backing(v: &Value) -> Option<Gc<PyDict>> {
     match v {
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => o
+        // gh #380: the unbound dict-slot arms (methods.rs / interp call
+        // markers) receive PLAIN dicts too — `dict.__setitem__(d, k, v)` on
+        // a Value::Dict receiver must route to the same backing the bound
+        // `d[k] = v` writes. Accept the Dict payload directly.
+        Value::Dict(d) => Some(d.clone()),
+        Value::Obj(o) => o
             .attrs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
