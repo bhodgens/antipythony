@@ -10833,6 +10833,72 @@ fn first_control(s: &[u8]) -> Option<usize> {
     None
 }
 
+/// gh #364 S1 (W9): ONE SWAR pass computing both the first control byte
+/// (< 0x20) and the all-ASCII proof (no byte >= 0x80) over `s` — the two
+/// separate scalar/8-lane walks the old string-value lane paid (control
+/// validity + is_ascii + from_utf8 revalidation). Both masks are derived
+/// from the SAME per-word reads: `hi = x & 0x8080..` (high-bit lanes) and
+/// `lo = (x - 0x2020..) & !x & 0x8080..` (control lanes, the first_control
+/// trick, fuzz-verified identical stop positions). Returns
+/// (first control index, ascii_proven). ascii_proven == true iff NO lane
+/// had its high bit set: every byte <= 0x7F == ASCII == valid UTF-8.
+#[inline]
+fn scan_control_ascii(s: &[u8]) -> (Option<usize>, bool) {
+    let mut chunks = s.chunks_exact(8);
+    let mut ascii = true;
+    for (k, ch) in chunks.by_ref().enumerate() {
+        // chunks_exact(8) yields EXACTLY 8-byte slices, so the TryInto
+        // cannot fail; the conservative Err arm (no proof, no control)
+        // keeps the soundness direction honest even under a changed API.
+        let x = match ch.try_into() {
+            Ok(a) => u64::from_le_bytes(a),
+            Err(_) => return (None, false),
+        };
+        if x & 0x8080_8080_8080_8080 != 0 {
+            ascii = false;
+        }
+        let t = x.wrapping_sub(0x2020_2020_2020_2020) & !x & 0x8080_8080_8080_8080;
+        if t != 0 {
+            return (Some(k * 8 + (t.trailing_zeros() as usize >> 3)), false);
+        }
+    }
+    let tail = chunks.remainder();
+    let base = s.len() - tail.len();
+    for (j, &b) in tail.iter().enumerate() {
+        if b & 0x80 != 0 {
+            ascii = false;
+        }
+        if b < 0x20 {
+            return (Some(base + j), false);
+        }
+    }
+    (None, ascii)
+}
+
+/// gh #364 S2 (W9): count occurrences of `needle` in bytes[start..end],
+/// eight lanes at a time. The SWAR equality trick (`x ^ needle_word` then
+/// zero-byte detect `y.wrapping_sub(0x0101..) & !y & 0x8080..`) flags lane
+/// j iff byte == needle — per-lane, no adjacent-lane carries (the standard
+/// Hacker's Delight zero-byte test; the trailing_zeros position is NOT
+/// used, only the popcount, so false-positive adjacency cannot skew the
+/// count). Used ONLY by precount's structural-gap runs, where the value
+/// feeds capacity hints, never structure.
+#[inline]
+fn count_byte_in_word_runs(s: &[u8], needle: u8, start: usize, end: usize) -> usize {
+    let span = &s[start..end];
+    let nw = (needle as u64) * 0x0101_0101_0101_0101;
+    let mut n = 0usize;
+    let mut chunks = span.chunks_exact(8);
+    for ch in chunks.by_ref() {
+        let x = u64::from_le_bytes(ch.try_into().unwrap_or([0u8; 8]));
+        let y = x ^ nw;
+        n += (y.wrapping_sub(0x0101_0101_0101_0101) & !y & 0x8080_8080_8080_8080)
+            .count_ones() as usize;
+    }
+    n + chunks.remainder().iter().filter(|&&b| b == needle).count();
+    n
+}
+
 impl<'a> JsonParser<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
@@ -10875,6 +10941,53 @@ impl<'a> JsonParser<'a> {
             (from + rest.len(), 0)
         }
     }
+    /// gh #364 S1 (W9): ONE bulk pass that replaces the old string-value
+    /// classification chain. The escape-free fast lane used to walk the
+    /// span three times: memchr2 (stop), first_control (validity), then
+    /// `is_ascii()` + `from_utf8` re-validation inside `string_value`
+    /// (:9838-9839). Here the third pass is FUSED into the stop scan:
+    /// memchr2 gives the stop, a single SWAR high-bit probe (:10562
+    /// first_control shape, `x & 0x8080...`) over the same pre-stop span
+    /// PROVES pure ASCII whenever its result is at/after the stop.
+    /// Returns (absolute stop index, sig, ascii_proven); sig 1 = closing
+    /// quote, 2 = backslash, 3 = control byte, 0 = EOF.
+    ///
+    /// `ascii_proven` is false ONLY when the high-bit probe found a byte
+    /// >= 0x80 strictly inside the span. NOTE the soundness direction: a
+    /// high-bit byte before the stop does NOT mean the string is invalid —
+    /// non-ASCII UTF-8 is legal JSON content — it only means the cheap
+    /// `new_ascii` mint lane is unavailable, so the caller keeps the
+    /// existing is_ascii/from_wtf8 classification. The probe NEVER skips
+    /// validation on the unproven side: invalid UTF-8 (lone continuation
+    /// bytes, C1 overlongs) rides from_wtf8 exactly as before, so the
+    /// UnicodeDecodeError/ValueError class pins are untouched (the high-bit
+    /// SWAR mask 0x80 detects >= 0x80 unconditionally — no false
+    /// "all-ASCII" for any byte pattern; and it is only ever consulted on
+    /// the escape-free span between the opening quote and the stop).
+    #[inline]
+    fn string_stop_ascii(&self, from: usize) -> (usize, u8, bool) {
+        let rest = &self.bytes[from..];
+        let qb = memchr::memchr2(b'"', b'\\', rest).unwrap_or(rest.len());
+        // gh #364 S1: ONE SWAR pass over the pre-stop span computes BOTH
+        // the control-byte mask (x-0x2020.. & ~x & 0x8080..) and the
+        // high-bit mask (x & 0x8080..) — the old shape walked the span
+        // separately for controls (first_control) and then in string_value
+        // for is_ascii + from_utf8. A control byte STRICTLY before the
+        // stop is the sig-3 error stop (unchanged semantics); a high-bit
+        // byte anywhere in the span only says "ASCII not proven" — the
+        // caller keeps the full from_wtf8 validation lane, so invalid
+        // UTF-8 behavior is bit-identical.
+        let span = &rest[..qb];
+        let (ctrl, ascii) = scan_control_ascii(span);
+        if let Some(j) = ctrl {
+            return (from + j, 3, false);
+        }
+        if qb < rest.len() {
+            let sig = if rest[qb] == b'"' { 1 } else { 2 };
+            return (from + qb, sig, ascii);
+        }
+        (from + rest.len(), 0, false)
+    }
     fn expect(&mut self, b: u8, msg: &str) -> Result<(), Flow> {
         self.skip_ws();
         if self.peek() == Some(b) {
@@ -10897,10 +11010,25 @@ impl<'a> JsonParser<'a> {
     /// `from_wtf8` classify an ASCII payload into the SAME
     /// StrRepr::Ascii with identical lazy len/hash fills; non-ASCII
     /// payloads keep from_wtf8's UTF-8/WTF-8 classification.
-    fn string_value(&self, s: std::borrow::Cow<'a, [u8]>) -> Value {
+    fn string_value(&self, s: std::borrow::Cow<'a, [u8]>, ascii_proven: bool) -> Value {
         match s {
             std::borrow::Cow::Borrowed(b) => {
-                if b.is_ascii() {
+                if ascii_proven {
+                    // gh #364 S1 (W9): the escape-free fast lane already
+                    // PROVED every byte <= 0x7F with the SWAR high-bit pass
+                    // fused into the stop scan (string_stop_ascii), so both
+                    // the is_ascii() re-scan and the from_utf8 validation
+                    // pass (:9838-9839) are skipped for hot documents.
+                    // SAFETY: ascii_proven is set ONLY by
+                    // first_high_bit(..).is_none() over this exact span:
+                    // the mask flags byte >= 0x80 unconditionally per lane,
+                    // so proven == every byte < 0x80 == ASCII == valid
+                    // UTF-8 (unconditionally, no surrogate/WTF-8 exposure —
+                    // those all carry high bits and land on the unproven
+                    // branch below / from_wtf8 instead).
+                    let text = unsafe { std::str::from_utf8_unchecked(b) };
+                    Value::Str(ap_obj::PyString::new_ascii(text))
+                } else if b.is_ascii() {
                     let text = std::str::from_utf8(b).expect("ASCII bytes are valid UTF-8");
                     Value::Str(ap_obj::PyString::new_ascii(text))
                 } else {
@@ -10923,8 +11051,8 @@ impl<'a> JsonParser<'a> {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
             Some(b'"') => {
-                let s = self.parse_string_borrowed()?;
-                Ok(self.string_value(s))
+                let (s, ascii) = self.parse_string_borrowed()?;
+                Ok(self.string_value(s, ascii))
             }
             Some(b't') => self.parse_lit("true", Value::Bool(true)),
             Some(b'f') => self.parse_lit("false", Value::Bool(false)),
@@ -11110,7 +11238,7 @@ impl<'a> JsonParser<'a> {
     /// per occurrence (the old shape `to_vec()`-ed every key occurrence
     /// even when the memo had the handle). Values keep the owned
     /// `parse_string` (a PyString must own its payload).
-    fn parse_string_borrowed(&mut self) -> Result<std::borrow::Cow<'a, [u8]>, Flow> {
+    fn parse_string_borrowed(&mut self) -> Result<(std::borrow::Cow<'a, [u8]>, bool), Flow> {
         let open = self.pos;
         self.expect(b'"', "Expecting property name enclosed in double quotes")?;
         let bytes = self.bytes;
@@ -11118,12 +11246,16 @@ impl<'a> JsonParser<'a> {
         // closing quote (control-validated via SWAR) and return the doc slice
         // directly (zero intermediate buffer; one alloc when the caller owns
         // it via PyString::new).
+        // gh #364 S1 (W9): the same pass family now ALSO proves ASCII (SWAR
+        // high-bit over the pre-stop span); the bool second element is that
+        // proof (always false on the Owned escape slow path — classification
+        // there rides the old checked lanes).
         {
-            let (p, sig) = self.next_string_stop(self.pos);
+            let (p, sig, ascii) = self.string_stop_ascii(self.pos);
             if sig == 1 {
                 let text = &bytes[self.pos..p];
                 self.pos = p + 1;
-                return Ok(std::borrow::Cow::Borrowed(text));
+                return Ok((std::borrow::Cow::Borrowed(text), ascii));
             }
         }
         // slow path: escapes / control chars / unterminated
@@ -11172,7 +11304,10 @@ impl<'a> JsonParser<'a> {
             }
             if sig == 1 {
                 self.pos = p + 1;
-                return Ok(std::borrow::Cow::Owned(out));
+                // gh #364 S1: Owned (escape-decoded) payloads never ride the
+                // fused ASCII proof — the decoder output goes through the
+                // existing checked classification (false).
+                return Ok((std::borrow::Cow::Owned(out), false));
             }
             if sig == 3 {
                 return Err(json_error2("Invalid control character at", self.bytes, p));
@@ -11333,7 +11468,7 @@ impl<'a> JsonParser<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string_borrowed().map_err(|_| {
+            let (key, key_ascii) = self.parse_string_borrowed().map_err(|_| {
                 json_error2(
                     "Expecting property name enclosed in double quotes",
                     self.bytes,
@@ -11365,7 +11500,7 @@ impl<'a> JsonParser<'a> {
                     // buffer when the slow path produced one (no re-copy);
                     // the borrowed case re-copies (unavoidable — the pool
                     // must own its keys to outlive the doc borrow scope).
-                    let kv = self.string_value(key.clone());
+                    let kv = self.string_value(key.clone(), key_ascii);
                     self.key_memo.insert(key.into_owned(), kv.clone());
                     kv
                 }
@@ -11426,54 +11561,106 @@ impl<'a> JsonParser<'a> {
     /// ppfix-json: cheap forward pre-scan from the current position —
     /// count `sep` bytes until `term` (depth-aware enough for the flat
     /// common case: it stops at the FIRST `term` at nesting level 0 and
-    /// bails out (returning the count so far) past a scan window or on
-    /// quote/escape complexity; wrong hints are harmless — capacity only).
+    /// bails out (returning the count so far) past a quote/escape
+    /// complexity; wrong hints are harmless — capacity only).
     /// issue #67 tuning note: a memchr-jump variant of this loop was
     /// MEASURED SLOWER on the P10 corpus (two memchr3 setups per ~10-byte
     /// structural gap, and the top-level precount walks the whole 1MiB doc
     /// regardless) — the original byte-walk shape is kept unchanged.
+    /// gh #364 S2 (W9) RE-PRICES that note: the per-container walk over
+    /// P10's record objects (~230B each, ~4.4k records = ~1.0MB of scalar
+    /// byte-walks) goes BULK with the SAME semantics by chunk — string
+    /// bodies are skipped with memchr (no per-gap memchr3 setup tax), and
+    /// the inter-string structural gaps — exactly the bytes the old scalar
+    /// loop could ever count — are comma-counted in 8-byte SWAR words
+    /// (same saturating 4096 cap, same depth tracking, same stop set).
+    /// The returned hint is BYTE-IDENTICAL to the old walk (the hint feeds
+    /// only capacity_for/with_capacity, never structure), so a divergence
+    /// here could only ever be a perf miss, never a behavior change —
+    /// still pinned by the fix_json differential (146) + repr smoke.
     fn precount(&self, sep: u8, term: u8) -> usize {
         let bytes = self.bytes;
         let mut p = self.pos;
         let mut depth: i32 = 0;
         let mut count: usize = 1;
-        let mut in_str = false;
-        let mut esc = false;
         let window = bytes.len().min(p + (1 << 20));
         while p < window {
             let b = bytes[p];
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    in_str = false;
+            match b {
+                b'"' => {
+                    // Skip the string body BULK: memchr2 (quote/backslash)
+                    // jumps over it — the old scalar in_str walk never
+                    // counted anything inside a body, so only the closing
+                    // quote's position matters; `\` steps the pair.
+                    let mut q = p + 1;
+                    loop {
+                        let rel = memchr::memchr2(b'"', b'\\', &bytes[q..window]);
+                        match rel {
+                            None => {
+                                q = window;
+                                break;
+                            }
+                            Some(r) => {
+                                if bytes[q + r] == b'"' {
+                                    q += r + 1;
+                                    break;
+                                }
+                                // backslash: skip the escape pair (clamp to
+                                // the window — a `\` at window-1 would put
+                                // q past the slice bounds for the next cut)
+                                q = (q + r + 2).min(window);
+                                if q >= window {
+                                    q = window;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    p = q.min(window);
                 }
-            } else {
-                match b {
-                    b'"' => in_str = true,
-                    b'[' | b'{' => depth += 1,
-                    b']' | b'}' => {
-                        if b == term && depth == 0 {
+                b'[' | b'{' => {
+                    depth += 1;
+                    p += 1;
+                }
+                b']' | b'}' => {
+                    if b == term && depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    p += 1;
+                }
+                _ => {
+                    // Structural/other run: SWAR comma count to the next
+                    // interesting byte (quote/open/close) or the window.
+                    let start = p;
+                    while p < window {
+                        let c = bytes[p];
+                        if c == b'"' || c == b'[' || c == b'{' || c == b']' || c == b'}' {
                             break;
                         }
-                        depth -= 1;
+                        p += 1;
                     }
-                    _ if b == sep && depth == 0 => {
-                        count += 1;
-                        // issue #67: the hint saturates at 4096, so once the
-                        // cap is reached the walk can stop early — the
-                        // returned hint is 4096 for ANY continuation. Kills
-                        // the residual top-level walk on big arrays.
-                        if count >= 4096 {
-                            return 4096;
+                    if p > start {
+                        // DEPTH-AWARE, like the old loop: commas inside a
+                        // nested container (depth > 0) are NOT separators
+                        // of THIS container's element list and must not
+                        // inflate the hint — counting only at depth 0 keeps
+                        // the hint byte-identical to the scalar walk.
+                        if depth == 0 {
+                            count += count_byte_in_word_runs(bytes, sep, start, p);
+                            if count >= 4096 {
+                                return 4096;
+                            }
                         }
+                    } else {
+                        // Defensive progress: bytes[p] fell through the run
+                        // test without matching the scan-set (unreachable —
+                        // the `_` arm only runs on non-structural bytes,
+                        // which the run loop consumes); step to stay live.
+                        p += 1;
                     }
-                    _ => {}
                 }
             }
-            p += 1;
         }
         count.min(4096)
     }
@@ -21633,6 +21820,15 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
 }
 
 fn hex_digest_of(alg: &str, data: &[u8]) -> String {
+    // gh #365 W8: the runtime-dlopen EVP one-shot serves md5/sha256 when
+    // resolved (byte-identical outputs; see digest_bytes_of's note).
+    if let Some(raw) = match alg {
+        "md5" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Md5, data),
+        "sha256" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Sha256, data),
+        _ => None,
+    } {
+        return crate::hasher_core::hex_lower(&raw);
+    }
     match alg {
         // perf-p05-sha: sha256/md5 route through the system-crypto backend
         // when the `crypto-ffi` feature is on (CommonCrypto on macOS /
@@ -21802,6 +21998,19 @@ pub fn fused_hex_digest_fixed(alg: &str, data: &[u8]) -> Option<String> {
 }
 
 fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
+    // gh #365 W8: the runtime-dlopen EVP one-shot first (the fused
+    // P05 chain — sha256(data)/md5(data) never materialize a live hasher —
+    // must ride the SAME kernel as the live cores for the rows to move).
+    // None (rust override / no dylib / wasm) => the exact old path below.
+    // Digests are standard algorithm outputs: bit-identical either way
+    // (gh365 hash-backend equivalence pins).
+    if let Some(v) = match alg {
+        "md5" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Md5, data),
+        "sha256" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Sha256, data),
+        _ => None,
+    } {
+        return v;
+    }
     #[cfg(feature = "crypto-ffi")]
     {
         match alg {

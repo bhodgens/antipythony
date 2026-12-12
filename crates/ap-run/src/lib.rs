@@ -40,6 +40,10 @@ pub mod classes;
 // the opt-in `crypto-ffi` feature (macOS CommonCrypto / native OpenSSL);
 // default + wasm keep pure-Rust sha2/md-5.
 pub mod crypto_backend;
+/// gh #365 W8: runtime-dlopen OpenSSL EVP backend (macOS native only; pure-
+/// Rust stub on wasm/other targets). Owned-approved dep class: dynamic-load,
+/// no build-time link, no vendored OpenSSL code.
+pub mod evp_backend;
 // gh #365 F2 (W5): incremental EVP-style hasher cores riding the PyObject
 // native_state payload (compress-at-ctor/update; O(1) digest reads).
 pub mod hasher_core;
