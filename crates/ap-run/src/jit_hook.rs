@@ -369,6 +369,12 @@ struct JitEntry {
 /// Resolve the tier mode from an explicit flag, falling back to APX_TIER,
 /// then Tree. Called once from run_module (the init seam).
 pub fn init_tier(explicit: Option<&str>) {
+    // gh #358 PA-lite: pin the auto-promote policy + explicit-mode
+    // suppression BEFORE the mode resolves (a rejected APX_AUTO_PROMOTE
+    // value aborts the run loudly, APX_DICT_BULK_FACE-validation
+    // precedent). Explicit = --tier CLI flag or APX_TIER env, including
+    // an explicit tree/0 — an opt-in knob keeps its literal meaning.
+    init_auto_promote(explicit.is_some() || std::env::var_os("APX_TIER").is_some());
     let mode = match explicit {
         Some(m) => parse_tier(m).unwrap_or(TierMode::Tree),
         None => std::env::var("APX_TIER")
@@ -1809,6 +1815,19 @@ pub fn effective_tier(entry: &crate::frame::FnEntry) -> EffectiveTier {
         Some(SeamTier::Adaptive) => EffectiveTier::Adaptive,
         None => {
             let mode = tier_mode();
+            // gh #358 PA-lite: a previously auto-promoted code object stays
+            // promoted (one-promotion-per-code-object cache; the pinned
+            // state also stops the counting — no repeated hot-path tax).
+            // PROMO_ANY short-circuits the map probe until the first trip
+            // fires anywhere, so cold/kill-switched runs never touch it.
+            if mode == TierMode::Tree
+                && PROMO_ANY.load(Ordering::Relaxed) != 0
+                && auto_promote_gate()
+            {
+                if let Some(t) = promo_pinned_tier(&entry.def) {
+                    return t;
+                }
+            }
             if mode.bytecode_enabled() {
                 EffectiveTier::Bytecode
             } else if mode.jit_enabled() {
@@ -1818,6 +1837,294 @@ pub fn effective_tier(entry: &crate::frame::FnEntry) -> EffectiveTier {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// gh #358 PA-lite: hotness-triggered tree→bytecode auto-promotion.
+// ---------------------------------------------------------------------------
+//
+// The primitive-perf campaign (#358 W1) established that the static Tree
+// default makes the shipping dict-loop rows tree-dispatch-bound (280 ns/op
+// vs 83 ns/op on the bytecode route — a 3.4x gap inside one binary). PA-lite
+// closes the tier floor on the DEFAULT path: two trip points (call entry +
+// tree-walker loop back-edge) count per code object; at threshold the entry
+// pins to EffectiveTier::Bytecode and every SUBSEQUENT call rides the
+// EXISTING bytecode dispatch arm (interp.rs call_function). The rung is
+// semantics-preserving dispatch, not speculation: `call_body_bytecode`
+// returning Ok(None) falls back to the tree-walker byte-identically (the
+// lowerer-fallback contract), so there is NO deopt surface, no guards, no
+// epoch discipline (the 02.05d backoff stays untouched). Tier-1 stays
+// strictly opt-in (the bytecode→tier-1 rung is deliberately NOT wired here;
+// the gh #359 background-install anomaly is unpinned and the tier-1 route
+// still loses to bytecode on the target shape — DISCOUNT-TIER-PLAN §1.3).
+//
+// Kill-switch policy (APX_DICT_BULK_FACE OnceLock precedent):
+// - `APX_AUTO_PROMOTE=0` pins the pure tree tier for the whole run — cold
+//   runs behave byte-exactly like the pre-change build (zero counters, zero
+//   table touches, zero output-channel footprint).
+// - an explicit `APX_TIER=<mode>` (or a CLI `--tier`) suppresses
+//   auto-promotion entirely (explicit mode wins; the counters never bump).
+// - `APX_AUTO_PROMOTE=tier1` is REJECTED loudly: the tier-1 rung stays
+//   adaptive-only until the #359 pin lands.
+// - `APX_AUTO_PROMOTE_TRIPS=<n>` overrides the threshold (gate/tuning hook);
+//   `APX_AUTO_PROMOTE_STATS=1` prints the [AUTO-PROMO] exercise line.
+//
+// CONCURRENCY (PA-3 race-stress note): ALL promotion state is thread-local
+// (no Cell/RefCell ever crosses a thread boundary and no shared Arc<FnEntry>
+// carries counters). The table key is the code-object identity
+// (Arc::as_ptr(&def)) — the exact key `tier_override` and the bytecode
+// BC_CACHE already use, so a second worker thread simply re-counts and
+// re-promotes against its own BC_CACHE. Promotion only CHANGES DISPATCH;
+// every tier resolves through the same lowerer-fallback contract, so no
+// thread can observe a semantic difference from another's promotion state.
+
+/// Calls on one code object that trip promotion (call-entry counter).
+/// Tuned against the committed bench's call pattern (each timed workload
+/// runs warmup + best-of-5 = 6 calls): trip 4 promotes calls 4-6 (the
+/// timed majority) while keeping the first calls cold, and any def called
+/// from a hot loop body trips within a few iterations (the counter bumps
+/// at the dispatch site regardless of the CALLER's tier — a promoted
+/// emit() calling str_join still counts str_join's own entries).
+const AUTO_PROMOTE_CALL_TRIP: u32 = 4;
+/// Loop back-edges on one code object that trip promotion (the p09 shape:
+/// ~6 calls never fire the call counter; the 6144-step back-edge fires
+/// inside the FIRST (warmup) call, so every timed run rides bytecode.
+/// Harness-level clocks: the bench emit() wrapper's 5-step timing loop
+/// crosses the threshold on its second call, which is what lifts the p06
+/// join/split windows onto the bytecode route).
+const AUTO_PROMOTE_LOOP_TRIP: u32 = 8;
+
+/// One code object's promotion state (thread-local table cell).
+#[derive(Default)]
+struct PromoCell {
+    calls: u32,
+    steps: u32,
+    /// Some(tier) once the trip fired (one-promotion-per-code-object:
+    /// never un-pins, never thrashes).
+    tier: Option<EffectiveTier>,
+}
+
+/// The promotion cache: code-object identity (`Arc<FnDef>` pointer — the
+/// same key `tier_override`, the bytecode BC_CACHE, and the JIT cache
+/// already use) → pinned tier + counters. Thread-local by construction
+/// (see the CONCURRENCY note above). Address recycling of a dropped
+/// Arc<FnDef> (nested defs are deduped per defining frame, so entries
+/// live for the run) would only re-promote a NEW body of the same age —
+/// the BC_CACHE key carries the identical, accepted risk, and the rung is
+/// dispatch-only, so no semantic difference follows.
+thread_local! {
+    static PROMO_TABLE: RefCell<HashMap<usize, PromoCell>> = RefCell::new(HashMap::new());
+}
+
+/// Process-global exercise counters (relaxed; printed under
+/// APX_AUTO_PROMOTE_STATS=1).
+static PROMO_COUNT: AtomicU64 = AtomicU64::new(0);
+static PROMO_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-pinned policy read (OnceLock; `set_var` mid-run is not supported
+/// — the APX_DICT_BULK_FACE precedent). A rejected value is LOUD (aborts
+/// the run via `init_auto_promote` at the init seam) instead of silently
+/// disabling the feature. Value = kill-switch ON (APX_AUTO_PROMOTE!=0).
+fn auto_promote_killswitch() -> Result<bool, String> {
+    static POLICY: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+    POLICY
+        .get_or_init(|| match std::env::var("APX_AUTO_PROMOTE") {
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => Ok(false),
+            Ok(v) if v.eq_ignore_ascii_case("tier1") => Err(
+                "APX_AUTO_PROMOTE=tier1 rejected: the bytecode→tier-1 rung is \
+                 adaptive-only until the gh #359 background-install anomaly is \
+                 pinned (DISCOUNT-TIER-PLAN §1)"
+                    .to_string(),
+            ),
+            Ok(_) => Ok(true),
+            Err(_) => Ok(true),
+        })
+        .clone()
+}
+
+thread_local! {
+    /// Per-thread dispatch gate, pinned at the init seam (`init_tier` →
+    /// `init_auto_promote`): 0 = unresolved, 1 = promotion OFF this run
+    /// (kill-switch, explicit `--tier`/`APX_TIER`, or never-init),
+    /// 2 = promotion live. ONE Cell read per call / per back-edge — the
+    /// cold default path pays a predicted branch, no env lookups.
+    /// Scheduler worker threads (spawned without `init_tier`) resolve 0
+    /// against the process-pinned policy once, then cache locally.
+    static PROMO_GATE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Process-pinned gate value (1/2), set by the FIRST `init_auto_promote`.
+/// Unset (never-init embedder) resolves to 1 = historical behavior.
+static PROMO_PROC: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+/// Set once the FIRST promotion pins anywhere (one relaxed load in
+/// `effective_tier`; a run that never promotes never touches the map).
+static PROMO_ANY: AtomicU64 = AtomicU64::new(0);
+
+/// Validate/pin the policy + resolve this thread's gate at the init seam
+/// (called FIRST from `init_tier`, before TIER_MODE is written, so a
+/// rejected value aborts the run and no call can observe an unresolved
+/// gate). `explicit` = a tier was NAMED this run (`--tier` CLI via
+/// tier_flag, or `APX_TIER` env — including an explicit `--tier 0`/`tree`):
+/// an explicit mode wins and suppresses auto-promotion entirely
+/// (DISCOUNT-TIER-PLAN §1.4 — the opt-in knobs keep their meaning).
+pub fn init_auto_promote(explicit: bool) {
+    if let Err(msg) = auto_promote_killswitch() {
+        eprintln!("antipythony: error: {msg}");
+        std::process::exit(2);
+    }
+    let on = !explicit && auto_promote_killswitch().unwrap_or(false);
+    let v = if on { 2 } else { 1 };
+    let _ = PROMO_PROC.set(v);
+    PROMO_GATE.with(|g| g.set(v));
+}
+
+fn trip_thresholds() -> (u32, u32) {
+    static TH: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *TH.get_or_init(|| {
+        let t = std::env::var("APX_AUTO_PROMOTE_TRIPS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(0);
+        if t > 0 {
+            (t, t)
+        } else {
+            (AUTO_PROMOTE_CALL_TRIP, AUTO_PROMOTE_LOOP_TRIP)
+        }
+    })
+}
+
+/// The dispatch gate: promotion fires ONLY when the run-wide mode resolves
+/// to plain Tree via the DEFAULT (no explicit `--tier`/`APX_TIER`) and the
+/// kill-switch is ON — all three conditions collapsed into the one
+/// init-seam-pinned byte above. An explicit APX_TIER mode keeps today's
+/// opt-in-knob meaning and suppresses auto-promotion entirely
+/// (DISCOUNT-TIER-PLAN §1.4). An unresolved gate (0 — a never-init
+/// embedder driving call bodies directly) stays OFF: historical behavior.
+#[inline]
+fn auto_promote_gate() -> bool {
+    let v = PROMO_GATE.with(|g| g.get());
+    if v != 0 {
+        return v == 2;
+    }
+    // Unresolved on this thread (a scheduler worker: threads spawn without
+    // init_tier). Answer from the process-pinned value; until it exists,
+    // stay OFF (historical behavior) WITHOUT caching, so the first init on
+    // the main thread still reaches later worker calls.
+    match PROMO_PROC.get() {
+        Some(&p) => {
+            PROMO_GATE.with(|g| g.set(p));
+            p == 2
+        }
+        None => false,
+    }
+}
+
+fn promo_key(def: &Arc<ap_ir::item::FnDef>) -> usize {
+    Arc::as_ptr(def) as usize
+}
+
+/// The pinned tier for a code object, if this thread already promoted it.
+fn promo_pinned_tier(def: &Arc<ap_ir::item::FnDef>) -> Option<EffectiveTier> {
+    PROMO_TABLE.with(|t| t.borrow().get(&promo_key(def)).and_then(|c| c.tier))
+}
+
+/// Call-entry trip point. Bumps the per-code-object call counter AFTER the
+/// tier for THIS call resolved (the trip promotes SUBSEQUENT calls — the
+/// plan's "set the entry's resolved tier for subsequent calls"). No-op —
+/// not even a table touch — when the gate is off: the cold-run path stays
+/// byte-identical to the pre-change build.
+pub fn auto_promote_note_call(def: &Arc<ap_ir::item::FnDef>) {
+    if !auto_promote_gate() {
+        return;
+    }
+    let (call_trip, _) = trip_thresholds();
+    let key = promo_key(def);
+    PROMO_TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        let cell = t.entry(key).or_default();
+        if cell.tier.is_some() {
+            return; // pinned: counting stopped (no repeat tax, no thrash)
+        }
+        cell.calls = cell.calls.saturating_add(1);
+        if cell.calls >= call_trip {
+            cell.tier = Some(EffectiveTier::Bytecode);
+            PROMO_COUNT.fetch_add(1, Ordering::Relaxed);
+            PROMO_ANY.store(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Loop back-edge trip point (tree-walker `Stmt::For`): bumps the shared
+/// per-code-object step counter; at threshold the enclosing function body
+/// pins to Bytecode for subsequent calls. Frame-keyed (a zero key — module
+/// frames, comprehension pseudo-frames — never counts: the module frame
+/// runs once and comp pseudo-frames have no FnEntry dispatch, which is
+/// exactly why dict.build is UNAFFECTED, gh #362).
+pub fn auto_promote_note_loop(fn_key: usize) {
+    if fn_key == 0 || !auto_promote_gate() {
+        return;
+    }
+    let (_, loop_trip) = trip_thresholds();
+    PROMO_TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        let cell = t.entry(fn_key).or_insert(PromoCell {
+            calls: 0,
+            steps: 0,
+            tier: None,
+        });
+        if cell.tier.is_some() {
+            return;
+        }
+        cell.steps = cell.steps.saturating_add(1);
+        if cell.steps >= loop_trip {
+            cell.tier = Some(EffectiveTier::Bytecode);
+            PROMO_COUNT.fetch_add(1, Ordering::Relaxed);
+            PROMO_ANY.store(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Record a promoted body whose lowerer REJECTED the shape (the
+/// `Ok(None)` tree fallback rode — semantically byte-identical, but the
+/// promotion delivered nothing for this body; observable in the
+/// [AUTO-PROMO] line).
+pub fn auto_promote_note_lower_fallback(def: &Arc<ap_ir::item::FnDef>) {
+    if !auto_promote_gate() {
+        return;
+    }
+    if promo_pinned_tier(def) == Some(EffectiveTier::Bytecode) {
+        PROMO_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn auto_promote_stats() -> bool {
+    std::env::var("APX_AUTO_PROMOTE_STATS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// One-line exercise report (called from `report_line`). Zero footprint
+/// unless the knob is on AND promotion machinery actually ran — a
+/// kill-switch-off or cold run prints nothing (own APX_AUTO_PROMOTE_STATS
+/// knob, mirroring the [FUSED-CLOCK]/[TIER1-GET-STEPS] convention so no
+/// existing [TIER-STATS] byte contract moves).
+pub fn auto_promo_stats_line() -> Option<String> {
+    if !auto_promote_stats() {
+        return None;
+    }
+    let promos = PROMO_COUNT.load(Ordering::Relaxed);
+    let fallbacks = PROMO_FALLBACKS.load(Ordering::Relaxed);
+    if promos == 0 && fallbacks == 0 {
+        return None;
+    }
+    Some(format!(
+        "[AUTO-PROMO] promos={promos} lower_fallbacks={fallbacks} \
+         call_trip={} loop_trip={}",
+        trip_thresholds().0,
+        trip_thresholds().1
+    ))
 }
 
 /// Count one call by its effective tier (no-op unless the override table
@@ -1887,6 +2194,13 @@ pub fn report_line() {
     // fp-rollout 03: per-function override exercise proof. Emitted only
     // when an explicit override was installed (no default footprint).
     if let Some(line) = seam_stats_line() {
+        eprintln!("{line}");
+    }
+    // gh #358 PA-lite: the auto-promotion exercise line — emitted BEFORE
+    // the APX_TIER_STATS early-return (own APX_AUTO_PROMOTE_STATS knob:
+    // zero footprint otherwise, and [BC-STATS] proof needs no extra opt-in
+    // beyond what already gates it).
+    if let Some(line) = auto_promo_stats_line() {
         eprintln!("{line}");
     }
     if !tier_stats() && !ap_obj::dict::probe_stats_enabled() {
