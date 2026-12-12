@@ -6911,6 +6911,15 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
                         if x.as_str() == "_ap_vendored_augmented" {
                             continue;
                         }
+                        // gh #382 sweep finding: CPython's module __dir__
+                        // (type.__dir__ on modules) EXCLUDES __annotations__
+                        // even when the lazy attr answers hasattr True
+                        // (oracle: hasattr(statistics, '__annotations__') is
+                        // True, '__annotations__' in dir(statistics) is
+                        // False). Hide it from dir(), keep the attr.
+                        if x.as_str() == "__annotations__" {
+                            continue;
+                        }
                         names.push(x.as_str().to_string());
                     }
                 }
