@@ -267,11 +267,87 @@ pub struct PyString {
 enum StrRepr {
     /// Pure ASCII: bytes == code points.
     Ascii(Box<str>),
+    /// gh #364 S3: ASCII payload stored INLINE in the PyString header
+    /// (fused single-alloc mint). `N` bytes valid, `n <= N` used; the
+    /// unused tail is zero-padded and never read. `Arc<PyString>` is the
+    /// ONE allocation — payload rides inside the header, so minting kills
+    /// the per-token Box<str> malloc/free pair (the ~115k pairs the W3
+    /// profile attributed ~22% of json.loads time to). Token-class docs
+    /// (p10 value strings, keys, str.join pieces <= 22 bytes) mint here;
+    /// longer payloads keep `Ascii(Box<str>)`.
+    Inline { bytes: [u8; 22], n: u8 },
     /// Contains non-ASCII: UTF-8 (Rust String).
     Unicode(Box<str>),
     /// B2/F1: contains a lone surrogate. WTF-8 bytes — NEVER a `str`
     /// (see `wtf8.rs`; a `str` cannot hold U+D800..U+DFFF).
     Wtf8(Box<[u8]>),
+}
+
+/// Largest payload that fits `StrRepr::Inline`. 22 = size_of::<Box<str>>()
+/// on 64-bit: the inline variant must not grow the enum beyond the heap
+/// variant's size (PyString stays at the same Arc fat-pointer layout).
+const STR_INLINE_CAP: usize = 22;
+
+#[cfg(test)]
+mod s3_inline_tests {
+    use super::*;
+
+    #[test]
+    fn inline_mint_byte_identity() {
+        for payload in ["", "a", "alpha", "item-000123", "x".repeat(22).as_str()] {
+            let s = PyString::new_ascii(payload);
+            assert!(s.is_ascii());
+            assert_eq!(s.as_bytes(), payload.as_bytes());
+            assert_eq!(s.as_str(), payload);
+            assert_eq!(s.as_str_opt(), Some(payload));
+            assert_eq!(s.len(), payload.chars().count());
+            assert!(!s.has_surrogates());
+        }
+    }
+
+    #[test]
+    fn long_payloads_keep_box_lane() {
+        let long = "x".repeat(23);
+        let s = PyString::new_ascii(long.as_str());
+        assert_eq!(s.as_str(), long.as_str());
+        assert_eq!(s.len(), 23);
+    }
+
+    #[test]
+    fn inline_hash_matches_new_and_str() {
+        for payload in ["", "k", "alpha", "item-000123", "x".repeat(22).as_str()] {
+            let via_inline = PyString::new_ascii(payload);
+            let via_new = PyString::new(payload);
+            assert_eq!(via_inline.py_hash(), via_new.py_hash());
+            assert_eq!(
+                via_inline.py_hash(),
+                crate::hash::hash_bytes(payload.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn inline_clone_copies_payload() {
+        let s = PyString::new_ascii("alpha");
+        let t = (*s).clone();
+        assert_eq!(t.as_str(), "alpha");
+        assert_eq!(t.py_hash(), s.py_hash());
+    }
+
+    #[test]
+    fn equality_across_reprs() {
+        let a = PyString::new_ascii("alpha");
+        let b = PyString::new("alpha");
+        assert_eq!(a.as_bytes(), b.as_bytes());
+        assert_eq!(a.py_hash(), b.py_hash());
+        assert_eq!(a.len(), b.len());
+    }
+
+    #[test]
+    fn inline_len_matches_bytes_ascii() {
+        let s = PyString::new_ascii("item-000123");
+        assert_eq!(s.len(), s.as_bytes().len());
+    }
 }
 
 impl PyString {
@@ -289,16 +365,36 @@ impl PyString {
         })
     }
 
-    /// fp-join-fast (perf-p06): mint an ASCII string WITHOUT the `is_ascii`
-    /// rescan `new` pays. Caller MUST have proven every byte ASCII (the
-    /// join writer's all-ASCII lane proves sep + every piece before
-    /// calling). Debug assertion pins the contract; release builds skip
-    /// the scan (a 1MiB join was paying a third full-buffer scan — after
-    /// the writer's pre-check and the push_str — for a fact already
-    /// established).
+    /// fp-join-fast (perf-p06) + gh #364 S3 (fused single-alloc mint).
+    /// Mint an ASCII string WITHOUT the `is_ascii` rescan `new` pays, and
+    /// — for token-class payloads (<= 22 bytes) — WITHOUT the per-token
+    /// `Box<str>` malloc: the payload is embedded in the `StrRepr::Inline`
+    /// header so `Arc<PyString>` is the ONE allocation carrying the
+    /// string. Longer payloads keep the classic Box<str> lane (two
+    /// allocations, unchanged). Caller MUST have proven every byte ASCII
+    /// (the join writer's all-ASCII lane proves sep + every piece before
+    /// calling; the json string-value lane proves it with the SWAR
+    /// high-bit pass). Debug assertion pins the contract; release builds
+    /// skip the scan.
     pub fn new_ascii(s: impl Into<Box<str>>) -> Gc<PyString> {
         let s = s.into();
         debug_assert!(s.is_ascii(), "new_ascii called with non-ASCII payload");
+        // gh #364 S3: token-class payloads fuse into the header — one
+        // allocation, no Box<str>, no extra malloc/free pair. The copy is
+        // a 24-byte memcpy from stack/heap; malloc-free-save dominates at
+        // the ~115k-tokens-per-MiB scale the W3 profile measured.
+        if s.len() <= STR_INLINE_CAP {
+            let mut bytes = [0u8; STR_INLINE_CAP];
+            bytes[..s.len()].copy_from_slice(s.as_bytes());
+            return Gc::new(PyString {
+                repr: StrRepr::Inline {
+                    bytes,
+                    n: s.len() as u8,
+                },
+                cached_len: std::sync::atomic::AtomicUsize::new(LEN_UNKNOWN),
+                cached_hash: std::sync::atomic::AtomicI64::new(0),
+            });
+        }
         Gc::new(PyString {
             repr: StrRepr::Ascii(s),
             cached_len: std::sync::atomic::AtomicUsize::new(LEN_UNKNOWN),
@@ -335,6 +431,8 @@ impl PyString {
     /// The string's bytes (UTF-8, or WTF-8 when it carries a surrogate).
     pub fn as_bytes(&self) -> &[u8] {
         match &self.repr {
+            // gh #364 S3: inline payload reads straight out of the header.
+            StrRepr::Inline { bytes, n } => &bytes[..*n as usize],
             StrRepr::Ascii(s) | StrRepr::Unicode(s) => s.as_bytes(),
             StrRepr::Wtf8(b) => b,
         }
@@ -348,6 +446,11 @@ impl PyString {
     /// [`Self::as_str_opt`] / [`Self::as_bytes`] / [`Self::code_points`].
     pub fn as_str(&self) -> &str {
         match &self.repr {
+            // gh #364 S3: inline payloads are ASCII by construction (the
+            // only mint path is new_ascii's proven-ASCII lane).
+            StrRepr::Inline { bytes, n } => unsafe {
+                std::str::from_utf8_unchecked(&bytes[..*n as usize])
+            },
             StrRepr::Ascii(s) | StrRepr::Unicode(s) => s,
             StrRepr::Wtf8(_) => panic!(
                 "B2/F1: PyString carries a lone surrogate (WTF-8); as_str() would \
@@ -359,6 +462,9 @@ impl PyString {
     /// B2/F1: `Some(&str)` iff this value is surrogate-free.
     pub fn as_str_opt(&self) -> Option<&str> {
         match &self.repr {
+            StrRepr::Inline { bytes, n } => {
+                Some(unsafe { std::str::from_utf8_unchecked(&bytes[..*n as usize]) })
+            }
             StrRepr::Ascii(s) | StrRepr::Unicode(s) => Some(s),
             StrRepr::Wtf8(_) => None,
         }
@@ -381,7 +487,9 @@ impl PyString {
     }
 
     pub fn is_ascii(&self) -> bool {
-        matches!(self.repr, StrRepr::Ascii(_))
+        // gh #364 S3: Inline payloads are minted ONLY through new_ascii's
+        // proven-ASCII lane — they are ASCII by construction.
+        matches!(self.repr, StrRepr::Ascii(_) | StrRepr::Inline { .. })
     }
 
     /// `len()` — code points, not bytes (S-01-14).
@@ -400,6 +508,8 @@ impl PyString {
         }
         let n = match &self.repr {
             StrRepr::Ascii(s) => s.len(),
+            // gh #364 S3: inline stores bytes == code points (ASCII-only).
+            StrRepr::Inline { n, .. } => *n as usize,
             // V016: WTF-8 surrogate sequences are 3 bytes per code point;
             // chars() would miscount them. cp_len fast-paths valid UTF-8.
             StrRepr::Unicode(s) => crate::wtf8::cp_len(s.as_bytes()),
