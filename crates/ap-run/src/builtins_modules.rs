@@ -1480,7 +1480,134 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
         frozen || source_backed,
         native_module_doc(name).map(|d| d.to_string()),
     );
+    // gh #382 residual 2 (gh #327 prior art 4d1285ef): the per-module loader
+    // face + __builtins__-dict face CPython actually reports. new_module's
+    // Frozen/Source/Extension heuristic (above) answers ExtensionFileLoader
+    // for every native face, but CPython 3.14 loads _io/errno/time/atexit/
+    // gc/marshal/_weakref/sys/... as BUILTIN (the BuiltinImporter CLASS
+    // object — type(x).__name__ == "type") and source-family faces (io,
+    // importlib*) with a __builtins__ dict. Additive union: only rows listed
+    // here override; every other face keeps the finalize posture (the
+    // differential suites pin those). Builtin/Frozen faces bind the interned
+    // class object (CPython's FrozenImporter/BuiltinImporter "instance" IS
+    // the class); Source faces keep the finalize Namespace-instance shape.
+    if let Some(ldr) = native_module_loader(name) {
+        if ldr != "ExtensionFileLoader" {
+            let lv = if let Some(interp) = crate::builtins_modules::current_interp() {
+                crate::builtins::interned_type(&interp, ldr)
+            } else {
+                interned_type_pub(ldr)
+            };
+            let _ = ns.set(s("__loader__"), lv);
+        }
+    }
+    if native_module_has_builtins(name) && !ns.contains_str("__builtins__") {
+        if let Some(interp) = crate::builtins_modules::current_interp() {
+            let bd = PyDict::new();
+            for (k, v) in interp.builtins.items() {
+                let _ = bd.set(k, v);
+            }
+            let _ = ns.set(s("__builtins__"), Value::Dict(bd));
+        }
+    }
     (m, ns)
+}
+
+/// gh #382 residual 2: the loader face CPython 3.14.7 reports per native
+/// module (oracle-captured, macOS aarch64). Rows where the oracle loader IS
+/// ExtensionFileLoader are omitted (finalize_module_face's Extension default
+/// already answers it); BuiltinImporter/FrozenImporter faces bind the
+/// interned class object; SourceFileLoader faces keep the finalize instance
+/// shape (this table only marks the faces whose DEFAULT was wrong).
+pub(crate) fn native_module_loader(name: &str) -> Option<&'static str> {
+    match name {
+        "_abc" => Some("BuiltinImporter"),
+        "_ast" => Some("BuiltinImporter"),
+        "_codecs" => Some("BuiltinImporter"),
+        "_collections" => Some("BuiltinImporter"),
+        "_colorize" => Some("SourceFileLoader"),
+        "_functools" => Some("BuiltinImporter"),
+        "_heapq" => Some("SourceFileLoader"),
+        "_imp" => Some("BuiltinImporter"),
+        "_io" => Some("BuiltinImporter"),
+        "_json" => Some("ExtensionFileLoader"),
+        "_opcode" => Some("BuiltinImporter"),
+        "_operator" => Some("BuiltinImporter"),
+        "_pickle" => Some("SourceFileLoader"),
+        "_signal" => Some("BuiltinImporter"),
+        "_sre" => Some("BuiltinImporter"),
+        "_tokenize" => Some("BuiltinImporter"),
+        "_typing" => Some("SourceFileLoader"),
+        "_warnings" => Some("BuiltinImporter"),
+        "_weakref" => Some("BuiltinImporter"),
+        "atexit" => Some("BuiltinImporter"),
+        "base64" => Some("SourceFileLoader"),
+        "bisect" => Some("SourceFileLoader"),
+        "bz2" => Some("SourceFileLoader"),
+        "errno" => Some("BuiltinImporter"),
+        "gc" => Some("BuiltinImporter"),
+        "importlib" => Some("SourceFileLoader"),
+        "importlib._abc" => Some("SourceFileLoader"),
+        "importlib._bootstrap" => Some("FrozenImporter"),
+        "importlib._bootstrap_external" => Some("SourceFileLoader"),
+        "importlib.machinery" => Some("FrozenImporter"),
+        "importlib.util" => Some("FrozenImporter"),
+        "io" => Some("FrozenImporter"),
+        "keyword" => Some("SourceFileLoader"),
+        "linecache" => Some("SourceFileLoader"),
+        "locale" => Some("SourceFileLoader"),
+        "lzma" => Some("SourceFileLoader"),
+        "marshal" => Some("BuiltinImporter"),
+        "posix" => Some("BuiltinImporter"),
+        "queue" => Some("SourceFileLoader"),
+        "stat" => Some("FrozenImporter"),
+        "string" => Some("SourceFileLoader"),
+        "struct" => Some("SourceFileLoader"),
+        "sys" => Some("BuiltinImporter"),
+        "threading" => Some("SourceFileLoader"),
+        "time" => Some("BuiltinImporter"),
+        _ => None,
+    }
+}
+
+/// gh #382 residual 2: faces whose oracle __builtins__ IS a dict (source/
+/// frozen-exec family). Additive with finalize's builtins_ref rows (json/re/
+/// operator/os) — the gate above only fires when the ns lacks the dunder.
+pub(crate) fn native_module_has_builtins(name: &str) -> bool {
+    matches!(
+        name,
+        "_ast"
+            | "_colorize"
+            | "_pickle"
+            | "_typing"
+            | "base64"
+            | "bisect"
+            | "bz2"
+            | "codeop"
+            | "functools"
+            | "heapq"
+            | "importlib"
+            | "importlib._abc"
+            | "importlib._bootstrap"
+            | "importlib._bootstrap_external"
+            | "importlib.machinery"
+            | "importlib.util"
+            | "io"
+            | "keyword"
+            | "linecache"
+            | "locale"
+            | "lzma"
+            | "queue"
+            | "random"
+            | "shutil"
+            | "stat"
+            | "string"
+            | "struct"
+            | "tempfile"
+            | "textwrap"
+            | "threading"
+            | "weakref"
+    )
 }
 
 /// gh #327 Class 2: curated native-face docstrings (PSF-2.0, verbatim
@@ -1595,6 +1722,19 @@ fn native_module_doc(name: &str) -> Option<&'static str> {
         // os + re carry long PSF docstrings; verbatim consts below.
         "os" => OS_DOC,
         "re" => RE_DOC,
+        // gh #382 residual 3 (gh #327 prior art 4d1285ef native_module_doc
+        // rows): the importlib-family faces mint through new_module with no
+        // AST, so __doc__ stays None. CPython 3.14.7 docstrings, verbatim.
+        "importlib" => "A pure Python implementation of import.",
+        "importlib._abc" => "Subset of importlib.abc used to reduce importlib.util imports.",
+        "importlib._bootstrap" => {
+            "Core implementation of import.\n\nThis module is NOT meant to be directly imported! It has been designed such\nthat it can be bootstrapped into Python as the implementation of import. As\nsuch it requires the injection of specific modules and attributes in order to\nwork. One should use importlib as the public-facing version of this module.\n\n"
+        }
+        "importlib._bootstrap_external" => {
+            "Core implementation of path-based import.\n\nThis module is NOT meant to be directly imported! It has been designed such\nthat it can be bootstrapped into Python as the implementation of import. As\nsuch it requires the injection of specific modules and attributes in order to\nwork. One should use importlib as the public-facing version of this module.\n\n"
+        }
+        "importlib.machinery" => "The machinery of importlib: finders, loaders, hooks, etc.",
+        "importlib.util" => "Utility code for constructing importers, etc.",
         _ => return None,
     })
 }

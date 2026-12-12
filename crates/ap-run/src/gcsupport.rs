@@ -735,6 +735,19 @@ fn build_gc_module_inner() -> Value {
     let _ = ns.set(s("__package__"), s(""));
     let _ = ns.set(s("__spec__"), Value::None);
     let _ = ns.set(s("__loader__"), Value::None);
+    // gh #382 residual 2: the oracle gc face is BUILTIN — loader is the
+    // BuiltinImporter class object (type(x).__name__ == "type"); __doc__ is
+    // the real C-module docstring (verbatim 3.14.7, PSF-2.0).
+    if let Some(interp) = crate::builtins_modules::current_interp() {
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins::interned_type(&interp, "BuiltinImporter"),
+        );
+    }
+    let _ = ns.set(
+        s("__doc__"),
+        s("This module provides access to the garbage collector for reference cycles.\n\nenable() -- Enable automatic garbage collection.\ndisable() -- Disable automatic garbage collection.\nisenabled() -- Returns true if automatic collection is enabled.\ncollect() -- Do a full collection right now.\nget_count() -- Return the current collection counts.\nget_stats() -- Return list of dictionaries containing per-generation stats.\nset_debug() -- Set debugging flags.\nget_debug() -- Get debugging flags.\nset_threshold() -- Set the collection thresholds.\nget_threshold() -- Return the current collection thresholds.\nget_objects() -- Return a list of all objects tracked by the collector.\nis_tracked() -- Returns true if a given object is tracked.\nis_finalized() -- Returns true if a given object has been already finalized.\nget_referrers() -- Return the list of objects that refer to an object.\nget_referents() -- Return the list of objects that an object refers to.\nfreeze() -- Freeze all tracked objects and ignore them for future collections.\nunfreeze() -- Unfreeze all objects in the permanent generation.\nget_freeze_count() -- Return the number of objects in the permanent generation.\n"),
+    );
     for n in [
         "collect",
         "get_count",

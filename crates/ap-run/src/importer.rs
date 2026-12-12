@@ -3183,6 +3183,15 @@ fn weakref_stub_module() -> Value {
         false,
         None,
     );
+    // gh #382 residual 2: the oracle _weakref face is BUILTIN — loader is
+    // the BuiltinImporter class object, __doc__ the real module docstring.
+    if let Some(interp) = crate::builtins_modules::current_interp() {
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins::interned_type(&interp, "BuiltinImporter"),
+        );
+    }
+    let _ = ns.set(s("__doc__"), s("Weak-reference support module."));
     for n in [
         "getweakrefcount",
         "getweakrefs",

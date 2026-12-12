@@ -306,6 +306,13 @@ impl PyObject {
             ObjKind::NamedTuple => self.name.clone(),
             ObjKind::UserInstance => self.name.clone(),
             ObjKind::Descriptor => self.name.clone(),
+            ObjKind::Opaque if self.name == "JSONDecoder" || self.name == "JSONEncoder" => {
+                // gh #382 residual 1 (gh #327 class 3 prior art 4d1285ef):
+                // _default_decoder/_default_encoder are INSTANCES of the C
+                // classes — type(x).__name__ is the class name, not `object`
+                // (the generic Opaque fallback).
+                self.name.clone()
+            }
             ObjKind::Opaque => "object".to_string(),
         }
     }
