@@ -288,6 +288,20 @@ enum StrRepr {
 /// variant's size (PyString stays at the same Arc fat-pointer layout).
 const STR_INLINE_CAP: usize = 22;
 
+/// gh #364 S3: the B2/F1 as_str surrogate panic, OUT of line. The panic
+/// message lives in ONE cold function instead of being inlined (with its
+/// format machinery) into every hot `as_str` caller — the inlined shape
+/// bloated hot loops (str.join writer +35% code size) after the Inline
+/// arm joined the match.
+#[cold]
+#[inline(never)]
+fn pystring_as_str_wtf8_panic() -> ! {
+    panic!(
+        "B2/F1: PyString carries a lone surrogate (WTF-8); as_str() would \
+         create an invalid `str`. Use as_str_opt()/as_bytes()/code_points()."
+    )
+}
+
 #[cfg(test)]
 mod s3_inline_tests {
     use super::*;
@@ -348,6 +362,32 @@ mod s3_inline_tests {
         let s = PyString::new_ascii("item-000123");
         assert_eq!(s.len(), s.as_bytes().len());
     }
+
+    #[test]
+    fn inline_slice_long_fallback() {
+        // new_ascii_slice's >22B payloads route to the Box lane via
+        // new_ascii — content/hash/len must match new() exactly.
+        for payload in ["y".repeat(23), "hello world hello world!!!".to_string()] {
+            let as_str: &str = &payload;
+            let via_slice = PyString::new_ascii_slice(as_str);
+            let via_new = PyString::new(as_str);
+            assert_eq!(via_slice.as_bytes(), via_new.as_bytes());
+            assert_eq!(via_slice.len(), via_new.len());
+            assert_eq!(via_slice.py_hash(), via_new.py_hash());
+        }
+    }
+
+    #[test]
+    fn inline_slice_short_single_alloc_face() {
+        // contract pin: short payloads mint through the Inline arm
+        // (is_ascii() true without any scan), byte-identical to new().
+        for payload in ["", "k", "alpha", "item-000123"] {
+            let via_slice = PyString::new_ascii_slice(payload);
+            assert!(via_slice.is_ascii());
+            assert_eq!(via_slice.as_str(), payload);
+            assert_eq!(via_slice.py_hash(), PyString::new(payload).py_hash());
+        }
+    }
 }
 
 impl PyString {
@@ -365,24 +405,24 @@ impl PyString {
         })
     }
 
-    /// fp-join-fast (perf-p06) + gh #364 S3 (fused single-alloc mint).
-    /// Mint an ASCII string WITHOUT the `is_ascii` rescan `new` pays, and
-    /// — for token-class payloads (<= 22 bytes) — WITHOUT the per-token
-    /// `Box<str>` malloc: the payload is embedded in the `StrRepr::Inline`
-    /// header so `Arc<PyString>` is the ONE allocation carrying the
-    /// string. Longer payloads keep the classic Box<str> lane (two
-    /// allocations, unchanged). Caller MUST have proven every byte ASCII
-    /// (the join writer's all-ASCII lane proves sep + every piece before
-    /// calling; the json string-value lane proves it with the SWAR
-    /// high-bit pass). Debug assertion pins the contract; release builds
-    /// skip the scan.
-    pub fn new_ascii(s: impl Into<Box<str>>) -> Gc<PyString> {
-        let s = s.into();
-        debug_assert!(s.is_ascii(), "new_ascii called with non-ASCII payload");
-        // gh #364 S3: token-class payloads fuse into the header — one
-        // allocation, no Box<str>, no extra malloc/free pair. The copy is
-        // a 24-byte memcpy from stack/heap; malloc-free-save dominates at
-        // the ~115k-tokens-per-MiB scale the W3 profile measured.
+    /// gh #364 S3 (fused single-alloc mint): slice variant of
+    /// [`Self::new_ascii`] that takes the payload AS A BORROWED SLICE so
+    /// the <= 22-byte (STR_INLINE_CAP) token-class mints ONE allocation —
+    /// the `Arc<PyString>` header itself, payload embedded — with NO
+    /// intermediate `Box<str>` malloc. Longer payloads fall back to
+    /// `new_ascii(s.to_string())` (Box lane, two allocations — the same
+    /// count the pre-S3 chokepoint always paid). Caller MUST have proven
+    /// every byte ASCII (same contract as `new_ascii`); debug pins it.
+    /// This is THE single-alloc face of the shared mint chokepoint: the
+    /// json string-value lane calls it directly off the doc slice, so the
+    /// escape-free hot path goes parse-bytes -> one allocation, and
+    /// str.join keeps its existing `new_ascii(String)` entry (its writer
+    /// already owns the buffer; the inline branch there avoids the Box).
+    pub fn new_ascii_slice(s: &str) -> Gc<PyString> {
+        debug_assert!(
+            s.is_ascii(),
+            "new_ascii_slice called with non-ASCII payload"
+        );
         if s.len() <= STR_INLINE_CAP {
             let mut bytes = [0u8; STR_INLINE_CAP];
             bytes[..s.len()].copy_from_slice(s.as_bytes());
@@ -395,6 +435,27 @@ impl PyString {
                 cached_hash: std::sync::atomic::AtomicI64::new(0),
             });
         }
+        Self::new_ascii(s.to_string())
+    }
+
+    /// fp-join-fast (perf-p06): mint an ASCII string WITHOUT the `is_ascii`
+    /// rescan `new` pays. Caller MUST have proven every byte ASCII (the
+    /// join writer's all-ASCII lane proves sep + every piece before
+    /// calling). Debug assertion pins the contract; release builds skip
+    /// the scan (a 1MiB join was paying a third full-buffer scan — after
+    /// the writer's pre-check and the push_str — for a fact already
+    /// established).
+    ///
+    /// gh #364 S3 note: this entry stays BYTE-IDENTICAL to its pre-S3
+    /// shape (Box lane, no inline branch) — measured evidence: adding the
+    /// inline branch here perturbed the str.join hot loop's codegen
+    /// (join-only probe +16..30% even though 48KiB results always take
+    /// the Box lane). The single-alloc face lives ONLY in
+    /// `new_ascii_slice`, which the json string-value lane calls; join
+    /// keeps this entry so its lane is untouched.
+    pub fn new_ascii(s: impl Into<Box<str>>) -> Gc<PyString> {
+        let s = s.into();
+        debug_assert!(s.is_ascii(), "new_ascii called with non-ASCII payload");
         Gc::new(PyString {
             repr: StrRepr::Ascii(s),
             cached_len: std::sync::atomic::AtomicUsize::new(LEN_UNKNOWN),
@@ -431,10 +492,23 @@ impl PyString {
     /// The string's bytes (UTF-8, or WTF-8 when it carries a surrogate).
     pub fn as_bytes(&self) -> &[u8] {
         match &self.repr {
-            // gh #364 S3: inline payload reads straight out of the header.
-            StrRepr::Inline { bytes, n } => &bytes[..*n as usize],
+            // gh #364 S3: hot arms FIRST, exactly as on main — the Inline
+            // arm adds a third compare at the END of the chain so hot
+            // (Box-lane) callers keep main's branch layout byte-for-byte
+            // (measured: arm order, not arm cost, moved the join loop).
             StrRepr::Ascii(s) | StrRepr::Unicode(s) => s.as_bytes(),
             StrRepr::Wtf8(b) => b,
+            StrRepr::Inline { bytes, n } => {
+                // SAFETY: n <= STR_INLINE_CAP is a MINT INVARIANT (every
+                // site that writes Inline clamps the payload into the
+                // 22-byte array; there is no setter), so the range is
+                // always in bounds. get_unchecked keeps the bounds check
+                // AND its slice_index_fail panic path out of every hot
+                // caller that inlines this accessor — measured: the
+                // bounds-checked shape inlined 9 panic paths into
+                // str_join_writer (+122 instrs, -23% join throughput).
+                unsafe { bytes.get_unchecked(..*n as usize) }
+            }
         }
     }
 
@@ -444,29 +518,39 @@ impl PyString {
     /// not scalar values), so this panics LOUDLY instead of handing out a
     /// `str` over WTF-8 bytes. Callers that must handle surrogates use
     /// [`Self::as_str_opt`] / [`Self::as_bytes`] / [`Self::code_points`].
+    ///
+    /// gh #364 S3 codegen note: the panic arm is OUT-of-line (`#[cold]`)
+    /// — with the S3 Inline arm added, inlining the panic payload into
+    /// every hot caller measurably bloated the str.join writer's inner
+    /// loop (nm: str_join_writer 1416->1964B) and cost the join canary
+    /// ~19%; out-of-lining restores the hot body to its main-shaped
+    /// footprint in both binaries.
     pub fn as_str(&self) -> &str {
         match &self.repr {
-            // gh #364 S3: inline payloads are ASCII by construction (the
-            // only mint path is new_ascii's proven-ASCII lane).
-            StrRepr::Inline { bytes, n } => unsafe {
-                std::str::from_utf8_unchecked(&bytes[..*n as usize])
-            },
+            // gh #364 S3: hot arms first (main's layout); Inline LAST so
+            // the Ascii/Unicode discriminator is unchanged on hot callers.
+            // Inline payloads are ASCII by construction (the only mint
+            // path is new_ascii's proven-ASCII lane).
             StrRepr::Ascii(s) | StrRepr::Unicode(s) => s,
-            StrRepr::Wtf8(_) => panic!(
-                "B2/F1: PyString carries a lone surrogate (WTF-8); as_str() would \
-                 create an invalid `str`. Use as_str_opt()/as_bytes()/code_points()."
-            ),
+            StrRepr::Wtf8(_) => pystring_as_str_wtf8_panic(),
+            StrRepr::Inline { bytes, n } => unsafe {
+                // SAFETY: n <= STR_INLINE_CAP mint invariant (see
+                // as_bytes) — unchecked slice, no panic path to inline.
+                std::str::from_utf8_unchecked(bytes.get_unchecked(..*n as usize))
+            },
         }
     }
 
     /// B2/F1: `Some(&str)` iff this value is surrogate-free.
     pub fn as_str_opt(&self) -> Option<&str> {
         match &self.repr {
-            StrRepr::Inline { bytes, n } => {
-                Some(unsafe { std::str::from_utf8_unchecked(&bytes[..*n as usize]) })
-            }
+            // gh #364 S3: hot arms first (main's layout); Inline last.
             StrRepr::Ascii(s) | StrRepr::Unicode(s) => Some(s),
             StrRepr::Wtf8(_) => None,
+            StrRepr::Inline { bytes, n } => Some(unsafe {
+                // SAFETY: n <= STR_INLINE_CAP mint invariant (see as_bytes).
+                std::str::from_utf8_unchecked(bytes.get_unchecked(..*n as usize))
+            }),
         }
     }
 
