@@ -500,3 +500,33 @@ print(t)
         text(&err_def)
     );
 }
+
+/// 13. Numbers-tower GETSET fidelity under promotion (the fp-calls
+/// fast-bound-mint preemption this branch fixes): int.real/imag/
+/// numerator/denominator and float.real/imag are VALUES (getset
+/// descriptors), never BoundMethod markers, on EVERY route — the exact
+/// divergence class the promoted default path newly reaches. Values,
+/// types, reprs, and arithmetic through the getsets must all match
+/// CPython under promo-on AND forced bytecode.
+#[test]
+fn gh358_getset_values_exact_under_promotion() {
+    common::interpreter_gate();
+    let src = "
+def f(o):
+    return (o.real, o.imag, o.numerator, o.denominator)
+print(f(5), f(True))
+print(f(1.5))
+x = 3 * f(7)[3] + f(7)[2]
+print(x, type(x).__name__)
+from decimal import Decimal
+print(Decimal(1) <= 1, Decimal(1) >= 1, Decimal(1) != 2)
+print(sorted([Decimal(3), Decimal(1), Decimal(2)]))
+print(repr((5).denominator), (5).denominator == 1)
+";
+    assert_triplet("getset-promo", src, &[]);
+    assert_triplet("getset-bytecode", src, &[("APX_TIER", "bytecode")]);
+    // No route may print a bound-method repr for the getsets.
+    let (out, _, _) = ours(src, &[]);
+    let t = text(&out);
+    assert!(!t.contains("bound method") && !t.contains("built-in method"), "getset minted a marker: {t}");
+}
