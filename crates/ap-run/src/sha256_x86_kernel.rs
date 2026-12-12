@@ -187,10 +187,10 @@ pub(crate) mod x86_64 {
             let cdgh_save = cdgh;
 
             let data_ptr = block.as_ptr() as *const __m128i;
-            let mut w0 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(data_ptr.add(0)), mask);
-            let mut w1 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(data_ptr.add(1)), mask);
-            let mut w2 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(data_ptr.add(2)), mask);
-            let mut w3 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(data_ptr.add(3)), mask);
+            let mut w0 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(0)), mask);
+            let mut w1 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(1)), mask);
+            let mut w2 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(2)), mask);
+            let mut w3 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(3)), mask);
             let mut w4;
 
             rounds4!(abef, cdgh, w0, 0);
