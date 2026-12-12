@@ -16,6 +16,8 @@
 //! The tier-0 tree-walking executor (leaf 02.02).
 
 pub mod aot_runtime;
+// gh #348 deep band: PEP 649 __annotate__ marker faces (kind/repr/attr rows).
+pub mod annotate_marker;
 // Issue #97: the _abc C accelerator face (registry in Rust state, NOT the
 // hand-pokeable _py_abc class attribute).
 pub mod abc_mod;

@@ -31340,6 +31340,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 }
                 // dotted module markers expose __name__ (e.g. math.sqrt)
                 if name == "__name__" {
+                    // gh #348 deep band: the PEP 649 __annotate__ markers
+                    // answer "__annotate__" (a real def in CPython).
+                    if crate::annotate_marker::is_annotate_marker(o) {
+                        return Some(s("__annotate__"));
+                    }
                     // gh #316: C-function face markers answer the BARE name
                     // (the marker name is the 3-part __ap_cfn__.<mod>.<fn>).
                     if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
@@ -31368,6 +31373,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     return Some(s("builtins"));
                 }
                 if name == "__qualname__" {
+                    // gh #348 deep band: the PEP 649 __annotate__ markers
+                    // answer "__annotate__" (qualname of the synthesized def).
+                    if crate::annotate_marker::is_annotate_marker(o) {
+                        return Some(s("__annotate__"));
+                    }
                     // gh #316: C-function face markers answer the BARE name
                     // (CPython _stat.S_ISDIR.__qualname__ == "S_ISDIR");
                     // struct.Struct answers "Struct" too (class face).

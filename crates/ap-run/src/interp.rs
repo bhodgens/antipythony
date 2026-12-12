@@ -995,6 +995,36 @@ fn exec_module(
                             .unwrap_or_else(|p| p.into_inner());
                         parts.push(func.clone());
                     }
+                    // gh #348 deep band: CPython's __annotate__ is a real
+                    // Python function — kind face `function` (not
+                    // builtin_function_or_method), name/qualname
+                    // __annotate__, __module__ = the owner's module, repr
+                    // <function __annotate__ at 0x...>. The attr arms read
+                    // these rows (annotate_marker.rs); __module__ mirrors
+                    // Wave-75's owner stamp.
+                    {
+                        let mut am = annot_marker
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let _ = am.set(
+                            Value::Str(PyString::new("__qualname__")),
+                            Value::Str(PyString::new("__annotate__")),
+                        );
+                        let owner_mod = match fo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("__module__")))
+                        {
+                            Some(v) => v.clone(),
+                            None => Value::Str(PyString::new("__main__")),
+                        };
+                        let _ = am.set(
+                            Value::Str(PyString::new("__module__")),
+                            owner_mod,
+                        );
+                    }
                     let _ = fo.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                         Value::Str(PyString::new("__annotate__")),
                         Value::Obj(annot_marker),
@@ -1399,7 +1429,12 @@ fn exec_stmt(
             // the synthesized __annotate__ callable must exist (PEP 649
             // module face; the oracle answers __annotate__(Format.VALUE)
             // with the dict and raises NotImplementedError for STRING).
-            if frame.class_ns.is_none() {
+            // gh #348 deep band correction: the tractable slice recorded on
+            // EVERY non-class frame — but CPython's module __annotations__
+            // face is MODULE-scope only (function-body `y: int` never
+            // touches the module dict; oracle: def outer(): y: int = 5
+            // leaves __main__.__annotations__ empty). Gate on is_module.
+            if frame.class_ns.is_none() && frame.is_module {
                 let tname = match target {
                     ap_ir::Target::Name(n) => Some(n.clone()),
                     _ => None,
@@ -1432,6 +1467,27 @@ fn exec_stmt(
                                 if parts.is_empty() {
                                     parts.push(Value::Dict(d.clone()));
                                 }
+                            }
+                            // gh #348 deep band: the module __annotate__ face
+                            // rows (kind `function`, __annotate__ name,
+                            // owner-module __module__) — see the fn-flavor
+                            // comment above; annotate_marker.rs owns the
+                            // table.
+                            {
+                                let mut am =
+                                    marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = am.set(
+                                    Value::Str(PyString::new("__qualname__")),
+                                    Value::Str(PyString::new("__annotate__")),
+                                );
+                                let owner_mod = match frame
+                                    .globals
+                                    .get(&Value::Str(PyString::new("__name__")))
+                                {
+                                    Some(v) => v.clone(),
+                                    None => Value::Str(PyString::new("__main__")),
+                                };
+                                let _ = am.set(Value::Str(PyString::new("__module__")), owner_mod);
                             }
                             let _ = frame.globals.set(
                                 Value::Str(PyString::new("__annotate__")),
@@ -17640,6 +17696,15 @@ fn class_protocol_builtin(
                         return Some(Ok(t));
                     }
                     // gh #318/#319/#292/#304/#325 fleet: the module-face
+                    // gh #348 deep band: the PEP 649 __annotate__ markers
+                    // answer `function` (a real def in CPython) — BEFORE
+                    // the cfunc/cface arms.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && crate::annotate_marker::is_annotate_marker(o)
+                    {
+                        let t = crate::builtins::interned_type(interp, "function");
+                        return Some(Ok(t));
+                    }
                     // C-helper markers minted via cfunc1 report
                     // builtin_function_or_method, not "function".
                     if o.kind == ap_obj::ObjKind::BuiltinFn
@@ -20062,6 +20127,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // form is only the repr).
                 "methodcaller"
             }
+            // gh #348 deep band: the PEP 649 __annotate__ markers answer
+            // `function` via __class__ too (the __class__ route, not
+            // builtin_type, serves type(mod.fn) probes).
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && crate::annotate_marker::is_annotate_marker(o) =>
+            {
+                "function"
+            }
             // gh #318/#319/#292/#304/#325 fleet: cfunc1-minted C-level module
             // functions answer __class__ with the interned
             // builtin_function_or_method type.
@@ -20333,6 +20407,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         // AttributeError'd UNCAUGHT (the dir(_C) loop has no try/except)
         // and the whole torch import died.
         if o.kind == ap_obj::ObjKind::BuiltinFn && name == "__module__" {
+            // gh #348 deep band: the __annotate__ markers carry the
+            // owner-module name in attrs (mint-time stamp) — CPython's
+            // synthesized def reports its defining module, not 'builtins'.
+            if crate::annotate_marker::is_annotate_marker(o) {
+                if let Some(v) = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__module__")))
+                {
+                    return Ok(Some(v.clone()));
+                }
+            }
             if o.name.starts_with("_typing.") {
                 return Ok(Some(Value::Str(PyString::new("typing"))));
             }
@@ -20341,6 +20428,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
         }
         if o.kind == ap_obj::ObjKind::BuiltinFn && name == "__text_signature__" {
+            // gh #348 deep band: the PEP 649 __annotate__ functions take
+            // (format, /) — inspect.signature resolves through this row.
+            if crate::annotate_marker::is_annotate_marker(o) {
+                return Ok(Some(Value::Str(PyString::new("(format, /)"))));
+            }
             let sig = match o.name.as_str() {
                 "abs" => Some("(x, /)"),
                 "all" => Some("(iterable, /)"),

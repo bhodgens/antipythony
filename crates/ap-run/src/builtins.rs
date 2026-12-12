@@ -2872,6 +2872,16 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         (Value::Obj(o), "function") if o.kind == ap_obj::ObjKind::BuiltinFn => {
             !o.name.starts_with("__object_virtual_")
         }
+        // gh #348 deep band: the PEP 649 __annotate__ markers are real
+        // functions in CPython — FunctionType True, BuiltinFunctionType
+        // False (the type name gate above flips to "function"; this row
+        // keeps the isinstance truth table consistent).
+        (Value::Obj(o), "builtin_function_or_method")
+            if o.kind == ap_obj::ObjKind::BuiltinFn
+                && (o.name == "__ap_fn_annotate__" || o.name == "__ap_mod_annotate__") =>
+        {
+            false
+        }
         (a, b) => a.type_name() == b,
     }
 }
@@ -3128,6 +3138,20 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 }
             }
             let name = match v {
+                // gh #348 deep band: the PEP 649 __annotate__ markers are
+                // REAL FUNCTIONS in CPython — type(mod.__annotate__).
+                // __name__ == "function" (a def, NOT
+                // builtin_function_or_method; probed 3.14.7). Must sit
+                // BEFORE the cfunc/cface arms (those keys are name-shape
+                // based and would not fire here anyway, but the fallthrough
+                // type_name() answers builtin_function_or_method for every
+                // BuiltinFn).
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && crate::annotate_marker::is_annotate_marker(o) =>
+                {
+                    "function".to_string()
+                }
                 // gh #318/#319/#292 fleet: C-level module functions minted
                 // via cfunc1 (time/timeit/tokenize/queue/zipfile/keyword
                 // faces) type as builtin_function_or_method — the
@@ -6893,6 +6917,20 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
 /// Per-type dir() surface (v0 approximation: enough for the corpus's
 /// `len(dir(int)) > 10` / `"append" in dir(list)` shape checks).
 fn dir_surface(v: &Value) -> Vec<String> {
+    // gh #348 deep band: the PEP 649 __annotate__ markers AND plain
+    // functions carry CPython's 39-name function surface
+    // (dir(f)/dir(f.__annotate__) — probed 3.14.7).
+    if let Value::Obj(o) = v {
+        let is_fn = (o.kind == ap_obj::ObjKind::BuiltinFn
+            && crate::annotate_marker::is_annotate_marker(o))
+            || o.kind == ap_obj::ObjKind::Function;
+        if is_fn {
+            return crate::annotate_marker::FUNCTION_DIR
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
+    }
     // gh #365 F2 (W5): hashlib HASH instances answer CPython's public face
     // (dir(hashlib.sha256()) minus dunders == these seven names, probed
     // 3.14.7). Without the arm the generic Opaque fallthrough lists nothing

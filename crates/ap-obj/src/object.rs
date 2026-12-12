@@ -261,7 +261,15 @@ impl PyObject {
             // bound of a builtin (func slot None or a BuiltinFn marker)
             // reports builtin_function_or_method (`type(''.join)`), bound
             // of a user def stays `method`.
-            ObjKind::BuiltinFn => "builtin_function_or_method".to_string(),
+            ObjKind::BuiltinFn => {
+                // gh #348 deep band: the PEP 649 __annotate__ markers are
+                // real functions (CPython synthesizes a def) — the generic
+                // BuiltinFn name answers builtin_function_or_method.
+                if self.name == "__ap_fn_annotate__" || self.name == "__ap_mod_annotate__" {
+                    return "function".to_string();
+                }
+                "builtin_function_or_method".to_string()
+            }
             ObjKind::BoundMethod => {
                 // gh #286: re.Pattern methods are CPython method_descriptors
                 // — their BOUND face reports `builtin_method` (unlike plain
@@ -570,6 +578,12 @@ impl PyObject {
             // parked in repr_text (operator faces, class factories) still
             // win at the top of this fn.
             ObjKind::BuiltinFn => {
+                // gh #348 deep band: the PEP 649 __annotate__ markers repr
+                // as real functions (<function __annotate__ at 0x...>) —
+                // CPython synthesizes a def.
+                if self.name == "__ap_fn_annotate__" || self.name == "__ap_mod_annotate__" {
+                    return format!("<function __annotate__ at 0x{:x}>", ptr);
+                }
                 let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
                 format!("<built-in function {bare}>")
             }
