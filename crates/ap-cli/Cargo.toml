@@ -18,6 +18,7 @@ ap-gc = { path = "../ap-gc" }
 ap-codegen-native = { path = "../ap-codegen-native" }
 # 04.04: the wasm build shape + the `host` verb (embedded ap-host runner).
 ap-codegen-wasm = { path = "../ap-codegen-wasm" }
+ap-codegen-cpyc = { path = "../ap-codegen-cpyc" }
 ap-host = { path = "../ap-host" }
 # 04.05: the hybrid payload object emitter (cranelift-object data sections,
 # same 0.134 line the workspace pins).

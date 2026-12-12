@@ -11,6 +11,7 @@ members = [
     "crates/ap-pack",
     "crates/ap-codegen-native",
     "crates/ap-codegen-wasm",
+    "crates/ap-codegen-cpyc",
     "crates/ap-host",
     "crates/ap-aot-crt",
     "crates/ap-aot-crt-hybrid",

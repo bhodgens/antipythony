@@ -829,6 +829,22 @@ pub extern "C" fn h_slot_smi_v(ctx: &mut ExecCtx, idx: u32) -> i64 {
     }
 }
 
+/// A-4 perf-mode widened slot load: accepts Smi AND any Int whose
+/// magnitude fits i64 (`Int::to_i64` — the Big-fits-i64 variant too).
+/// The strict smi gate (`h_slot_smi_v`) is DELIBERATELY narrower; this
+/// helper is the P1 relaxation surface (machine-word domain = full i64).
+/// Sentinel convention unchanged (GUARD_FAIL_SENTINEL → twin, exact).
+#[export_name = "apjit_h_slot_i64_v"]
+pub extern "C" fn h_slot_i64_v(ctx: &mut ExecCtx, idx: u32) -> i64 {
+    match &ctx.slots[idx as usize] {
+        Value::Int(i) => match i.to_i64() {
+            Some(v) => v,
+            None => GUARD_FAIL_SENTINEL,
+        },
+        _ => GUARD_FAIL_SENTINEL,
+    }
+}
+
 /// Typed multiply with exact-overflow detection (the one typed op whose
 /// i64 result can leave i64). Exact: `checked_mul`, `None` → the sentinel
 /// (the caller side-exits; the cold twin recomputes with bigint promotion

@@ -618,6 +618,7 @@ fn i64_return(name: &str) -> bool {
     matches!(
         name,
         "apjit_h_slot_smi_v"
+            | "apjit_h_slot_i64_v"
             | "apjit_h_mul_smi"
             | "apjit_h_osr_poll"
             | "apjit_h_slot_dict_v"
@@ -697,6 +698,7 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // 02.05c typed-region helpers (extra-arg counts AFTER ctx; a
         // helper taking only ctx gets &[] — see apjit_h_twin_start).
         "apjit_h_slot_smi_v" => &[0],
+        "apjit_h_slot_i64_v" => &[0],
         "apjit_h_mul_smi" => &[0, 0],
         "apjit_h_store_smi" => &[0, 0],
         "apjit_h_return_smi" => &[0],
@@ -799,6 +801,8 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_truthy_bit", h_truthy_bit as *const u8),
         // 02.05c typed-region helpers.
         ("apjit_h_slot_smi_v", h_slot_smi_v as *const u8),
+        // A-4 perf-mode widened slot load (Smi + Big-fits-i64 → raw i64).
+        ("apjit_h_slot_i64_v", h_slot_i64_v as *const u8),
         ("apjit_h_mul_smi", h_mul_smi as *const u8),
         ("apjit_h_store_smi", h_store_smi as *const u8),
         ("apjit_h_return_smi", h_return_smi as *const u8),
@@ -2299,9 +2303,16 @@ fn emit_fastpath_body(
         // tail (which flushes nothing).
         guard_or_cont(fb, bad, tail, ctx_ptr, helpers, region.entry.0, &flush_ctx);
     }
-    // The smi entry guards (existing 02.05c contract).
+    // The smi entry guards (existing 02.05c contract). A-4 perf mode:
+    // the widened i64 load (Smi + Big-fits-i64) replaces the smi-only
+    // gate — the P1 machine-word domain.
+    let entry_load_helper = if crate::perf_mode_flags::enabled() {
+        "apjit_h_slot_i64_v"
+    } else {
+        "apjit_h_slot_smi_v"
+    };
     for slot in &guards.guarded_slots {
-        let f = helpers["apjit_h_slot_smi_v"];
+        let f = helpers[entry_load_helper];
         let a = fb.ins().iconst(types::I64, *slot as i64);
         let call = fb.ins().call(f, &[ctx_ptr, a]);
         let v = fb.inst_results(call)[0];
@@ -2397,7 +2408,13 @@ fn emit_fastpath_body(
                     // Failure → twin CONTINUATION at this block (never a
                     // restart: a mid-For-loop restart would re-iterate a
                     // consumed iterator).
-                    let f = helpers["apjit_h_slot_smi_v"];
+                    // A-4 perf mode: the widened i64 load (P1 domain).
+                    let load_helper = if crate::perf_mode_flags::enabled() {
+                        "apjit_h_slot_i64_v"
+                    } else {
+                        "apjit_h_slot_smi_v"
+                    };
+                    let f = helpers[load_helper];
                     let a = fb.ins().iconst(types::I64, src.0 as i64);
                     let call = fb.ins().call(f, &[ctx_ptr, a]);
                     let v = fb.inst_results(call)[0];
@@ -3636,22 +3653,55 @@ fn emit_typed_binop(
     use ap_ir::expr::BinOp;
     let va = load_ssa_temp(a);
     let vb = load_ssa_temp(b);
+    // A-4 perf-mode (P1): machine-word i64 domain with exact overflow
+    // detection — NO smi range check after each op. An overflowing op
+    // side-exits to the twin (which recomputes boxed-exact); a value
+    // inside i64 but outside the smi band KEEPS RUNNING on the machine
+    // word. Values are never wrong: this is the "repr/promotion path
+    // differs on overflow edges" relaxation, values preserved.
+    let perf = crate::perf_mode_flags::enabled();
     let result = match op {
         BinOp::Add => {
-            // Operands are ≤2^59 in magnitude, so |sum| ≤ 2^60 + 2^60 —
-            // CANNOT wrap i64. Range check below handles smi exactness.
-            fb.ins().iadd(va, vb)
+            if perf {
+                // Exact overflow detection (Cranelift sadd_overflow):
+                // of=1 → side-exit, twin recomputes with bigint promote.
+                // NEVER silent wrap (P1 contract).
+                let (v, of) = fb.ins().sadd_overflow(va, vb);
+                guard_or_cont(fb, of, tail, ctx_ptr, helpers, fail_block, flush);
+                v
+            } else {
+                // Operands are ≤2^59 in magnitude, so |sum| ≤ 2^60 + 2^60 —
+                // CANNOT wrap i64. Range check below handles smi exactness.
+                fb.ins().iadd(va, vb)
+            }
         }
-        BinOp::Sub => fb.ins().isub(va, vb),
+        BinOp::Sub => {
+            if perf {
+                let (v, of) = fb.ins().ssub_overflow(va, vb);
+                guard_or_cont(fb, of, tail, ctx_ptr, helpers, fail_block, flush);
+                v
+            } else {
+                fb.ins().isub(va, vb)
+            }
+        }
         BinOp::Mul => {
-            // Native imul CAN wrap (possibly back into the smi range = a
-            // silent wrong answer) — typed mul is the exact checked helper.
-            let f = helpers["apjit_h_mul_smi"];
-            let call = fb.ins().call(f, &[va, vb]);
-            let r = fb.inst_results(call)[0];
-            let bad = fb.ins().icmp_imm_s(IntCC::Equal, r, GUARD_FAIL_SENTINEL);
-            guard_or_cont(fb, bad, tail, ctx_ptr, helpers, fail_block, flush);
-            r
+            if perf {
+                // Inline exact multiply (smul_overflow) — no helper call,
+                // of=1 → side-exit (the strict path's checked helper does
+                // the same promote via GUARD_FAIL_SENTINEL).
+                let (v, of) = fb.ins().smul_overflow(va, vb);
+                guard_or_cont(fb, of, tail, ctx_ptr, helpers, fail_block, flush);
+                v
+            } else {
+                // Native imul CAN wrap (possibly back into the smi range = a
+                // silent wrong answer) — typed mul is the exact checked helper.
+                let f = helpers["apjit_h_mul_smi"];
+                let call = fb.ins().call(f, &[va, vb]);
+                let r = fb.inst_results(call)[0];
+                let bad = fb.ins().icmp_imm_s(IntCC::Equal, r, GUARD_FAIL_SENTINEL);
+                guard_or_cont(fb, bad, tail, ctx_ptr, helpers, fail_block, flush);
+                r
+            }
         }
         BinOp::FloorDiv => {
             // Zero divisor raises in Python — the TWIN owns that path.
@@ -3665,12 +3715,34 @@ fn emit_typed_binop(
             let zero = fb.ins().iconst(types::I64, 0);
             let is_zero = fb.ins().icmp(IntCC::Equal, vb, zero);
             guard_or_cont(fb, is_zero, tail, ctx_ptr, helpers, fail_block, flush);
+            if perf {
+                // Perf mode: the register domain is FULL i64, so the strict
+                // smi range gate no longer excludes i64::MIN / -1 — whose
+                // sdiv TRAPS the process. Guard it explicitly (side-exit;
+                // the twin's boxed floor-div is exact).
+                let min = fb.ins().iconst(types::I64, i64::MIN);
+                let minus_one = fb.ins().iconst(types::I64, -1);
+                let a_is_min = fb.ins().icmp(IntCC::Equal, va, min);
+                let b_is_minus_one = fb.ins().icmp(IntCC::Equal, vb, minus_one);
+                let traps = fb.ins().band(a_is_min, b_is_minus_one);
+                guard_or_cont(fb, traps, tail, ctx_ptr, helpers, fail_block, flush);
+            }
             fb.ins().sdiv(va, vb)
         }
         BinOp::Mod => {
             let zero = fb.ins().iconst(types::I64, 0);
             let is_zero = fb.ins().icmp(IntCC::Equal, vb, zero);
             guard_or_cont(fb, is_zero, tail, ctx_ptr, helpers, fail_block, flush);
+            if perf {
+                // Same MIN/-1 sdiv-trap guard as FloorDiv (the remainder
+                // lowering below also emits sdiv).
+                let min = fb.ins().iconst(types::I64, i64::MIN);
+                let minus_one = fb.ins().iconst(types::I64, -1);
+                let a_is_min = fb.ins().icmp(IntCC::Equal, va, min);
+                let b_is_minus_one = fb.ins().icmp(IntCC::Equal, vb, minus_one);
+                let traps = fb.ins().band(a_is_min, b_is_minus_one);
+                guard_or_cont(fb, traps, tail, ctx_ptr, helpers, fail_block, flush);
+            }
             let q = fb.ins().sdiv(va, vb);
             let prod = fb.ins().imul(q, vb);
             fb.ins().isub(va, prod)
@@ -3682,12 +3754,22 @@ fn emit_typed_binop(
             return;
         }
     };
-    check_smi_range_or_tail(fb, result, tail, ctx_ptr, helpers, fail_block, flush);
+    if !perf {
+        // Strict mode keeps the smi range gate on EVERY op result
+        // (byte-exact contract). Perf mode dropped it — the overflow ops
+        // above own the only edges that leave the word.
+        check_smi_range_or_tail(fb, result, tail, ctx_ptr, helpers, fail_block, flush);
+    }
     if matches!(op, BinOp::FloorDiv | BinOp::Mod) {
         // Python floor semantics: signs differ AND remainder nonzero ⇒
         // floordiv = trunc-1, mod = rem+divisor. The two edges merge
         // through a block param (proper SSA — the merged value feeds the
         // final store).
+        // A-4 perf-mode note: `fixed` can reach the FULL i64 domain here
+        // (e.g. i64::MIN floored by a positive divisor = i64::MAX). The
+        // op is EXACT (checked above), so the value is correct; a later
+        // arithmetic op catches any word edge via the overflow ops. The
+        // store path boxes via Int::from_i64 (exact for all i64).
         let zero = fb.ins().iconst(types::I64, 0);
         let a_neg = fb.ins().icmp(IntCC::SignedLessThan, va, zero);
         let b_neg = fb.ins().icmp(IntCC::SignedLessThan, vb, zero);
@@ -3713,7 +3795,9 @@ fn emit_typed_binop(
         } else {
             fb.ins().iadd(result, vb)
         };
-        check_smi_range_or_tail(fb, fixed, tail, ctx_ptr, helpers, fail_block, flush);
+        if !perf {
+            check_smi_range_or_tail(fb, fixed, tail, ctx_ptr, helpers, fail_block, flush);
+        }
         fb.ins().jump(done_b, &[BlockArg::Value(fixed)]);
         // Merge: store whichever edge arrived.
         fb.switch_to_block(done_b);

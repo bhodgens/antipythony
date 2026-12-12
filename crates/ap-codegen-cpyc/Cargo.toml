@@ -1,0 +1,18 @@
+[package]
+name = "ap-codegen-cpyc"
+description = "ap-ir to CPython 3.14 .pyc emitter (leaf #351)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true  # robustness-ci 02.01 - see root Cargo.toml [workspace.lints]
+
+[dependencies]
+ap-ir = { path = "../ap-ir" }
+ap-parse = { path = "../ap-parse" }
+
+[dev-dependencies]

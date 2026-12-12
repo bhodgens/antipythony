@@ -183,6 +183,24 @@ pub mod tier_flag {
     }
 }
 
+/// Amendment A-4 (gh #352): the bins' `--perf` flag rides this one-shot
+/// cell into init_tier's perf-mode resolution (same shape as tier_flag;
+/// a static because run_module's signature is a pinned public seam).
+pub mod perf_flag {
+    use std::cell::Cell;
+    thread_local! {
+        static PERF: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Bins call this before run_module when --perf was passed.
+    pub fn set() {
+        PERF.with(|p| p.set(true));
+    }
+    /// init_tier consumes it once; false = env fallback.
+    pub fn take() -> bool {
+        PERF.with(|p| p.replace(false))
+    }
+}
+
 /// Outcome of executing a module (S-06-7/S-06-11, C-25/C-29).
 pub struct RunOutcome {
     /// Bytes written to stdout.
