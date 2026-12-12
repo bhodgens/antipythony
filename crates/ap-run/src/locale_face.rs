@@ -200,6 +200,25 @@ pub fn build_locale(_i: &crate::frame::Interpreter) -> Value {
             s("LC_MESSAGES"),
         ]),
     );
+    // gh #382 residual 2: the oracle locale face is a SOURCE file face —
+    // loader a real SourceFileLoader instance, __builtins__ a dict. The
+    // fn1 dunders above (__loader__/__builtins__ rows in the dir list) were
+    // marker faces; the real dunder rows come from new_module's tables.
+    if let Some(li) = crate::builtins_modules::current_interp() {
+        let file = format!(
+            "{}/locale.py",
+            crate::embedded_stdlib::build_time_vendored_dir()
+        );
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins_modules::make_source_file_loader_instance("locale", &file),
+        );
+        let bd = PyDict::new();
+        for (k, v) in li.builtins.items() {
+            let _ = bd.set(k, v);
+        }
+        let _ = ns.set(s("__builtins__"), Value::Dict(bd));
+    }
     finish(m, ns)
 }
 

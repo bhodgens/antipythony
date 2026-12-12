@@ -3010,6 +3010,15 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     return Ok(interned_type(interp, &o.name));
                 }
+                // gh #382 residual 2: the module __loader__ SourceFileLoader
+                // instances (the make_source_file_loader_instance Opaque
+                // shape) report their loader class (CPython: type(loader)
+                // is _frozen_importlib_external.SourceFileLoader).
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "SourceFileLoader" {
+                    return Ok(crate::builtins_modules::make_source_file_loader_class(
+                        "SourceFileLoader",
+                    ));
+                }
                 // gh #344: the _ctypes C-TYPE markers (_SimpleCData,
                 // Structure, Union, Array, _Pointer, CFuncPtr, CField) are
                 // C type objects in CPython — `type(_ctypes.Structure)` is

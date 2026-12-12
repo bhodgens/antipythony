@@ -1427,6 +1427,25 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                                     s("type_param"),
                                     crate::builtins_modules::interned_type_pub("type_param"),
                                 );
+                                // gh #382 residual 2: the oracle _ast face is
+                                // BUILTIN — loader is the BuiltinImporter
+                                // class object; the vendored _ast.py exec
+                                // seeded a SourceFileLoader face + dict
+                                // __builtins__ that oracle dir() lacks
+                                // (also pop the body __doc__: oracle None).
+                                if let Some(li) =
+                                    crate::builtins_modules::current_interp()
+                                {
+                                    let _ = ans.set(
+                                        s("__loader__"),
+                                        crate::builtins::interned_type(
+                                            &li,
+                                            "BuiltinImporter",
+                                        ),
+                                    );
+                                }
+                                let _ = ans.pop(&s("__builtins__"));
+                                let _ = ans.set(s("__doc__"), Value::None);
                             }
                         }
                         if outcome.is_ok() {
@@ -3025,6 +3044,18 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
         false,
         None,
     );
+    // gh #382 residual 2: the oracle _thread face is BUILTIN — loader is the
+    // BuiltinImporter class object; __doc__ the real C-module docstring.
+    if let Some(li) = crate::builtins_modules::current_interp() {
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins::interned_type(&li, "BuiltinImporter"),
+        );
+    }
+    let _ = ns.set(
+        s("__doc__"),
+        s("This module provides primitive operations to write multi-threaded applications.\nThe threading module builds on this module's lower level thread primitives.\n\nThis module is not normally accessed explicitly by most applications, but\nin some special cases (e.g. low-level multi-threaded application design)\nit may be useful to use this module directly.\n"),
+    );
     // get_ident: T2 fix - bind a REAL callable. It was a plain int (v0
     // "identity comparisons only"), but reprlib.recursive_repr CALLS
     // get_ident(); dataclasses wraps every generated __repr__ in
@@ -3239,6 +3270,18 @@ fn typing_stub_module(interp: &crate::frame::Interpreter) -> Value {
         false,
         false,
         None,
+    );
+    // gh #382 residual 2: the oracle _typing face is BUILTIN — loader is the
+    // BuiltinImporter class object; __doc__ the real C-module docstring.
+    if let Some(li) = crate::builtins_modules::current_interp() {
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins::interned_type(&li, "BuiltinImporter"),
+        );
+    }
+    let _ = ns.set(
+        s("__doc__"),
+        s("Primitives and accelerators for the typing module.\n"),
     );
     for n in ["TypeVar", "ParamSpec", "TypeVarTuple", "Union"] {
         let mv = marker_fn(&format!("_typing.{n}"));

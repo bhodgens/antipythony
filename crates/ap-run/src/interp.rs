@@ -7819,6 +7819,16 @@ fn call_value_inner_impl(
                                 return Ok(builtins::interned_type(interp, "time.struct_time"));
                             }
 
+                            // gh #382 residual 2: type(loader) for the module
+                            // __loader__ SourceFileLoader instances — the
+                            // machinery loader class (CPython:
+                            // <class '_frozen_importlib_external.SourceFileLoader'>).
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "SourceFileLoader" {
+                                return Ok(crate::builtins_modules::make_source_file_loader_class(
+                                    "SourceFileLoader",
+                                ));
+                            }
+
                             // gh #316: struct.Struct instances report the
                             // Struct class face (CPython: type(st).__name__
                             // == "Struct", __module__ == "_struct", repr
@@ -8028,6 +8038,16 @@ fn call_value_inner_impl(
                                     .is_some()
                             {
                                 return Ok(builtins::interned_type(interp, &so.name));
+                            }
+                            // gh #382 residual 2: the module __loader__
+                            // SourceFileLoader instances report the machinery
+                            // loader class (CPython:
+                            // type(loader) is _frozen_importlib_external.
+                            // SourceFileLoader) — the interp type() site.
+                            if so.kind == ap_obj::ObjKind::Opaque && so.name == "SourceFileLoader" {
+                                return Ok(crate::builtins_modules::make_source_file_loader_class(
+                                    "SourceFileLoader",
+                                ));
                             }
                             // Issue #5: hashlib hash objects report
                             // _hashlib.HASH (bare "HASH" __name__; the
@@ -11378,7 +11398,12 @@ fn call_value_inner_impl(
                                 // fw2_netio differential A/B).
                                 if let Value::Obj(so) = subject {
                                     if so.kind == ap_obj::ObjKind::Opaque
-                                        && so.name == "struct_time"
+                                        && (so.name == "struct_time"
+                                            // gh #382 residual 2: the module
+                                            // __loader__ SourceFileLoader
+                                            // instances ride the same
+                                            // class_of_value identity path.
+                                            || so.name == "SourceFileLoader")
                                     {
                                         if let Some(t) =
                                             crate::classes::class_of_value(interp, subject)
@@ -17749,6 +17774,17 @@ fn class_protocol_builtin(
                         let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                         return Some(Ok(crate::builtins::interned_type(interp, &bare)));
                     }
+                    // gh #382 residual 2: type(loader) for the module
+                    // __loader__ SourceFileLoader instances — the machinery
+                    // loader class (CPython:
+                    // <class '_frozen_importlib_external.SourceFileLoader'>).
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "SourceFileLoader" {
+                        return Some(Ok(
+                            crate::builtins_modules::make_source_file_loader_class(
+                                "SourceFileLoader",
+                            ),
+                        ));
+                    }
                     // gh #317: _thread lock instances report 'lock'
                     // (CPython 3.14 _thread.lock; tempfile._once_lock rides).
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "lock" {
@@ -20269,6 +20305,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     interp,
                     "time.struct_time",
                 )));
+            }
+            // gh #382 residual 2: the module __loader__ SourceFileLoader
+            // instances (the make_source_file_loader_instance Opaque shape)
+            // answer __class__ with the machinery loader class (CPython:
+            // loader.__class__ is _frozen_importlib_external.
+            // SourceFileLoader) — same posture as the struct_time arm.
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "SourceFileLoader" {
+                return Ok(Some(
+                    crate::builtins_modules::make_source_file_loader_class("SourceFileLoader"),
+                ));
             }
         }
         // 02.08 gap re-verify (issue #19): alias placeholders answer

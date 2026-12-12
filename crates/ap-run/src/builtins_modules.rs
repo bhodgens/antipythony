@@ -1490,15 +1490,30 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     // here override; every other face keeps the finalize posture (the
     // differential suites pin those). Builtin/Frozen faces bind the interned
     // class object (CPython's FrozenImporter/BuiltinImporter "instance" IS
-    // the class); Source faces keep the finalize Namespace-instance shape.
+    // the class). Source faces bind a REAL SourceFileLoader instance (the
+    // make_source_file_loader_instance shape — an interned Type would report
+    // type(x).__name__ == "type" where CPython says "SourceFileLoader");
+    // json/re/operator already mint that shape via finalize's Source pick.
     if let Some(ldr) = native_module_loader(name) {
-        if ldr != "ExtensionFileLoader" {
-            let lv = if let Some(interp) = crate::builtins_modules::current_interp() {
-                crate::builtins::interned_type(&interp, ldr)
-            } else {
-                interned_type_pub(ldr)
-            };
-            let _ = ns.set(s("__loader__"), lv);
+        match ldr {
+            "BuiltinImporter" | "FrozenImporter" => {
+                let lv = if let Some(interp) = crate::builtins_modules::current_interp() {
+                    crate::builtins::interned_type(&interp, ldr)
+                } else {
+                    interned_type_pub(ldr)
+                };
+                let _ = ns.set(s("__loader__"), lv);
+            }
+            "SourceFileLoader" => {
+                let file = format!(
+                    "{}/{}.py",
+                    crate::embedded_stdlib::build_time_vendored_dir(),
+                    name
+                );
+                let lv = make_source_file_loader_instance(name, &file);
+                let _ = ns.set(s("__loader__"), lv);
+            }
+            _ => {}
         }
     }
     if native_module_has_builtins(name) && !ns.contains_str("__builtins__") {
@@ -1527,13 +1542,13 @@ pub(crate) fn native_module_loader(name: &str) -> Option<&'static str> {
         "_collections" => Some("BuiltinImporter"),
         "_colorize" => Some("SourceFileLoader"),
         "_functools" => Some("BuiltinImporter"),
-        "_heapq" => Some("SourceFileLoader"),
+        "_heapq" => Some("ExtensionFileLoader"),
         "_imp" => Some("BuiltinImporter"),
         "_io" => Some("BuiltinImporter"),
         "_json" => Some("ExtensionFileLoader"),
         "_opcode" => Some("BuiltinImporter"),
         "_operator" => Some("BuiltinImporter"),
-        "_pickle" => Some("SourceFileLoader"),
+        "_pickle" => Some("ExtensionFileLoader"),
         "_signal" => Some("BuiltinImporter"),
         "_sre" => Some("BuiltinImporter"),
         "_tokenize" => Some("BuiltinImporter"),
@@ -1578,7 +1593,6 @@ pub(crate) fn native_module_has_builtins(name: &str) -> bool {
         name,
         "_ast"
             | "_colorize"
-            | "_pickle"
             | "_typing"
             | "base64"
             | "bisect"
@@ -1674,9 +1688,11 @@ fn native_module_doc(name: &str) -> Option<&'static str> {
             "Operator interface.\n\nThis module exports a set of functions implemented in C corresponding\nto the intrinsic operators of Python.  For example, operator.add(x, y)\nis equivalent to the expression x+y.  The function names are those\nused for special methods; variants without leading and trailing\n'__' are also provided for convenience."
         }
         "hashlib" => "hashlib module - A common interface to many hash functions.\n",
+        "_hashlib" => "OpenSSL interface for hashlib module",
         "zlib" => {
             "The functions in this module allow compression and decompression using the\nzlib library, which is based on GNU zip.\n"
         }
+        "_pickle" => "Optimized C implementation for the Python pickle module.",
         "bz2" => {
             "Interface to the libbzip2 compression library.\n\nThis module provides a file interface, classes for incremental\n(de)compression, and functions for one-shot (de)compression.\n"
         }
@@ -3563,10 +3579,17 @@ fn build__imp(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "check_hash_based_pycs", s("default"));
     ns_const(&ns, "pyc_magic_number_token", i(3495));
     // CPython dunder trio on every module face.
-    ns_const(&ns, "__doc__", Value::None);
+    // gh #382 residual 2: the oracle _imp face is BUILTIN (loader is the
+    // BuiltinImporter class object; __doc__ the real C-module docstring) —
+    // the explicit None consts here used to defeat the new_module tables.
+    ns_const(&ns, "__doc__", s("(Extremely) low-level import machinery bits as used by importlib."));
     ns_const(&ns, "__package__", s(""));
     ns_const(&ns, "__spec__", Value::None);
-    ns_const(&ns, "__loader__", Value::None);
+    if let Some(li) = current_interp() {
+        let _ = ns.set(s("__loader__"), crate::builtins::interned_type(&li, "BuiltinImporter"));
+    } else {
+        ns_const(&ns, "__loader__", interned_type_pub("BuiltinImporter"));
+    }
     finish(m, ns)
 }
 
@@ -13422,10 +13445,23 @@ fn build_posix(_i: &crate::frame::Interpreter) -> Value {
             );
             // Mutations above run through PyDict's interior-mutability API
             // (set/pop take &self) — the Arc'd ns IS the live module_ns.
-        }
-    }
-    v
-}
+            }
+            }
+            // gh #382 residual 2: the oracle posix face is BUILTIN — loader is the
+            // BuiltinImporter class object (the build_os face's FrozenImporter pick
+            // is wrong for posix specifically).
+            if let Value::Obj(o) = &v {
+            if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            if let Some(li) = current_interp() {
+            let _ = ns.set(
+                s("__loader__"),
+                crate::builtins::interned_type(&li, "BuiltinImporter"),
+            );
+            }
+            }
+            }
+            v
+            }
 
 /// gh #212: the os/posix face expansion — the constant bands (EX_*/CLD_*/
 /// O_*/P_*/PRIO_*/SCHED_*/POSIX_SPAWN_*/F_*/ST_*/RTLD_*/SEEK_*/WEXITED

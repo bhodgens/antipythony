@@ -470,6 +470,26 @@ pub fn class_of_value(interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
         // object) — the shared-payload identity `type(t) is
         // time.struct_time` requires. Sits BEFORE the wave-39 arm (the
         // Type-call construction route stamps a FRESH class_ref per ctor).
+        // gh #382 residual 2: the module __loader__ SourceFileLoader
+        // instances (the make_source_file_loader_instance Opaque shape)
+        // resolve the machinery loader class the same way — type(loader) is
+        // _frozen_importlib_external.SourceFileLoader, not `object`.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "SourceFileLoader" => {
+            let interp = crate::builtins_modules::current_interp()?;
+            let slot = crate::builtins_modules::make_source_file_loader_class("SourceFileLoader");
+            let _ = interp;
+            if let Value::Obj(to) = &slot {
+                let cr = to
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if cr.is_some() {
+                    return cr;
+                }
+            }
+            None
+        }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" => {
             if let Some(slot) = crate::importer::sys_modules_get("time") {
                 if let Value::Obj(mo) = &slot {
