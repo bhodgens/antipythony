@@ -126,8 +126,8 @@ fn run_case(perf: bool) -> (i64, i32) {
         // values too.
         *v = match idx {
             2 => Value::Int(ap_obj::Int::from_i64(1_000_000_000_000_000_000)), // a = 10^18: outside the smi band (2^59≈5.76e17), inside i64
-            3 => Value::Int(ap_obj::Int::Smi(8)),                          // n
-            4 | 5 => Value::Int(ap_obj::Int::Smi(0)),                      // t, i
+            3 => Value::Int(ap_obj::Int::Smi(8)),                              // n
+            4 | 5 => Value::Int(ap_obj::Int::Smi(0)),                          // t, i
             _ => Value::None,
         };
     }

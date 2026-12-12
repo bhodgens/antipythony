@@ -149,7 +149,10 @@ fn assert_probe(src: &str, label: &str) {
         strict_out, expected_out,
         "strict (flag-off) output diverged from CPython ({label})\nstrict: {strict_out:?}\nref:    {expected_out:?}"
     );
-    assert_eq!(strict_code, expected_code, "strict exit code diverged ({label})");
+    assert_eq!(
+        strict_code, expected_code,
+        "strict exit code diverged ({label})"
+    );
 }
 
 #[test]
@@ -184,7 +187,11 @@ fn perf_mode_invalid_env_value_aborts() {
     common::diagnostic_env::sanitize(&mut cmd);
     let out = common::fenced_output(&mut cmd);
     let _ = std::fs::remove_file(&tmp);
-    assert_eq!(out.status.code(), Some(2), "invalid APX_PERF_MODE must abort rc=2");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "invalid APX_PERF_MODE must abort rc=2"
+    );
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(
         err.contains("invalid APX_PERF_MODE"),
