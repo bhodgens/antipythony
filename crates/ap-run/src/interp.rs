@@ -1642,6 +1642,12 @@ fn exec_stmt(
                     Some(v) => v,
                     None => break Ok(()),
                 };
+                // gh #358 PA-lite: loop back-edge trip point — one bump per
+                // pulled element on the ENCLOSING code object (0-key module
+                // frames never count; a promoted enclosing def rides the
+                // bytecode arm on its SUBSEQUENT calls). Gate-off is a
+                // single predicted Cell read.
+                crate::jit_hook::auto_promote_note_loop(frame.promo_key.get());
                 assign_target(interp, frame, target, next, reg)?;
                 match run_loop_body(interp, frame, body, reg)? {
                     LoopOut::Normal | LoopOut::Continue => continue,
@@ -12925,6 +12931,12 @@ fn call_function(
         free_cells,
         locals,
     ));
+    // gh #358 PA-lite: stamp the code-object identity so this frame's
+    // `for` back-edges bump the SAME key the call-entry counter uses
+    // (module/comprehension pseudo-frames keep 0 = never counted).
+    frame
+        .promo_key
+        .set(std::sync::Arc::as_ptr(&def) as usize);
     // B5: nested-def scope classification resolves against THIS function's
     // defining-module table (exact lookup; no cross-module richest-wins).
     frame.scope_table.set(entry.scope_table);
@@ -13063,6 +13075,11 @@ fn call_function(
     // default (no override table) reproduces the old bytecode-first/JIT-
     // second/Tree-fallback chain exactly — all existing gates unchanged.
     let eff = crate::jit_hook::effective_tier(&entry);
+    // gh #358 PA-lite: call-entry trip point. Bumped AFTER this call's
+    // tier resolved — the trip promotes SUBSEQUENT calls (plan §1.2:
+    // "set the entry's resolved tier for subsequent calls"). Zero cost
+    // when the kill-switch or an explicit tier pins the gate off.
+    crate::jit_hook::auto_promote_note_call(&def);
     // Only overridden functions are counted in the seam's per-tier exec
     // table — the thread worker / unrelated defs run at their own tier and
     // must not pollute the mixed-chain exercise proof.
@@ -13091,8 +13108,14 @@ fn call_function(
         // (adaptive) callee in the same run.
         match crate::bytecode_interp::call_body_bytecode(interp, &entry, &frame) {
             Ok(Some(v)) => Ok(v),
-            Ok(None) => exec_block(interp, &frame, &def.body.blocks, &current_registry(interp))
-                .map(|_| Value::None),
+            Ok(None) => {
+                // gh #358 PA-lite: a promoted body the lowerer rejected —
+                // the tree fallback rides (byte-identical), recorded for
+                // the [AUTO-PROMO] lower_fallbacks exercise counter.
+                crate::jit_hook::auto_promote_note_lower_fallback(&def);
+                exec_block(interp, &frame, &def.body.blocks, &current_registry(interp))
+                    .map(|_| Value::None)
+            }
             Err(f) => Err(f),
         }
     } else if eff == crate::jit_hook::EffectiveTier::Adaptive {
