@@ -1,0 +1,19 @@
+shape	config	seconds	load
+reference: Python 3.14.7 @ /opt/homebrew/bin/python3.14
+binary: /Volumes/tmp/aptarget/a4-perf/release/antipythony (antipythony 0.1.0)
+load-at-start: 12:03  up 10 days, 45 mins, 1 user, load averages: 12.66 12.20 11.75
+intsum	cpython	0.1246	12.82 12.25 11.77
+intsum	strict-jit	4.2769	12.70 12.24 11.78
+intsum	perf-jit	4.3472	12.45 12.20 11.77
+intmul	cpython	0.1586	12.16 12.14 11.75
+intmul	strict-jit	4.6519	11.95 12.10 11.74
+intmul	perf-jit	4.6388	11.80 12.06 11.73
+loop3d	cpython	0.0468	12.14 12.12 11.76
+loop3d	strict-jit	1.2988	12.14 12.12 11.76
+loop3d	perf-jit	1.2995	12.21 12.14 11.77
+widen	cpython	0.1268	12.23 12.15 11.77
+widen	strict-jit	4.4324	12.61 12.24 11.81
+widen	perf-jit	4.3970	12.29 12.18 11.80
+divmod	cpython	0.2433	11.50 12.01 11.74
+divmod	strict-jit	5.5166	12.04 12.09 11.77
+divmod	perf-jit	5.5314	11.29 11.91 11.71
