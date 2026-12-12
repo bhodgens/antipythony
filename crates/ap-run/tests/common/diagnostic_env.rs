@@ -34,6 +34,9 @@ pub const DIAGNOSTIC_ENV_KEYS: &[&str] = &[
     "APX_TDEBUG",
     "APX_SCHED_TRACE",
     "APX_BP_DEBUG",
+    "APX_AUTO_PROMOTE",
+    "APX_AUTO_PROMOTE_STATS",
+    "APX_AUTO_PROMOTE_TRIPS",
 ];
 
 /// Stderr line prefixes emitted by the opt-in diagnostic seams. Filter these
@@ -43,6 +46,7 @@ pub const DIAGNOSTIC_LINE_PREFIXES: &[&str] = &[
     "[TIERUP-STATS]",
     "[TIER1-STATS]",
     "[BC-STATS]",
+    "[AUTO-PROMO]",
     "[OSR-STATS]",
     "[AOT-STATS]",
     "GCSTATS",
