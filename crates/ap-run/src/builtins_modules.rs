@@ -1465,13 +1465,35 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     };
     let _ = ns.pop(&s("__loader__"));
     let _ = ns.pop(&s("__file__"));
+    // gh #382 residual 2 (fix-stdlib-sweep2 ruling): oracle loader faces for
+    // the CPython 3.14 BUILTIN init group — their __loader__ is the
+    // _frozen_importlib.BuiltinImporter CLASS OBJECT (type(x).__name__ ==
+    // "type"), and `io` (a frozen-ish stdlib face in 3.14) binds
+    // FrozenImporter + a dict __builtins__. Everything else keeps the
+    // gh #327 posture (os frozen, json/re/operator source, rest extension).
+    let builtin_importer = matches!(
+        name,
+        "sys" | "_io" | "errno" | "time" | "atexit" | "gc" | "marshal" | "_weakref"
+    );
+    let io_frozen = name == "io";
+    // gh #382 residual 2/3 (cont.): the importlib-family faces — oracle
+    // importlib/__init__.py + importlib/_abc.py are source-loaded
+    // (SourceFileLoader instance + dict __builtins__); importlib.util,
+    // importlib.machinery and importlib._bootstrap are frozen
+    // (FrozenImporter class + dict __builtins__).
+    let importlib_source = matches!(name, "importlib" | "importlib._abc");
+    let importlib_frozen = matches!(
+        name,
+        "importlib.util" | "importlib.machinery" | "importlib._bootstrap"
+    );
+    let _ = ns.pop(&s("__doc__"));
     crate::importer::finalize_module_face(
         &ns,
         name,
         Some(&file_label),
-        if frozen {
+        if frozen || importlib_frozen {
             crate::importer::LoaderPick::Frozen
-        } else if source_backed {
+        } else if source_backed || importlib_source {
             crate::importer::LoaderPick::Source
         } else {
             crate::importer::LoaderPick::Extension
@@ -1480,6 +1502,33 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
         frozen || source_backed,
         native_module_doc(name).map(|d| d.to_string()),
     );
+    if builtin_importer || io_frozen || importlib_frozen {
+        // REPLACE the Extension-instance loader the finalize default minted:
+        // CPython binds BuiltinImporter/FrozenImporter as the class itself.
+        let ldr_name = if io_frozen || importlib_frozen {
+            "FrozenImporter"
+        } else {
+            "BuiltinImporter"
+        };
+        let lv = match current_interp() {
+            Some(interp) => crate::builtins::interned_type(&interp, ldr_name),
+            None => interned_type_pub(ldr_name),
+        };
+        let _ = ns.set(s("__loader__"), lv);
+    }
+    if io_frozen || importlib_source || importlib_frozen {
+        // oracle: source/frozen loader faces carry a dict __builtins__ (the
+        // exec-globals builtins snapshot; C-accel ns never do).
+        if !ns.contains_str("__builtins__") {
+            if let Some(interp) = current_interp() {
+                let bd = PyDict::new();
+                for (k, v) in interp.builtins.items() {
+                    let _ = bd.set(k, v);
+                }
+                let _ = ns.set(s("__builtins__"), Value::Dict(bd));
+            }
+        }
+    }
     (m, ns)
 }
 
@@ -1558,10 +1607,10 @@ fn native_module_doc(name: &str) -> Option<&'static str> {
         }
         "select" => "This module supports asynchronous I/O on multiple file descriptors.\n",
         "io" => {
-            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n"
+            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n\nAt the top of the I/O hierarchy is the abstract base class IOBase. It\ndefines the basic interface to a stream. Note, however, that there is no\nseparation between reading and writing to streams; implementations are\nallowed to raise an OSError if they do not support a given operation.\n\nExtending IOBase is RawIOBase which deals simply with the reading and\nwriting of raw bytes to a stream. FileIO subclasses RawIOBase to provide\nan interface to OS files.\n\nBufferedIOBase deals with buffering on a raw byte stream (RawIOBase). Its\nsubclasses, BufferedWriter, BufferedReader, and BufferedRWPair buffer\nstreams that are readable, writable, and both respectively.\nBufferedRandom provides a buffered interface to random access\nstreams. BytesIO is a simple stream of in-memory bytes.\n\nAnother IOBase subclass, TextIOBase, deals with the encoding and decoding\nof streams into text. TextIOWrapper, which extends it, is a buffered text\ninterface to a buffered raw stream (`BufferedIOBase`). Finally, StringIO\nis an in-memory stream for text.\n\nArgument names are not part of the specification, and only the arguments\nof open() are intended to be used as keyword arguments.\n\ndata:\n\nDEFAULT_BUFFER_SIZE\n\n   An int containing the default buffer size used by the module's buffered\n   I/O classes. open() uses the file's blksize (as obtained by os.stat) if\n   possible.\n"
         }
         "_io" => {
-            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n"
+            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n\nAt the top of the I/O hierarchy is the abstract base class IOBase. It\ndefines the basic interface to a stream. Note, however, that there is no\nseparation between reading and writing to streams; implementations are\nallowed to raise an OSError if they do not support a given operation.\n\nExtending IOBase is RawIOBase which deals simply with the reading and\nwriting of raw bytes to a stream. FileIO subclasses RawIOBase to provide\nan interface to OS files.\n\nBufferedIOBase deals with buffering on a raw byte stream (RawIOBase). Its\nsubclasses, BufferedWriter, BufferedReader, and BufferedRWPair buffer\nstreams that are readable, writable, and both respectively.\nBufferedRandom provides a buffered interface to random access\nstreams. BytesIO is a simple stream of in-memory bytes.\n\nAnother IOBase subclass, TextIOBase, deals with the encoding and decoding\nof streams into text. TextIOWrapper, which extends it, is a buffered text\ninterface to a buffered raw stream (`BufferedIOBase`). Finally, StringIO\nis an in-memory stream for text.\n\nArgument names are not part of the specification, and only the arguments\nof open() are intended to be used as keyword arguments.\n\ndata:\n\nDEFAULT_BUFFER_SIZE\n\n   An int containing the default buffer size used by the module's buffered\n   I/O classes.\n"
         }
         "_signal" => "This module provides mechanisms to use signal handlers in Python.\n",
         "struct" => "Functions to convert between Python values and C structs.\n",
@@ -1595,6 +1644,19 @@ fn native_module_doc(name: &str) -> Option<&'static str> {
         // os + re carry long PSF docstrings; verbatim consts below.
         "os" => OS_DOC,
         "re" => RE_DOC,
+        // gh #382 residual 3 (fix-stdlib-sweep2 ruling): the importlib-family
+        // rows — verbatim CPython 3.14.7 module __doc__ (PSF-2.0).
+        "importlib" => "A pure Python implementation of import.",
+        "importlib._abc" => {
+            "Subset of importlib.abc used to reduce importlib.util imports."
+        }
+        "importlib._bootstrap" => {
+            "Core implementation of import.\n\nThis module is NOT meant to be directly imported! It has been designed such\nthat it can be bootstrapped into Python as the implementation of import. As\nsuch it requires the injection of specific modules and attributes in order to\nwork. One should use importlib as the public-facing version of this module.\n\n"
+        }
+        "importlib.machinery" => {
+            "The machinery of importlib: finders, loaders, hooks, etc."
+        }
+        "importlib.util" => "Utility code for constructing importers, etc.",
         _ => return None,
     })
 }

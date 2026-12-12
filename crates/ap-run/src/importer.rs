@@ -3183,6 +3183,18 @@ fn weakref_stub_module() -> Value {
         false,
         None,
     );
+    // gh #382 residual 2: oracle _weakref.__loader__ is the
+    // _frozen_importlib.BuiltinImporter CLASS OBJECT (type(x).__name__ ==
+    // "type"), and __doc__ the real C-module docstring — not the
+    // Extension-instance + None placeholder the finalize default minted.
+    let _ = ns.set(
+        s("__loader__"),
+        crate::builtins_modules::interned_type_pub("BuiltinImporter"),
+    );
+    let _ = ns.set(
+        s("__doc__"),
+        crate::builtins_modules::s("Weak-reference support module."),
+    );
     for n in [
         "getweakrefcount",
         "getweakrefs",
