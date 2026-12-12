@@ -659,6 +659,18 @@ class IncrementalEncoder(object):
         providing the errors keyword argument. See the module docstring
         for a list of possible values.
         """
+        # gh #186: the C Multibyte* mixin types validate the errors ctor
+        # argument (this __init__ is the mro-tail stand-in a wrapper subclass
+        # resolves through). CPython: 'IncrementalEncoder() argument 1 must
+        # be str, not <type>'; None is NOT accepted there.
+        for _c in type(self).__mro__:
+            if _c.__name__ == "MultibyteIncrementalEncoder":
+                if not isinstance(errors, str):
+                    raise TypeError(
+                        "IncrementalEncoder() argument 1 must be str, not %s"
+                        % type(errors).__name__
+                    )
+                break
         self.errors = errors
         self.buffer = ""
 
@@ -733,6 +745,17 @@ class IncrementalDecoder(object):
         providing the errors keyword argument. See the module docstring
         for a list of possible values.
         """
+        # gh #186: see IncrementalEncoder.__init__ — the multibyte mixin
+        # validates at construction ('IncrementalDecoder() argument 1 must
+        # be str, not <type>').
+        for _c in type(self).__mro__:
+            if _c.__name__ == "MultibyteIncrementalDecoder":
+                if not isinstance(errors, str):
+                    raise TypeError(
+                        "IncrementalDecoder() argument 1 must be str, not %s"
+                        % type(errors).__name__
+                    )
+                break
         self.errors = errors
 
     def decode(self, input, final=False):
@@ -835,6 +858,17 @@ class StreamWriter(Codec):
             The set of allowed parameter values can be extended via
             register_error.
         """
+        # gh #186: the multibyte mixin validates at construction
+        # ('StreamWriter() argument 2 must be str, not <type>'); the generic
+        # C codecs StreamWriter does not.
+        for _c in type(self).__mro__:
+            if _c.__name__ == "MultibyteStreamWriter":
+                if not isinstance(errors, str):
+                    raise TypeError(
+                        "StreamWriter() argument 2 must be str, not %s"
+                        % type(errors).__name__
+                    )
+                break
         self.stream = stream
         self.errors = errors
 
@@ -915,6 +949,17 @@ class StreamReader(Codec):
         self._empty_charbuffer = self.charbuffertype()
         self.charbuffer = self._empty_charbuffer
         self.linebuffer = None
+        # gh #186: the multibyte mixin validates at construction
+        # ('StreamReader() argument 2 must be str, not <type>'); the generic
+        # C codecs StreamReader does not.
+        for _c in type(self).__mro__:
+            if _c.__name__ == "MultibyteStreamReader":
+                if not isinstance(errors, str):
+                    raise TypeError(
+                        "StreamReader() argument 2 must be str, not %s"
+                        % type(errors).__name__
+                    )
+                break
 
     def decode(self, input, errors='strict'):
         raise NotImplementedError

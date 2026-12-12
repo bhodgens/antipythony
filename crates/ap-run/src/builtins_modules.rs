@@ -2187,6 +2187,25 @@ fn recv_attr_set(obj: &Value, key: &Value, v: Value) {
 }
 
 fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    // gh #186: every CPython `_codecs.<fn>` primitive validates its `errors`
+    // slot as `str or None` — '<fn>() argument 2 must be str or None, not
+    // <type>' (probed 3.14.7 across utf_7/utf_8/utf_16/utf_32/ascii/latin_1).
+    // None means the strict default on these signatures. Returns the bound
+    // handler string, or the exact TypeError.
+    fn errors_slot<'a>(fname: &str, args: &'a [Value]) -> Result<&'a str, Flow> {
+        match args.get(1) {
+            None | Some(Value::None) => Ok("strict"),
+            Some(Value::Str(es)) => Ok(es.as_str()),
+            Some(other) => Err(raise(
+                "TypeError",
+                format!(
+                    "{}() argument 2 must be str or None, not {}",
+                    fname,
+                    other.type_name()
+                ),
+            )),
+        }
+    }
     match fname {
         "register" | "_clear_cache" => Some(Ok(Value::None)),
         // Issue #13: utf_7 primitives over the mbc_utf7 engine (RFC 2152,
@@ -2212,9 +2231,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                     (s.into_bytes(), n)
                 }
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str(),
-                _ => "strict",
+            let errors = match errors_slot("utf_7_encode", args) {
+                Ok(es) => es,
+                Err(e) => return Some(Err(e)),
             };
             match crate::mbc::mbc_utf7::utf_7_encode(&bytes, errors) {
                 Ok(bs) => Some(Ok(tuple(vec![Value::Bytes(Gc::new(bs)), i(cp_count)]))),
@@ -2226,12 +2245,17 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
+            // gh #186: the errors slot validates (str or None) before decode.
+            let errors = match errors_slot("utf_7_decode", args) {
+                Ok(es) => es,
+                Err(e) => return Some(Err(e)),
+            };
             let raw: Vec<u8> = match b {
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 Value::Str(sv) => sv.as_str().as_bytes().to_vec(),
                 _ => Vec::new(),
             };
-            match crate::mbc::mbc_utf7::utf_7_decode(&raw, "strict") {
+            match crate::mbc::mbc_utf7::utf_7_decode(&raw, errors) {
                 Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64)]))),
                 Err(flow) => Some(Err(flow)),
             }
@@ -2266,9 +2290,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Err(e) => return Some(Err(e)),
             };
             // V016: surrogate-aware engine (strict + handlers, exact texts).
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_8_encode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::encode_bytes(&v, "utf-8", &errors) {
                 Ok(bs) => Some(Ok(crate::surr_codec::enc_tuple(
@@ -2287,9 +2311,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_8_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             // final=False (args[2]): incomplete TRAILING sequence -> emit
             // the complete prefix, consume it ('',0 for none) — CPython
@@ -2322,6 +2346,10 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(x) => x,
                 Err(e) => return Some(Err(e)),
             };
+            // gh #186: the errors slot validates even on the strict-only path.
+            if let Err(e) = errors_slot("ascii_encode", args) {
+                return Some(Err(e));
+            }
             if v.is_ascii() {
                 return Some(Ok(tuple(vec![
                     Value::Bytes(Gc::new(v.as_bytes().to_vec())),
@@ -2343,6 +2371,11 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
+            // gh #186: the errors slot still validates (str or None) even on
+            // the strict-only fast path.
+            if let Err(e) = errors_slot("ascii_decode", args) {
+                return Some(Err(e));
+            }
             let raw: Vec<u8> = match b {
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
@@ -2393,6 +2426,10 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
+            // gh #186: the errors slot validates even on the strict-only path.
+            if let Err(e) = errors_slot("latin_1_decode", args) {
+                return Some(Err(e));
+            }
             let raw: Vec<u8> = match b {
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
@@ -2415,9 +2452,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(x) => x,
                 Err(e) => return Some(Err(e)),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_16_le_encode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             // V016: surrogate-aware (strict raises; surrogatepass raw units).
             match crate::surr_codec::encode_utfn(&v, "utf-16-le", &errors, 16, true, false) {
@@ -2434,9 +2471,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_16_le_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::decode_utf16(&raw, "utf-16-le", &errors, true) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
@@ -2451,9 +2488,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(x) => x,
                 Err(e) => return Some(Err(e)),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_16_be_encode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::encode_utfn(&v, "utf-16-be", &errors, 16, false, false) {
                 Ok(bs) => Some(Ok(crate::surr_codec::enc_tuple(bs, ap_obj::wtf8::cp_len(&v)))),
@@ -2469,9 +2506,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_16_be_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::decode_utf16(&raw, "utf-16-be", &errors, false) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
@@ -2491,9 +2528,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             };
             // V016: bom sign = BOM's endianness vs native (FE FF BE-BOM -> +1,
             // FF FE LE-BOM -> -1, none -> 0; probed vs CPython).
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_16_ex_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             let (body, bom, le) = if raw.starts_with(&[0xFE, 0xFF]) {
                 (&raw[2..], 1i64, false)
@@ -2522,9 +2559,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(x) => x,
                 Err(e) => return Some(Err(e)),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_32_le_encode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::encode_utfn(&v, "utf-32-le", &errors, 32, true, false) {
                 Ok(bs) => Some(Ok(crate::surr_codec::enc_tuple(bs, ap_obj::wtf8::cp_len(&v)))),
@@ -2540,9 +2577,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_32_le_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::decode_utf32(&raw, "utf-32-le", &errors, true) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
@@ -2557,9 +2594,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Ok(x) => x,
                 Err(e) => return Some(Err(e)),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_32_be_encode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::encode_utfn(&v, "utf-32-be", &errors, 32, false, false) {
                 Ok(bs) => Some(Ok(crate::surr_codec::enc_tuple(bs, ap_obj::wtf8::cp_len(&v)))),
@@ -2575,9 +2612,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_32_be_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             match crate::surr_codec::decode_utf32(&raw, "utf-32-be", &errors, false) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
@@ -2594,9 +2631,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 _ => Vec::new(),
             };
             // V016: bom sign = BOM's endianness vs native (probed).
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_32_ex_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             let (body, bom, le) = if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
                 (&raw[4..], 1i64, false)
@@ -2614,9 +2651,17 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             let v = match str_bytes_arg(match required(args, "encode") { Ok(v) => v, Err(e) => return Some(Err(e)) }, "encode") {
                 Ok(x) => x, Err(e) => return Some(Err(e)),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            // gh #186: the delegated arms carry the INNER name; CPython's
+            // message names the primitive the vendored wrapper called
+            // (utf_16_decode / utf_32_decode).
+            let prim = match fname {
+                "decode_utf16" => "utf_16_decode",
+                "decode_utf32" => "utf_32_decode",
+                other => other,
+            };
+            let errors = match errors_slot(prim, args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             // V016: native-endian BOM (LE on this target — probed vs
             // CPython: codecs.utf_16_encode("x") -> b'\xff\xfex\x00').
@@ -2632,9 +2677,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_16_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             // V016: BOM sniff (FF FE -> LE, FE FF -> BE); no BOM -> LE.
             // Error positions are ABSOLUTE (BOM bytes count).
@@ -2656,9 +2701,9 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            let errors = match args.get(1) {
-                Some(Value::Str(es)) => es.as_str().to_string(),
-                _ => "strict".to_string(),
+            let errors = match errors_slot("utf_32_decode", args) {
+                Ok(es) => es.to_string(),
+                Err(e) => return Some(Err(e)),
             };
             let (body, le) = if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
                 (&raw[4..], true)
@@ -32588,7 +32633,10 @@ pub fn call_native_marker_impl(
         return Some(call_source_file_loader_method(rest, args));
     }
     // Issue #13: multibyte codec bound surfaces (`_mbc.<codec>.encode|decode`
-    // over the getcodec namespace receiver riding args[0]).
+    // over the getcodec namespace receiver riding args[0]). gh #186: the raw
+    // codec signature validates `errors` (str or None) and the arity; the
+    // kwargs route through the dedicated `_mbc.` arm in builtins::call_builtin
+    // BEFORE this kwargs-less dispatcher, so keep the positional fallback only.
     if let Some(rest) = full.strip_prefix("_mbc.") {
         return crate::mbc::call_mbc(rest, args, &[]);
     }

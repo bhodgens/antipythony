@@ -12568,6 +12568,29 @@ fn call_type_ctor(
     ) {
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, name);
         {
+            // gh #186: the C types validate `errors` at construction
+            // (IncrementalDecoder/Encoder: argument 1; StreamReader/Writer:
+            // argument 2, after the stream) — None is NOT accepted here
+            // (probed 3.14.7: 'IncrementalDecoder() argument 1 must be str,
+            // not None').
+            let err_v = if name.contains("Stream") {
+                args.get(1)
+            } else {
+                args.first()
+            };
+            if let Some(v) = err_v {
+                if !matches!(v, Value::Str(_)) {
+                    return Err(crate::builtins_modules::raise(
+                        "TypeError",
+                        format!(
+                            "{}() argument {} must be str, not {}",
+                            name,
+                            if name.contains("Stream") { 2 } else { 1 },
+                            crate::methods::value_py_type_name(v)
+                        ),
+                    ));
+                }
+            }
             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
             let errors = match args.first() {
                 Some(Value::Str(x)) => x.as_str().to_string(),

@@ -8840,6 +8840,15 @@ pub fn call_builtin(
                 return r;
             }
         }
+        // gh #186: the raw multibyte codec surfaces (`_mbc.<codec>.encode|
+        // decode`) validate `errors` (str or None) and the arity — the call's
+        // kwargs MUST reach call_mbc, so route them here ahead of the
+        // kwargs-dropping call_native_marker_impl dispatch.
+        if let Some(rest) = name.strip_prefix("_mbc.") {
+            if let Some(r) = crate::mbc::call_mbc(rest, args, kwargs) {
+                return r;
+            }
+        }
         {
             let marker_obj = args.first().and_then(|v| match v {
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::BuiltinFn && o.name == name => {
