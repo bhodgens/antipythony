@@ -36,8 +36,9 @@ def run_rows(binary, probe, env=None):
 
 def main():
     # load check
-    load = float(subprocess.run(["sysctl", "-n", "vm.loadAverage"],
-                                capture_output=True, text=True).stdout.split()[0]) / 100
+    la = subprocess.run(["sysctl", "-n", "vm.loadavg"],
+                        capture_output=True, text=True).stdout
+    load = float(la.split()[1].strip("{ "))
     print(f"host load at start: {load:.1f}", flush=True)
     out = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "load_start": load,
            "runs": []}

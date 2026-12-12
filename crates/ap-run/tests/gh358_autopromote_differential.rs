@@ -184,7 +184,10 @@ print(t)
     let promos = parse_u64(&err, "[AUTO-PROMO] ", "promos=");
     assert_eq!(promos, Some(1), "loop back-edge must promote once: {err}");
     let execs = parse_u64(&err, "[BC-STATS] ", "execs=").unwrap_or(0);
-    assert!(execs > 0, "[BC-STATS] execs must be > 0 (bytecode route rode): {err}");
+    assert!(
+        execs > 0,
+        "[BC-STATS] execs must be > 0 (bytecode route rode): {err}"
+    );
     assert_triplet("loop-backedge-cp", src, &[]);
 }
 
@@ -460,7 +463,10 @@ fn gh358_tier1_rung_rejected() {
     let (out, err, rc) = ours(src, &[("APX_AUTO_PROMOTE", "tier1")]);
     assert_eq!(rc, 2, "tier1 rung must abort the run loudly (rc 2)");
     let t = text(&err);
-    assert!(t.contains("APX_AUTO_PROMOTE=tier1 rejected"), "loud rejection missing: {t}");
+    assert!(
+        t.contains("APX_AUTO_PROMOTE=tier1 rejected"),
+        "loud rejection missing: {t}"
+    );
     assert_eq!(out, b"", "no stdout on rejection");
 }
 
@@ -528,5 +534,8 @@ print(repr((5).denominator), (5).denominator == 1)
     // No route may print a bound-method repr for the getsets.
     let (out, _, _) = ours(src, &[]);
     let t = text(&out);
-    assert!(!t.contains("bound method") && !t.contains("built-in method"), "getset minted a marker: {t}");
+    assert!(
+        !t.contains("bound method") && !t.contains("built-in method"),
+        "getset minted a marker: {t}"
+    );
 }
