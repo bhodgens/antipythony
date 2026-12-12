@@ -165,3 +165,52 @@ negative-result protocol.
 3. P1 lowering (clif.rs emit_typed_binop perf arms + widened slot load
    helper + MIN/-1 floor-div guard) + perf-mode differential suite.
 4. bench + measured results + verdict appended to this doc.
+
+## 9. MEASURED RESULTS + VERDICT (2026-12-12, release binary,
+CARGO_TARGET_DIR=/Volumes/tmp/aptarget/a4-perf, fence-routed,
+median-of-3, output-verified byte-identical across all three
+interpreters, load 3.3-3.9; full TSV tests/bench/perfmode/results.tsv)
+
+| shape | perf/strict | strict/cpython | perf/cpython |
+| --- | --- | --- | --- |
+| intsum (3M-iter while, smi) | 1.00 | 36.3x slower | 36.2x |
+| intmul (3M-iter while, smi) | 1.01 | 32.0x | 32.4x |
+| loop3d (nested while, smi) | 0.99 | 29.3x | 29.1x |
+| widen (3M-iter past 2^59) | 1.00 | 35.5x | 35.6x |
+| divmod (3M-iter // %) | 0.99 | 22.3x | 22.0x |
+| smi_calls (60k calls, smi args) | 1.05 | 3.8x | 4.0x |
+| widened_calls (60k calls, 10^18 args) | **1.20** | 3.9x | 3.3x |
+| widened_calls_big (400k calls, 10^18) | **1.27** | 6.8x | 5.4x |
+
+**GEOMEAN perf/strict = 0.95** (below 1.1 → the amendment's 1.3-2x
+expectation FAILS on this tree). Widened-domain-only geomean = 1.24x.
+
+Mechanism (verified by APX_CALLDBG status counters + the
+perf_mode_exec pin): in STRICT mode a widened-domain call site
+thrash-pins the function to DISABLED after 512 side-exits — every call
+runs the boxed twin. In PERF mode the same shape runs 100% fast-path
+completions (status=0, e.g. 399999/399999). The win is real but
+concentrated in one niche: per-call tier-1 shapes whose arguments live
+in (2^59, i64). Single-call loop bodies (the intsum/intmul/loop3d
+slice) never reach tier-1 at all on this tree — their loops run in the
+boxed baseline/OSR path where typed regions never install (OSR entries
+compile the BOXED baseline, not typed regions), so P1 has nothing to
+accelerate there. The smi range gate itself (2 icmps) is noise.
+
+VERDICT: **honest negative on the 1.3-2x geomean claim** — landed
+per the negative-result protocol. Perf mode is SAFE (byte-exact gates
+all green, values preserved, no Class S change) and delivers 1.2-1.3x
+on the widened per-call niche; it does not move the geomean. The
+amendment's real walls are: (a) OSR bodies are boxed baseline (typed
+regions never install mid-loop), (b) object-model/dispatch floors
+(22-36x behind CPython on loop shapes) — both Class S territory, out
+of A-4 scope.
+
+Residual observations (filed, not fixed here):
+- strict-mode latent hazard: h_subscript_dict_t pulls dict values
+  through the FULL i64 domain into registers where emit_typed_binop's
+  strict Add/Sub ("operands ≤2^59, cannot wrap") assumption can break —
+  a silent-wrap hazard in STRICT mode, independent of A-4. Warrants its
+  own issue.
+- h_augop records no feedback tags: augop-only loops never record the
+  int-hotness signal, so they never tier-up (pre-existing).
