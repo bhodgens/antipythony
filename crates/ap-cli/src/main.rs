@@ -66,8 +66,14 @@ fn run(args: &[String]) -> Result<i32, String> {
     // seam; no default flips.
     let mut tier: Option<String> = None;
     let mut tier_seam: Option<String> = None;
+    let mut perf = false;
     while i < args.len() {
         match args[i].as_str() {
+            "--perf" => {
+                // Amendment A-4 (gh #352): opt-in perf-mode profile.
+                perf = true;
+                i += 1;
+            }
             "--tier" => {
                 tier = Some(
                     args.get(i + 1)
@@ -121,7 +127,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         Some("--notices") | Some("notices") => Ok(ap_cli::notices::cmd_notices()),
         Some("new") => cmd_new(&rest),
         Some("add") => cmd_add(&rest),
-        Some("run") => cmd_run(&rest, false, tier.as_deref(), tier_seam.as_deref()),
+        Some("run") => cmd_run(&rest, false, tier.as_deref(), tier_seam.as_deref(), perf),
         Some("build") => cmd_build(&rest),
         Some("build-ext") => build_ext::build_ext(&rest).map(|_| 0),
         Some("cache") => cmd_cache(&rest),
@@ -129,12 +135,12 @@ fn run(args: &[String]) -> Result<i32, String> {
         // Single-file legacy form: `antipythony file.py` (02.02 seam).
         Some(other) if other.ends_with(".py") => {
             let r2: Vec<&str> = vec![other];
-            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref())
+            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref(), perf)
         }
         Some(other) if other != "run" && rest.iter().any(|a| a.ends_with(".py")) => {
             // `--tier 0 file.py` fell through the pre-scan into verb position.
             let r2: Vec<&str> = std::iter::once(other).chain(rest.iter().copied()).collect();
-            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref())
+            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref(), perf)
         }
         Some(other) => {
             eprintln!("antipythony: unexpected argument '{other}'");
@@ -379,6 +385,7 @@ fn cmd_run(
     _wasm: bool,
     tier: Option<&str>,
     tier_seam: Option<&str>,
+    perf: bool,
 ) -> Result<i32, String> {
     let mut path: Option<String> = None;
     let mut no_cache = false;
@@ -390,10 +397,18 @@ fn cmd_run(
     // (earlier flag wins; this local default fills the common case).
     let mut tier = tier.map(|s| s.to_string());
     let mut tier_seam = tier_seam.map(|s| s.to_string());
+    let mut perf = perf;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
             "--no-cache" => no_cache = true,
+            "--perf" => {
+                // Amendment A-4 (gh #352): flags-after-verb acceptance.
+                // NOTE: the shared `i += 1` after the match owns the
+                // advance — no inner increment (double-advance swallowed
+                // the path argument, found by probe).
+                perf = true;
+            }
             "--tier" => {
                 tier = Some(
                     rest.get(i + 1)
@@ -542,6 +557,7 @@ fn cmd_run(
         .unwrap_or_else(|_| path.clone());
     let tier_owned = tier.map(|s| s.to_string());
     let tier_seam_owned = tier_seam.map(|s| s.to_string());
+    let perf_owned = perf;
     let exit_code = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
@@ -558,6 +574,12 @@ fn cmd_run(
             // inside run_module's exec_module seam).
             if let Some(spec) = &tier_seam_owned {
                 std::env::set_var("APX_TIER_SEAM_OVERRIDE", spec);
+            }
+            // Amendment A-4 (gh #352): forward --perf into run_module's
+            // init seam (thread_local — set ON the interpreter thread,
+            // same discipline as the tier flag above).
+            if perf_owned {
+                ap_run::perf_flag::set();
             }
             let mut out = std::io::stdout();
             let mut err = std::io::stderr();

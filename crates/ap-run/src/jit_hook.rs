@@ -375,6 +375,22 @@ pub fn init_tier(explicit: Option<&str>) {
     // precedent). Explicit = --tier CLI flag or APX_TIER env, including
     // an explicit tree/0 — an opt-in knob keeps its literal meaning.
     init_auto_promote(explicit.is_some() || std::env::var_os("APX_TIER").is_some());
+    // Amendment A-4 (gh #352): resolve the opt-in perf-mode profile.
+    // CLI --perf (perf_flag seam) wins over APX_PERF_MODE=1; both default
+    // OFF — byte-exact strict mode stays the DEFAULT and the gate. A
+    // malformed env value aborts loudly (opt-in knobs keep their literal
+    // meaning — the APX_AUTO_PROMOTE precedent).
+    let perf_cli = crate::perf_flag::take();
+    let perf_env = match std::env::var("APX_PERF_MODE") {
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Ok(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false") => false,
+        Ok(v) => {
+            eprintln!("antipythony: error: invalid APX_PERF_MODE value {v:?} (expected 1 or 0)");
+            std::process::exit(2);
+        }
+        Err(_) => false,
+    };
+    ap_codegen_native::perf_mode_flags::init(perf_cli || perf_env);
     let mode = match explicit {
         Some(m) => parse_tier(m).unwrap_or(TierMode::Tree),
         None => std::env::var("APX_TIER")
