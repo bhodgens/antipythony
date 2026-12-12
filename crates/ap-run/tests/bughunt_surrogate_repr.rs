@@ -1241,3 +1241,97 @@ print(ascii(b'a\x8130'.decode('gb18030', 'ignore')))
 "#,
     );
 }
+
+/// gh #186: the codec error-handler residuals the #86 leaf left open on the
+/// routes bind_codec_kwargs does not cover — the raw multibyte codec objects
+/// (`_codecs_cn.getcodec(...)` etc, the registry CodecInfo.encode/decode
+/// targets), the `_codecs` primitives, and the multibyte incremental /
+/// stream wrappers. Every `want` below is CPython 3.14.7 truth
+/// (/opt/homebrew/bin/python3.14); `check` runs this same source under the
+/// reference interpreter, so a wrong `want` fails on the reference side too.
+#[test]
+fn i186_codec_error_handler_residuals() {
+    common::interpreter_gate();
+    check(
+        "i186-error-handler-residuals",
+        r#"
+import codecs, io
+import _codecs, _codecs_cn, _codecs_jp, _codecs_kr, _codecs_tw, _codecs_iso2022
+res = []
+def t(label, f):
+    try:
+        res.append(f"{label}: {f()!r}")
+    except Exception as e:
+        res.append(f"{label}: {type(e).__name__}: {e}")
+
+gb = _codecs_cn.getcodec('gb18030')
+hz = _codecs_cn.getcodec('hz')
+sj = _codecs_jp.getcodec('shift_jis')
+kr = _codecs_kr.getcodec('euc_kr')
+big = _codecs_tw.getcodec('big5')
+iso = _codecs_iso2022.getcodec('iso2022_jp')
+# (1) errors= type validation on the raw mbc routes
+t('raw gb dec errs=1', lambda: gb.decode(b'\x81\x30', 1))
+t('raw gb dec errs=None', lambda: gb.decode(b'\x81\x30', None))
+t('raw gb dec ok None', lambda: gb.decode(b'\xa1\xa1', None))
+t('raw gb dec kw errs=1', lambda: gb.decode(b'\x81\x30', errors=1))
+t('raw gb dec kw ok', lambda: gb.decode(b'\xa1\xa1', errors=None))
+t('raw hz dec errs=1', lambda: hz.decode(b'\x81\x30', 1))
+t('raw sj dec errs=1', lambda: sj.decode(b'\x81\x30', 1))
+t('raw kr dec errs=1', lambda: kr.decode(b'\x81\x30', 1))
+t('raw big dec errs=1', lambda: big.decode(b'\x81\x30', 1))
+t('raw iso dec errs=1', lambda: iso.decode(b'\x81\x30', 1))
+t('raw iso dec None', lambda: iso.decode(b'\x81\x30', None))
+t('registry gb dec 1', lambda: codecs.lookup('gb18030').decode(b'\x81\x30', 1))
+# (2) encode arity on the raw mbc routes
+t('raw gb enc errs=1', lambda: gb.encode('x', 1))
+t('raw gb enc arity', lambda: gb.encode('x', 'a', 'b'))
+t('raw gb dec arity', lambda: gb.decode(b'ab', 's', 't'))
+t('raw gb dec missing', lambda: gb.decode())
+t('raw gb dec badkw', lambda: gb.decode(b'ab', foo=1))
+t('registry gb enc 1', lambda: codecs.lookup('gb18030').encode('x', 1))
+t('registry gb enc arity', lambda: codecs.lookup('gb18030').encode('x','a','b'))
+# (2b) the bytes.decode / str.encode surface keeps its own exact texts
+t('b.decode gb 1', lambda: b'\x81\x30'.decode('gb18030', errors=1))
+t('s.encode arity3', lambda: 'x'.encode('utf-8','a','b'))
+t('s.encode errs=1', lambda: '\u4e2d'.encode('gbk', errors=1))
+# (1b) the _codecs primitives validate the errors slot as str-or-None
+t('utf_7_decode errs=1', lambda: _codecs.utf_7_decode(b'ab', 1))
+t('utf_7_decode None', lambda: _codecs.utf_7_decode(b'ab', None))
+t('utf_7_encode errs=1', lambda: _codecs.utf_7_encode('ab', 1))
+t('utf_8_decode errs=1', lambda: _codecs.utf_8_decode(b'ab', 1))
+t('utf_8_encode errs=1', lambda: _codecs.utf_8_encode('ab', 1))
+t('utf_16_decode errs=1', lambda: _codecs.utf_16_decode(b'ab', 1))
+t('utf_16_le_decode errs=1', lambda: _codecs.utf_16_le_decode(b'ab', 1))
+t('utf_16_ex_decode errs=1', lambda: _codecs.utf_16_ex_decode(b'ab', 1))
+t('utf_32_decode errs=1', lambda: _codecs.utf_32_decode(b'ab', 1))
+t('ascii_decode errs=1', lambda: _codecs.ascii_decode(b'ab', 1))
+t('ascii_encode errs=1', lambda: _codecs.ascii_encode('ab', 1))
+t('latin_1_decode errs=1', lambda: _codecs.latin_1_decode(b'ab', 1))
+# (1c) the multibyte incremental / stream wrappers validate at CONSTRUCTION
+t('incr gb ctor 1', lambda: codecs.getincrementaldecoder('gb18030')(errors=1))
+t('incr gb ctor ok', lambda: codecs.getincrementaldecoder('gb18030')('strict').decode(b'\xa1\xa1'))
+t('incr enc ctor 1', lambda: codecs.getincrementalencoder('gb18030')(errors=1))
+t('reader ctor 1', lambda: codecs.getreader('gb18030')(io.BytesIO(b''), errors=1))
+t('writer ctor 1', lambda: codecs.getwriter('gb18030')(io.BytesIO(), 1))
+# (3) backslashreplace across the plain / iso2022 / hz decoders
+for c in ['gb18030','hz','iso2022_jp','iso2022_kr','gbk','shift_jis','euc_jp','big5','cp932','gb2312','johab','cp949','euc_kr','big5hkscs','cp950','iso2022_jp_1','iso2022_jp_2','iso2022_jp_3','iso2022_jp_ext','iso2022_jp_2004','euc_jisx0213','euc_jis_2004','shift_jis_2004','shift_jisx0213','utf-7','utf-8','ascii']:
+    t(f'bsr {c}', lambda c=c: b'\x81\x30'.decode(c, errors='backslashreplace'))
+t('bsr gbk tail', lambda: b'\xa1\x40\xa1'.decode('gbk', errors='backslashreplace'))
+t('bsr gb4', lambda: b'\x81\x30\x81\x30'.decode('gb18030', errors='backslashreplace'))
+t('bsr hz tilde', lambda: b'~a'.decode('hz', errors='backslashreplace'))
+t('bsr u7 direct', lambda: b'a\x80b'.decode('utf-7', errors='backslashreplace'))
+# replace/ignore + arity neighbours must not move
+t('repl gb', lambda: b'\x81\x30'.decode('gb18030', 'replace'))
+t('ign gb', lambda: b'\x81\x30'.decode('gb18030', 'ignore'))
+t('repl hz pair', lambda: b'~{"!~}'.decode('hz', 'replace'))
+t('kw repl hz', lambda: b'a~\xc1\xc1b'.decode('hz', errors='replace'))
+t('kw repl u7', lambda: b'\x80'.decode('utf-7', errors='replace'))
+t('u7 arity t', lambda: b''.decode('utf-8', 'strict', errors='x'))
+t('u7 dupkind', lambda: b''.decode('utf-8', encoding='x'))
+t('u7 badkw', lambda: b''.decode(foo=1))
+t('enc kw ignore hz', lambda: '\u4e2d'.encode('hz', errors='ignore'))
+print('\n'.join(res))
+"#,
+    );
+}

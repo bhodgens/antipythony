@@ -5,4 +5,3 @@ route encode/decode through the engine via the `codec` class attribute the
 wrappers set (crates/ap-run/src/mbc.rs mbc_incremental_method). This vendored
 file only exists to satisfy the augment hook; the mixin surface is native.
 """
-print("")
