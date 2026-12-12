@@ -338,7 +338,10 @@ fn run_reference(src: &str) -> Option<(String, i32)> {
     let dir = std::env::temp_dir();
     let path = dir.join(format!("gh367_{}.py", std::process::id()));
     std::fs::write(&path, src).expect("write reference probe");
-    let out = Command::new(py).arg(&path).output().expect("spawn reference");
+    let out = Command::new(py)
+        .arg(&path)
+        .output()
+        .expect("spawn reference");
     std::fs::remove_file(&path).ok();
     Some((
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -381,8 +384,7 @@ fn gh367_sorted_fastpath_killswitch_ab() {
     common::interpreter_gate();
     for (name, src, want_out, _want_rc) in PROBES {
         let (on, on_err, on_rc) = run_engine(src, "tree", &[]);
-        let (off, off_err, off_rc) =
-            run_engine(src, "tree", &[("APX_SORT_FASTPATH", "0")]);
+        let (off, off_err, off_rc) = run_engine(src, "tree", &[("APX_SORT_FASTPATH", "0")]);
         assert_eq!(
             on, off,
             "{name}: APX_SORT_FASTPATH=0 stdout differs from default\non-stderr: {}\noff-stderr: {}",
@@ -390,9 +392,6 @@ fn gh367_sorted_fastpath_killswitch_ab() {
             off_err
         );
         assert_eq!(on_rc, off_rc, "{name}: kill-switch rc drift");
-        assert_eq!(
-            on, *want_out,
-            "{name}: ON leg drifted from truth"
-        );
+        assert_eq!(on, *want_out, "{name}: ON leg drifted from truth");
     }
 }

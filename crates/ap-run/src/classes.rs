@@ -369,13 +369,15 @@ pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
         // (identity by construction). Must sit BEFORE the wave-39 arm (an
         // instance built through the Type-call path carries a class_ref
         // pointing at a FRESH payload from that call).
-        Value::Obj(o)
-            if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" =>
-        {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" => {
             if let Some(interp) = crate::builtins_modules::current_interp() {
                 let slot = crate::builtins::interned_type(&interp, "time.struct_time");
                 if let Value::Obj(to) = &slot {
-                    let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone();
+                    let cr = to
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
                     if let Some(t) = cr {
                         return Some(t);
                     }
@@ -473,7 +475,11 @@ pub fn class_of_value(interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
                 if let Value::Obj(mo) = &slot {
                     if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                         if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
-                            let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone();
+                            let cr = to
+                                .class_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
                             if cr.is_some() {
                                 return cr;
                             }
@@ -625,7 +631,6 @@ pub fn exc_qualified_name_for_class(interp: &Interpreter, class_name: &str) -> S
     }
     class_name.to_string()
 }
-
 
 /// Class Value for an exception INSTANCE's class (for type(e) etc.).
 pub fn class_value_of_exc(interp: &Interpreter, name: &str) -> Option<Value> {
@@ -1841,9 +1846,54 @@ pub fn exec_class_def(
     };
     let _ = t.dict.set(
         Value::Str(PyString::new("__module__")),
-        Value::Str(PyString::new(module_name)),
+        Value::Str(PyString::new(module_name.clone())),
     );
 
+    // gh #348 deep band (PEP 649): a class WITH annotations synthesizes its
+    // __annotate__ marker into the class DICT (CPython 3.14: every
+    // annotated class carries a real def in its tp_dict; probe cls4/cls6 —
+    // C.__annotate__ answers kind `function`, __qualname__
+    // "C.__annotate__", __module__ the defining module, signature
+    // "(format, /)"). Classes WITHOUT annotations carry NONE (cls5: D/
+    // object/int answer nothing). The marker is a BuiltinFn bound to the
+    // class VALUE via slice_parts[0] (the __ap_fn_annotate__ dispatch reads
+    // __annotations__ off its receiver); the face rows (kind/name/qualname/
+    // repr/dir) come from annotate_marker.rs, with the QUALNAME stamped at
+    // mint (f"<name>.__annotate__" — per-class, unlike the shared fn face).
+    // Function-scope plain functions with NO annotations carry __annotate__
+    // in CPython too, but our marker-with-attrs mint per zero-annotation
+    // def is deferred (kept open with the issue).
+    if t.dict
+        .get(&Value::Str(PyString::new("__annotations__")))
+        .is_some()
+    {
+        let marker = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_fn_annotate__");
+        {
+            let mut parts = marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+            if parts.is_empty() {
+                parts.push(class_v.clone());
+            }
+        }
+        {
+            let mut am = marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = am.set(
+                Value::Str(PyString::new("__qualname__")),
+                Value::Str(PyString::new(format!(
+                    "{}.{}.__annotate__",
+                    module_name.clone(),
+                    c.name
+                ))),
+            );
+            let _ = am.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new(module_name.clone())),
+            );
+        }
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__annotate__")),
+            Value::Obj(marker),
+        );
+    }
     // Slot members become member descriptors on the class (S-03-13:
     // data descriptors; type(A.__dict__["x"]).__name__ is member_descriptor).
     if let Some(slots) = &t.flags.slots {
@@ -5106,38 +5156,52 @@ fn class_attr_get(
     // 02.04a (interp bug #4, vendored-stdlib stress): object's virtual
     // methods answer at class level (types.py reads object.__init__ and
     // object().__str__ for WrapperDescriptorType etc).
-    if matches!(
-        name,
-        "__init__"
-            | "__new__"
-            | "__str__"
-            | "__repr__"
-            | "__eq__"
-            // T1 (http.cookies Morsel: `__ne__ = object.__ne__`): __ne__ joins
-            // the object-virtual allowlist.
-            // 02.08f (s026): type.__ne__ must NEGATE identity (typing.py's
-            // is_protocol gate ); the virtual marker answers
-            // identity-eq so Ne needs its own negated marker.
-            | "__ne__"
-            | "__hash__"
-            // 02.08f (s026 TypedDict): _TypedDictMeta.__annotate__ walks
-            // base.__annotate__ on every base; object must carry a marker
-            // that answers None-equivalent (no annotations) instead of
-            // AttributeError.
-            | "__annotate__"
-            | "__doc__"
-            | "__format__"
-            | "__reduce_ex__"
-            | "__sizeof__"
-            | "__dir__"
-            | "__getattribute__"
-            | "__setattr__"
-            | "__delattr__"
-            | "__reduce__"
-            // 02.03b-fix: _py_abc.__subclasscheck__ probes
+    // gh #348 deep band: USER CLASSES in CPython 3.14 carry __annotate__
+    // ONLY when annotated (cls5: an unannotated D answers
+    // hasattr(D, "__annotate__") == False; object/int likewise) — the
+    // virtual marker must NOT fire for __annotate__ when the class (or any
+    // MRO dict) has no real entry AND the class carries no annotations.
+    // TypedDict's tp_dict.__annotate__ (a REAL def set by vendored
+    // typing.py) is a class-dict hit at step 2 and never reaches here.
+    let annotate_virtual_ok = name != "__annotate__"
+        || t.lookup("__annotate__").is_none()
+            && t.dict
+                .get(&Value::Str(PyString::new("__annotations__")))
+                .is_none();
+    if annotate_virtual_ok
+        && matches!(
+            name,
+            "__init__"
+                | "__new__"
+                | "__str__"
+                | "__repr__"
+                | "__eq__"
+                // T1 (http.cookies Morsel: `__ne__ = object.__ne__`): __ne__ joins
+                // the object-virtual allowlist.
+                // 02.08f (s026): type.__ne__ must NEGATE identity (typing.py's
+                // is_protocol gate ); the virtual marker answers
+                // identity-eq so Ne needs its own negated marker.
+                | "__ne__"
+                | "__hash__"
+                // 02.08f (s026 TypedDict): _TypedDictMeta.__annotate__ walks
+                // base.__annotate__ on every base; object must carry a marker
+                // that answers None-equivalent (no annotations) instead of
+                // AttributeError.
+                | "__annotate__"
+                | "__doc__"
+                | "__format__"
+                | "__reduce_ex__"
+                | "__sizeof__"
+                | "__dir__"
+                | "__getattribute__"
+                | "__setattr__"
+                | "__delattr__"
+                | "__reduce__"
+                // 02.03b-fix: _py_abc.__subclasscheck__ probes
             // cls.__subclasshook__ (object's classmethod default: None).
-            | "__subclasshook__"
-    ) && t.mro.lock().unwrap().iter().any(|m| m.name == "object")
+                | "__subclasshook__"
+        )
+        && t.mro.lock().unwrap().iter().any(|m| m.name == "object")
     {
         if name == "__doc__" {
             return Ok(Value::None);
@@ -6244,8 +6308,14 @@ pub fn instantiate(
                     match crate::ctypes_mod::dlsym_pub(hkey, &sym) {
                         Ok(addr) => {
                             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                            let _ = a.set(Value::Str(PyString::new("<sym>")), Value::Str(PyString::new(sym)));
-                            let _ = a.set(Value::Str(PyString::new("<addr>")), Value::Int(ap_obj::Int::from_i64(addr)));
+                            let _ = a.set(
+                                Value::Str(PyString::new("<sym>")),
+                                Value::Str(PyString::new(sym)),
+                            );
+                            let _ = a.set(
+                                Value::Str(PyString::new("<addr>")),
+                                Value::Int(ap_obj::Int::from_i64(addr)),
+                            );
                         }
                         Err(msg) => {
                             // CPython's _FuncPtr((name, dll)) ctor raises
@@ -6366,17 +6436,18 @@ pub fn instantiate(
                     // (EntryPoints(tuple-genexpr) in importlib.metadata) —
                     // route through builtin_tuple (drains generators/other
                     // iterables like CPython tuple(x)).
-                    "tuple" => {
-                        crate::builtins::call_builtin(interp, "tuple", std::slice::from_ref(&p), &[])
-                            .ok()
-                            .or_else(|| match &p {
-                                Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
-                                Value::List(l) => {
-                                    Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec()))))
-                                }
-                                _ => None,
-                            })
-                    }
+                    "tuple" => crate::builtins::call_builtin(
+                        interp,
+                        "tuple",
+                        std::slice::from_ref(&p),
+                        &[],
+                    )
+                    .ok()
+                    .or_else(|| match &p {
+                        Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
+                        Value::List(l) => Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
+                        _ => None,
+                    }),
                     "list" => crate::builtins::builtin_list(std::slice::from_ref(&p)).ok(),
                     "set" => {
                         crate::builtins::call_builtin(interp, "set", std::slice::from_ref(&p), &[])
@@ -6408,14 +6479,12 @@ pub fn instantiate(
                     // ints, B('abc') TypeError, B(-1) ValueError. The error
                     // cases must PROPAGATE (the .ok() swallow would leave
                     // them silently succeeding with no payload).
-                    "bytes" => {
-                        Some(crate::builtins::call_builtin(
-                            interp,
-                            "bytes",
-                            std::slice::from_ref(&p),
-                            &[],
-                        )?)
-                    }
+                    "bytes" => Some(crate::builtins::call_builtin(
+                        interp,
+                        "bytes",
+                        std::slice::from_ref(&p),
+                        &[],
+                    )?),
                     // property(fget): the fget rides the descriptor.
                     "property" => {
                         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "property");
@@ -6581,9 +6650,9 @@ pub fn instantiate(
             {
                 let data = match args.first() {
                     Some(Value::Bytes(b)) => Some(Value::Bytes(b.clone())),
-                    Some(Value::Str(s)) => Some(Value::Bytes(Gc::new(
-                        s.as_str().as_bytes().to_vec(),
-                    ))),
+                    Some(Value::Str(s)) => {
+                        Some(Value::Bytes(Gc::new(s.as_str().as_bytes().to_vec())))
+                    }
                     _ => None,
                 };
                 if let Some(data) = data {

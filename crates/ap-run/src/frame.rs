@@ -125,6 +125,11 @@ pub struct Frame {
     /// interpreter lock taken. Arc<Cell<usize>> keeps the frame_stack
     /// Vec-of-Arc shape untouched for its readers.
     pub line_track: std::sync::Arc<Cell<usize>>,
+    /// gh #348 deep band: set true the first time the module frame reaches
+    /// an AnnAssign (the __conditional_annotations__ set materializes even
+    /// when every annotation statement is inside a dead branch — the set
+    /// allocation happens once, the ORDINALS only on execution).
+    pub has_run_ann_site: Cell<bool>,
     pub is_module: bool,
     /// Class-body frames: the dotted qualname prefix nested classes extend
     /// (S-03-04 `Outer.Inner`); empty elsewhere.
@@ -227,6 +232,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -268,6 +274,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -300,6 +307,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -344,6 +352,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             exec_co_filename: std::cell::RefCell::new(None),
@@ -894,6 +903,12 @@ pub struct Interpreter {
     /// mapping + APX-debug diagnostics. Relaxed fetch_add on the hot path
     /// (line==0 only), diagnostic loads elsewhere.
     pub stmt_ordinal_at: std::sync::atomic::AtomicUsize,
+    /// gh #348 deep band (PEP 649): module-level AnnAssign SITE ordinals in
+    /// pre-order walk order (ap_parse::collect_module_ann_sites — write-once
+    /// at module entry, like stmt_lines). The AnnAssign arm maps its
+    /// execution-time walker ordinal onto these to record
+    /// `__conditional_annotations__` entries.
+    pub mod_ann_sites: std::sync::OnceLock<Vec<usize>>,
     /// Real exception CLASSES by name (02.03: the BaseException tree as
     /// TypeObject-backed class values; populated at entry).
     /// 02.09b P7 (decision 2): Mutex (shared executor state).
@@ -1056,6 +1071,7 @@ impl Interpreter {
             fs_depth: AtomicUsize::new(0),
             stmt_ordinal: Mutex::new(0),
             stmt_ordinal_at: std::sync::atomic::AtomicUsize::new(0),
+            mod_ann_sites: std::sync::OnceLock::new(),
             exc_classes: Mutex::new(HashMap::new()),
             user_subclasses: Mutex::new(Vec::new()),
             user_class_values: Mutex::new(HashMap::new()),

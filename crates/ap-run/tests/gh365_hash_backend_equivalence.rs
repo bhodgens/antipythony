@@ -81,10 +81,7 @@ fn run_mode(env: &[(&str, &str)], src: &str) -> (Vec<u8>, Vec<u8>, i32) {
 
 fn reference(src: &str) -> (Vec<u8>, Vec<u8>, i32) {
     let py = common::reference_or_skip().expect("reference_or_skip");
-    let path = std::env::temp_dir().join(format!(
-        "gh365_backend_ref_{}.py",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("gh365_backend_ref_{}.py", std::process::id()));
     std::fs::write(&path, src).expect("write ref probe");
     let mut cmd = common::diagnostic_env::clean_command(py);
     cmd.arg("-S").arg(&path);
@@ -128,7 +125,12 @@ fn gh365_hash_backend_untouched_neighbors() {
     let (rout, _, _) = reference(&src);
     for mode in ["hw", "rust"] {
         let (out, err, rc) = run_mode(&[("APX_HASH_BACKEND", mode)], &src);
-        assert_eq!(rc, 0, "{mode} exit; stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            rc,
+            0,
+            "{mode} exit; stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
         assert_eq!(rout, out, "{mode} mode != CPython (untouched neighbors)");
     }
 }
@@ -154,7 +156,10 @@ fn gh365_hash_backend_selection_pins() {
     let (out_fb, err, rc) = run_mode(
         &[
             ("APX_HASH_BACKEND", "hw"),
-            ("APX_LIBCRYPTO_PATH", "/nonexistent/apx-gate/libcrypto.dylib"),
+            (
+                "APX_LIBCRYPTO_PATH",
+                "/nonexistent/apx-gate/libcrypto.dylib",
+            ),
             ("APX_HASH_BACKEND_DIAG", "1"),
         ],
         src,

@@ -95,9 +95,7 @@ pub(crate) fn sqlite3_dbid_of(o: &PyObject) -> Option<u64> {
 
 /// Extract the parked result rows + cursor position + rowcount + lastrowid
 /// from a Cursor Opaque marker (native_attr property faces).
-pub(crate) fn sqlite3_rows_of(
-    o: &PyObject,
-) -> (Vec<Vec<Value>>, usize, i64, i64) {
+pub(crate) fn sqlite3_rows_of(o: &PyObject) -> (Vec<Vec<Value>>, usize, i64, i64) {
     cursor_rows(o)
 }
 
@@ -209,9 +207,7 @@ fn value_to_sql(v: &Value) -> Result<rusqlite::types::ToSqlOutput<'static>, crat
         },
         Value::Bool(b) => ToSqlOutput::Owned(Sq::Integer(if *b { 1 } else { 0 })),
         Value::Float(x) => ToSqlOutput::Owned(Sq::Real(*x)),
-        Value::Str(st) => {
-            ToSqlOutput::Owned(rusqlite::types::Value::Text(st.as_str().to_string()))
-        }
+        Value::Str(st) => ToSqlOutput::Owned(rusqlite::types::Value::Text(st.as_str().to_string())),
         Value::Bytes(b) => ToSqlOutput::Owned(Sq::Blob((**b).clone())),
         other => {
             return Err(raise(
@@ -543,10 +539,7 @@ pub(crate) fn call_sqlite3_method(fname: &str, args: &[Value]) -> Option<BResult
     // Accept BOTH the bare method name ("execute", from call_sqlite3_bound)
     // and the dotted marker ("sqlite3.Connection.execute", from
     // call_named_kw) — strip the receiver prefix when present.
-    let bare = fname
-        .rsplit_once('.')
-        .map(|(_, m)| m)
-        .unwrap_or(fname);
+    let bare = fname.rsplit_once('.').map(|(_, m)| m).unwrap_or(fname);
     let Some(Value::Obj(recv)) = args.first() else {
         return None;
     };
@@ -709,7 +702,9 @@ fn cursor_execute(
     // CPython legacy transaction control: the first DML opens the implicit
     // transaction (in_transaction flips true until commit/rollback).
     let head = sql.trim_start().to_ascii_uppercase();
-    if head.starts_with("INSERT") || head.starts_with("UPDATE") || head.starts_with("DELETE")
+    if head.starts_with("INSERT")
+        || head.starts_with("UPDATE")
+        || head.starts_with("DELETE")
         || head.starts_with("REPLACE")
     {
         slot.in_tx = true;

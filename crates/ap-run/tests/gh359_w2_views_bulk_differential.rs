@@ -350,7 +350,10 @@ fn run_reference(src: &str) -> Option<(String, i32)> {
     let dir = std::env::temp_dir();
     let path = dir.join(format!("gh359w2_{}.py", std::process::id()));
     std::fs::write(&path, src).expect("write reference probe");
-    let out = Command::new(py).arg(&path).output().expect("spawn reference");
+    let out = Command::new(py)
+        .arg(&path)
+        .output()
+        .expect("spawn reference");
     std::fs::remove_file(&path).ok();
     Some((
         String::from_utf8_lossy(&out.stdout).into_owned(),

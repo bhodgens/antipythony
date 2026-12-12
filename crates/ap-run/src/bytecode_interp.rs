@@ -884,8 +884,10 @@ fn fast_identity_compare(a: &Value, op: CmpOp, b: &Value) -> Option<bool> {
         // immediate types are never identical (Float has no identity: two
         // floats are `is`-false; Int/None, Bool/None, Float/None, Int/Bool
         // likewise). Match value_is's `_ => false` verbatim.
-        (Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_),
-         Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_)) => false,
+        (
+            Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_),
+            Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_),
+        ) => false,
         // NOT covered here (shared walk owns them): Str, Obj (incl. the
         // NotImplemented singleton rule), List/Tuple/Dict/Set/Bytes ptr-eq,
         // Ellipsis.
@@ -1560,12 +1562,7 @@ fn run_frame(
                 }
                 let b = pop!();
                 let a = pop!();
-                let r = hop!(crate::interp::compare_values_pub(
-                    interp,
-                    &a,
-                    op_ir,
-                    &b
-                ));
+                let r = hop!(crate::interp::compare_values_pub(interp, &a, op_ir, &b));
                 stack.push(Value::Bool(r));
                 pc += 1;
             }

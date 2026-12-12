@@ -3523,10 +3523,8 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
                         if let Some(slot) = crate::importer::sys_modules_get("time") {
                             if let Value::Obj(mo) = &slot {
-                                if let Some(ns) = &*mo
-                                    .module_ns
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
+                                if let Some(ns) =
+                                    &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner())
                                 {
                                     if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
                                         let cr = to
@@ -6428,7 +6426,11 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
     // `<class 'time.struct_time'>` — stamp the payload's repr_text.
     if name == "time.struct_time" {
         if let Value::Obj(to) = &t {
-            let tr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let tr = to
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
             if let Some(tr) = tr {
                 let cv = ap_obj::classes::make_class_value(tr);
                 if let Value::Obj(co) = &cv {

@@ -10937,8 +10937,8 @@ fn count_byte_in_word_runs(s: &[u8], needle: u8, start: usize, end: usize) -> us
     for ch in chunks.by_ref() {
         let x = u64::from_le_bytes(ch.try_into().unwrap_or([0u8; 8]));
         let y = x ^ nw;
-        n += (y.wrapping_sub(0x0101_0101_0101_0101) & !y & 0x8080_8080_8080_8080)
-            .count_ones() as usize;
+        n += (y.wrapping_sub(0x0101_0101_0101_0101) & !y & 0x8080_8080_8080_8080).count_ones()
+            as usize;
     }
     n + chunks.remainder().iter().filter(|&&b| b == needle).count();
     n
@@ -24403,20 +24403,30 @@ fn gai_args(
             return Some(v);
         }
         let names = ["host", "port", "family", "type", "proto", "flags"];
-        kwargs
-            .iter()
-            .find(|(k, _)| k == names[n])
-            .map(|(_, v)| v)
+        kwargs.iter().find(|(k, _)| k == names[n]).map(|(_, v)| v)
     };
-    let host_v = arg(0).ok_or_else(|| raise("TypeError", "getaddrinfo() missing required argument: 'host'"))?;
-    let port_v = arg(1).ok_or_else(|| raise("TypeError", "getaddrinfo() missing required argument: 'port'"))?;
+    let host_v = arg(0).ok_or_else(|| {
+        raise(
+            "TypeError",
+            "getaddrinfo() missing required argument: 'host'",
+        )
+    })?;
+    let port_v = arg(1).ok_or_else(|| {
+        raise(
+            "TypeError",
+            "getaddrinfo() missing required argument: 'port'",
+        )
+    })?;
     let as_i32 = |v: &Value, what: &str| -> Result<i32, Flow> {
         match v {
             Value::None => Ok(0),
             other => {
                 let n = as_int_i64(other)?;
                 if n < i32::MIN as i64 || n > i32::MAX as i64 {
-                    return Err(raise("OverflowError", format!("cannot convert {what} to int")));
+                    return Err(raise(
+                        "OverflowError",
+                        format!("cannot convert {what} to int"),
+                    ));
                 }
                 Ok(n as i32)
             }
@@ -24444,7 +24454,10 @@ fn gai_args(
         other => {
             return Err(raise(
                 "TypeError",
-                format!("argument must be a string or None, not '{}'", other.type_name()),
+                format!(
+                    "argument must be a string or None, not '{}'",
+                    other.type_name()
+                ),
             ))
         }
     };
@@ -24465,7 +24478,10 @@ fn gai_args(
         other => {
             return Err(raise(
                 "TypeError",
-                format!("argument must be a string or an integer, not '{}'", other.type_name()),
+                format!(
+                    "argument must be a string or an integer, not '{}'",
+                    other.type_name()
+                ),
             ))
         }
     };
@@ -24487,10 +24503,10 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                     ai_addr: std::ptr::null_mut(),
                     ai_next: std::ptr::null_mut(),
                 };
-                let host_c = std::ffi::CString::new(host.clone())
-                    .map_err(|_| gai_flow(libc::EAI_NONAME))?;
-                let port_c = std::ffi::CString::new(port.clone())
-                    .map_err(|_| gai_flow(libc::EAI_NONAME))?;
+                let host_c =
+                    std::ffi::CString::new(host.clone()).map_err(|_| gai_flow(libc::EAI_NONAME))?;
+                let port_c =
+                    std::ffi::CString::new(port.clone()).map_err(|_| gai_flow(libc::EAI_NONAME))?;
                 let mut res: *mut libc::addrinfo = std::ptr::null_mut();
                 let rc = unsafe {
                     libc::getaddrinfo(
@@ -24517,9 +24533,7 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 let mut cur = res;
                 while !cur.is_null() {
                     let ai = unsafe { &*cur };
-                    if let Some((host_s, port_n, extra)) =
-                        unsafe { sockaddr_tail(ai.ai_addr) }
-                    {
+                    if let Some((host_s, port_n, extra)) = unsafe { sockaddr_tail(ai.ai_addr) } {
                         let mut tail = vec![Value::Str(PyString::new(host_s)), i(port_n)];
                         for e in extra {
                             tail.push(i(e));
@@ -24528,15 +24542,13 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                             i(ai.ai_family as i64),
                             i(ai.ai_socktype as i64),
                             i(ai.ai_protocol as i64),
-                            s(ai
-                                .ai_canonname
-                                .is_null()
-                                .then(String::new)
-                                .unwrap_or_else(|| unsafe {
+                            s(ai.ai_canonname.is_null().then(String::new).unwrap_or_else(
+                                || unsafe {
                                     std::ffi::CStr::from_ptr(ai.ai_canonname)
                                         .to_string_lossy()
                                         .into_owned()
-                                })),
+                                },
+                            )),
                             Value::Tuple(ap_obj::int::Gc::new(ap_obj::value::Tuple(tail))),
                         ]));
                     }
@@ -24552,53 +24564,53 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         Some(i2) => i2,
                         None => return Ok(list(out)),
                     };
-                    let import_ok =
-                        crate::importer::import_module(&interp, "socket");
+                    let import_ok = crate::importer::import_module(&interp, "socket");
                     match import_ok {
                         Ok(sock_mod) => {
-                            let af_v = crate::interp::attr_get_public(
-                                &interp, &sock_mod, "AddressFamily",
-                            )
-                            .ok()
-                            .flatten();
-                            let sk_v = crate::interp::attr_get_public(
-                                &interp, &sock_mod, "SocketKind",
-                            )
-                            .ok()
-                            .flatten();
+                            let af_v =
+                                crate::interp::attr_get_public(&interp, &sock_mod, "AddressFamily")
+                                    .ok()
+                                    .flatten();
+                            let sk_v =
+                                crate::interp::attr_get_public(&interp, &sock_mod, "SocketKind")
+                                    .ok()
+                                    .flatten();
                             let wrap = |base: &Option<Value>, n: i64| -> Value {
                                 if let Some(cls) = base {
-                                    if let Ok(r) = crate::interp::call_value_pub(
-                                        &interp, cls, &[i(n)], &[],
-                                    ) {
+                                    if let Ok(r) =
+                                        crate::interp::call_value_pub(&interp, cls, &[i(n)], &[])
+                                    {
                                         return r;
                                     }
                                 }
                                 i(n)
                             };
-                            list(out
-                                .iter()
-                                .map(|row| match row {
-                                    Value::Tuple(t) if t.0.len() == 5 => {
-                                        let fam = match t.0[0].as_int().and_then(|x| x.to_i64()) {
-                                            Some(n) => wrap(&af_v, n),
-                                            None => t.0[0].clone(),
-                                        };
-                                        let sk = match t.0[1].as_int().and_then(|x| x.to_i64()) {
-                                            Some(n) => wrap(&sk_v, n),
-                                            None => t.0[1].clone(),
-                                        };
-                                        tuple(vec![
-                                            fam,
-                                            sk,
-                                            t.0[2].clone(),
-                                            t.0[3].clone(),
-                                            t.0[4].clone(),
-                                        ])
-                                    }
-                                    _ => row.clone(),
-                                })
-                                .collect())
+                            list(
+                                out.iter()
+                                    .map(|row| match row {
+                                        Value::Tuple(t) if t.0.len() == 5 => {
+                                            let fam = match t.0[0].as_int().and_then(|x| x.to_i64())
+                                            {
+                                                Some(n) => wrap(&af_v, n),
+                                                None => t.0[0].clone(),
+                                            };
+                                            let sk = match t.0[1].as_int().and_then(|x| x.to_i64())
+                                            {
+                                                Some(n) => wrap(&sk_v, n),
+                                                None => t.0[1].clone(),
+                                            };
+                                            tuple(vec![
+                                                fam,
+                                                sk,
+                                                t.0[2].clone(),
+                                                t.0[3].clone(),
+                                                t.0[4].clone(),
+                                            ])
+                                        }
+                                        _ => row.clone(),
+                                    })
+                                    .collect(),
+                            )
                         }
                         Err(_) => list(out),
                     }
@@ -24709,9 +24721,12 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 ]))
             }
             "if_nametoindex" => {
-                let name_v = args
-                    .first()
-                    .ok_or_else(|| raise("TypeError", "if_nametoindex() missing required argument: 'if_name'"))?;
+                let name_v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "if_nametoindex() missing required argument: 'if_name'",
+                    )
+                })?;
                 let Value::Str(sv) = name_v else {
                     return Err(raise("TypeError", "if_nametoindex() argument must be str"));
                 };
@@ -24728,12 +24743,18 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 Ok(i(idx as i64))
             }
             "if_indextoname" => {
-                let idx_v = args
-                    .first()
-                    .ok_or_else(|| raise("TypeError", "if_indextoname() missing required argument: 'if_index'"))?;
+                let idx_v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "if_indextoname() missing required argument: 'if_index'",
+                    )
+                })?;
                 let idx = as_int_i64(idx_v)?;
                 if idx < 0 || idx > u32::MAX as i64 {
-                    return Err(raise("OverflowError", "if_indextoname() index out of range"));
+                    return Err(raise(
+                        "OverflowError",
+                        "if_indextoname() index out of range",
+                    ));
                 }
                 let mut buf = [0i8; libc::IF_NAMESIZE];
                 let p = unsafe { libc::if_indextoname(idx as u32, buf.as_mut_ptr()) };
@@ -24744,9 +24765,7 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         vec![i(6), s("Device not configured")],
                     )));
                 }
-                let name = unsafe {
-                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-                };
+                let name = unsafe { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };
                 Ok(Value::Str(PyString::new(name)))
             }
             "connect" | "_ap_connect" => {
@@ -24754,12 +24773,12 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 // errno as an int (0 = connected) so the vendored socket.py
                 // maps ConnectionRefusedError[61]/gaierror[8]/TimeoutError
                 // byte-exactly like the oracle.
-                let host_v = args
-                    .first()
-                    .ok_or_else(|| raise("TypeError", "connect() missing required argument: 'host'"))?;
-                let port_v = args
-                    .get(1)
-                    .ok_or_else(|| raise("TypeError", "connect() missing required argument: 'port'"))?;
+                let host_v = args.first().ok_or_else(|| {
+                    raise("TypeError", "connect() missing required argument: 'host'")
+                })?;
+                let port_v = args.get(1).ok_or_else(|| {
+                    raise("TypeError", "connect() missing required argument: 'port'")
+                })?;
                 let host = match host_v {
                     Value::Str(sv) => sv.as_str().to_string(),
                     _ => return Err(raise("TypeError", "connect() host must be str")),
@@ -24849,7 +24868,10 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 // Unreachable: call_socket_band is only invoked for the four
                 // names above; returning an inert SystemError keeps the
                 // closure's BResult type without unwrapping.
-                Err(raise("SystemError", format!("socket band fn {name} unbound")))
+                Err(raise(
+                    "SystemError",
+                    format!("socket band fn {name} unbound"),
+                ))
             }
         }
     })();
@@ -24866,16 +24888,11 @@ extern "C" {
         dst: *mut libc::c_char,
         size: libc::socklen_t,
     ) -> *const libc::c_char;
-    fn inet_pton(
-        af: libc::c_int,
-        src: *const libc::c_char,
-        dst: *mut libc::c_void,
-    ) -> libc::c_int;
+    fn inet_pton(af: libc::c_int, src: *const libc::c_char, dst: *mut libc::c_void) -> libc::c_int;
 }
 
 fn host_cstr(host: &str) -> Result<std::ffi::CString, Flow> {
-    std::ffi::CString::new(host.to_string())
-        .map_err(|_| raise("ValueError", "embedded null byte"))
+    std::ffi::CString::new(host.to_string()).map_err(|_| raise("ValueError", "embedded null byte"))
 }
 
 // ---------------------------------------------------------------------------

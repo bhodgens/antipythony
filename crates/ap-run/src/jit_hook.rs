@@ -473,7 +473,10 @@ pub fn init_tier(explicit: Option<&str>) {
                         Ok(None) => {
                             let probe =
                                 crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
-                            return Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()));
+                            return Err(format!(
+                                "KeyError: {}",
+                                probe.py_str().unwrap_or_default()
+                            ));
                         }
                         Err(()) => {}
                     }

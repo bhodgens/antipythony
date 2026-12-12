@@ -1522,8 +1522,6 @@ fn layout_tail(
     Ok(out)
 }
 
-
-
 pub fn format_int_big(i: &Int, spec: &[u8]) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let p = parse_spec(spec, "int")?;
     format_int(i, &p, spec)

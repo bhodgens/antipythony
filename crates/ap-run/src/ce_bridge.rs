@@ -161,9 +161,7 @@ fn mint_pylong_layout_block(scalar_type: usize, n: i64) -> CeHandle {
         // ob_refcnt@0x0: immortal-shared (macro INCREF/DECREF skipped).
         std::ptr::write_unaligned(
             words.add(0),
-            std::sync::atomic::AtomicU64::new(
-                ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT,
-            ),
+            std::sync::atomic::AtomicU64::new(ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT),
         );
         // ob_type@0x8: the SCALAR TYPE block itself (numpy's
         // PyLongArrType_Type static — the callable we intercepted). This is
@@ -174,10 +172,7 @@ fn mint_pylong_layout_block(scalar_type: usize, n: i64) -> CeHandle {
             std::sync::atomic::AtomicU64::new(scalar_type as u64),
         );
         // obval@0x10: the npy_long payload (PyLongScalarObject shape).
-        std::ptr::write_unaligned(
-            words.add(2),
-            std::sync::atomic::AtomicU64::new(n as u64),
-        );
+        std::ptr::write_unaligned(words.add(2), std::sync::atomic::AtomicU64::new(n as u64));
         // The CeObject payload after the 0x20 window (the to_value route).
         let ce = raw.add(0x20) as *mut ap_ce::state::CeObject;
         std::ptr::write(
@@ -313,14 +308,13 @@ unsafe fn scalar_type_ctor_value(
         match ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle) {
             Some(n) if is_scalar_family(&n) => {
                 // Build the arg list; EXACTLY ONE numeric scalar arg.
-                let arg_handles: Vec<CeHandle> = if !args.is_null()
-                    && ap_ce::state::is_minted(args as CeHandle)
-                {
-                    ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let arg_handles: Vec<CeHandle> =
+                    if !args.is_null() && ap_ce::state::is_minted(args as CeHandle) {
+                        ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 if arg_handles.len() != 1 {
                     return None;
                 }
@@ -394,8 +388,7 @@ unsafe fn scalar_type_ctor_value(
     // The call must carry EXACTLY ONE numeric scalar argument (the
     // identity-packing shape: CallFunctionObjArgs(type, -1, NULL)); a
     // non-tuple args degrades to "no args" (the property-path posture).
-    let arg_handles: Vec<CeHandle> = if !args.is_null()
-        && ap_ce::state::is_minted(args as CeHandle)
+    let arg_handles: Vec<CeHandle> = if !args.is_null() && ap_ce::state::is_minted(args as CeHandle)
     {
         ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default()
     } else {
@@ -510,15 +503,13 @@ unsafe fn scalar_type_ctor_value(
                 // t5-scalar R12: capture the singleton itself — the
                 // LONG_Descr static (base+0x2f5218) — to anchor the
                 // __common cache at this guaranteed-reached point.
-                let int64_singleton = ap_ce::state::dtypemeta_class_block("numpy.dtypes.Int64DType")
-                    .and_then(|b| {
+                let int64_singleton =
+                    ap_ce::state::dtypemeta_class_block("numpy.dtypes.Int64DType").and_then(|b| {
                         let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
                         (s > 0x1000).then_some(s)
                     });
                 let signed_type = int64_singleton
-                    .map(|s| unsafe {
-                        std::ptr::read_unaligned((s + 0x10) as *const usize)
-                    })
+                    .map(|s| unsafe { std::ptr::read_unaligned((s + 0x10) as *const usize) })
                     .filter(|t| *t > 0x1000);
                 // THE R12 ANCHOR (fires exactly when the signed-block face
                 // is live = the identity-pack band, pre-Pack): write the
@@ -574,9 +565,7 @@ unsafe fn scalar_type_ctor_value(
                     }
                 };
                 if trace {
-                    eprintln!(
-                        "[t5scalar] SCALAR-CTOR signed-block n={n} type={scalar_type:#x}"
-                    );
+                    eprintln!("[t5scalar] SCALAR-CTOR signed-block n={n} type={scalar_type:#x}");
                 }
                 let h = mint_pylong_layout_block(scalar_type, n);
                 if !h.is_null() {
@@ -723,9 +712,8 @@ unsafe extern "C" fn runtime_pycall(
             if let Some(block) = ap_ce::state::dtypemeta_class_block(&n) {
                 // The singleton descr of the block (PyArray_DTypeMeta tail
                 // @0x3A8, probed per the dtypemeta arm's offsets).
-                let singleton = unsafe {
-                    std::ptr::read_unaligned((block + 0x3A8) as *const usize)
-                };
+                let singleton =
+                    unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
                 if singleton > 0x1000 {
                     return singleton as PyObjPtr;
                 }
@@ -778,8 +766,9 @@ unsafe extern "C" fn runtime_pycall(
             unsafe { std::ptr::read_unaligned((callable as usize + OFF_FLAGS) as *const u64) };
         let dt_slots =
             unsafe { std::ptr::read_unaligned((callable as usize + OFF_DT_SLOTS) as *const usize) };
-        let singleton =
-            unsafe { std::ptr::read_unaligned((callable as usize + OFF_SINGLETON) as *const usize) };
+        let singleton = unsafe {
+            std::ptr::read_unaligned((callable as usize + OFF_SINGLETON) as *const usize)
+        };
         const NPY_DT_PARAMETRIC: u64 = 1 << 1;
         const NPY_DT_LEGACY: u64 = 1;
         // numpy's wrap: the LEGACY+PARAMETRIC bits ride the DTypeMeta tail

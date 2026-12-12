@@ -93,11 +93,7 @@ fn dlopen_slot(name: Option<&str>, mode: i64) -> Result<u64, String> {
             let p = libc::dlerror();
             match p.is_null() {
                 false => std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned(),
-                true => format!(
-                    "dlopen({:?}, {:#06x}) failed",
-                    name.unwrap_or("None"),
-                    mode
-                ),
+                true => format!("dlopen({:?}, {:#06x}) failed", name.unwrap_or("None"), mode),
             }
         };
         return Err(msg);
@@ -633,8 +629,7 @@ pub(crate) fn make_cdata(tname: &str, init: Option<&Value>) -> Result<Value, cra
     }
     // CPython repr AND str share the SAME text: c_int(42) — no angle
     // brackets (SimpleCData.__repr__ == __str__ == "name(value)").
-    *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(format!("{tname}({val_repr})"));
+    *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("{tname}({val_repr})"));
     Ok(Value::Obj(o))
 }
 
@@ -693,26 +688,24 @@ fn sizeof_py(args: &[Value]) -> crate::builtins_modules::BResult {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "ctypes._SimpleCData" => {
             cdata_type_name(o)
         }
-        Value::Obj(cls) if matches!(cls.kind, ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type) => {
+        Value::Obj(cls)
+            if matches!(cls.kind, ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type) =>
+        {
             // Walk the class MRO for _SimpleCData, then read _type_.
             let interp = crate::builtins_modules::current_interp();
             match interp {
                 Some(interp) => {
                     let tref = crate::classes::type_of(&interp, v);
                     tref.and_then(|t| {
-                        let is_cd = t
-                            .mro
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .any(|m| m.name == "_SimpleCData" || m.name == "_ctypes._SimpleCData");
+                        let is_cd =
+                            t.mro.lock().unwrap().iter().any(|m| {
+                                m.name == "_SimpleCData" || m.name == "_ctypes._SimpleCData"
+                            });
                         if !is_cd {
                             return None;
                         }
                         match t.dict.get(&Value::Str(PyString::new("_type_"))) {
-                            Some(Value::Str(st)) => {
-                                Some(format!("\u{1}_type_:{}", st.as_str()))
-                            }
+                            Some(Value::Str(st)) => Some(format!("\u{1}_type_:{}", st.as_str())),
                             _ => None,
                         }
                     })
@@ -783,7 +776,12 @@ fn alignment_py(args: &[Value]) -> crate::builtins_modules::BResult {
 fn byref_py(args: &[Value]) -> crate::builtins_modules::BResult {
     let o = match args.first() {
         Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque => o.clone(),
-        _ => return Err(raise("TypeError", "byref() argument must be a ctypes instance")),
+        _ => {
+            return Err(raise(
+                "TypeError",
+                "byref() argument must be a ctypes instance",
+            ))
+        }
     };
     let w = PyObject::new(ap_obj::ObjKind::Opaque, "ctypes.CArgObject");
     {
@@ -833,7 +831,12 @@ fn cast_py(args: &[Value]) -> crate::builtins_modules::BResult {
     // the documented gap).
     let typ = match args.get(1) {
         Some(Value::Str(tn)) => tn.as_str().to_string(),
-        _ => return Err(raise("TypeError", "cast() argument 2 must be a ctypes type")),
+        _ => {
+            return Err(raise(
+                "TypeError",
+                "cast() argument 2 must be a ctypes type",
+            ))
+        }
     };
     let init = args.first().cloned();
     make_cdata(&typ, init.as_ref())
@@ -851,8 +854,13 @@ fn calcsize_py(args: &[Value]) -> crate::builtins_modules::BResult {
         }
         None => return Err(raise("TypeError", "_calcsize() missing required argument")),
     };
-    crate::builtins_modules::call_native("struct", "calcsize", &[Value::Str(PyString::new(fmt))], &[])
-        .unwrap_or_else(|| Ok(i(0)))
+    crate::builtins_modules::call_native(
+        "struct",
+        "calcsize",
+        &[Value::Str(PyString::new(fmt))],
+        &[],
+    )
+    .unwrap_or_else(|| Ok(i(0)))
 }
 
 fn dlopen_py(args: &[Value]) -> crate::builtins_modules::BResult {
@@ -888,7 +896,12 @@ fn dlopen_py(args: &[Value]) -> crate::builtins_modules::BResult {
 fn dlclose_py(args: &[Value]) -> crate::builtins_modules::BResult {
     let key = match args.first() {
         Some(Value::Int(n)) => n.to_i64().unwrap_or(0) as u64,
-        _ => return Err(raise("TypeError", "dlclose() argument must be an int handle")),
+        _ => {
+            return Err(raise(
+                "TypeError",
+                "dlclose() argument must be an int handle",
+            ))
+        }
     };
     match dlclose_slot(key) {
         Ok(r) => Ok(i(r)),

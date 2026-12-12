@@ -118,6 +118,11 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
         _sys_ga.stderr.write("[GA] dict-ok %r\n" % (d is not None))
     if _ga:
         _sys_ga.stderr.write("[GA] pre-hasattr\n")
+    # gh #348: a MODULE's __annotations__ rows carry SOURCE strings ('int');
+    # CPython's get_annotations answers EVALUATED objects (Format.VALUE).
+    # Route a module with an __annotate__ face through the callable (same
+    # as the class path below) so the VALUE format resolves. A module whose
+    # callable is missing (importer-executed modules) keeps the raw dict.
     if d is not None and hasattr(d, "get"):
         if _ga:
             _sys_ga.stderr.write("[GA] pre-dget\n")
@@ -125,6 +130,31 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
             own = d.get("__annotations__")
         except Exception:
             own = None
+        # gh #348: MODULE face — the __annotate__ callable answers the
+        # EVALUATED dict (Format.VALUE); the recorded rows are source
+        # strings. Module objects aren't `type`, so the class annotate_fn
+        # path below never fires for them — consult the callable HERE when
+        # the module carries one (importer-executed modules keep raw rows).
+        if (
+            own is not None
+            and getattr(obj, "__class__", None).__name__ == "module"
+        ):
+            mod_annotate = None
+            try:
+                mod_annotate = getattr(obj, "__annotate__", None)
+            except Exception:
+                mod_annotate = None
+            if callable(mod_annotate) and repr(mod_annotate).startswith(
+                "<function __annotate__"
+            ):
+                try:
+                    res = mod_annotate(
+                        format if format is not None else annotation_format
+                    )
+                    if isinstance(res, dict):
+                        return res
+                except Exception:
+                    pass
         if own is not None:
             # 02.08f (s020): resolve single-name SOURCE strings through the
             # function's __globals__ (inspect.signature parity).

@@ -156,6 +156,66 @@ pub fn run_module(
     // statement hot path are now lock-free.
     let stmt_lines = ap_parse::collect_stmt_lines(&parsed);
     let _ = interp.stmt_lines.set(stmt_lines);
+    // gh #348 deep band: module AnnAssign site ordinals (write-once, like
+    // stmt_lines above) — the __conditional_annotations__ tracker's base
+    // table. Imported-module frames recompute per-module in the importer.
+    let ann_sites = ap_parse::collect_module_ann_sites(&parsed);
+    let _ = interp.mod_ann_sites.set(ann_sites);
+    // gh #348: dead-site pre-allocation (c05/c19 probes: the
+    // __conditional_annotations__ set materializes even when every
+    // module-level annotation statement sits inside a DEAD branch — CPython
+    // allocates it statically when the module compiles with annotation
+    // sites, before any statement runs). The AnnAssign arm can't do this:
+    // dead-branch statements never execute. Module-entry allocation it is.
+    // An empty site table = no module annotations anywhere = no set (the
+    // oracle: a module with no annotations has neither __annotations__
+    // nor __conditional_annotations__).
+    if !interp
+        .mod_ann_sites
+        .get()
+        .map(|v| v.is_empty())
+        .unwrap_or(true)
+    {
+        let _ = interp.globals.set(
+            Value::Str(PyString::new("__conditional_annotations__")),
+            Value::Set(ap_obj::PySet::new()),
+        );
+        // gh #348: the oracle's __annotations__ is created LAZILY (on first
+        // READ, not on first AnnAssign — c19: a module whose every
+        // annotation is dead has BOTH attrs present, __annotations__ an
+        // empty dict). Materialize it here with the site table (the
+        // AnnAssign recording arm fills rows for executed sites).
+        let ann_dict = PyDict::new();
+        let _ = interp.globals.set(
+            Value::Str(PyString::new("__annotations__")),
+            Value::Dict(ann_dict.clone()),
+        );
+        // The module __annotate__ marker rides the same lazily-created face
+        // (oracle: m.__annotate__ is a real def whenever the module carries
+        // annotation sites, dead or not).
+        let marker = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_mod_annotate__");
+        {
+            let mut parts = marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+            if parts.is_empty() {
+                parts.push(Value::Dict(ann_dict));
+            }
+        }
+        {
+            let mut am = marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = am.set(
+                Value::Str(PyString::new("__qualname__")),
+                Value::Str(PyString::new("__annotate__")),
+            );
+            let _ = am.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("__main__")),
+            );
+        }
+        let _ = interp.globals.set(
+            Value::Str(PyString::new("__annotate__")),
+            Value::Obj(marker),
+        );
+    }
     *interp
         .stmt_ordinal
         .lock()
@@ -1003,10 +1063,7 @@ fn exec_module(
                     // these rows (annotate_marker.rs); __module__ mirrors
                     // Wave-75's owner stamp.
                     {
-                        let mut am = annot_marker
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
+                        let mut am = annot_marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = am.set(
                             Value::Str(PyString::new("__qualname__")),
                             Value::Str(PyString::new("__annotate__")),
@@ -1020,10 +1077,7 @@ fn exec_module(
                             Some(v) => v.clone(),
                             None => Value::Str(PyString::new("__main__")),
                         };
-                        let _ = am.set(
-                            Value::Str(PyString::new("__module__")),
-                            owner_mod,
-                        );
+                        let _ = am.set(Value::Str(PyString::new("__module__")), owner_mod);
                     }
                     let _ = fo.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                         Value::Str(PyString::new("__annotate__")),
@@ -1416,6 +1470,28 @@ fn exec_stmt(
                 let val = eval_expr(interp, frame, v, reg)?;
                 assign_target(interp, frame, target, val, reg)?;
             }
+            // gh #348: dead-site pre-allocation (c05/c19: the
+            // __conditional_annotations__ set materializes even when every
+            // module-level annotation statement sits in a DEAD branch — the
+            // site-ordinal allocation is static). Must run BEFORE the
+            // module gate below (which only fires for EXECUTED module-level
+            // annotations); a module whose annotations are all dead gets
+            // the EMPTY set here via the site-table presence check.
+            if frame.class_ns.is_none()
+                && frame.is_module
+                && !interp
+                    .mod_ann_sites
+                    .get()
+                    .map(|v| v.is_empty())
+                    .unwrap_or(true)
+                && !frame.has_run_ann_site.get()
+            {
+                frame.has_run_ann_site.set(true);
+                let _ = frame.globals.set(
+                    Value::Str(PyString::new("__conditional_annotations__")),
+                    Value::Set(ap_obj::PySet::new()),
+                );
+            }
             // Record the annotation under __annotations__ in the frame's
             // class namespace when this is a class body (locals == ns dict).
             // 02.08f (s026 TypedDict): the recording arm below only fires when
@@ -1440,9 +1516,10 @@ fn exec_stmt(
                     _ => None,
                 };
                 if let Some(tn) = tname {
-                    let anns = match frame.globals.get(&Value::Str(PyString::new(
-                        "__annotations__",
-                    ))) {
+                    let anns = match frame
+                        .globals
+                        .get(&Value::Str(PyString::new("__annotations__")))
+                    {
                         Some(Value::Dict(d)) => d,
                         _ => {
                             let d = PyDict::new();
@@ -1460,10 +1537,8 @@ fn exec_stmt(
                                 "__ap_mod_annotate__",
                             );
                             {
-                                let mut parts = marker
-                                    .slice_parts
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
+                                let mut parts =
+                                    marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
                                 if parts.is_empty() {
                                     parts.push(Value::Dict(d.clone()));
                                 }
@@ -1474,19 +1549,17 @@ fn exec_stmt(
                             // comment above; annotate_marker.rs owns the
                             // table.
                             {
-                                let mut am =
-                                    marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut am = marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
                                 let _ = am.set(
                                     Value::Str(PyString::new("__qualname__")),
                                     Value::Str(PyString::new("__annotate__")),
                                 );
-                                let owner_mod = match frame
-                                    .globals
-                                    .get(&Value::Str(PyString::new("__name__")))
-                                {
-                                    Some(v) => v.clone(),
-                                    None => Value::Str(PyString::new("__main__")),
-                                };
+                                let owner_mod =
+                                    match frame.globals.get(&Value::Str(PyString::new("__name__")))
+                                    {
+                                        Some(v) => v.clone(),
+                                        None => Value::Str(PyString::new("__main__")),
+                                    };
                                 let _ = am.set(Value::Str(PyString::new("__module__")), owner_mod);
                             }
                             let _ = frame.globals.set(
@@ -1501,6 +1574,81 @@ fn exec_stmt(
                         Value::Str(PyString::new(tn)),
                         Value::Str(PyString::new(ann_str)),
                     );
+                    // gh #348 deep band: record the conditional-annotation
+                    // SITE (PEP 649 __conditional_annotations__). The oracle
+                    // set carries the run-time ordinal of each module-scope
+                    // AnnAssign that executed; our tracker maps this
+                    // statement's source line onto the write-once site table
+                    // (collect_module_ann_sites — pre-order lines of every
+                    // module-scope AnnAssign, index = ordinal). The set
+                    // materializes on the FIRST module AnnAssign (c05: even
+                    // a module whose every AnnAssign is dead carries an
+                    // EMPTY set — the site-ordinal allocation happens for
+                    // every module-level annotation statement, executed or
+                    // not), lives in the module globals, and is a plain
+                    // user-visible set (c06: user writes go through). The
+                    // ORDINAL is only appended when THIS statement actually
+                    // ran (dead `if 0:` bodies contribute the slot but not
+                    // the ordinal — c11: [1], c14: [0,1]).
+                    {
+                        let sites = interp
+                            .mod_ann_sites
+                            .get()
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
+                        let ensure_set = |frame: &Arc<Frame>| -> Gc<ap_obj::PySet> {
+                            match frame
+                                .globals
+                                .get(&Value::Str(PyString::new("__conditional_annotations__")))
+                            {
+                                Some(Value::Set(st)) => st,
+                                Some(Value::Frozen(st)) => st,
+                                _ => {
+                                    let st = ap_obj::PySet::new();
+                                    let _ = frame.globals.set(
+                                        Value::Str(PyString::new("__conditional_annotations__")),
+                                        Value::Set(st.clone()),
+                                    );
+                                    st
+                                }
+                            }
+                        };
+                        // Dead-site accounting (c05/c19: the set
+                        // materializes even when every module-level
+                        // annotation statement sits in a DEAD branch — the
+                        // site-ordinal allocation is static): the ordinal
+                        // set is created on the first module AnnAssign
+                        // REACHED, executed or not; executing statements
+                        // append their ordinal.
+                        if !sites.is_empty() && !frame.has_run_ann_site.get() {
+                            frame.has_run_ann_site.set(true);
+                            let _ = ensure_set(&frame);
+                        }
+                        // The source line comes from the Stmt::Line marker the
+                        // builder interleaves before each statement (the frame's
+                        // line_track cell is stamped by it before this arm runs
+                        // — stmt_source_line() itself is a 0 placeholder for
+                        // hand-built IR).
+                        let stamp = frame.line_track.get();
+                        if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Debug) {
+                            eprintln!("[ANND] stamp={} sites={:?}", stamp, sites);
+                        }
+                        if stamp > 0 {
+                            if let Some(ordinal) = sites.iter().position(|&l| l == stamp) {
+                                let cond = ensure_set(&frame);
+                                let v = Value::Int(ap_obj::Int::from_i64(ordinal as i64));
+                                let already = cond.contains(&v).unwrap_or(true);
+                                if ap_obj::debug_flags::debug_flag(
+                                    ap_obj::debug_flags::ApxFlag::Debug,
+                                ) {
+                                    eprintln!("[ANND2] ordinal={} already={}", ordinal, already);
+                                }
+                                if !already {
+                                    let _ = cond.add(v);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if let Some(cns) = &frame.class_ns {
@@ -1535,12 +1683,8 @@ fn exec_stmt(
         }
         Stmt::If(cond, then, orelse) => {
             let c = eval_expr(interp, frame, cond, reg)?;
-            if truthy(interp, &c)? {
-                exec_block(interp, frame, then, reg)
-            } else {
-                exec_block(interp, frame, orelse, reg)
-            }
-            .map(|_| StmtOut::Next)
+            let taken = if truthy(interp, &c)? { then } else { orelse };
+            exec_block(interp, frame, taken, reg).map(|_| StmtOut::Next)
         }
         Stmt::While(cond, body, orelse) => {
             let mut broke = false;
@@ -3442,7 +3586,13 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
     // MRO and record the isinstance(OSError) decision CPython's
     // BaseException.__str__ special case uses.
     ev.oserror_derived = crate::classes::class_of_value_here(v)
-        .map(|t| t.mro.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|m| m.name == "OSError"))
+        .map(|t| {
+            t.mro
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|m| m.name == "OSError")
+        })
         .unwrap_or(ev.oserror_derived);
     // Issue #60: a Unicode codec-error instance renders through its recorded
     // formatted message (CPython overrides BaseException.__str__); the
@@ -3529,8 +3679,7 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
                     // single-Str form.
                     let joined: Vec<String> = {
                         let mut parts = Vec::new();
-                        let args_snap =
-                            o.args.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        let args_snap = o.args.lock().unwrap_or_else(|p| p.into_inner()).clone();
                         for a in &args_snap {
                             if let Ok(t) = crate::builtins::py_str_of(a) {
                                 parts.push(t);
@@ -7651,14 +7800,17 @@ fn call_value_inner_impl(
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner())
                                         {
-                                            if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                                            if let Some(Value::Obj(to)) = ns.get_str("struct_time")
+                                            {
                                                 let cr = to
                                                     .class_ref
                                                     .read()
                                                     .unwrap_or_else(|p| p.into_inner())
                                                     .clone();
                                                 if let Some(tr) = cr {
-                                                    return Ok(crate::classes::class_value_for_public(&tr));
+                                                    return Ok(
+                                                        crate::classes::class_value_for_public(&tr),
+                                                    );
                                                 }
                                             }
                                         }
@@ -8502,7 +8654,20 @@ fn call_value_inner_impl(
                         // string annotations (a: "int") must be EVAL'D against
                         // the function's globals, not returned as ForwardRef.
                         let fmt = args.first().cloned().unwrap_or(Value::None);
-                        let fmt_is_value = matches!(&fmt, Value::Str(s) if s.as_str() == "VALUE");
+                        // gh #348: the Format arg arrives as the IntEnum VALUE
+                        // (Format.VALUE == 1, probed 3.14.7) — accept both the
+                        // int face and the "VALUE" string face. STRING (4) /
+                        // FORWARDREF (3) raise NotImplementedError (oracle
+                        // q6/q7: both formats NotImplementedError on modules).
+                        let fmt_is_value = matches!(&fmt, Value::Str(s) if s.as_str() == "VALUE")
+                            || matches!(&fmt, Value::Int(i) if i.to_i64() == Some(1));
+                        let fmt_unsupported = matches!(&fmt, Value::Int(i) if {
+                            let n = i.to_i64().unwrap_or(0);
+                            n == 3 || n == 4
+                        }) || matches!(&fmt, Value::Str(s) if s.as_str() == "STRING" || s.as_str() == "FORWARDREF");
+                        if fmt_unsupported {
+                            return Err(raise("NotImplementedError", ""));
+                        }
                         let recv = o
                             .slice_parts
                             .lock()
@@ -8510,6 +8675,35 @@ fn call_value_inner_impl(
                             .first()
                             .cloned()
                             .unwrap_or(Value::None);
+                        // gh #348: the MODULE marker carries the annotations
+                        // DICT directly in slice_parts (Value::Dict recv); the
+                        // fn flavor carries the function object. Module-format
+                        // VALUE evals ride the CALLER frame's globals (the
+                        // module ns — annotations resolve in module scope).
+                        if let Value::Dict(md) = &recv {
+                            if fmt_is_value {
+                                let mut out: Vec<(Value, Value)> = Vec::new();
+                                for (k, av) in md.items() {
+                                    if let Value::Str(sv) = &av {
+                                        match crate::builtins::builtin_eval(
+                                            interp,
+                                            &[av.clone(), Value::Dict(caller.globals.clone())],
+                                        ) {
+                                            Ok(ev) => out.push((k, ev)),
+                                            Err(_) => out.push((k, av.clone())),
+                                        }
+                                    } else {
+                                        out.push((k, av.clone()));
+                                    }
+                                }
+                                let nd = PyDict::new();
+                                for (k, av) in out {
+                                    let _ = nd.set(k, av);
+                                }
+                                return Ok(Value::Dict(nd));
+                            }
+                            return Ok(Value::Dict(md.clone()));
+                        }
                         if let Value::Obj(ro) = &recv {
                             if let Some(v) = ro
                                 .attrs
@@ -11105,9 +11299,7 @@ fn call_value_inner_impl(
                                 // gh #371: type(struct_time instance) — the
                                 // LIVE slot-payload class value (identity with
                                 // t.__class__) BEFORE every other face.
-                                if let Some(r) =
-                                    struct_time_slot_class_value_2(interp, args)
-                                {
+                                if let Some(r) = struct_time_slot_class_value_2(interp, args) {
                                     return r;
                                 }
                                 // FALLBACK: the class_of_value path (the same
@@ -12960,7 +13152,9 @@ fn call_type_ctor(
 /// module slot's payload (the identity source the __class__ read answers
 /// through) BEFORE the fallthrough.
 fn struct_time_slot_class_value_2(interp: &Arc<Interpreter>, args: &[Value]) -> Option<EResult> {
-    let Value::Obj(mo) = args.first()? else { return None };
+    let Value::Obj(mo) = args.first()? else {
+        return None;
+    };
     if !(mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct_time") {
         return None;
     }
@@ -12968,8 +13162,14 @@ fn struct_time_slot_class_value_2(interp: &Arc<Interpreter>, args: &[Value]) -> 
     let Value::Obj(mo2) = &slot else { return None };
     let ns = mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner());
     let ns = ns.as_ref()?;
-    let Value::Obj(to) = ns.get_str("struct_time")? else { return None };
-    let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone()?;
+    let Value::Obj(to) = ns.get_str("struct_time")? else {
+        return None;
+    };
+    let cr = to
+        .class_ref
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()?;
     Some(Ok(crate::classes::class_value_for_public(&cr)))
 }
 
@@ -13125,9 +13325,7 @@ fn call_function(
     // gh #358 PA-lite: stamp the code-object identity so this frame's
     // `for` back-edges bump the SAME key the call-entry counter uses
     // (module/comprehension pseudo-frames keep 0 = never counted).
-    frame
-        .promo_key
-        .set(std::sync::Arc::as_ptr(&def) as usize);
+    frame.promo_key.set(std::sync::Arc::as_ptr(&def) as usize);
     // B5: nested-def scope classification resolves against THIS function's
     // defining-module table (exact lookup; no cross-module richest-wins).
     frame.scope_table.set(entry.scope_table);
@@ -17031,8 +17229,14 @@ fn struct_time_slot_class_value(interp: &Arc<Interpreter>) -> Option<Value> {
     let Value::Obj(mo) = &slot else { return None };
     let ns = mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
     let ns = ns.as_ref()?;
-    let Value::Obj(to) = ns.get_str("struct_time")? else { return None };
-    let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone()?;
+    let Value::Obj(to) = ns.get_str("struct_time")? else {
+        return None;
+    };
+    let cr = to
+        .class_ref
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()?;
     Some(crate::classes::class_value_for_public(&cr))
 }
 
@@ -17400,10 +17604,8 @@ fn class_protocol_builtin(
                 if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct_time" {
                     if let Some(slot) = crate::importer::sys_modules_get("time") {
                         if let Value::Obj(mo2) = &slot {
-                            if let Some(ns) = &*mo2
-                                .module_ns
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
+                            if let Some(ns) =
+                                &*mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner())
                             {
                                 if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
                                     let cr = to
@@ -17412,13 +17614,18 @@ fn class_protocol_builtin(
                                         .unwrap_or_else(|p| p.into_inner())
                                         .clone();
                                     if let Some(tr) = cr {
-                                        return Some(Ok(crate::classes::class_value_for_public(&tr)));
+                                        return Some(Ok(crate::classes::class_value_for_public(
+                                            &tr,
+                                        )));
                                     }
                                 }
                             }
                         }
                     }
-                    return Some(Ok(crate::builtins::interned_type(interp, "time.struct_time")));
+                    return Some(Ok(crate::builtins::interned_type(
+                        interp,
+                        "time.struct_time",
+                    )));
                 }
             }
             // 02.08-full part 1: values whose __class__ differs from the
@@ -17447,10 +17654,8 @@ fn class_protocol_builtin(
                         // payload-less pre-interp Type PyObject.
                         if let Some(slot) = crate::importer::sys_modules_get("time") {
                             if let Value::Obj(mo2) = &slot {
-                                if let Some(ns) = &*mo2
-                                    .module_ns
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
+                                if let Some(ns) =
+                                    &*mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner())
                                 {
                                     if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
                                         let cr = to
@@ -17459,7 +17664,9 @@ fn class_protocol_builtin(
                                             .unwrap_or_else(|p| p.into_inner())
                                             .clone();
                                         if let Some(tr) = cr {
-                                            return Some(Ok(crate::classes::class_value_for_public(&tr)));
+                                            return Some(Ok(
+                                                crate::classes::class_value_for_public(&tr),
+                                            ));
                                         }
                                     }
                                 }
@@ -17894,7 +18101,10 @@ fn class_protocol_builtin(
                     if let Some(t) = struct_time_slot_class_value(interp) {
                         return Some(Ok(t));
                     }
-                    return Some(Ok(crate::builtins::interned_type(interp, "time.struct_time")));
+                    return Some(Ok(crate::builtins::interned_type(
+                        interp,
+                        "time.struct_time",
+                    )));
                 }
             }
             match crate::classes::class_of_value(interp, v) {
@@ -18206,15 +18416,8 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                     // BASE default when no class in the MRO overrides it.
                     let has_custom_repr = {
                         let mut found = false;
-                        if let Some(t) =
-                            crate::classes::class_of_value_here(v)
-                        {
-                            for m in t
-                                .mro
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .iter()
-                            {
+                        if let Some(t) = crate::classes::class_of_value_here(v) {
+                            for m in t.mro.lock().unwrap_or_else(|p| p.into_inner()).iter() {
                                 if m.name == "Exception" || m.name == "BaseException" {
                                     break;
                                 }

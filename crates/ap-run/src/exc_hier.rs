@@ -109,11 +109,11 @@ fn parent_of(class: &str) -> Option<&'static str> {
         | "ConnectionAbortedError"
         | "ConnectionRefusedError"
         | "ConnectionResetError"
- | "ConnectionError" => Some("OSError"),
- // gh #338 deep band: the socket error family is OSError-derived
- // (CPython exceptions.c maps gaierror/herror/timeout ⊂ OSError);
- // EXC_TREE (classes.rs) carries the same rows for the payload walk.
- "herror" | "gaierror" | "timeout" => Some("OSError"),
+        | "ConnectionError" => Some("OSError"),
+        // gh #338 deep band: the socket error family is OSError-derived
+        // (CPython exceptions.c maps gaierror/herror/timeout ⊂ OSError);
+        // EXC_TREE (classes.rs) carries the same rows for the payload walk.
+        "herror" | "gaierror" | "timeout" => Some("OSError"),
         _ => Some("Exception"),
     }
 }

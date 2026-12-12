@@ -228,8 +228,14 @@ pub(crate) mod aarch64 {
     pub unsafe fn sha256_oneshot(data: &[u8]) -> [u8; 32] {
         let n = data.len();
         let mut state: [u32; 8] = [
-            0x6a09e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c,
-            0x1f83_d9ab, 0x5be0_cd19,
+            0x6a09e667,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
         ];
         let nblocks = n / 64;
         let base = data.as_ptr();

@@ -63,16 +63,11 @@ fn unique_probe_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         .expect("issue179: clock")
         .as_nanos() as u64;
     let stamp = nanos ^ DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "{tag}-{}-{}",
-        std::process::id(),
-        stamp
-    ));
+    let dir = std::env::temp_dir().join(format!("{tag}-{}-{}", std::process::id(), stamp));
     std::fs::create_dir_all(&dir).expect("create probe dir");
     let path = dir.join("probe.py");
     (dir, path)
 }
-
 
 /// Unique-per-call temp dir suffix (see assert_all_tiers' harness-race note).
 static ISSUE179_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

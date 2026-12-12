@@ -149,10 +149,7 @@ fn d2_smi_terminal_differential_live() {
                 let (out, rc) = run_engine(
                     &bin,
                     mode,
-                    &[
-                        ("APX_TIER", tier),
-                        ("APX_DICT_SMI_TERMINAL", sw_val),
-                    ],
+                    &[("APX_TIER", tier), ("APX_DICT_SMI_TERMINAL", sw_val)],
                 );
                 assert_eq!(
                     out, ref_stdout,

@@ -121,7 +121,10 @@ impl Sha256Core {
                     let block = unsafe { &*(buf.as_ptr().add(off) as *const [u8; 64]) };
                     // SAFETY: FEAT_SHA256 verified at construction.
                     unsafe {
-                        crate::sha256_lookahead::aarch64::compress(state, std::slice::from_ref(block))
+                        crate::sha256_lookahead::aarch64::compress(
+                            state,
+                            std::slice::from_ref(block),
+                        )
                     };
                     off += 64;
                 }
@@ -284,8 +287,7 @@ pub fn attach(obj: &Arc<PyObject>, name: &str, ds: usize, data: &[u8]) -> Option
     let mut core = core_for(name, ds)?;
     core.feed(data);
     let slot: Locked = Arc::new(Mutex::new(core));
-    *obj.native_state.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(Box::new(slot));
+    *obj.native_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(slot));
     Some(())
 }
 

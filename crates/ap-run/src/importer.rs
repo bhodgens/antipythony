@@ -2211,12 +2211,32 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
     if r.is_ok() && matches!(name, "socket" | "ssl") {
         let names: &[&str] = if name == "socket" {
             &[
-                "CMSG_LEN", "CMSG_SPACE", "close", "dup", "getdefaulttimeout",
-                "gethostbyaddr", "gethostbyname", "gethostbyname_ex", "gethostname",
-                "getnameinfo", "getprotobyname", "getservbyname", "getservbyport",
-                "htonl", "htons", "if_indextoname", "if_nameindex", "if_nametoindex",
-                "inet_aton", "inet_ntoa", "inet_ntop", "inet_pton", "ntohl", "ntohs",
-                "setdefaulttimeout", "sethostname",
+                "CMSG_LEN",
+                "CMSG_SPACE",
+                "close",
+                "dup",
+                "getdefaulttimeout",
+                "gethostbyaddr",
+                "gethostbyname",
+                "gethostbyname_ex",
+                "gethostname",
+                "getnameinfo",
+                "getprotobyname",
+                "getservbyname",
+                "getservbyport",
+                "htonl",
+                "htons",
+                "if_indextoname",
+                "if_nameindex",
+                "if_nametoindex",
+                "inet_aton",
+                "inet_ntoa",
+                "inet_ntop",
+                "inet_pton",
+                "ntohl",
+                "ntohs",
+                "setdefaulttimeout",
+                "sethostname",
             ]
         } else {
             &[
@@ -2234,7 +2254,10 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
         // reports builtin_function_or_method and call_native_marker strips
         // the prefix into call_builtin_dotted → call_native("socket", ..).
         let native_band: &[&str] = &[
-            "getaddrinfo", "getnameinfo", "if_nametoindex", "if_indextoname",
+            "getaddrinfo",
+            "getnameinfo",
+            "if_nametoindex",
+            "if_indextoname",
             "_ap_connect",
         ];
         if let Some(Value::Obj(mo)) = sys_modules_get(name) {
