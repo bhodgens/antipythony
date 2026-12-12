@@ -9,7 +9,7 @@
 //! (gh #71). This file keeps only the ap-cli-specific policy on top:
 //!
 //!   1. `CARGO_BIN_EXE_ap-run-probe` — when cargo built it for this package.
-//!   2. `<root>/release/ap-run-probe` — the profile the 600 s default was
+//!   2. `<root>/release/ap-run-probe` — the profile the strict default was
 //!      calibrated against, so the strict deadline still applies whenever a
 //!      fresh release probe exists.
 //!   3. `<root>/debug/ap-run-probe` — the debug probe, run with the documented
@@ -19,8 +19,9 @@
 //!      of a hang when the real problem is a missing helper binary.
 //!
 //! Deadline policy: `AP_AST_FENCE_DEADLINE_SECS` always wins. Otherwise the
-//! release profile keeps the strict 600 s default, and the debug profile gets
-//! 600 s x10 — the debug slowdown calibration documented in this suite since
+//! release profile keeps the strict 900 s default (re-priced 600 -> 900 in
+//! gh #368 — see RELEASE_DEADLINE_SECS), and the debug profile gets
+//! 900 s x10 — the debug slowdown calibration documented in this suite since
 //! 2026-11-06 (0.24 s/iter release vs 2.3 s/iter debug) and measured again on
 //! a fresh tree 2026-11-30 (1594 s wall for the full probe under debug at an
 //! explicit 3600 s override; the same probe was killed at the unscaled 600 s).
@@ -44,11 +45,19 @@ pub const RELEASE_BUILD_CMD: &str = helper_bin::PROBE.build_cmds[1].1;
 pub const DEBUG_BUILD_CMD: &str = helper_bin::PROBE.build_cmds[0].1;
 
 /// Deadline for the release probe: the value the suite was calibrated at.
-pub const RELEASE_DEADLINE_SECS: u64 = 600;
+///
+/// Re-priced 600 -> 900 (gh #368): the measured release walls on the loaded
+/// dev box are 219-272s (2026-12-11, load 8.6-10.6) — 600s left under 2.5x
+/// headroom, and the #372 attribution documented a legitimate run killed by
+/// an independent 240s wall watchdog. 900s still catches a truly wedged
+/// probe within 15 minutes; AP_AST_FENCE_DEADLINE_SECS overrides per probe.
+pub const RELEASE_DEADLINE_SECS: u64 = 900;
 
 /// Debug calibration: debug frames make the probe ~10x slower than release
 /// (0.24 s/iter release vs 2.3 s/iter debug, measured 2026-11-06 on the W114
-/// real-AST tree; re-confirmed 2026-11-30 on a fresh worktree).
+/// real-AST tree; re-confirmed 2026-11-30 on a fresh worktree — a full debug
+/// run measured 1594s wall, which the 9000s effective debug deadline clears
+/// with >5x headroom).
 pub const DEBUG_DEADLINE_MULTIPLIER: u64 = 10;
 
 /// Which build of the probe the suite selected.
