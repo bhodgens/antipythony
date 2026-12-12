@@ -19,7 +19,7 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
 
 ## Queued (dispatch-ready after in-flight lands)
 
-1. Phase 2 PC campaign (14-18 leaves per DISCOUNT-TIER-PLAN.md §3) —
+1. Phase 2 PC campaign (14-18 leaves per DISCOUNT-TIER-PLAN.md §3) -
    unblocked when fix-359-comp proves the anomaly pinned. PA-lite and
    J1 already landed on main; PC rides the promoted route.
 2. Linux verification build in bastion CT 140 (parent-only, ssh bastion
@@ -27,6 +27,23 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
    (handoff item 2, option a).
 3. Optional bench regen (item 8) after perf lanes land: gen_report.py +
    commit; README embed follows bench_report.json.
+
+## Completed this session (evidence)
+
+- Handoff item 6 (stdlib-sweep2 ruling): DONE - merge NOT warranted;
+  audit doc on branch audit-stdlib-sweep2-ruling; 4 residuals filed
+  as gh #382; fixer lane fix-382-residuals dispatched (read-only
+  ruling leaf sa-3-5d54c5e5 completed).
+- Handoff item 7 (T5 R34): DONE - GATE NOT MET (honest negative).
+  Provenance chain NAMED as foreign numpy machinery
+  (PyUFunc_FromFuncAndDataAndSignatureAndIdentity+0x898 ->
+  add_and_return_legacy_wrapping_ufunc_loop+0x50 ->
+  PyArray_NewLegacyWrappingArrayMethod -> get_initial_from_ufunc ->
+  PyArray_Pack); pc block origin=new_handle. No slot our wire owns ->
+  no repair landable per R33 gate rule. Doc: NEXT-T5-SCALAR-R34.md on
+  branch fix-t5-r34; instruments stashed ("r34 WIP"), .so sha
+  700142ac verified before+after, all suites at baseline.
+- gh #381 filed (Linux port, 33-error table) - handoff item 1.
 
 ## Blocked-on-user
 
