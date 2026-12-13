@@ -645,6 +645,56 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                     Some(t) => cls.push_str(&format!(" far_class={t}")),
                                     None => cls.push_str(" far_class=UNREGISTERED"),
                                 }
+<<<<<<< Updated upstream
+=======
+                                // t5-scalar R34 ARM B — THE MINT-SHAPE AUDIT
+                                // (priced step 2 of NEXT-T5-SCALAR-R33.md):
+                                // when the pc names a LIVE minted block, dump
+                                // its words [0x0..0x40] plus the origin's kind
+                                // tag — decides whether the block is a
+                                // descr-instance product some FFI consumer
+                                // CASTS to a fn pointer, and WHICH producer
+                                // minted it. Read-only: every word through
+                                // read_words (the block is ours-live per the
+                                // R32 pin, but the handler stays fully
+                                // fault-free).
+                                if let Some(tag34) =
+                                    ap_ce::state::mint_snapshot_classify(pc as usize)
+                                {
+                                    if tag34.starts_with("minted") && pc > 0x10000 {
+                                        let mut mw = [0u64; 8];
+                                        let mut mgot: u64 = 0;
+                                        let mut mok: i32 = 0;
+                                        unsafe {
+                                            read_words(
+                                                pc as u64,
+                                                mw.as_mut_ptr(),
+                                                &mut mgot,
+                                                &mut mok,
+                                            )
+                                        };
+                                        let origin34 = ap_ce::state::mint_origin_of(pc as usize);
+                                        let shape = if mok == 1 {
+                                            format!(
+                                                "[t5scalar] R34 MINTSHAPE pc_block origin={origin34:?} words: {:x} {:x} {:x} {:x} | {:x} {:x} {:x} {:x}\n",
+                                                mw[0], mw[1], mw[2], mw[3],
+                                                mw[4], mw[5], mw[6], mw[7]
+                                            )
+                                        } else {
+                                            format!(
+                                                "[t5scalar] R34 MINTSHAPE pc_block origin={origin34:?} UNREADABLE (got={mgot})\n"
+                                            )
+                                        };
+                                        unsafe {
+                                            libc::write(
+                                                2,
+                                                shape.as_ptr() as *const libc::c_void,
+                                                shape.len(),
+                                            );
+                                        }
+                                    }
+                                }
+>>>>>>> Stashed changes
                                 // [x0+0x3c8] at the crash (read-gated) + its
                                 // class + its word0.
                                 if x0 > 0x10000 {
@@ -691,6 +741,471 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                 unsafe {
                                     libc::write(2, cls.as_ptr() as *const libc::c_void, cls.len());
                                 }
+<<<<<<< Updated upstream
+=======
+                                // t5-scalar R33 — THE WIDENED CLASSIFIED SLOT-SCAN
+                                // (priced in NEXT-T5-SCALAR-R32.md step 1): dump the
+                                // FULL x0 tail [x0+0x0 .. x0+0x3e8] per-word AT the
+                                // crash instant (in-handler, read-gated via
+                                // apx_read_words — 32-byte windows, never a raw deref),
+                                // each word classified:
+                                //   (a) a mint-snapshot hit -> WHICH mint (its kind tag)
+                                //   (b) in-image [base, base+0x400000) -> offset +
+                                //       nearest known static symbol
+                                //   (c) the immortal-band tag -> tag class
+                                //   (d) small-int / zero / foreign -> raw
+                                // THE GOAL: name WHICH slot of the LONG_Descr tail
+                                // holds the blr-sourced word — the holder slot is the
+                                // slot whose word EQUALS the crash pc. The scan is
+                                // read-only; the handler still restores SIG_DFL and
+                                // dies with the true signal (rc unchanged).
+                                if x0 > 0x10000 {
+                                    let base33 = ap_ce::state::numpy_image_base();
+                                    let mut scan =
+                                        String::from("[t5scalar] R33 SLOTSCAN x0 tail:\n");
+                                    let mut win = [0u64; 4];
+                                    let mut wgot: u64 = 0;
+                                    let mut wok: i32 = 0;
+                                    let mut unreadable = 0usize;
+                                    for off in (0usize..0x3e8).step_by(32) {
+                                        let addr = (x0 as u64).wrapping_add(off as u64);
+                                        unsafe {
+                                            read_words(addr, win.as_mut_ptr(), &mut wgot, &mut wok)
+                                        };
+                                        if wok != 1 {
+                                            for k in 0..4 {
+                                                let o = off + k * 8;
+                                                if o >= 0x3e8 {
+                                                    break;
+                                                }
+                                                scan.push_str(&format!("  +{o:#05x} UNREADABLE\n"));
+                                                unreadable += 1;
+                                            }
+                                            continue;
+                                        }
+                                        for k in 0..4usize {
+                                            let o = off + k * 8;
+                                            if o >= 0x3e8 {
+                                                break;
+                                            }
+                                            let w = win[k];
+                                            let holder = if w as u64 == pc {
+                                                " <== BLR-SOURCE (== pc)"
+                                            } else {
+                                                ""
+                                            };
+                                            let cls33 = if holder.is_empty() {
+                                                if let Some(t) =
+                                                    ap_ce::state::mint_snapshot_classify(w as usize)
+                                                {
+                                                    format!("mint:{t}")
+                                                } else if base33 > 0x10000
+                                                    && (w as usize) >= base33
+                                                    && (w as usize) < base33 + 0x400000
+                                                {
+                                                    let d = w as usize - base33;
+                                                    let sym = match d {
+                                                        0x2f5218 => "LONG_Descr",
+                                                        0x2f9828 => "PyLongArrType_Type",
+                                                        0x302468 => "PyArrayDTypeMeta_Type",
+                                                        0x301510 => "ArrayDescr_TypeFull",
+                                                        0xd8448 => "fromspec_default_guard",
+                                                        _ => "in-image",
+                                                    };
+                                                    format!("image+{d:#x}({sym})")
+                                                } else if w >> 52 == 0x5 {
+                                                    "immortal-tag".to_string()
+                                                } else if w < 0x1000 {
+                                                    "small-int".to_string()
+                                                } else if w == 0 {
+                                                    "zero".to_string()
+                                                } else {
+                                                    "foreign".to_string()
+                                                }
+                                            } else {
+                                                // The holder: its class is the pc's
+                                                // class (already in the cls line).
+                                                String::new()
+                                            };
+                                            scan.push_str(&format!(
+                                                "  +{o:#05x} {w:#018x} {cls33}{holder}\n"
+                                            ));
+                                        }
+                                    }
+                                    let _ = unreadable;
+                                    unsafe {
+                                        libc::write(
+                                            2,
+                                            scan.as_ptr() as *const libc::c_void,
+                                            scan.len(),
+                                        );
+                                    }
+                                    // t5-scalar R33b — x0-tail MISS EXTENSION: the
+                                    // first runs showed NO x0-tail slot equals pc
+                                    // (the source is NOT in the LONG_Descr tail).
+                                    // The GPR dump names heap descr blocks the
+                                    // inner walk holds (w21/w22 — equal per-run,
+                                    // the discover-desr receiver; w15 — near it).
+                                    // Scan THEIR tails the same way: the holder
+                                    // slot of the blr-sourced word lives in
+                                    // whichever object a slot equals pc.
+                                    for (ridx, lo, hi) in [
+                                        (15usize, 0usize, 0x3e8usize),
+                                        (21, 0, 0x3e8),
+                                        (22, 0, 0x3e8),
+                                    ] {
+                                        let r = unsafe {
+                                            std::ptr::read_unaligned(
+                                                m.add(0x10 + ridx * 8) as *const u64
+                                            )
+                                        };
+                                        if r <= 0x10000 || r == x0 as u64 {
+                                            continue;
+                                        }
+                                        let mut s2 = format!(
+                                            "[t5scalar] R33 SLOTSCAN w{ridx}={r:#x} tail:\n"
+                                        );
+                                        for off in (lo..hi).step_by(32) {
+                                            let addr = r.wrapping_add(off as u64);
+                                            unsafe {
+                                                read_words(
+                                                    addr,
+                                                    win.as_mut_ptr(),
+                                                    &mut wgot,
+                                                    &mut wok,
+                                                )
+                                            };
+                                            if wok != 1 {
+                                                for k in 0..4 {
+                                                    let o = off + k * 8;
+                                                    if o >= hi {
+                                                        break;
+                                                    }
+                                                    s2.push_str(&format!(
+                                                        "  +{o:#05x} UNREADABLE\n"
+                                                    ));
+                                                }
+                                                continue;
+                                            }
+                                            for k in 0..4usize {
+                                                let o = off + k * 8;
+                                                if o >= hi {
+                                                    break;
+                                                }
+                                                let w = win[k];
+                                                let holder = if w == pc {
+                                                    " <== BLR-SOURCE (== pc)"
+                                                } else {
+                                                    ""
+                                                };
+                                                let cls33 = if holder.is_empty() {
+                                                    if let Some(t) =
+                                                        ap_ce::state::mint_snapshot_classify(
+                                                            w as usize,
+                                                        )
+                                                    {
+                                                        format!("mint:{t}")
+                                                    } else if base33 > 0x10000
+                                                        && (w as usize) >= base33
+                                                        && (w as usize) < base33 + 0x400000
+                                                    {
+                                                        format!("image+{:#x}", w as usize - base33)
+                                                    } else if w < 0x1000 {
+                                                        "small-int".to_string()
+                                                    } else if w == 0 {
+                                                        "zero".to_string()
+                                                    } else {
+                                                        "foreign".to_string()
+                                                    }
+                                                } else {
+                                                    String::new()
+                                                };
+                                                s2.push_str(&format!(
+                                                    "  +{o:#05x} {w:#018x} {cls33}{holder}\n"
+                                                ));
+                                            }
+                                        }
+                                        unsafe {
+                                            libc::write(
+                                                2,
+                                                s2.as_ptr() as *const libc::c_void,
+                                                s2.len(),
+                                            );
+                                        }
+                                    }
+                                    // t5-scalar R33c — THE STACK SAVE-SLOT SCAN:
+                                    // lr==pc==far in every run AND fp clobbered to a
+                                    // heap data block (fp==w21==w22) — the shape of
+                                    // an epilogue frame-restore (ldp fp, lr, [sp];
+                                    // ret) whose saved-x30 slot carries a DATA word
+                                    // (a LIVE minted block base). Scan the stack
+                                    // frame window [sp-0x40 .. sp+0x400] per-word;
+                                    // the slot whose word == pc IS the holder (a
+                                    // caller save-slot), and its frame offset names
+                                    // the restore pair to wire.
+                                    let sp33 = sp;
+                                    if sp33 > 0x10000 && (sp33 & 0xf) == 0 {
+                                        let mut s3 =
+                                            String::from("[t5scalar] R33 STACKSCAN sp frame:\n");
+                                        let lo: u64 = sp33.wrapping_sub(0x40);
+                                        let hi: u64 = sp33.wrapping_add(0x400);
+                                        for off in ((lo..hi).step_by(32)) {
+                                            unsafe {
+                                                read_words(
+                                                    off as u64,
+                                                    win.as_mut_ptr(),
+                                                    &mut wgot,
+                                                    &mut wok,
+                                                )
+                                            };
+                                            if wok != 1 {
+                                                continue;
+                                            }
+                                            for k in 0..4usize {
+                                                let a = off + (k as u64) * 8;
+                                                if a >= hi {
+                                                    break;
+                                                }
+                                                let w = win[k];
+                                                let holder = if w == pc {
+                                                    " <== SAVED-X30 SLOT (== pc)"
+                                                } else {
+                                                    ""
+                                                };
+                                                let cls33 = if holder.is_empty() {
+                                                    if let Some(t) =
+                                                        ap_ce::state::mint_snapshot_classify(
+                                                            w as usize,
+                                                        )
+                                                    {
+                                                        format!("mint:{t}")
+                                                    } else if base33 > 0x10000
+                                                        && (w as usize) >= base33
+                                                        && (w as usize) < base33 + 0x400000
+                                                    {
+                                                        format!("image+{:#x}", w as usize - base33)
+                                                    } else if (w as usize) == (x0 as usize) {
+                                                        "x0(LONG_Descr)".to_string()
+                                                    } else if w < 0x1000 {
+                                                        "small-int".to_string()
+                                                    } else if w == 0 {
+                                                        "zero".to_string()
+                                                    } else {
+                                                        "foreign".to_string()
+                                                    }
+                                                } else {
+                                                    String::new()
+                                                };
+                                                let rel = if a >= sp33 {
+                                                    format!("sp+{:#x}", a - sp33)
+                                                } else {
+                                                    format!("sp-{:#x}", sp33 - a)
+                                                };
+                                                s3.push_str(&format!(
+                                                    "  {rel} {w:#018x} {cls33}{holder}\n"
+                                                ));
+                                            }
+                                        }
+                                        unsafe {
+                                            libc::write(
+                                                2,
+                                                s3.as_ptr() as *const libc::c_void,
+                                                s3.len(),
+                                            );
+                                        }
+                                    }
+                                    // t5-scalar R35 ARM A — THE WALK-SHELL
+                                    // ANSWER-PATH AUDIT AT THE CRASH (the
+                                    // R35 priced primary; supersedes the R34
+                                    // frame-chain as the decision evidence).
+                                    // At the crash instant, classify the LIVE
+                                    // [x0+0x3c8] word one more hop: if it is
+                                    // the walk_meta shell, its word0 must be a
+                                    // CODE pointer (base+0xd1038) — any other
+                                    // value (a minted-block base, an
+                                    // unaligned-tagged word) is THE answer-path
+                                    // defect named at the transfer site itself,
+                                    // in the exact same instant the blr took its
+                                    // x8. Read-gated via read_words (never a
+                                    // raw deref); read-only.
+                                    if x0 > 0x10000 {
+                                        let mut ans = [0u64; 1];
+                                        let mut agot: u64 = 0;
+                                        let mut aok: i32 = 0;
+                                        unsafe {
+                                            read_words(
+                                                (x0 as u64).wrapping_add(0x3c8),
+                                                ans.as_mut_ptr(),
+                                                &mut agot,
+                                                &mut aok,
+                                            )
+                                        };
+                                        if aok == 1 && ans[0] > 0x10000 {
+                                            let shell = ans[0] as u64;
+                                            let mut sw = [0u64; 1];
+                                            let mut sgot: u64 = 0;
+                                            let mut sok: i32 = 0;
+                                            unsafe {
+                                                read_words(
+                                                    shell,
+                                                    sw.as_mut_ptr(),
+                                                    &mut sgot,
+                                                    &mut sok,
+                                                )
+                                            };
+                                            let scls = ap_ce::state::mint_snapshot_classify(
+                                                shell as usize,
+                                            );
+                                            let w0txt = if sok == 1 {
+                                                format!("{:#x}", sw[0])
+                                            } else {
+                                                "UNREADABLE".to_string()
+                                            };
+                                            let w0cls = if sok == 1 {
+                                                match ap_ce::state::mint_snapshot_classify(
+                                                    sw[0] as usize,
+                                                ) {
+                                                    Some(t) => format!("mint:{}", t),
+                                                    None => {
+                                                        let b35 = ap_ce::state::numpy_image_base();
+                                                        if b35 > 0x10000
+                                                            && sw[0] as usize >= b35
+                                                            && (sw[0] as usize) < b35 + 0x400000
+                                                        {
+                                                            format!(
+                                                                "image+{:#x}",
+                                                                sw[0] as usize - b35
+                                                            )
+                                                        } else if (sw[0] & 0x7) == 0x7 {
+                                                            "unaligned-tagged".to_string()
+                                                        } else if sw[0] < 0x1000 {
+                                                            "small-int".to_string()
+                                                        } else {
+                                                            "foreign".to_string()
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                "-".to_string()
+                                            };
+                                            // ALSO the live [pc-window +0x10] word:
+                                            // the minted block's word1 (its CeObject
+                                            // pointer) resolves the mint's OWNER.
+                                            let pcwin35 = pc & !0x1f;
+                                            let mut mw = [0u64; 2];
+                                            let mut mgot35: u64 = 0;
+                                            let mut mok35: i32 = 0;
+                                            unsafe {
+                                                read_words(
+                                                    pcwin35,
+                                                    mw.as_mut_ptr(),
+                                                    &mut mgot35,
+                                                    &mut mok35,
+                                                )
+                                            };
+                                            let w1cls = if mok35 == 1
+                                                && mw[1] > 0x10000
+                                                && (mw[1] as usize)
+                                                    != (mw[0] as usize).wrapping_add(8)
+                                            {
+                                                match ap_ce::state::mint_snapshot_classify(
+                                                    mw[1] as usize,
+                                                ) {
+                                                    Some(t) => format!("mint:{}", t),
+                                                    None => "unregistered".to_string(),
+                                                }
+                                            } else if mok35 == 1 {
+                                                format!("adjacent(+8):{:#x}", mw[1])
+                                            } else {
+                                                "UNREADABLE".to_string()
+                                            };
+                                            let a35 = format!(
+                                                "[t5scalar] R35 ANSWORD [x0+0x3c8]={shell:#x} class={} word0={w0txt} ({w0cls}) | pc_block word1={w1cls}\n",
+                                                scls.unwrap_or("unregistered"),
+                                            );
+                                            unsafe {
+                                                libc::write(
+                                                    2,
+                                                    a35.as_ptr() as *const libc::c_void,
+                                                    a35.len(),
+                                                );
+                                            }
+                                            // t5-scalar R35 ARM A2 — THE X23 TAIL
+                                            // PROBE: the R34 decode names Pack's
+                                            // x23 (Pack+0xb0: ldr x8,[x23,#0x3c8];
+                                            // ldr x8,[x8]; blr x8). GPR ground
+                                            // truth: x23 == x0 == LONG_Descr in the
+                                            // dump — yet the blr target names a
+                                            // minted block and [x0+0x3c8] reads the
+                                            // healthy shell. Print the live x23
+                                            // tail the SAME instant: [x23+0x3c8]
+                                            // via the shim, classified. If it reads
+                                            // a MINTED block whose word0 is
+                                            // refcnt-class (5), the transfer is
+                                            // [[minted+0x3c8]] with x23 = a MINTED
+                                            // descr instance (our _PyObject_New
+                                            // descr face whose +0x3c8 = the meta's
+                                            // live dt_slots word — for the
+                                            // scalar_type minted meta that word IS
+                                            // the minted_meta base: the blr then
+                                            // jumps to minted_meta+0 = the refcnt
+                                            // bytes = exactly the observed pc/far).
+                                            let x23 = unsafe {
+                                                std::ptr::read_unaligned(
+                                                    m.add(0x10 + 23 * 8) as *const u64
+                                                )
+                                            };
+                                            if x23 > 0x10000 {
+                                                let mut x23w = [0u64; 1];
+                                                let mut x23got: u64 = 0;
+                                                let mut x23ok: i32 = 0;
+                                                unsafe {
+                                                    read_words(
+                                                        (x23 as u64).wrapping_add(0x3c8),
+                                                        x23w.as_mut_ptr(),
+                                                        &mut x23got,
+                                                        &mut x23ok,
+                                                    )
+                                                };
+                                                let x23line = if x23ok == 1 && x23w[0] > 0x10000 {
+                                                    let tgt = x23w[0] as usize;
+                                                    let mut tw = [0u64; 1];
+                                                    let mut tgot: u64 = 0;
+                                                    let mut tok: i32 = 0;
+                                                    unsafe {
+                                                        read_words(
+                                                            tgt as u64,
+                                                            tw.as_mut_ptr(),
+                                                            &mut tgot,
+                                                            &mut tok,
+                                                        )
+                                                    };
+                                                    let tcls =
+                                                        ap_ce::state::mint_snapshot_classify(tgt);
+                                                    format!(
+                                                        "[t5scalar] R35 X23TAIL x23={x23:#x} +3c8={tgt:#x} class={} w0={:#x} (refcnt-class={})\n",
+                                                        tcls.unwrap_or("unregistered"),
+                                                        if tok == 1 { tw[0] } else { 0 },
+                                                        tok == 1 && tw[0] < 0x1000,
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "[t5scalar] R35 X23TAIL x23={x23:#x} +3c8 UNREADABLE-or-small (ok={x23ok} w={:#x})\n",
+                                                        if x23ok == 1 { x23w[0] } else { 0 }
+                                                    )
+                                                };
+                                                unsafe {
+                                                    libc::write(
+                                                        2,
+                                                        x23line.as_ptr() as *const libc::c_void,
+                                                        x23line.len(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+>>>>>>> Stashed changes
                             }
                         }
                         // Full GPR dump (x0..x28, es-relative @0x10): x0 IS
@@ -698,6 +1213,71 @@ fn seed_cast_info_loop_slot(trace: bool) {
                         // Pack's rejected-object pointer survives the
                         // handler prologue.
                         let mut buf = String::new();
+<<<<<<< Updated upstream
+=======
+                        // t5-scalar R34 ARM A — THE SAVE-SLOT PROVENANCE
+                        // FRAME CHAIN (priced step 1 of NEXT-T5-SCALAR-R33.md):
+                        // sweep the stack window [sp .. sp+0x2000] per-word
+                        // (read-gated via read_words, fault-free); print every
+                        // word that looks like a numpy-image CODE pointer.
+                        // Those words are the return addresses of the foreign
+                        // numpy/CPython frames above the faulting frame — the
+                        // offline symbol-map pass resolves them into the call
+                        // chain that carries our handle. Read-only.
+                        let sp34 = sp;
+                        if sp34 > 0x10000 && (sp34 & 0xf) == 0 {
+                            let base34 = ap_ce::state::numpy_image_base();
+                            // re-resolve the shim (this scope predates the
+                            // read_words binding deeper in the handler).
+                            let name34 = b"apx_read_words\0";
+                            let h34 = unsafe {
+                                libc::dlsym(
+                                    libc::RTLD_DEFAULT,
+                                    name34.as_ptr() as *const libc::c_char,
+                                )
+                            };
+                            if base34 > 0x10000 && !h34.is_null() {
+                                let read_words34: unsafe fn(u64, *mut u64, *mut u64, *mut i32) =
+                                    unsafe { std::mem::transmute(h34) };
+                                let mut fc = String::from(
+                                    "[t5scalar] R34 FRAMECHAIN (numpy-image code words in [sp..sp+0x2000]):\n",
+                                );
+                                let mut fwin = [0u64; 4];
+                                let mut fgot: u64 = 0;
+                                let mut fok: i32 = 0;
+                                let mut nimg: usize = 0;
+                                let mut off: u64 = 0;
+                                while off < 0x2000 {
+                                    unsafe {
+                                        read_words34(
+                                            sp34.wrapping_add(off),
+                                            fwin.as_mut_ptr(),
+                                            &mut fgot,
+                                            &mut fok,
+                                        )
+                                    };
+                                    if fok == 1 {
+                                        for k in 0..4usize {
+                                            let w = fwin[k];
+                                            let wa = w as usize;
+                                            if wa >= base34 && wa < base34 + 0x400000 {
+                                                nimg += 1;
+                                                fc.push_str(&format!(
+                                                    "  sp+{off:#x} {w:#x} image+{:#x}\n",
+                                                    wa - base34
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    off += 32;
+                                }
+                                fc.push_str(&format!("  ({nimg} image words total)\n"));
+                                unsafe {
+                                    libc::write(2, fc.as_ptr() as *const libc::c_void, fc.len());
+                                }
+                            }
+                        }
+>>>>>>> Stashed changes
                         buf.push_str("[t5scalar] R30 GPR ");
                         for i in 0..29usize {
                             let v = unsafe {
@@ -1123,6 +1703,85 @@ unsafe fn scalar_type_ctor_value(
                 let signed_type = int64_singleton
                     .map(|s| unsafe { std::ptr::read_unaligned((s + 0x10) as *const usize) })
                     .filter(|t| *t > 0x1000);
+                // t5-scalar R35 — THE SCALAR-STATIC DT_SLOTS MIRROR FACE (the
+                // answer-path face, priced step 3 of NEXT-T5-SCALAR-R34.md).
+                // GROUND TRUTH (this round's instruments, 3/3 release): the
+                // crash transfer IS [[x23+0x3c8]] with x23 == x0 ==
+                // LONG_Descr (the R35 X23TAIL line names it live: +0x3c8 =
+                // walk_meta_shell, word0 = discover, refcnt-class=false) and
+                // [x0+0x3c8] reads the SAME healthy shell in the same
+                // instant — the walk-shell answer path is HEALTHY. The
+                // minted_new_handle block under the pc carries words
+                // {5, heap-ptr, 0, 0xffffffffffffff00}: an ob_refcnt=5
+                // CeObject whose word1 is an unregistered heap pointer and
+                // whose word3 is 0xff..00 — NOT the walk shell's shape and
+                // NOT any face this layer writes. The ONLY identity-pack
+                // actor whose product still reaches Pack unwalked is the
+                // SIGNED-SCALAR static (scalar_type == the PyLongArrType_Type
+                // static, base+0x2f9828): its file dt_slots (+0x3c8) is 0x0
+                // (file-verified this round) — real numpy fills it in its own
+                // legacy wrap, which never runs on our image. The R9 face
+                // minted the scalar block with ob_type = THAT static, so
+                // Pack's Py_GenericArrType-typed pass dereferences the
+                // static's dead +0x3c8 chain and lands on adjacent heap
+                // garbage (the minted-block-address transfer R31-R34
+                // classified). THE FACE (mirror of the R16 walk shells,
+                // content-gated): when the scalar_type static's +0x3c8 is
+                // dead (0 or in-image static), mirror the walk_meta shell
+                // into it — word0 = discover (code, blr-safe), +0x8 =
+                // metatype static, +0x3c8 = walk_slots, +0x30 = real setitem,
+                // +0x3a8 = the LONG singleton — the exact dtypemeta-shaped
+                // answer every descr walk (Pack's two-hop transfer, the
+                // lazy-dict walk, the setitem hop) requires. The shell is
+                // process-lifetime and shared; the store is in numpy's own
+                // mapped __DATA (writable, the same page class every repair
+                // face writes); idempotent (the dead-gate never rewrites a
+                // word numpy itself filled).
+                if let Some(st) = signed_type {
+                    let st_tail = st + 0x3c8;
+                    // SAFETY: st is numpy's mapped static (the same word the
+                    // R9 face reads its typeobj from); the plausibility gate
+                    // below classifies the live content before any store.
+                    let cur = unsafe { std::ptr::read_unaligned(st_tail as *const usize) };
+                    let base_now = ap_ce::state::numpy_image_base();
+                    let (wmeta, wslots) = ap_ce::state::numpy_walk_shells();
+                    // t5-scalar R35 (instrument-decode correction, this
+                    // round): the static's +0x3c8 live word is
+                    // base+0x932f4 — a MID-INSTRUCTION __TEXT address
+                    // (file word 0xa9017bfda9be4ff4 = stp/ldp prologue
+                    // bytes, read straddling the instruction stream). A
+                    // data walk through it reads instruction bytes as
+                    // object words — the same corruption shape the R21
+                    // file-byte decode named. The dead-gate therefore
+                    // accepts any word that is not the shell (the walk
+                    // shell is the only content that serves both walks),
+                    // and the preserved branch reports when numpy itself
+                    // already owns the word (code-gated: an in-image
+                    // ALIGNED word is treated as a numpy product and
+                    // kept).
+                    let numpy_owned = base_now > 0x10000
+                        && cur >= base_now
+                        && cur < base_now + 0x400000
+                        && cur & 0x7 == 0;
+                    if !numpy_owned && wmeta > 0x10000 {
+                        // SAFETY: st_tail is inside numpy's mapped writable
+                        // __DATA (the static band the R25/R26 repair faces
+                        // already store into); the mirror target is the
+                        // process-lifetime walk shell.
+                        unsafe {
+                            std::ptr::write_unaligned(st_tail as *mut u64, wmeta as u64);
+                        }
+                        if trace {
+                            eprintln!(
+                                "[t5scalar] R35 scalar-static dt_slots mirrored: st={st:#x} +3c8 {cur:#x} -> walk_meta {wmeta:#x} (slots={wslots:#x})"
+                            );
+                        }
+                    } else if trace {
+                        eprintln!(
+                            "[t5scalar] R35 scalar-static dt_slots preserved: st={st:#x} +3c8={cur:#x} (numpy-owned={numpy_owned} wmeta={wmeta:#x})"
+                        );
+                    }
+                }
                 // THE R12 ANCHOR (fires exactly when the signed-block face
                 // is live = the identity-pack band, pre-Pack): write the
                 // identity-stable dict block into numpy's __common cache
