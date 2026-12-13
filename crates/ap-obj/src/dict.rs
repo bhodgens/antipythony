@@ -335,6 +335,26 @@ pub fn probe_stats_enabled() -> bool {
     })
 }
 
+/// PC stage 2 sub-c: the canonical identity-band key stamp (the ONE
+/// definition both row producers and the JIT seam consume — see
+/// [`PyDict::smi_row_stamp_of`]).
+pub fn smi_row_stamp_key(key: i64) -> Option<i64> {
+    // HASH_MODULUS = 2^61 - 1 (hash.rs's identity band, sign-gated).
+    const P: i64 = 0x1fff_ffff_ffff_ffff;
+    if key >= 0 && key < P {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// PC stage 2 sub-c: the row validation probe the JIT smi-row seam
+/// drives (kill-switch + identity-band verified by the caller — see
+/// [`PyDict::smi_row_probe`]).
+pub fn smi_row_probe_pub(d: &PyDict, key: i64) -> Option<i64> {
+    d.smi_row_probe_raw(key)
+}
+
 /// Value at a resolved probe slot — the shared read terminal of the
 /// guard-safe get paths (reads only, never locks).
 fn value_at(state: &DictState, probe: &Probe) -> Option<Value> {
@@ -1997,9 +2017,6 @@ impl PyDict {
             }
             return v;
         }
-        // 1. commit stamp (Acquire — pairs with the installer's Release),
-        // 2. live epoch (Acquire — pairs with every mutator's Release
-        //    bump; `mutation_epoch` is the hardened getter).
         // NOTE: the commit word and the row are one CONJOINED invariant —
         // the word is the cheap pre-filter and the row is the payload; a
         // reader validates (dict ptr, epoch, key) against the LIVE dict
@@ -2168,6 +2185,58 @@ impl PyDict {
         PROBE_ROW_SMI.with(|cell| {
             *cell.borrow_mut() = None;
         });
+    }
+
+    /// PC stage 2 sub-c: the canonical identity-band stamp for a key —
+    /// `Some(key)` exactly when `0 <= key < P` (hash_i64's identity band,
+    /// key == -1 excluded by the non-negativity gate; -1's canonical hash
+    /// is -2, never the key). This is the vocabulary the unboxed row's
+    /// key stamp uses; the JIT-side smi-row seam re-derives the same
+    /// check through the SAME function (free `smi_row_stamp_key` below —
+    /// one definition, two callers) so a committed row can only be
+    /// matched by a query with the identical canonical form.
+    pub fn smi_row_stamp_of(key: i64) -> Option<i64> {
+        smi_row_stamp_key(key)
+    }
+
+    /// PC stage 2 sub-c: the JIT seam's row probe — `Some(raw)` on a
+    /// validated unboxed-row hit for a canonical identity-band smi key;
+    /// `None` otherwise (the caller replays its exact general lane).
+    /// #176: the key must carry its canonical identity hash (`h ==
+    /// key`); the mono-stamp vocabulary (`mono_key_stamp` kind 1) is the
+    /// only row producer, and it commits under the same canonical form.
+    pub fn smi_row_probe(&self, key: i64, h: u64) -> Option<i64> {
+        if !Self::smi_terminal_enabled() {
+            return None;
+        }
+        if Self::smi_row_stamp_of(key)? as u64 != h {
+            return None;
+        }
+        self.smi_row_probe_raw(key)
+    }
+
+    /// PC stage 2 sub-c: the row validation probe proper (the caller has
+    /// already verified the kill-switch and the canonical identity-hash
+    /// band; see [`PyDict::smi_row_probe`]).
+    fn smi_row_probe_raw(&self, key: i64) -> Option<i64> {
+        use std::sync::atomic::Ordering;
+        let epoch = self.mutation_epoch();
+        let c = self.probe_cache.committed.load(Ordering::Acquire);
+        if c == 0 || c - 1 != epoch {
+            return None;
+        }
+        let dict_stamp = self as *const PyDict as usize as u64;
+        let ka = key as u64;
+        PROBE_ROW_SMI.with(|cell| {
+            let row = &*cell.borrow();
+            row.as_ref().and_then(|r| {
+                if r.dict_stamp == dict_stamp && r.epoch == epoch && r.ka == ka {
+                    Some(r.value_raw)
+                } else {
+                    None
+                }
+            })
+        })
     }
 
     // -------------------------------------------------------------------

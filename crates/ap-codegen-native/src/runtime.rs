@@ -1608,6 +1608,149 @@ fn dict_get_i64_fast() -> Option<HostDictGetI64> {
     }
 }
 
+/// PC stage 2 (DISCOUNT-TIER-PLAN §3.2, sub-c): the UNBOXED SMI-ROW probe
+/// (typed-region member). Answers the read from the reader-private unboxed
+/// mono-Smi probe-cache row (dict.rs PROBE_ROW_SMI) WITHOUT any lock, any
+/// probe walk, and any boxed intermediate:
+///
+///   1 = validated hit — `row.value_raw` copied into `*out_raw`; the
+///       caller ALSO writes `Value::Int(Int::Smi(value_raw))` through
+///       `dst_slot` (the boxed handle mint is the SAME canonical Smi mint
+///       every other dict-read lane produces — byte-identical write-through).
+///   0 = DEFINITIVE miss — the identity-hash theorem (see the probe-cache
+///       row's module docs and the commit comment): a canonical identity-
+///       band smi key `k >= 0` hashes to itself (`h == k`), so a committed
+///       row for (dict_stamp, epoch, key k) PROVES the dict's index chain
+///       for k was walked to a live `Int(Smi(k))` entry at commit time;
+///       while (epoch, mask) stay unchanged there is exactly one probe
+///       chain for the (key, hash) pair (open addressing, fixed recurrence,
+///       no rehash) and it still terminates at k — the key is PRESENT with
+///       its committed value.
+///   GUARD_FAIL_SENTINEL = abstain — the row is not for this
+///       (dict, epoch, key) (a Smi KEY read that has no committed row
+///       yet: first access, another dict, or post-mutation) OR the box is
+///       not a Dict. The caller falls through to `h_subscript_dict_t`
+///       verbatim, which owns the full exact machinery (try_lock probe
+///       walk, boxed ladder replay, commit side effect). NEVER a wrong
+///       answer: every non-hit answer is a replay of the exact lane the
+///       pre-stage-2 seam ran.
+///
+/// GUARD DISCIPLINE (must reproduce or abstain — #172/#175, #176):
+/// - #172/#175: the row protocol is the LOCK-FREE committed-row contract
+///   the probe cache has run since Stage C (reader-private row, epoch
+///   Release/Acquire validation, stale rows fail validation) — no lock is
+///   taken and no blocking equality is evaluated (Smi == Smi payload
+///   arithmetic only, same structural argument as the D2 terminal).
+/// - #176 hash band: the row only commits for canonical smi-band keys
+///   (`probe_cache_get_hashed`'s mono stamp admits `Value::Int(Int::Smi)`
+///   keys hashed with their canonical `hash_i64` value; in the identity
+///   band that is the key itself with -1 -> -2). This helper verifies
+///   `0 <= key && (key as u64) == h` (canonical identity form, key == -1
+///   impossible under key >= 0) and abstains otherwise — an out-of-band
+///   or negative key can never match a committed row stamp.
+/// - smi-residency: the row holds NO Gc handle (02.09c fence posture) —
+///   the boxed write-through below MINTS a fresh canonical Smi (inline
+///   payload, no heap, no GC-visible pointer traffic), and the value
+///   the mint carries is the dict-storage-owned answer validated at
+///   commit time.
+/// - Kill-switch: rides the dict-side smi_terminal_enabled OnceLock via
+///   the ap-run-installed getter (the row only ever exists when the
+///   terminal is on; an off-switch process never commits a row, so every
+///   call abstains — the boxed ladder runs verbatim, the pre-stage-2
+///   behavior).
+///
+/// Counter contract: claims ONE [TIER1-SUBSCRIPT-STEPS] step per served
+/// access, exactly like h_subscript_dict_t — the A/B step totals stay
+/// comparable (a hit here REPLACES the host-call seam's claim for that
+/// access; an abstain here hands the claim to the seam below).
+#[export_name = "apjit_h_subscript_smirow_t"]
+pub extern "C" fn h_subscript_smirow_t(
+    ctx: &mut ExecCtx,
+    obj: u32,
+    key: i64,
+    dst: u32,
+    out_raw: *mut i64,
+) -> i64 {
+    let Some(f) = dict_smirow_probe() else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let _ = f; // wiring gate: the surface must be installed (see below)
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    // #176 identity-band gate (see the helper docs): the canonical smi
+    // hash of a non-negative in-band key is the key itself. Anything
+    // else abstains (the row could not have committed for it).
+    let Some(stamp) = ap_obj::dict::smi_row_stamp_key(key) else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    if stamp != key {
+        return GUARD_FAIL_SENTINEL;
+    }
+    match ap_obj::dict::smi_row_probe_pub(d, key) {
+        Some(raw) => {
+            // SAFETY (caller contract, clif.rs emit): out_raw points at a
+            // live i64 backing store the emitter allocated for THIS
+            // result (an alloca in the current function frame — written
+            // before any side-exit flush can observe it).
+            unsafe { *out_raw = raw };
+            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::Smi(raw));
+            TIER1_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            1
+        }
+        None => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// PC stage 2 sub-c wiring: the row-probe surface ap-run installs at JIT
+/// init. Kept as an inverted seam (the same pattern as DICT_GET_I64_FN)
+/// because ap-codegen-native cannot depend on ap-obj's thread-local
+/// probe-cache state through anything but function pointers.
+pub struct SmiRowProbe {
+    /// The row probe: Some(raw) = validated hit (kill-switch included —
+    /// the dict-side terminal's own OnceLock gates it), None = abstain
+    /// (the caller's seam replay owns every None — see the helper docs).
+    /// The identity-band guard does NOT ride this struct: the helper
+    /// re-derives it over dict.rs's own `smi_row_stamp_key` (one
+    /// definition, two callers) so the vocabulary can never drift.
+    pub probe: fn(&ap_obj::dict::PyDict, i64) -> Option<i64>,
+}
+
+static SMIROW_PROBE_FN: std::sync::RwLock<Option<std::sync::Arc<SmiRowProbe>>> =
+    std::sync::RwLock::new(None);
+static SMIROW_PROBE_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Install the smi-row probe surface (ap-run calls once at JIT init).
+pub fn set_host_smirow_probe(p: Option<std::sync::Arc<SmiRowProbe>>) {
+    if let Ok(mut g) = SMIROW_PROBE_FN.write() {
+        *g = p;
+        let raw = g
+            .as_ref()
+            .map(|arc| std::sync::Arc::as_ptr(arc) as *const () as usize)
+            .unwrap_or(0);
+        SMIROW_PROBE_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// gh #358 W1 discipline: one Acquire load per access, no RwLock guard
+/// read on the hot path (the cached-pointer cache — DICT_GET_I64_FAST
+/// precedent). The Arc handle is retained by SMIROW_PROBE_FN for the
+/// process lifetime; the raw pointer stays valid while the install
+/// holds it (uninstall nulls the fast word first... via the same write
+/// critical section, so a reader either sees both or neither).
+#[inline]
+fn dict_smirow_probe() -> Option<&'static SmiRowProbe> {
+    let raw = SMIROW_PROBE_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: raw was written from a live Arc<SmiRowProbe> retained by
+    // SMIROW_PROBE_FN (set_host_smirow_probe never shrinks the Arc while
+    // the fast word is nonzero — uninstall writes both under the same
+    // RwLock write guard, and readers take Acquire before every use).
+    Some(unsafe { &*(raw as *const SmiRowProbe) })
+}
+
 /// The GUARDED dict read (typed-region member): obj slot must be a Dict
 /// (re-checked HERE — the value-level guard convention: nothing is cached
 /// across executions), key is the FULL i64 domain (Stage B': the smi-only

@@ -894,6 +894,26 @@ pub fn init_tier(explicit: Option<&str>) {
             Ok(())
         }));
     }
+    // PC stage 2 sub-c: the unboxed smi-row probe surface (the typed
+    // region's INLINE first-probe member). The row only ever exists when
+    // the dict smi terminal is on (the row producers all ride the
+    // smi_terminal_enabled gate), so the kill-switch story is structural:
+    // an off-switch process never installs rows and the seam abstains on
+    // every call — the pre-stage-2 lane verbatim. APX_NO_RAW_GETITEM=1
+    // (the Stage-B' A/B lever) skips THIS install too: the seam reads the
+    // unwired pointer, abstains per access, and the full seam serves
+    // everything (the counter-parity contract stays one-claim-per-access,
+    // now owned entirely by the full seam).
+    if std::env::var("APX_NO_RAW_GETITEM").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_smirow_probe(Some(std::sync::Arc::new(
+            ap_codegen_native::runtime::SmiRowProbe {
+                // The probe proper (row validation, kill-switch included);
+                // the identity-band guard lives in the helper over dict.rs's
+                // own smi_row_stamp_key (one definition — see dict.rs).
+                probe: |d, key| ap_obj::dict::smi_row_probe_pub(d, key),
+            },
+        )));
+    }
     // pp2-tier1 (s023 finding): the FULL compare protocol seam — the
     // JIT'd h_compare routes ordering ops through compare_values_pub
     // (user_compare → __lt__/__gt__ dunders), fixing the silent
