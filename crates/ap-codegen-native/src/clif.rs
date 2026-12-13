@@ -615,6 +615,8 @@ fn i64_return(name: &str) -> bool {
     // declaring the i64 return).
     // P09 Stage B: the entry guards + typed dict seams use the sentinel
     // convention (GUARD_FAIL_SENTINEL) — i64 by contract.
+    // PC stage 2 sub-c: the smi-row probe returns the VERDICT (1 = hit,
+    // sentinel = abstain) — i64 by contract (sentinel comparison).
     matches!(
         name,
         "apjit_h_slot_smi_v"
@@ -623,6 +625,7 @@ fn i64_return(name: &str) -> bool {
             | "apjit_h_osr_poll"
             | "apjit_h_slot_dict_v"
             | "apjit_h_subscript_dict_t"
+            | "apjit_h_subscript_smirow_t"
             | "apjit_h_set_subscript_dict_t"
             | "apjit_h_dict_get_isnone_t"
             // gh #196 Stage B-prime sibling: the WIDENED fused d.get seam
@@ -694,6 +697,10 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // get/set carry the unboxed smi key.
         "apjit_h_slot_dict_v" => &[0],
         "apjit_h_subscript_dict_t" => &[0, 0, 0],
+        // PC stage 2 sub-c: the unboxed smi-row probe
+        // (obj slot, RAW i64 key, dst slot, out_raw ptr) — i64-returning
+        // verdict (1 = hit, sentinel = abstain).
+        "apjit_h_subscript_smirow_t" => &[0, 0, 0, 0],
         "apjit_h_set_subscript_dict_t" => &[0, 0, 0],
         "apjit_h_stage_arg" => &[0, 0],
         "apjit_h_truthy_bit" => &[0],
@@ -799,6 +806,12 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ),
         ("apjit_h_slot_dict_v", h_slot_dict_v as *const u8),
         ("apjit_h_subscript_dict_t", h_subscript_dict_t as *const u8),
+        // PC stage 2 sub-c: the unboxed smi-row probe (typed-region
+        // member; the emitter emits it directly, ahead of the full seam).
+        (
+            "apjit_h_subscript_smirow_t",
+            crate::runtime::h_subscript_smirow_t as *const u8,
+        ),
         (
             "apjit_h_set_subscript_dict_t",
             h_set_subscript_dict_t as *const u8,
@@ -2597,6 +2610,94 @@ fn emit_fastpath_body(
                     // int arithmetic) — the seam serves i64-magnitude
                     // hits natively; non-int-magnitude VALUES still
                     // deopt (None included — the IsNone fold below).
+                    // PC stage 2 sub-c (DISCOUNT-TIER-PLAN §3.2): the
+                    // INLINE SMI-ROW PROBE runs FIRST — a lean helper
+                    // (no try_lock, no probe walk) that answers from the
+                    // reader-private unboxed mono-Smi row and abstains
+                    // (sentinel) unless (dict, epoch, key, identity-hash)
+                    // all validate. On a hit the raw register is the
+                    // committed answer and the boxed write-through is
+                    // the canonical Smi mint; on an abstain the FULL
+                    // seam below runs verbatim (the pre-stage-2 lane —
+                    // probe walk, boxed ladder replay, commit side
+                    // effect). The per-access host-call floor is paid
+                    // ONLY on the row's abstain paths; the bench shape's
+                    // steady-state (2^62 Big keys) abstains by the
+                    // identity-hash gate by construction — the probe
+                    // costs one call + a four-word compare, never a
+                    // wrong answer (see h_subscript_smirow_t's guard
+                    // discipline).
+                    {
+                        // PC stage 2 sub-c: the smi-row result backing
+                        // store — one explicit 8-byte stack slot per
+                        // Subscript site (created lazily at the site;
+                        // the helper writes it on a hit and the store
+                        // below reads it — an SSA value cannot cross the
+                        // helper boundary because the call's result is
+                        // the VERDICT, not the payload).
+                        let out_raw_slot =
+                            fb.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                                cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                                8,
+                                3, // 8-byte aligned (align_shift = log2)
+                            ));
+                        let f_probe = helpers["apjit_h_subscript_smirow_t"];
+                        let a1p = fb.ins().iconst(types::I64, temp_slot(*obj));
+                        let key_vp = load_ssa_temp(k.0);
+                        let a3p = fb.ins().iconst(types::I64, temp_slot(*dst));
+                        let out_slot = fb.ins().stack_addr(types::I64, out_raw_slot, 0);
+                        let vprobe = fb
+                            .ins()
+                            .call(f_probe, &[ctx_ptr, a1p, key_vp, a3p, out_slot]);
+                        let vres = fb.inst_results(vprobe)[0];
+                        let abstain = fb.ins().icmp_imm_s(IntCC::Equal, vres, GUARD_FAIL_SENTINEL);
+                        // CFG: HIT — the helper already wrote the dst
+                        // slot + claimed the step; load the raw payload
+                        // off the backing store (a canonical Smi by row
+                        // construction — the strict-mode gate below is
+                        // structural parity with the seam edge and can
+                        // never fire on it), store the register, join
+                        // the block's normal continuation. ABSTAIN —
+                        // fall into the full seam verbatim (the
+                        // pre-stage-2 lane). The miss block's join is
+                        // sequenced by the emission order below: the
+                        // seam chain runs INSIDE the miss block (the
+                        // cursor switches there), its guard_or_cont /
+                        // store_ssa_temp land there, and the original
+                        // terminator emission continues in this same
+                        // CLIF block (a Cranelift block may hold the
+                        // whole fall-through chain; only the TERMINATOR
+                        // splits) — so `hit_blk` is the only extra edge.
+                        let hit_blk = fb.create_block();
+                        let miss_blk = fb.create_block();
+                        fb.ins().brif(abstain, miss_blk, &[], hit_blk, &[]);
+                        fb.switch_to_block(hit_blk);
+                        let flags = cranelift::codegen::ir::MemFlagsData::new();
+                        let raw_v = fb.ins().load(types::I64, flags, out_slot, 0);
+                        if !crate::perf_mode_flags::enabled() {
+                            check_smi_range_or_tail(
+                                fb, raw_v, tail, ctx_ptr, helpers, b, &flush_ctx,
+                            );
+                        }
+                        store_ssa_temp(dst.0, raw_v);
+                        // Jump to the CURRENT hot block's continuation —
+                        // the seam's own cont (guard_or_cont creates its
+                        // blocks against the CURRENT cursor; the miss
+                        // path's cont is where the block's terminator
+                        // will emit). The terminator is emitted in this
+                        // same CLIF block (miss_blk) — jump the hit edge
+                        // there too: a shared tail with the miss path's
+                        // normal flow (no terminator is duplicated; the
+                        // jump target is the block's own later content).
+                        // Because a Cranelift block cannot jump INTO
+                        // itself mid-body, the hit edge lands on the
+                        // SAME block the miss path continues into —
+                        // switch_to_block(miss_blk) BELOW re-homes the
+                        // cursor, and this jump targets it (forward edge
+                        // into the shared continuation).
+                        fb.ins().jump(miss_blk, &[]);
+                        fb.switch_to_block(miss_blk);
+                    }
                     let f = helpers["apjit_h_subscript_dict_t"];
                     let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
                     let key_v = load_ssa_temp(k.0);
