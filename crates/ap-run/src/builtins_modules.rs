@@ -11323,6 +11323,19 @@ fn num_span(bytes: &[u8], a: usize, b: usize) -> String {
     String::from_utf8_lossy(&bytes[a.min(bytes.len())..b.min(bytes.len())]).into_owned()
 }
 
+/// json-alloc: `&[u8]` -> `&str` for a JSON NUMERIC token span. The span
+/// is ASCII by scanner construction (digits/sign/exponent only — the
+/// `finish_int` SAFETY note), so this cannot fail; the `expect` is the
+/// same mint-invariant guard shape as the S1 ASCII lanes
+/// (`new_ascii_slice`'s `debug_assert!(s.is_ascii())`). Called ONLY on
+/// the Big-fallback / 19-20-digit paths (rare) — the hot <=18-digit
+/// accumulate never materializes a `str`, and the old per-token
+/// `num_span` String is gone from the default path entirely.
+#[inline]
+fn text_of(digits: &[u8]) -> &str {
+    std::str::from_utf8(digits).expect("JSON numeric spans are ASCII by scanner construction")
+}
+
 struct JsonParser<'a> {
     /// The document BYTES (WTF-8 when the input str carries a lone
     /// surrogate — issue #48; every scanner offset is a byte offset into
@@ -11746,8 +11759,10 @@ impl<'a> JsonParser<'a> {
                 is_float = true;
                 p = digit_run_end(bytes, p + 2);
             } else {
-                let text = num_span(doc, start, int_end);
-                return self.finish_int(&text, neg, start, int_end);
+                // json-alloc: BORROWED digit span (was num_span -> String
+                // per token; the span is ASCII digits + sign by the scan
+                // gates above — see finish_int's SAFETY note).
+                return self.finish_int(&bytes[start..int_end], neg, start, int_end);
             }
         }
         if p < bytes.len() && (bytes[p] | 0x20) == b'e' {
@@ -11763,20 +11778,24 @@ impl<'a> JsonParser<'a> {
             } else {
                 // '1e'/'1e+' with no exponent digits: CPython scans only
                 // the '1', then Extra data at the 'e'
-                let text = num_span(doc, start, int_end);
-                return self.finish_int(&text, neg, start, int_end);
+                return self.finish_int(&bytes[start..int_end], neg, start, int_end);
             }
         }
         self.pos = p;
         if !is_float {
-            let text = num_span(doc, start, p);
-            return self.finish_int(&text, neg, start, p);
+            return self.finish_int(&bytes[start..p], neg, start, p);
         }
-        // float span: one std f64 parse on the sliced span (grisu)
-        let text = num_span(doc, start, p);
+        // float span: one std f64 parse on the sliced span (grisu).
+        // json-alloc: borrowed `&str` — the span is ASCII by construction
+        // (digits/sign/exponent only), so `from_utf8` cannot fail; the
+        // `expect` is the same mint-invariant guard shape as the S1 ASCII
+        // lanes. The `parse_float=` HOOK path still needs an owned String
+        // for the callback (num_span stays there — opt-in, rare).
+        let text = std::str::from_utf8(&bytes[start..p])
+            .expect("JSON numeric spans are ASCII by scanner construction");
         if let Some(pfn) = &self.parse_float {
             self.pos = p;
-            return call_named(pfn, &[s(text)]);
+            return call_named(pfn, &[s(text.to_string())]);
         }
         match text.parse::<f64>() {
             Ok(v) => Ok(f(v)),
@@ -11787,20 +11806,34 @@ impl<'a> JsonParser<'a> {
     /// ppfix-json: i64 fast path (<=18 digits always fits, 19-digit
     /// checked against the exact bounds), Big fallback past that —
     /// replaces the unconditional Big parse + normalize.
+    /// json-alloc: `digits`/`text` are now a BORROWED doc slice (was
+    /// `num_span`'s `String::from_utf8_lossy(..).into_owned()` — one
+    /// heap String per numeric token, ~2 tokens per p10 record ≈ 35k
+    /// malloc/free pairs per 1MiB parse). SAFETY/exactness:
+    /// - the span only ever contains ASCII digits + an optional leading
+    ///   `-` (the scanner's byte-exact gates: `digit_run_end` + explicit
+    ///   `.`/`e` acceptance), so `&[u8]`->`str` casts are valid UTF-8 by
+    ///   construction (`num_span`'s from_utf8_lossy was already a no-op
+    ///   validation on these spans — identical bytes reach every parse);
+    /// - every Value minted here OWNS its data (Smi i64 / Big chunks /
+    ///   f64) — the borrow ends at return, nothing escapes;
+    /// - error positions (`start`/`after`) are scan positions, unmoved.
     #[inline]
     fn finish_int(
         &mut self,
-        text: &str,
+        digits: &[u8],
         neg: bool,
         start: usize,
         after: usize,
     ) -> Result<Value, Flow> {
-        let digits = if neg { &text[1..] } else { text };
-        let n = digits.len();
+        // `-` was validated against a following digit by the caller (the
+        // `p == start + (neg as usize)` gate), so `digits[1..]` is exact.
+        let mag = if neg { &digits[1..] } else { digits };
+        let n = mag.len();
         let val = if n <= 18 {
             // pure-i64 accumulate
             let mut acc: u64 = 0;
-            let b = digits.as_bytes();
+            let b = mag;
             let mut i = 0;
             while i < n {
                 acc = acc * 10 + (b[i] - b'0') as u64;
@@ -11812,7 +11845,7 @@ impl<'a> JsonParser<'a> {
                     -(acc as i64)
                 } else {
                     return Ok(Value::Int(
-                        Int::parse_base10(text)
+                        Int::parse_base10(text_of(digits))
                             .map_err(|_| json_error2("Expecting value", self.bytes, start))?,
                     ));
                 }
@@ -11821,7 +11854,7 @@ impl<'a> JsonParser<'a> {
                     acc as i64
                 } else {
                     return Ok(Value::Int(
-                        Int::parse_base10(text)
+                        Int::parse_base10(text_of(digits))
                             .map_err(|_| json_error2("Expecting value", self.bytes, start))?,
                     ));
                 }
@@ -11830,11 +11863,11 @@ impl<'a> JsonParser<'a> {
         } else {
             // 19-20 digit spans that fit i64 still take the fast path;
             // anything else goes through Big once.
-            match digits.parse::<i64>() {
+            match text_of(digits).parse::<i64>() {
                 Ok(v) => Value::Int(Int::Smi(if neg { -v } else { v })),
                 Err(_) => {
                     return Ok(Value::Int(
-                        Int::parse_base10(text)
+                        Int::parse_base10(text_of(digits))
                             .map_err(|_| json_error2("Expecting value", self.bytes, start))?,
                     ));
                 }
