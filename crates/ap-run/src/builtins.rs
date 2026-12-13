@@ -3010,6 +3010,15 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     return Ok(interned_type(interp, &o.name));
                 }
+                // gh #382 residual 2: the module __loader__ SourceFileLoader
+                // instances (the make_source_file_loader_instance Opaque
+                // shape) report their loader class (CPython: type(loader)
+                // is _frozen_importlib_external.SourceFileLoader).
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "SourceFileLoader" {
+                    return Ok(crate::builtins_modules::make_source_file_loader_class(
+                        "SourceFileLoader",
+                    ));
+                }
                 // gh #344: the _ctypes C-TYPE markers (_SimpleCData,
                 // Structure, Union, Array, _Pointer, CFuncPtr, CField) are
                 // C type objects in CPython — `type(_ctypes.Structure)` is
@@ -5418,6 +5427,33 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("exception")),
         builtin_marker("sys.exception"),
     );
+    // gh #382 residual 2: the oracle sys face carries the builtin-module
+    // dunder set (measured vs CPython 3.14.7): __doc__ str, __loader__ the
+    // BuiltinImporter CLASS object (type(x).__name__ == "type"),
+    // __name__/__package__ str, __spec__ a ModuleSpec face, and NO
+    // __file__/__builtins__/__cached__. Previously sys carried none of these
+    // (sys.__name__ itself was ABSENT).
+    let _ = ns.set(Value::Str(PyString::new("__name__")), Value::Str(PyString::new("sys")));
+    let _ = ns.set(Value::Str(PyString::new("__package__")), Value::Str(PyString::new("")));
+    if let Some(li) = crate::builtins_modules::current_interp() {
+        let _ = ns.set(
+            Value::Str(PyString::new("__loader__")),
+            crate::builtins::interned_type(&li, "BuiltinImporter"),
+        );
+    }
+    {
+        let spec = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
+        {
+            let a = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = a.set(Value::Str(PyString::new("name")), Value::Str(PyString::new("sys")));
+            let _ = a.set(Value::Str(PyString::new("parent")), Value::Str(PyString::new("")));
+        }
+        let _ = ns.set(Value::Str(PyString::new("__spec__")), Value::Obj(spec));
+    }
+    let _ = ns.set(
+        Value::Str(PyString::new("__doc__")),
+        Value::Str(PyString::new("This module provides access to some objects used or maintained by the\ninterpreter and to functions that interact strongly with the interpreter.\n\nDynamic objects:\n\nargv -- command line arguments; argv[0] is the script pathname if known\npath -- module search path; path[0] is the script directory, else ''\nmodules -- dictionary of loaded modules\n\ndisplayhook -- called to show results in an interactive session\nexcepthook -- called to handle any uncaught exception other than SystemExit\n  To customize printing in an interactive session or to install a custom\n  top-level exception handler, assign other functions to replace these.\n\nstdin -- standard input file object; used by input()\nstdout -- standard output file object; used by print()\nstderr -- standard error object; used for error messages\n  By assigning other file objects (or objects that behave like files)\n  it is possible to redirect all of the interpreter's I/O.\n\nlast_exc - the last uncaught exception\n  Only available in an interactive session after a\n  traceback has been printed.\nlast_type -- type of last uncaught exception\nlast_value -- value of last uncaught exception\nlast_traceback -- traceback of last uncaught exception\n  These three are the (deprecated) legacy representation of last_exc.\n\nStatic objects:\n\nbuiltin_module_names -- tuple of module names built into this interpreter\ncopyright -- copyright notice pertaining to this interpreter\nexec_prefix -- prefix used to find the machine-specific Python library\nexecutable -- absolute path of the executable binary of the Python interpreter\nfloat_info -- a named tuple with information about the float implementation.\nfloat_repr_style -- string indicating the style of repr() output for floats\nhash_info -- a named tuple with information about the hash algorithm.\nhexversion -- version information encoded as a single integer\nimplementation -- Python implementation information.\nint_info -- a named tuple with information about the int implementation.\nmaxsize -- the largest supported length of containers.\nmaxunicode -- the value of the largest Unicode code point\nplatform -- platform identifier\nprefix -- prefix used to find the Python library\nthread_info -- a named tuple with information about the thread implementation.\nversion -- the version of this interpreter as a string\nversion_info -- version information as a named tuple\n__stdin__ -- the original stdin; don't touch!\n__stdout__ -- the original stdout; don't touch!\n__stderr__ -- the original stderr; don't touch!\n__displayhook__ -- the original displayhook; don't touch!\n__excepthook__ -- the original excepthook; don't touch!\n\nFunctions:\n\ndisplayhook() -- print an object to the screen, and save it in builtins._\nexcepthook() -- print an exception and its traceback to sys.stderr\nexception() -- return the current thread's active exception\nexc_info() -- return information about the current thread's active exception\nexit() -- exit the interpreter by raising SystemExit\ngetdlopenflags() -- returns flags to be used for dlopen() calls\ngetprofile() -- get the global profiling function\ngetrefcount() -- return the reference count of object (+1)\ngetrecursionlimit() -- return the max recursion depth\ngetsizeof() -- return the size of object in bytes\ngettrace() -- get the global debug tracing function\nsetdlopenflags() -- set the flags to be used for dlopen() calls\nsetprofile() -- set the global profiling function\nsetrecursionlimit() -- set the max recursion depth\nsettrace() -- set the global debug tracing function\n")),
+    );
     let _ = m
         .module_ns
         .lock()
@@ -6891,6 +6927,15 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
                         // marker must not surface in dir() (CPython carries
                         // no such name).
                         if x.as_str() == "_ap_vendored_augmented" {
+                            continue;
+                        }
+                        // gh #382 sweep finding: CPython's module __dir__
+                        // (type.__dir__ on modules) EXCLUDES __annotations__
+                        // even when the lazy attr answers hasattr True
+                        // (oracle: hasattr(statistics, '__annotations__') is
+                        // True, '__annotations__' in dir(statistics) is
+                        // False). Hide it from dir(), keep the attr.
+                        if x.as_str() == "__annotations__" {
                             continue;
                         }
                         names.push(x.as_str().to_string());

@@ -258,6 +258,33 @@ pub(crate) fn collect(v: &Value) -> Result<Vec<Value>, Flow> {
             return Ok(out);
         }
     }
+    // gh #382 battery finding: UserNext iterators (csv._reader — __iter__
+    // returns self) answer None from .next() by design; the pull goes
+    // through pull_iter's UserNext special-case. list()/sorted() route
+    // through pull_iter and worked; starmap/islice snapshots (this fn)
+    // drained empty, silently exhausting every starmap(make_file,
+    // csv.reader(...)) row (importlib.metadata files() == []). The fresh
+    // PyIterator from user_iter_to_iterator is NOT registered (table_id
+    // None) — pull obj.__next__ directly here.
+    if let crate::iter::IterState::UserNext { obj } =
+        &*it.state.lock().unwrap_or_else(|p| p.into_inner())
+    {
+        let interp = crate::interp::current_interp_for_bindings_pub();
+        let obj = obj.clone();
+        let mut out = Vec::new();
+        loop {
+            let nf = match crate::classes::special_lookup(&interp, &obj, "__next__") {
+                Some((f, _)) => f,
+                None => break,
+            };
+            match crate::interp::call_value_pub(&interp, &nf, std::slice::from_ref(&obj), &[]) {
+                Ok(x) => out.push(x),
+                Err(Flow::Raise(e)) if e.class == "StopIteration" => break,
+                Err(other) => return Err(other),
+            }
+        }
+        return Ok(out);
+    }
     let mut out = Vec::new();
     while let Some(x) = it.next() {
         out.push(x);
@@ -1502,34 +1529,148 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
         frozen || source_backed,
         native_module_doc(name).map(|d| d.to_string()),
     );
-    if builtin_importer || io_frozen || importlib_frozen {
-        // REPLACE the Extension-instance loader the finalize default minted:
-        // CPython binds BuiltinImporter/FrozenImporter as the class itself.
-        let ldr_name = if io_frozen || importlib_frozen {
-            "FrozenImporter"
-        } else {
-            "BuiltinImporter"
-        };
-        let lv = match current_interp() {
-            Some(interp) => crate::builtins::interned_type(&interp, ldr_name),
-            None => interned_type_pub(ldr_name),
-        };
-        let _ = ns.set(s("__loader__"), lv);
-    }
-    if io_frozen || importlib_source || importlib_frozen {
-        // oracle: source/frozen loader faces carry a dict __builtins__ (the
-        // exec-globals builtins snapshot; C-accel ns never do).
-        if !ns.contains_str("__builtins__") {
-            if let Some(interp) = current_interp() {
-                let bd = PyDict::new();
-                for (k, v) in interp.builtins.items() {
-                    let _ = bd.set(k, v);
-                }
-                let _ = ns.set(s("__builtins__"), Value::Dict(bd));
+    // gh #382 residual 2 (gh #327 prior art 4d1285ef): the per-module loader
+    // face + __builtins__-dict face CPython actually reports. new_module's
+    // Frozen/Source/Extension heuristic (above) answers ExtensionFileLoader
+    // for every native face, but CPython 3.14 loads _io/errno/time/atexit/
+    // gc/marshal/_weakref/sys/... as BUILTIN (the BuiltinImporter CLASS
+    // object — type(x).__name__ == "type") and source-family faces (io,
+    // importlib*) with a __builtins__ dict. Additive union: only rows listed
+    // here override; every other face keeps the finalize posture (the
+    // differential suites pin those). Builtin/Frozen faces bind the interned
+    // class object (CPython's FrozenImporter/BuiltinImporter "instance" IS
+    // the class). Source faces bind a REAL SourceFileLoader instance (the
+    // make_source_file_loader_instance shape — an interned Type would report
+    // type(x).__name__ == "type" where CPython says "SourceFileLoader");
+    // json/re/operator already mint that shape via finalize's Source pick.
+    if let Some(ldr) = native_module_loader(name) {
+        match ldr {
+            "BuiltinImporter" | "FrozenImporter" => {
+                let lv = if let Some(interp) = crate::builtins_modules::current_interp() {
+                    crate::builtins::interned_type(&interp, ldr)
+                } else {
+                    interned_type_pub(ldr)
+                };
+                let _ = ns.set(s("__loader__"), lv);
             }
+            "SourceFileLoader" => {
+                let file = format!(
+                    "{}/{}.py",
+                    crate::embedded_stdlib::build_time_vendored_dir(),
+                    name
+                );
+                let lv = make_source_file_loader_instance(name, &file);
+                let _ = ns.set(s("__loader__"), lv);
+            }
+            _ => {}
+        }
+    }
+    if native_module_has_builtins(name) && !ns.contains_str("__builtins__") {
+        if let Some(interp) = crate::builtins_modules::current_interp() {
+            let bd = PyDict::new();
+            for (k, v) in interp.builtins.items() {
+                let _ = bd.set(k, v);
+            }
+            let _ = ns.set(s("__builtins__"), Value::Dict(bd));
         }
     }
     (m, ns)
+}
+
+/// gh #382 residual 2: the loader face CPython 3.14.7 reports per native
+/// module (oracle-captured, macOS aarch64). Rows where the oracle loader IS
+/// ExtensionFileLoader are omitted (finalize_module_face's Extension default
+/// already answers it); BuiltinImporter/FrozenImporter faces bind the
+/// interned class object; SourceFileLoader faces keep the finalize instance
+/// shape (this table only marks the faces whose DEFAULT was wrong).
+pub(crate) fn native_module_loader(name: &str) -> Option<&'static str> {
+    match name {
+        "_abc" => Some("BuiltinImporter"),
+        "_ast" => Some("BuiltinImporter"),
+        "_codecs" => Some("BuiltinImporter"),
+        "_collections" => Some("BuiltinImporter"),
+        "_colorize" => Some("SourceFileLoader"),
+        "_functools" => Some("BuiltinImporter"),
+        "_heapq" => Some("ExtensionFileLoader"),
+        "_imp" => Some("BuiltinImporter"),
+        "_io" => Some("BuiltinImporter"),
+        "_json" => Some("ExtensionFileLoader"),
+        "_opcode" => Some("BuiltinImporter"),
+        "_operator" => Some("BuiltinImporter"),
+        "_pickle" => Some("ExtensionFileLoader"),
+        "_signal" => Some("BuiltinImporter"),
+        "_sre" => Some("BuiltinImporter"),
+        "_tokenize" => Some("BuiltinImporter"),
+        "_typing" => Some("SourceFileLoader"),
+        "_warnings" => Some("BuiltinImporter"),
+        "_weakref" => Some("BuiltinImporter"),
+        "atexit" => Some("BuiltinImporter"),
+        "base64" => Some("SourceFileLoader"),
+        "bisect" => Some("SourceFileLoader"),
+        "bz2" => Some("SourceFileLoader"),
+        "errno" => Some("BuiltinImporter"),
+        "gc" => Some("BuiltinImporter"),
+        "importlib" => Some("SourceFileLoader"),
+        "importlib._abc" => Some("SourceFileLoader"),
+        "importlib._bootstrap" => Some("FrozenImporter"),
+        "importlib._bootstrap_external" => Some("SourceFileLoader"),
+        "importlib.machinery" => Some("FrozenImporter"),
+        "importlib.util" => Some("FrozenImporter"),
+        "io" => Some("FrozenImporter"),
+        "keyword" => Some("SourceFileLoader"),
+        "linecache" => Some("SourceFileLoader"),
+        "locale" => Some("SourceFileLoader"),
+        "lzma" => Some("SourceFileLoader"),
+        "marshal" => Some("BuiltinImporter"),
+        "posix" => Some("BuiltinImporter"),
+        "queue" => Some("SourceFileLoader"),
+        "stat" => Some("FrozenImporter"),
+        "string" => Some("SourceFileLoader"),
+        "struct" => Some("SourceFileLoader"),
+        "sys" => Some("BuiltinImporter"),
+        "threading" => Some("SourceFileLoader"),
+        "time" => Some("BuiltinImporter"),
+        _ => None,
+    }
+}
+
+/// gh #382 residual 2: faces whose oracle __builtins__ IS a dict (source/
+/// frozen-exec family). Additive with finalize's builtins_ref rows (json/re/
+/// operator/os) — the gate above only fires when the ns lacks the dunder.
+pub(crate) fn native_module_has_builtins(name: &str) -> bool {
+    matches!(
+        name,
+        "_ast"
+            | "_colorize"
+            | "_typing"
+            | "base64"
+            | "bisect"
+            | "bz2"
+            | "codeop"
+            | "functools"
+            | "heapq"
+            | "importlib"
+            | "importlib._abc"
+            | "importlib._bootstrap"
+            | "importlib._bootstrap_external"
+            | "importlib.machinery"
+            | "importlib.util"
+            | "io"
+            | "keyword"
+            | "linecache"
+            | "locale"
+            | "lzma"
+            | "queue"
+            | "random"
+            | "shutil"
+            | "stat"
+            | "string"
+            | "struct"
+            | "tempfile"
+            | "textwrap"
+            | "threading"
+            | "weakref"
+    )
 }
 
 /// gh #327 Class 2: curated native-face docstrings (PSF-2.0, verbatim
@@ -1596,9 +1737,11 @@ fn native_module_doc(name: &str) -> Option<&'static str> {
             "Operator interface.\n\nThis module exports a set of functions implemented in C corresponding\nto the intrinsic operators of Python.  For example, operator.add(x, y)\nis equivalent to the expression x+y.  The function names are those\nused for special methods; variants without leading and trailing\n'__' are also provided for convenience."
         }
         "hashlib" => "hashlib module - A common interface to many hash functions.\n",
+        "_hashlib" => "OpenSSL interface for hashlib module",
         "zlib" => {
             "The functions in this module allow compression and decompression using the\nzlib library, which is based on GNU zip.\n"
         }
+        "_pickle" => "Optimized C implementation for the Python pickle module.",
         "bz2" => {
             "Interface to the libbzip2 compression library.\n\nThis module provides a file interface, classes for incremental\n(de)compression, and functions for one-shot (de)compression.\n"
         }
@@ -1644,18 +1787,18 @@ fn native_module_doc(name: &str) -> Option<&'static str> {
         // os + re carry long PSF docstrings; verbatim consts below.
         "os" => OS_DOC,
         "re" => RE_DOC,
-        // gh #382 residual 3 (fix-stdlib-sweep2 ruling): the importlib-family
-        // rows — verbatim CPython 3.14.7 module __doc__ (PSF-2.0).
+        // gh #382 residual 3 (gh #327 prior art 4d1285ef native_module_doc
+        // rows): the importlib-family faces mint through new_module with no
+        // AST, so __doc__ stays None. CPython 3.14.7 docstrings, verbatim.
         "importlib" => "A pure Python implementation of import.",
-        "importlib._abc" => {
-            "Subset of importlib.abc used to reduce importlib.util imports."
-        }
+        "importlib._abc" => "Subset of importlib.abc used to reduce importlib.util imports.",
         "importlib._bootstrap" => {
             "Core implementation of import.\n\nThis module is NOT meant to be directly imported! It has been designed such\nthat it can be bootstrapped into Python as the implementation of import. As\nsuch it requires the injection of specific modules and attributes in order to\nwork. One should use importlib as the public-facing version of this module.\n\n"
         }
-        "importlib.machinery" => {
-            "The machinery of importlib: finders, loaders, hooks, etc."
+        "importlib._bootstrap_external" => {
+            "Core implementation of path-based import.\n\nThis module is NOT meant to be directly imported! It has been designed such\nthat it can be bootstrapped into Python as the implementation of import. As\nsuch it requires the injection of specific modules and attributes in order to\nwork. One should use importlib as the public-facing version of this module.\n\n"
         }
+        "importlib.machinery" => "The machinery of importlib: finders, loaders, hooks, etc.",
         "importlib.util" => "Utility code for constructing importers, etc.",
         _ => return None,
     })
@@ -3485,10 +3628,17 @@ fn build__imp(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "check_hash_based_pycs", s("default"));
     ns_const(&ns, "pyc_magic_number_token", i(3495));
     // CPython dunder trio on every module face.
-    ns_const(&ns, "__doc__", Value::None);
+    // gh #382 residual 2: the oracle _imp face is BUILTIN (loader is the
+    // BuiltinImporter class object; __doc__ the real C-module docstring) —
+    // the explicit None consts here used to defeat the new_module tables.
+    ns_const(&ns, "__doc__", s("(Extremely) low-level import machinery bits as used by importlib."));
     ns_const(&ns, "__package__", s(""));
     ns_const(&ns, "__spec__", Value::None);
-    ns_const(&ns, "__loader__", Value::None);
+    if let Some(li) = current_interp() {
+        let _ = ns.set(s("__loader__"), crate::builtins::interned_type(&li, "BuiltinImporter"));
+    } else {
+        ns_const(&ns, "__loader__", interned_type_pub("BuiltinImporter"));
+    }
     finish(m, ns)
 }
 
@@ -13348,10 +13498,23 @@ fn build_posix(_i: &crate::frame::Interpreter) -> Value {
             );
             // Mutations above run through PyDict's interior-mutability API
             // (set/pop take &self) — the Arc'd ns IS the live module_ns.
-        }
-    }
-    v
-}
+            }
+            }
+            // gh #382 residual 2: the oracle posix face is BUILTIN — loader is the
+            // BuiltinImporter class object (the build_os face's FrozenImporter pick
+            // is wrong for posix specifically).
+            if let Value::Obj(o) = &v {
+            if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            if let Some(li) = current_interp() {
+            let _ = ns.set(
+                s("__loader__"),
+                crate::builtins::interned_type(&li, "BuiltinImporter"),
+            );
+            }
+            }
+            }
+            v
+            }
 
 /// gh #212: the os/posix face expansion — the constant bands (EX_*/CLD_*/
 /// O_*/P_*/PRIO_*/SCHED_*/POSIX_SPAWN_*/F_*/ST_*/RTLD_*/SEEK_*/WEXITED
@@ -15822,6 +15985,106 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                             ("SC_SAVED_IDS", 7),
                             ("SC_PAGESIZE", 29),
                             ("SC_PAGE_SIZE", 29),
+                            // gh #382 battery finding: asyncio/selector_events
+                            // module-level `os.sysconf('SC_IOV_MAX')` (the
+                            // pdb.py `import asyncio` chain) — the pre-#382
+                            // name table lacked the darwin keys the vendored
+                            // stdlib actually queries at import (real sysconf
+                            // keys; darwin values from sys/syslimits.h).
+                            ("SC_2_CHAR_TERM", 20),
+                            ("SC_2_C_BIND", 21),
+                            ("SC_2_C_DEV", 22),
+                            ("SC_2_FORT_DEV", 23),
+                            ("SC_2_FORT_RUN", 24),
+                            ("SC_2_LOCALEDEF", 25),
+                            ("SC_2_PBS", 60),
+                            ("SC_2_PBS_ACCOUNTING", 62),
+                            ("SC_2_PBS_CHECKPOINT", 66),
+                            ("SC_2_PBS_LOCATE", 61),
+                            ("SC_2_PBS_MESSAGE", 63),
+                            ("SC_2_PBS_QUERY", 64),
+                            ("SC_2_SW_DEV", 26),
+                            ("SC_2_UPE", 27),
+                            ("SC_2_VERSION", 19),
+                            ("SC_ASYNCHRONOUS_IO", 12),
+                            ("SC_ATEXIT_MAX", 87),
+                            ("SC_BARRIERS", 81),
+                            ("SC_BC_BASE_MAX", 34),
+                            ("SC_BC_DIM_MAX", 35),
+                            ("SC_BC_SCALE_MAX", 36),
+                            ("SC_BC_STRING_MAX", 37),
+                            ("SC_CHAR_BIT", 8),
+                            ("SC_CHARCLASS_NAME_MAX", 88),
+                            ("SC_CLOCKS_PER_SEC", 92),
+                            ("SC_COLL_WEIGHTS_MAX", 42),
+                            ("SC_DELAYTIMER_MAX", 26),
+                            ("SC_EXPR_NEST_MAX", 41),
+                            ("SC_FSYNC", 15),
+                            ("SC_GETGR_R_SIZE_MAX", 70),
+                            ("SC_GETPW_R_SIZE_MAX", 71),
+                            ("SC_HOST_NAME_MAX", 72),
+                            ("SC_IOV_MAX", 56),
+                            ("SC_IPV6", 83),
+                            ("SC_JOB_CONTROL", 6),
+                            ("SC_LINE_MAX", 43),
+                            ("SC_LOGIN_NAME_MAX", 73),
+                            ("SC_MAPPED_FILES", 16),
+                            ("SC_MEMLOCK", 17),
+                            ("SC_MEMLOCK_RANGE", 18),
+                            ("SC_MEMORY_PROTECTION", 19),
+                            ("SC_MESSAGE_PASSING", 21),
+                            ("SC_MONOTONIC_CLOCK", 84),
+                            ("SC_MQ_OPEN_MAX", 22),
+                            ("SC_MQ_PRIO_MAX", 23),
+                            ("SC_NPROCESSORS_CONF", 57),
+                            ("SC_NPROCESSORS_ONLN", 58),
+                            ("SC_NZERO", 93),
+                            ("SC_OPEN_MAX", 5),
+                            ("SC_PRIORITY_SCHEDULING", 31),
+                            ("SC_RAW_SOCKETS", 85),
+                            ("SC_READER_WRITER_LOCKS", 80),
+                            ("SC_REALTIME_SIGNALS", 30),
+                            ("SC_REGEXP", 89),
+                            ("SC_RTSIG_MAX", 31),
+                            ("SC_SEM_NSEMS_MAX", 32),
+                            ("SC_SEM_VALUE_MAX", 33),
+                            ("SC_SEMAPHORES", 34),
+                            ("SC_SHARED_MEMORY_OBJECTS", 35),
+                            ("SC_SHELL", 90),
+                            ("SC_SIGQUEUE_MAX", 36),
+                            ("SC_SPAWN", 86),
+                            ("SC_SPIN_LOCKS", 79),
+                            ("SC_STACK_PROTECT", 59),
+                            ("SC_STREAM_MAX", 24),
+                            ("SC_SYNCHRONIZED_IO", 14),
+                            ("SC_THREADS", 41),
+                            ("SC_THREAD_ATTR_STACKADDR", 42),
+                            ("SC_THREAD_ATTR_STACKSIZE", 43),
+                            ("SC_THREAD_CPUTIME", 84),
+                            ("SC_THREAD_DESTRUCTOR_ITERATIONS", 57),
+                            ("SC_THREAD_KEYS_MAX", 58),
+                            ("SC_THREAD_PRIORITY_SCHEDULING", 67),
+                            ("SC_THREAD_PRIO_INHERIT", 64),
+                            ("SC_THREAD_PRIO_PROTECT", 65),
+                            ("SC_THREAD_PROCESS_SHARED", 63),
+                            ("SC_THREAD_SAFE_FUNCTIONS", 68),
+                            ("SC_THREAD_STACK_MIN", 75),
+                            ("SC_THREAD_THREADS_MAX", 74),
+                            ("SC_TIMEOUTS", 82),
+                            ("SC_TIMER_MAX", 25),
+                            ("SC_TIMERS", 13),
+                            ("SC_TTY_NAME_MAX", 76),
+                            ("SC_TYPED_MEMORY_OBJECTS", 87),
+                            ("SC_TZNAME_MAX", 27),
+                            ("SC_V6_ILP32_OFF32", 93),
+                            ("SC_V6_ILP32_OFFBIG", 94),
+                            ("SC_V6_LP64_OFF64", 95),
+                            ("SC_V6_LPBIG_OFFBIG", 96),
+                            ("SC_VERSION", 8),
+                            ("SC_XBS5_ILP32_OFF32", 93),
+                            ("SC_XBS5_ILP32_OFFBIG", 94),
+                            ("SC_XBS5_LP64_OFF64", 95),
+                            ("SC_XBS5_LPBIG_OFFBIG", 96),
                         ];
                         match names.iter().find(|(n, _)| *n == kn) {
                             Some((_, v)) => *v,
@@ -29352,6 +29615,26 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                                 let _ = f.flush();
                             }
                         }
+                        // gh #382 battery finding: a PATH-backed write stream
+                        // must land the bytes on disk at every write() — the
+                        // differential corpus (importlib.metadata gh222,
+                        // pdb/asyncio) writes files via expression-statement
+                        // `open(...).write(...)` with NO close()/flush(), and
+                        // reads them back through a fresh handle in the next
+                        // statement (CPython's GC-finalizer closes the
+                        // orphaned file object at statement end; our GC does
+                        // not run close()). Eager write-through keeps the
+                        // observable file face CPython-exact for every read
+                        // shape; close() still does the wholesale <buf>
+                        // rewrite (append/'rb+' semantics unchanged).
+                        else {
+                            use std::io::{Seek, SeekFrom, Write};
+                            if let Ok(mut f) = std::fs::File::create(p.as_str()) {
+                                let _ = f.seek(SeekFrom::Start(0));
+                                let _ = f.write_all(&payload);
+                                let _ = f.flush();
+                            }
+                        }
                         return Ok(i(if is_bytes_stream {
                             n as i64
                         } else {
@@ -29511,8 +29794,42 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     vec![s("fileno")],
                 )))
             }
-            // flush(): no-op (write-mode disk flush rides close()).
-            "flush" => Ok(Value::None),
+            // gh #382 battery finding: flush() on a PATH-backed write stream
+            // must push the buffered bytes to disk (importlib.metadata's
+            // PathDistribution.read_text raced the on-close write; CPython
+            // flushes at every flush()/buffered-write boundary). No-<path>
+            // streams (BytesIO/StringIO/fd-backed) keep the no-op.
+            "flush" => {
+                let path_v: Option<Value> = {
+                    if let Value::Obj(o) = required(args, "flush")? {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.get(&s("<path>")).map(|x| x.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(Value::Str(p)) = path_v {
+                    if let Value::Obj(o) = required(args, "flush")? {
+                        // The stream's LIVE buffer is the <buf> attr; the
+                        // pos is the STREAM position (== buf len for append-
+                        // mode writes). Rewrite the whole file from the buf
+                        // (a flush IS the buffered-write boundary; CPython's
+                        // BufferedWriter flush() pushes the whole buffer).
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let buf = match a.get(&s("<buf>")) {
+                            Some(Value::Bytes(b)) => b.as_ref().clone(),
+                            _ => Vec::new(),
+                        };
+                        drop(a);
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p.as_str()) {
+                            let _ = f.write_all(&buf);
+                            let _ = f.flush();
+                        }
+                    }
+                }
+                Ok(Value::None)
+            }
             // gh #325 (zipfile.ZipExtFile init probes fileobj.seekable()):
             // in-memory streams are seekable/readable; writable depends on
             // the stream being write-open (BytesIO always is).
