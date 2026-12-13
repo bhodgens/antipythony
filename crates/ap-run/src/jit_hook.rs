@@ -1753,16 +1753,26 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
             .unwrap_or(&std::ptr::null())
     });
     if !installed.is_null() {
-        // Leaf 4 (fused-loop): the thrash gate. A typed OSR body that
-        // guard-fails on every transfer accumulates h_deopt_note notes into
-        // the deopt.rs machine; once that fn_key pins Disabled the entry
-        // stops being handed out — the shape stays boxed instead of paying
-        // transfer+guard per re-entry. Fail-open: any state except Disabled
-        // keeps the entry (a Deferred fn still OSRs; only the final pin
-        // cuts it off — same finality as the tier-1 dispatch gate).
-        if ap_codegen_native::deopt::state_of(fn_key)
-            == ap_codegen_native::deopt::TierState::Disabled
-        {
+        // Leaf 4 (fused-loop) + stage-3 C2 (per-header keying): the
+        // thrash gate. A typed OSR body that guard-fails on every
+        // transfer accumulates h_deopt_note notes into the deopt.rs
+        // machine; once that site pins Disabled the entry stops being
+        // handed out — the shape stays boxed instead of paying
+        // transfer+guard per re-entry. KEY SYMMETRY: this poll IS a
+        // loop-header site, so it pins/consumes under
+        // DeoptKey::Header(fn_key, header) — a guard-failing loop pins
+        // only its own header, not the whole function. Fail-open on
+        // BOTH levels: (a) any state except Disabled keeps the entry
+        // (a Deferred site still OSRs; only the final pin cuts it off
+        // — same finality as the tier-1 dispatch gate), (b) the Fn
+        // fallback keeps a legacy fn-level pin (pre-stage-3 note
+        // traffic, or any fn with no header keying) effective too.
+        let header_pinned = ap_codegen_native::deopt::state_of_keyed(
+            &ap_codegen_native::deopt::DeoptKey::Header(fn_key, header),
+        ) == ap_codegen_native::deopt::TierState::Disabled;
+        let fn_pinned = ap_codegen_native::deopt::state_of(fn_key)
+            == ap_codegen_native::deopt::TierState::Disabled;
+        if header_pinned || fn_pinned {
             return std::ptr::null();
         }
         return installed;
