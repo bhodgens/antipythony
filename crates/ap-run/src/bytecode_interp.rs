@@ -1018,11 +1018,22 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
     }
     // CPython identity pin: a fresh BoundMethod per read (d.get is d.get
     // is False) — never memoize. Same mint site as the walk's arm.
-    // Mint name: the walk's arm answers the value-table families with the
-    // DOTTED marker ("pystr.startswith" — native_attr's exact mint; the
+    // Mint name: the walk's arm answers ALL the value-table families with
+    // the DOTTED marker ("pystr.startswith" AND "pydict.update" —
+    // native_attr's exact mint at builtins_modules type_tag arm; the
     // BoundMethod call route dispatches dotted markers through
-    // call_named_kw -> call_builtin_values). list/dict/set families keep
-    // the BARE name (methods::call_method's own arms answer those).
+    // call_named_kw -> call_builtin_values with the receiver riding
+    // args[0] AND the kwargs slice intact). gh #391: list/dict/set used
+    // to keep the BARE name on the theory that methods::call_method's own
+    // arms answer them — true for POSITIONAL calls only. A kwarg'd call
+    // (d.update(x=1), vars(self).update(...) in vendored
+    // importlib.metadata EntryPoint.__init__) hit call_method_kw, which
+    // has no "update"/"setdefault" arm, fell past the dotted dispatch
+    // (bare name), and landed on the user-method path with func=None ->
+    // 'NoneType' object is not callable on every call AFTER the
+    // auto-promote threshold moved the body to bytecode dispatch (the
+    // entry_points(group=...) empty-list shape). Mint the same dotted
+    // marker the tree tier mints — one dispatch shape, kwargs included.
     let dotted = matches!(
         obj,
         Value::Str(_)
@@ -1031,6 +1042,10 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
             | Value::Bool(_)
             | Value::Float(_)
             | Value::Tuple(_)
+            | Value::Dict(_)
+            | Value::List(_)
+            | Value::Set(_)
+            | Value::Frozen(_)
     );
     let mint_name = match obj {
         Value::Str(_) => format!("pystr.{name}"),
@@ -1038,6 +1053,9 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
         Value::Int(_) | Value::Bool(_) => format!("pyint.{name}"),
         Value::Float(_) => format!("pyfloat.{name}"),
         Value::Tuple(_) => format!("pytuple.{name}"),
+        Value::Dict(_) => format!("pydict.{name}"),
+        Value::List(_) => format!("pylist.{name}"),
+        Value::Set(_) | Value::Frozen(_) => format!("pyset.{name}"),
         _ => name.to_string(),
     };
     let m = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, mint_name, obj.clone());
