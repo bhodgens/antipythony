@@ -469,12 +469,16 @@ pub fn init_tier(explicit: Option<&str>) {
                 ));
             }
         };
-        // V053: identity-before-equality for NaN keys (floats are inline
-        // copies in the Value repr — any stored NaN key answers a NaN
-        // lookup). Same documented approximation as subscript_get.
+        // gh #392: identity-before-equality for NaN keys — CPython's
+        // lookdict pointer terminal, anchor form (see methods::subscript_get,
+        // the same scan the tree-walker runs before get_hashed).
         if matches!(k, Value::Float(f) if f.is_nan()) {
             for (kk, v) in d.items() {
-                if matches!(kk, Value::Float(f) if f.is_nan()) {
+                if let Some((ka, qa)) = ap_obj::dict::nan_identity_pair(&kk, k) {
+                    if ka == qa {
+                        return Ok(v);
+                    }
+                } else if crate::interp::value_is_pub(&kk, k) {
                     return Ok(v);
                 }
             }

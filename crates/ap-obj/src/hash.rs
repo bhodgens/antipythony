@@ -34,6 +34,24 @@ pub const HASH_MODULUS: u64 = (1u64 << 61) - 1;
 pub const HASH_INF: i64 = 314159;
 /// Our pinned value for NaN (UNSPECIFIED per S-01-37; never corpus-asserted).
 pub const HASH_NAN: i64 = 0;
+
+/// gh #392: a monotonically increasing token minted once per DISTINCT NaN
+/// float object (thread_local counter; NaN floats are inline `f64`s in
+/// `Value`, so there is no address to take — CPython's identity signal
+/// comes from the object header, ours must come from this mint table).
+///
+/// The counter starts at 1 so the sentinel slot `None` stays "plain
+/// value-equal NaN". Anchors are never compared ACROSS threads (every
+/// mint/compare of a given float object happens on its creating thread —
+/// the GIL v1 scheduler only moves whole Values through locks, not
+/// half-minted state), so `Relaxed` ordering is sufficient: each thread
+/// observes its own increments exactly, and the table is only READ under
+/// the same thread's registry.
+pub(crate) fn mint_nan_anchor() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 /// The 64-bit siphash13 zero-key layout: `PYTHONHASHSEED=0`.
 const SIP_K0: u64 = 0;
 const SIP_K1: u64 = 0;

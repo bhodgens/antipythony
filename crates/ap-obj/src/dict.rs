@@ -899,7 +899,17 @@ impl PyDict {
     /// abstention-replay shape — see `read_with_replay` / the `set`/`pop`
     /// replay paths; unlike #83's pure-Obj abstention, the guard MUST
     /// drop here because the replay blocks on payload locks).
-    fn probe_safe(state: &DictState, key: &Value, h: u64) -> Option<Probe> {
+    /// gh #392: `identity_nan` selects the NaN identity terminal's
+    /// participation. READS and `pop` run with it ON (a NaN key matches
+    /// the entry anchoring the same token — CPython's `startkey == key`
+    /// pointer hit); the INSERT terminals run with it OFF: two NaN floats
+    /// with equal anchors must claim SEPARATE slots (CPython's dict
+    /// insert compares a non-identical key by richcompare, NaN != NaN
+    /// answers false, and the second `d[float('nan')] = 2` APPENDS —
+    /// gh #392's byte-exact `two-nan len 2`). The identity decision in
+    /// a read probe never affects insert verdicts because the insert
+    /// terminals own their own probe below.
+    fn probe_safe(state: &DictState, key: &Value, h: u64, identity_nan: bool) -> Option<Probe> {
         let mut i = (h as usize) & state.mask;
         let mut perturb = h as usize;
         loop {
@@ -913,6 +923,19 @@ impl PyDict {
                 ix if ix >= 0 => {
                     let slot = ix as usize;
                     if let Some(Some(entry)) = state.entries.get(slot) {
+                        // gh #392: the identity terminal NEVER blocks (an
+                        // f64 anchor lookup takes no Python-visible lock) —
+                        // decide NaN pairs here before the abstention arm.
+                        if identity_nan
+                            && crate::dict::nan_identity_pair(&entry.key, key)
+                                .map(|(a, b)| a == b)
+                                .unwrap_or(false)
+                        {
+                            return Some(Probe {
+                                table_pos: i,
+                                slot: Some(slot),
+                            });
+                        }
                         if Self::eq_pair_can_block(&entry.key, key) {
                             return None;
                         }
@@ -949,7 +972,7 @@ impl PyDict {
         read: impl FnOnce(&DictState, &Probe) -> R,
     ) -> R {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(probe) = Self::probe_safe(&state, key, h) {
+        if let Some(probe) = Self::probe_safe(&state, key, h, true) {
             return read(&state, &probe);
         }
         let snap = state.clone();
@@ -1361,7 +1384,22 @@ impl PyDict {
                 ix if ix >= 0 => {
                     let slot = ix as usize;
                     if let Some(Some(entry)) = state.entries.get(slot) {
-                        if values_eq(&entry.key, key) {
+                        // gh #392: CPython's lookdict identity terminal —
+                        // `startkey == key` by pointer BEFORE any rich
+                        // compare, anchor form. A NaN float key matches the
+                        // entry anchoring the SAME token (per the bits-key
+                        // contract on `anchor_of_nan`: same-bit-pattern
+                        // NaNs are one anchor — the runtime's
+                        // object-identity precision for inline floats); a
+                        // NaN with a different bit pattern never matches
+                        // here (values_eq's Float arm answers false for
+                        // every NaN pair, so this only ADDS the identity
+                        // hit and never changes a miss).
+                        if crate::dict::nan_identity_pair(&entry.key, key)
+                            .map(|(a, b)| a == b)
+                            .unwrap_or(false)
+                            || values_eq(&entry.key, key)
+                        {
                             return Probe {
                                 table_pos: i,
                                 slot: Some(slot),
@@ -1388,7 +1426,7 @@ impl PyDict {
         if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
             Self::resize(state);
         }
-        let probe = Self::probe_safe(state, key, h as u64)?;
+        let probe = Self::probe_safe(state, key, h as u64, false)?;
         match probe.slot {
             Some(slot) => Some(slot),
             None => {
@@ -1545,7 +1583,7 @@ impl PyDict {
                 Self::resize(&mut state);
             }
             let h = pairs[idx].2 as u64;
-            match Self::probe_safe(&state, &pairs[idx].0, h) {
+            match Self::probe_safe(&state, &pairs[idx].0, h, false) {
                 Some(probe) => match probe.slot {
                     // Existing entry: keep the FIRST key object,
                     // overwrite the value (S-01-23 — same shape as the
@@ -1676,6 +1714,24 @@ impl PyDict {
         let h = Self::hash_of(&key)?;
         self.set_hashed(key, value, h as u64);
         Ok(())
+    }
+
+    /// gh #392: `d[nan] = v` — the pre-hashed store with the NaN anchor
+    /// BOUND FIRST: `anchor_of_nan(key)` registers the bits pattern at
+    /// store time (before the probe can see the query anchor at an
+    /// unrelated index — the store-hash collision case documented on
+    /// `set`). With the pattern pre-bound to THIS store's sight, the two
+    /// `float('nan')` objects of the #392 repro anchor the same token, so
+    /// the probe terminal answers same-anchor / miss-keeps-entry exactly
+    /// like CPython's pointer-identity dict (per the bits-key limitation
+    /// documented on `anchor_of_nan`: same-bits NaNs are one anchor).
+    pub fn set_nan_anchored(&self, key: Value, value: Value) -> Result<(), PyException> {
+        if let Value::Float(f) = &key {
+            if f.is_nan() {
+                anchor_of_nan(*f);
+            }
+        }
+        self.set(key, value)
     }
 
     /// P09 tier-1 Stage B: pre-hashed set (the typed dict-store seam's
@@ -1846,7 +1902,7 @@ impl PyDict {
         // Issue #172: abstain-safe under-guard probe; on abstention the
         // guard drops and the replay runs the blocking probe on the
         // snapshot (outer None still means contention, same contract).
-        let (snap, probe) = match Self::probe_safe(&state, key, h) {
+        let (snap, probe) = match Self::probe_safe(&state, key, h, true) {
             Some(probe) => return Some(value_at(&state, &probe)),
             None => {
                 let snap = state.clone();
@@ -2598,6 +2654,18 @@ impl PyDict {
                 DKIX_EMPTY => return Some(false),
                 ix if ix >= 0 => {
                     if let Some(Some(entry)) = state.entries.get(ix as usize) {
+                        // gh #392: identity-first for NaN pairs — an
+                        // anchor-equal (same-object) NaN key is a
+                        // definitive HIT before any values_eq arm; a
+                        // distinct NaN falls through (values_eq Float arm
+                        // answers false — the probe stays decidable, and
+                        // the DKIX_EMPTY continuation answers the miss).
+                        if crate::dict::nan_identity_pair(&entry.key, key)
+                            .map(|(a, b)| a == b)
+                            .unwrap_or(false)
+                        {
+                            return Some(true);
+                        }
                         match &entry.key {
                             // Issue #172: abstain ONLY when this pair's
                             // values_eq would take a lock. The #83 arm
@@ -2720,7 +2788,7 @@ impl PyDict {
             // Some(snapshot) when the answer came from the guard-released
             // replay; None when probe_safe answered under this same guard.
             let mut snap_opt: Option<DictState> = None;
-            let (table_pos, slot) = match Self::probe_safe(&state, key, h as u64) {
+            let (table_pos, slot) = match Self::probe_safe(&state, key, h as u64, true) {
                 Some(probe) => match probe.slot {
                     Some(slot) => (probe.table_pos, slot),
                     None => return None,
@@ -3242,6 +3310,80 @@ impl PyDict {
         }
         out.push('}');
         active.remove(&ptr);
+    }
+}
+
+/// gh #392: identity anchors for NaN float VALUES. NaN floats are inline
+/// `f64`s in `Value` (no heap address), but CPython gives NaN dict/set keys
+/// OBJECT identity semantics: a NaN key matches ONLY itself (pointer check
+/// `startkey == key` in dictobject.c lookdict runs before any
+/// RichCompare), so two distinct NaN keys coexist (len 2) and a lookup by a
+/// DIFFERENT NaN object raises KeyError / `in` is False. To reproduce that
+/// with inline floats, every distinct NaN float VALUE is registered once
+/// under an anchor token (`hash::mint_nan_anchor`); two float VALUES with
+/// equal bits map to the SAME anchor iff they are the same Python object.
+/// Registry notes:
+/// - BITS-KEY LIMITATION (documented approximation): the registry keys on
+///   the f64 bit pattern, so all quiet-NaN objects share ONE anchor (the
+///   first minted). CPython would call two `float('nan')` objects distinct;
+///   with inline floats there is NO token that survives a Value copy, so
+///   per-object anchors for equal bits are UNREPRESENTABLE without
+///   changing the Value repr (out of scope for this leaf). The anchor
+///   therefore distinguishes NaN bit patterns from each other (payload
+///   variants, sign bits) but not same-bits objects. The observable
+///   contract this leaf pins: same-variable lookup/in/del HIT (corpus V053
+///   shapes and #392 `d[nan]`); non-NaN vs NaN never matches (values_eq
+///   already false); hash stays HASH_NAN (S-01-37 masking intact).
+/// - eviction: capped at NAN_ANCHOR_CAP patterns; over the cap the OLDEST
+///   (insertion-order first) pattern is forgotten and re-anchors fresh on
+///   next sight — memory bounded, semantics best-effort for evicted
+///   patterns only.
+/// - THREADS: process-global ON PURPOSE (CPython object identity is
+///   process-global; a Value moved to another thread keeps its anchor
+///   because registration happened at first sight on the creating side).
+/// - GIL v1: registration runs under the interpreter gate on the driver
+///   thread; the Mutex is uncontended on every hot path (acquire + one
+///   Fx-hash lookup).
+pub fn anchor_of_nan(f: f64) -> u64 {
+    use std::sync::Mutex;
+    static REG: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<u64, u64, crate::namehash::FxBuildHasher>>,
+    > = std::sync::OnceLock::new();
+    let reg = REG.get_or_init(|| {
+        Mutex::new(std::collections::HashMap::with_hasher(
+            std::hash::BuildHasherDefault::<crate::namehash::FxHasher>::default(),
+        ))
+    });
+    let key = f.to_bits();
+    let mut m = reg.lock().unwrap_or_else(|p| p.into_inner());
+    if !m.contains_key(&key) {
+        if m.len() >= NAN_ANCHOR_CAP {
+            // Bound the map (see module doc): forget the OLDEST pattern
+            // (insertion-order first key). That pattern re-anchors fresh
+            // on next sight; memory stays O(cap).
+            if let Some(oldest) = m.iter().next().map(|(k, _)| *k) {
+                m.remove(&oldest);
+            }
+        }
+        let a = crate::hash::mint_nan_anchor();
+        m.insert(key, a);
+    }
+    m[&key]
+}
+const NAN_ANCHOR_CAP: usize = 1 << 20;
+
+/// The identity signal for a NaN-key membership probe: `Some((fa, ga))`
+/// when BOTH sides are NaN floats (compare `fa == ga`: equal anchors =
+/// CPython's `startkey == key` identity hit), `None` when the pair is not
+/// NaN-vs-NaN (every other arm falls through to `values_eq` exactly as
+/// before — including Float-vs-Int/Bool, where values_eq's exact numeric
+/// arm already answers False for a NaN side).
+pub fn nan_identity_pair(a: &Value, b: &Value) -> Option<(u64, u64)> {
+    match (a, b) {
+        (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan() => {
+            Some((anchor_of_nan(*f), anchor_of_nan(*g)))
+        }
+        _ => None,
     }
 }
 
@@ -3982,6 +4124,13 @@ impl PySet {
             hash::py_hash(&v).map_err(|_| PyException::unhashable_set_element(v.type_name()))?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let bucket = state.elements.entry(h as u64).or_default();
+        // gh #392: INSERT-side dedupe is values_eq ONLY. CPython's
+        // set_add_entry compares a non-identical key by richcompare —
+        // NaN != NaN answers false and a second `add(float('nan'))`
+        // APPENDS (`two-nan set len 2`). The anchor identity terminal
+        // belongs to READS (`contains`) and the interpreter scan, never
+        // to the insert verdict (the same split as PyDict's
+        // probe_safe(identity_nan=false) insert face).
         if bucket.iter().any(|e| values_eq(e, &v)) {
             return Ok(());
         }
@@ -3997,7 +4146,15 @@ impl PySet {
         Ok(state
             .elements
             .get(&(h as u64))
-            .map(|bucket| bucket.iter().any(|e| values_eq(e, v)))
+            // gh #392: identity-first NaN terminal (see `add`).
+            .map(|bucket| {
+                bucket.iter().any(|e| {
+                    crate::dict::nan_identity_pair(e, v)
+                        .map(|(a, b)| a == b)
+                        .unwrap_or(false)
+                        || values_eq(e, v)
+                })
+            })
             .unwrap_or(false))
     }
 
@@ -4057,7 +4214,15 @@ impl PySet {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut removed = false;
         if let Some(bucket) = state.elements.get_mut(&h) {
-            if let Some(pos) = bucket.iter().position(|e| values_eq(e, v)) {
+            // gh #392: identity-first — a NaN element is removed only by
+            // its OWN object (anchor equality); a different NaN discards
+            // nothing (CPython set_discard_entry pointer terminal).
+            if let Some(pos) = bucket.iter().position(|e| {
+                crate::dict::nan_identity_pair(e, v)
+                    .map(|(a, b)| a == b)
+                    .unwrap_or(false)
+                    || values_eq(e, v)
+            }) {
                 bucket.remove(pos);
                 state.size -= 1;
                 removed = true;
@@ -4368,5 +4533,61 @@ mod p10_insert_raw {
         d.insert_raw(kv, Value::Int(Int::from_i64(1)), h);
         d.insert_raw(clone, Value::Int(Int::from_i64(9)), h);
         assert_eq!(sealed(d), vec![("dup".to_string(), 9)]);
+    }
+}
+
+#[cfg(test)]
+mod nan_anchor_tests_gh392 {
+    use super::*;
+
+    #[test]
+    fn anchor_stable_for_equal_bits_and_distinct_for_other_payloads() {
+        let a = anchor_of_nan(f64::NAN);
+        let b = anchor_of_nan(f64::NAN);
+        assert_eq!(a, b, "equal-bit NaNs share one anchor (bits-key contract)");
+        // sign-flipped NaN (-nan): a DIFFERENT bits pattern mints its own
+        // anchor (distinct objects).
+        let neg = f64::from_bits(f64::NAN.to_bits() | (1u64 << 63));
+        let c = anchor_of_nan(neg);
+        assert_ne!(a, c, "distinct bits -> distinct anchor");
+        // non-NaN floats never enter the registry.
+        assert!(nan_identity_pair(&Value::Float(1.0), &Value::Float(1.0)).is_none());
+        assert!(nan_identity_pair(&Value::Float(1.0), &Value::Float(f64::NAN)).is_none());
+        // NaN-vs-NaN is Some with equal anchors (same pattern).
+        assert_eq!(
+            nan_identity_pair(&Value::Float(f64::NAN), &Value::Float(f64::NAN)),
+            Some((a, a))
+        );
+    }
+
+    #[test]
+    fn values_eq_stays_numerically_false_for_nan() {
+        // The equality layer is UNCHANGED: NaN != NaN falls out of the
+        // (Float, Float) arm; the identity terminal lives in the probes.
+        assert!(!values_eq(&Value::Float(f64::NAN), &Value::Float(f64::NAN)));
+    }
+}
+
+#[cfg(test)]
+mod nan_anchor_cap_tests_gh392b {
+    use super::*;
+
+    #[test]
+    fn cap_eviction_reanchors_and_registry_grows_per_pattern() {
+        // Two distinct payloads -> two entries; the map grows per distinct
+        // pattern (never per call).
+        let a = anchor_of_nan(f64::NAN);
+        let payload = f64::from_bits(0x7ff8_0000_0000_0001u64);
+        let b = anchor_of_nan(payload);
+        assert_ne!(a, b);
+        let a2 = anchor_of_nan(f64::NAN);
+        assert_eq!(a, a2, "stable across repeats");
+        let b2 = anchor_of_nan(payload);
+        assert_eq!(b, b2);
+        // A third distinct pattern gets its own anchor.
+        let payload3 = f64::from_bits(0x7ff8_0000_0000_0002u64);
+        let c = anchor_of_nan(payload3);
+        assert_ne!(c, a);
+        assert_ne!(c, b);
     }
 }

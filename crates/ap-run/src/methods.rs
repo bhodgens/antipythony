@@ -461,13 +461,23 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     ));
                 }
             };
-            // Identity-before-equality for NaN keys (V053): floats are
-            // inline copies in our Value repr, so object identity is
-            // unobservable — any stored NaN key answers a NaN lookup.
-            // Documented approximation (same variable in the corpus).
+            // gh #392: identity-before-equality for NaN keys — CPython's
+            // lookdict pointer terminal, anchor form. A NaN key lookup
+            // answers ONLY the entry whose key anchors the SAME token
+            // (anchor equality; per the registry's bits-key contract on
+            // `anchor_of_nan`, same-bit-pattern NaNs are one anchor —
+            // the runtime's object-identity precision for inline floats).
+            // A NaN with a DIFFERENT bit pattern falls through and raises
+            // KeyError via the get_hashed miss below (values_eq's Float
+            // arm answers false for every NaN pair). V053's
+            // any-NaN-matches-any-NaN approximation is retired.
             if matches!(key, Value::Float(f) if f.is_nan()) {
                 for (k, v) in d.items() {
-                    if matches!(k, Value::Float(f) if f.is_nan()) {
+                    if let Some((ka, qa)) = ap_obj::dict::nan_identity_pair(&k, key) {
+                        if ka == qa {
+                            return Ok(v);
+                        }
+                    } else if crate::interp::value_is_pub(&k, key) {
                         return Ok(v);
                     }
                 }
@@ -1746,7 +1756,9 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                 }
                 if crate::classes::is_dict_derived(&t) {
                     if let Some(d) = crate::classes::dict_backing(obj) {
-                        return d.set(key.clone(), v).map_err(Flow::from_py);
+                        // gh #392: dict-derived instance backing store —
+                        // NaN-anchored form (binds the anchor pre-probe).
+                        return d.set_nan_anchored(key.clone(), v).map_err(Flow::from_py);
                     }
                 }
             }
@@ -3305,8 +3317,10 @@ pub fn call_method(
             };
             // Plan 10 S2 slice 3: watcher events ride the dict-mutation
             // chokepoint (present/absent decides MODIFIED vs ADDED).
+            // gh #392: the NaN-anchored store binds the anchor BEFORE the
+            // probe (see PyDict::set_nan_anchored).
             let existed = d.contains_key(&k);
-            d.set(k.clone(), v.clone()).map_err(Flow::from_py).ok();
+            d.set_nan_anchored(k.clone(), v.clone()).map_err(Flow::from_py).ok();
             crate::weakrefs::fire_dict_watch(
                 &Value::Dict(d.clone()),
                 Some(&k),

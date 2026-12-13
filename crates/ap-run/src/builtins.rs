@@ -8319,6 +8319,18 @@ pub fn builtin_id(args: &[Value]) -> BResult {
                 Value::Tuple(t) => Gc::as_ptr(t) as *const u8 as i64,
                 Value::Str(x) => ap_obj::ops::hash(&Value::Str(x.clone())).unwrap_or_default(),
                 Value::Int(i) => i.to_i64().unwrap_or(0x5EED_0000_0000_0000u64 as i64),
+                // gh #392: NaN floats are value copies in the Value repr —
+                // no heap identity exists to return. Anchor the float at
+                // this id() sight (first-sight registration): every later
+                // id() of the SAME NaN value answers the SAME anchor
+                // number, and id()s of two different NaN floats disagree
+                // per the registry's bits-key contract (the CPython
+                // id()-distinctness of same-bits objects is not
+                // representable for inline floats; documented on
+                // anchor_of_nan). id() STABILITY is the property every
+                // consumer relies on (memoization keys); distinctness
+                // holds wherever the bit patterns differ.
+                Value::Float(f) if f.is_nan() => ap_obj::dict::anchor_of_nan(*f) as i64,
                 _ => 0x5EED_0000_0000_0001u64 as i64,
             }
         }

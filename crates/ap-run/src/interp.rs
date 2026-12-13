@@ -5197,7 +5197,9 @@ pub(crate) fn eval_expr(
                             ),
                         ));
                     }
-                    d.set(k, v).map_err(Flow::from_py)?;
+                    // gh #392: NaN-anchored store (binds the anchor
+                    // before the probe; see PyDict::set_nan_anchored).
+                    d.set_nan_anchored(k, v).map_err(Flow::from_py)?;
                 }
             }
             Ok(Value::Dict(d))
@@ -6074,6 +6076,11 @@ fn eval_compare_body(
 }
 
 /// `is`: singleton arms by value, heap objects by pointer identity.
+/// gh #392: shared with methods.rs (the dict subscript NaN identity scan).
+pub(crate) fn value_is_pub(a: &Value, b: &Value) -> bool {
+    value_is(a, b)
+}
+
 fn value_is(a: &Value, b: &Value) -> bool {
     match (a, b) {
         // 02.03b-fix: NotImplemented is a runtime SINGLETON semantically
@@ -6324,8 +6331,8 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                 // on 3.14) propagate with their own class+text.
                 Err(e) if e.class == "TypeError" => {
                     let outer = crate::methods::key_type_name(a);
-                    let inner = crate::methods::first_unhashable_type(a)
-                        .unwrap_or_else(|| outer.clone());
+                    let inner =
+                        crate::methods::first_unhashable_type(a).unwrap_or_else(|| outer.clone());
                     return Err(raise(
                         "TypeError",
                         format!(
@@ -6380,11 +6387,19 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                 });
                 return Ok(found);
             }
+            // gh #392: CPython identity-first for NaN float queries — a NaN
+            // key matches ONLY its own object. The anchor registry makes
+            // "same NaN object" decidable for equal-bit floats at the
+            // runtime's precision; a DIFFERENT NaN (distinct bit pattern)
+            // or a plain values_eq NaN!=NaN fallthrough both answer false,
+            // exactly CPython's KeyError/`in`-False for a foreign NaN.
             if matches!(a, Value::Float(f) if f.is_nan()) {
                 for (k, _) in d.items() {
-                    if value_is(&k, a)
-                        || matches!((&k, a), (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan())
-                    {
+                    if let Some((ka, qa)) = ap_obj::dict::nan_identity_pair(&k, a) {
+                        if ka == qa {
+                            return Ok(true);
+                        }
+                    } else if value_is(&k, a) {
                         return Ok(true);
                     }
                 }
@@ -6407,18 +6422,21 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                 if value_is(&e, a) {
                     return Ok(true);
                 }
-                // NaN identity approximation (inline floats; V053).
-                if matches!((&e, a), (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan())
-                {
-                    return Ok(true);
-                }
-                // T2 (pytest _initialpaths frozenset): members whose __eq__
-                // is user-level (pathlib.Path exec'd from source) are missed
-                // by the hash-bucket values_eq probe in PySet::contains —
-                // ap-obj has no interpreter to call user __eq__. Fall back
-                // to the rich compare per element (CPython does the same
-                // via PyObject_RichCompare in set_contains).
-                if eval_compare(&e, CmpOp::Eq, a)? {
+                // gh #392: identity-first for NaN float members — a NaN
+                // member answers its OWN object only (anchor equality);
+                // the old any-NaN-matches-any-NaN arm (V053 inline-float
+                // approximation) is replaced by CPython's exact rule.
+                if let Some((ea, qa)) = ap_obj::dict::nan_identity_pair(&e, a) {
+                    if ea == qa {
+                        return Ok(true);
+                    }
+                } else if eval_compare(&e, CmpOp::Eq, a)? {
+                    // T2 (pytest _initialpaths frozenset): members whose __eq__
+                    // is user-level (pathlib.Path exec'd from source) are missed
+                    // by the hash-bucket values_eq probe in PySet::contains —
+                    // ap-obj has no interpreter to call user __eq__. Fall back
+                    // to the rich compare per element (CPython does the same
+                    // via PyObject_RichCompare in set_contains).
                     return Ok(true);
                 }
             }
