@@ -63,6 +63,27 @@ struct Entry {
     hash: i64,
 }
 
+/// PC stage 1 (DISCOUNT-TIER-PLAN §3.3): unboxed i64 read verdict — the
+/// [`PyDict::get_i64_raw_unboxed`] terminal's return channel. The
+/// [`PyDict::get_i64_raw_arm`] shape carries its hit answer as a boxed
+/// `Value` the typed seam immediately re-classifies back to the raw i64
+/// its SSA register consumes; this verdict carries the RAW payload
+/// directly (plus the boxed handle clone for the caller's write-through,
+/// cloned under the state guard). Miss/Abstain keep the raw arm's
+/// semantics: Miss = DEFINITIVE miss (EMPTY terminated the recurrence),
+/// Abstain = undecidable entry class (#172/#175) / contended try_lock /
+/// kill-switch off — the caller replays its generic boxed path verbatim.
+#[derive(Debug, Clone)]
+pub enum RawI64Get {
+    /// Definitive hit: the raw payload + the boxed handle clone for the
+    /// caller's write-through.
+    Hit(i64, Value),
+    /// Definitive miss (EMPTY index terminated the probe).
+    Miss,
+    /// Undecidable/contended/disabled — replay the generic boxed path.
+    Abstain,
+}
+
 /// Probe result: index-table position + entry-vector slot (when a live
 /// entry matched). Keeping BOTH is what makes deletion O(1) — the caller
 /// never re-probes.
@@ -1041,6 +1062,107 @@ impl PyDict {
                             }
                             Value::Bool(_) | Value::Float(_) | Value::Obj(_) => {
                                 return Err(()); // undecidable -> generic path
+                            }
+                            _ => {} // Str/Bytes/Tuple/...: never eq an int
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // PC stage 1 (DISCOUNT-TIER-PLAN §3.3): the UNBOXED i64 read terminal.
+    // The structural move TIER1-RAWLIST-STEPS/D5-unboxed made on the iter
+    // lane, applied to the getitem/get seam chain: the OLD arm
+    // (`get_i64_raw_arm`) returns `Result<Option<Value>, ()>` — the hit
+    // answer is a boxed Value the seam immediately re-classifies back to
+    // a raw i64 (variant match + `to_i64`), and every miss/abstain rides
+    // the `Err(())` channel through the boxed closure's String error
+    // plumbing. The unboxed terminal returns the RAW payload (plus the
+    // boxed handle clone for the write-through, taken under the state
+    // guard — pure atomic-refcount traffic, the same GC fence posture the
+    // raw arm documents) so the typed seam's fast path never MINTS or
+    // MATCHES a boxed intermediate on the i64-band hit shape.
+    //
+    // PROBE SEMANTICS — the raw arm's trichotomy, unchanged:
+    //   Hit(raw, boxed) — a definitive hit: the KEY was an Int entry equal
+    //     to the query (pure payload arithmetic both ways — Smi `kv ==
+    //     key`; Big `b.to_i64() == Some(key)`) AND the VALUE is i64-domain
+    //     (Smi payload, or Big with `to_i64() == Some`). A non-Int VALUE
+    //     (None — the IsNone sentinel-fold's contract still requires None
+    //     to never serve raw, Str, Float, Obj, IntBig-beyond-i64) is NOT a
+    //     hit: it abstains so the caller's boxed lane reproduces the exact
+    //     pre-lane verdict (the old arm returned the boxed value and the
+    //     SEAM's variant match sentineld it; abstain = that same path).
+    //   Miss — DEFINITIVE miss (DKIX_EMPTY terminated the recurrence; the
+    //     caller serves KeyError/get-default in-path).
+    //   Abstain — undecidable (Bool/Float/Obj entry class per #172/#175)
+    //     or a contended try_lock or the kill-switch being off: the
+    //     caller replays its generic boxed path verbatim (pre-lane
+    //     behavior; never a wrong answer).
+    //
+    // #172 discipline UNCHANGED: no lock is possible on either side of the
+    // int equality (same structural argument as get_i64_raw_arm); the
+    // hash `h` rides from the caller's exact `hash_i64` band logic (the
+    // table invariant: equal ints have equal hashes).
+    // ---------------------------------------------------------------------------
+
+    /// PC stage 1: unboxed i64 read verdict (see the module-scope enum in
+    /// dict.rs).
+    #[inline]
+    pub fn get_i64_raw_unboxed(&self, key: i64, h: u64) -> RawI64Get {
+        // Kill-switch parity (APX_DICT_SMI_TERMINAL, same OnceLock): off
+        // => abstain => the callers' generic bodies run verbatim.
+        if !Self::smi_terminal_enabled() {
+            return RawI64Get::Abstain;
+        }
+        let state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return RawI64Get::Abstain, // #175
+        };
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return RawI64Get::Miss,
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get(slot) {
+                        match &entry.key {
+                            // Int entries (either variant): pure payload
+                            // arithmetic — no lock (see the raw arm).
+                            Value::Int(i) => {
+                                if i.to_i64() == Some(key) {
+                                    // VALUE-domain gate: i64-magnitude Int
+                                    // values hit with their raw payload;
+                                    // the handle clone rides under the
+                                    // guard (atomic refcount, no user
+                                    // code — the raw arm's documented
+                                    // fence posture). Any other value
+                                    // class (None/Str/Float/Obj/
+                                    // Big-beyond-i64) abstains: the
+                                    // caller's boxed lane reproduces the
+                                    // exact verdict the pre-lane seam
+                                    // gave (its variant match sentineld
+                                    // or cloned it).
+                                    let v = &entry.value;
+                                    let raw = match v {
+                                        Value::Int(i) => i.to_i64(),
+                                        _ => None,
+                                    };
+                                    return match raw {
+                                        Some(raw) => RawI64Get::Hit(raw, v.clone()),
+                                        None => RawI64Get::Abstain,
+                                    };
+                                }
+                            }
+                            Value::Bool(_) | Value::Float(_) | Value::Obj(_) => {
+                                return RawI64Get::Abstain; // undecidable -> generic path
                             }
                             _ => {} // Str/Bytes/Tuple/...: never eq an int
                         }
