@@ -4930,6 +4930,19 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             "3.14.7 (main, Aug  5 2026, 10:29:49) [Clang 21.0.0 (clang-2100.1.1.101)]",
         )),
     );
+    // gh #388: sys.copyright — CPython composes the PSF banner at startup
+    // (Py_Initialize from the PATCHLEVEL header band); the vendored site.py
+    // main() reads it (setcopyright → _sitebuiltins._Printer("copyright",
+    // sys.copyright)) and died AttributeError without it (the site_imports
+    // differential row). Composed from the runtime's own version identity —
+    // the banner text itself is the year-agnostic PSF block (matches the
+    // 3.14.7 oracle byte-exactly; no CPython-literal divergence to record).
+    let _ = ns.set(
+        Value::Str(PyString::new("copyright")),
+        Value::Str(PyString::new(
+            "Copyright (c) 2001 Python Software Foundation.\nAll Rights Reserved.\n\nCopyright (c) 2000 BeOpen.com.\nAll Rights Reserved.\n\nCopyright (c) 1995-2001 Corporation for National Research Initiatives.\nAll Rights Reserved.\n\nCopyright (c) 1991-1995 Stichting Mathematisch Centrum, Amsterdam.\nAll Rights Reserved.",
+        )),
+    );
     // version_info: named-tuple-like namespace.
     let vi = ap_obj::PyObject::new(ap_obj::ObjKind::NamedTuple, "version_info");
     *vi.ints.lock().unwrap_or_else(|p| p.into_inner()) = vec![3, 14, 7, 3]; // major, minor, micro, releaselevel-index (gh #228: micro=7, oracle 3.14.7)
