@@ -92,6 +92,34 @@ struct Probe {
     slot: Option<usize>,
 }
 
+/// PC stage 2 sub-b (DISCOUNT-TIER-PLAN §3.2): the FULLY unboxed mono-key
+/// probe-cache row for Smi keys. The boxed `DictProbeRow` carried its
+/// committed answer as `Option<Value>` — every validated hit paid a
+/// `Value::Int(Smi)` clone (atomic refcount traffic; for an inline smi
+/// arm the clone is pure memory traffic but the variant-tag dispatch is
+/// not free). This row holds the payload as a raw i64: a validated hit
+/// is a copy of one machine word, and a reader needing the boxed form
+/// mints `Value::Int(Int::Smi(payload))` — byte-identical to the handle
+/// the boxed row committed (the commit source is `get_hashed`'s answer,
+/// whose Int entries are canonical: a Smi-range answer from a Smi-key
+/// probe is a `Value::Int(Int::Smi)` verbatim, per the int.rs
+/// normalization invariant).
+///
+/// smi-residency (W1 F2 invariant list / 02.09c fence posture): NO Gc
+/// handle is stored — the row is (u64, u64, u64, i64) pure arithmetic
+/// state; the dict's own storage owns the real value.
+struct MonoSmiRow {
+    /// `Gc<PyDict>` payload address at commit time (the DictProbeRow
+    /// address-reuse posture verbatim).
+    dict_stamp: u64,
+    /// The dict's mutation epoch observed at commit.
+    epoch: u64,
+    /// Smi key payload.
+    ka: u64,
+    /// The committed answer's raw smi payload.
+    value_raw: i64,
+}
+
 /// P09 tier-1 Stage C: one committed mono-key probe-cache row (reader-
 /// private: a thread keeps at most one, in its thread-local slot — see
 /// `PyDict::probe_row_slot`). The `committed` word on `PyDict` carries
@@ -139,7 +167,10 @@ struct MkRow {
     kind: u8,
     /// Key identity: smi payload for kind 1.
     ka: u64,
-    /// The committed answer as a RAW smi payload.
+    /// The committed answer's raw smi payload (PC stage 2 sub-b: the
+    /// row is FULLY unboxed — no `Value` field remains; a reader that
+    /// needs the boxed form mints `Int::Smi` from this payload, byte-
+    /// identical to the pre-stage-2 commit of a Smi-valued row).
     value_raw: i64,
 }
 
@@ -1773,6 +1804,7 @@ impl PyDict {
         // Stage C2: same retention bound for the multi-key table (its
         // rows hold raw smis, so this is purely cache-hygiene).
         Self::clear_probe_row();
+        Self::clear_mono_smi_row();
         Self::clear_mk_rows();
         self.epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1919,6 +1951,52 @@ impl PyDict {
             ladder_note(false);
             return self.get_hashed(key, h);
         };
+        // PC stage 2 sub-b: the UNBOXED Smi rung. A Smi-key query with a
+        // validated unboxed row serves from the raw payload word — the
+        // boxed row's Value clone (variant-tag dispatch + the Option
+        // unwrap dance) never runs. Boxed-row smoke never changes: the
+        // Smi rung owns kind-1 keys from here on (a Smi commit never
+        // writes the boxed row again), Str keys are untouched, and the
+        // mint below reproduces byte-identical boxed answers (canonical
+        // Int normalization — see MonoSmiRow's header).
+        if kind == 1 {
+            let c = self.probe_cache.committed.load(Ordering::Acquire);
+            let epoch = self.mutation_epoch();
+            if c != 0 && c - 1 == epoch {
+                let dict_stamp = self as *const PyDict as usize as u64;
+                let hit = PROBE_ROW_SMI.with(|cell| {
+                    let row = &*cell.borrow();
+                    row.as_ref().and_then(|r| {
+                        if r.dict_stamp == dict_stamp && r.epoch == epoch && r.ka == ka {
+                            Some(r.value_raw)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(value_raw) = hit {
+                    if probe_stats_enabled() {
+                        PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
+                    }
+                    ladder_note(true); // gh #358 W1: ladder working
+                    return Some(Value::Int(Int::Smi(value_raw)));
+                }
+            }
+            if probe_stats_enabled() {
+                PROBE_STATS.with(|c| c.borrow_mut().1 += 1);
+            }
+            // Locked fallback: exact semantics; on a hit with a Smi answer,
+            // commit the UNBOXED row so the next access of this pair serves
+            // from the raw word. A non-Smi answer (Bool-valued entry etc.)
+            // commits NOTHING on this rung — the boxed ladder below stays
+            // the exact server for it, every access (unchanged behavior).
+            ladder_note(false);
+            let v = self.get_hashed(key, h);
+            if let Some(Value::Int(Int::Smi(sv))) = &v {
+                self.commit_mono_smi_row(ka, epoch, *sv);
+            }
+            return v;
+        }
         // 1. commit stamp (Acquire — pairs with the installer's Release),
         // 2. live epoch (Acquire — pairs with every mutator's Release
         //    bump; `mutation_epoch` is the hardened getter).
@@ -2041,6 +2119,31 @@ impl PyDict {
             .store(epoch.wrapping_add(1), Ordering::Release);
     }
 
+    /// PC stage 2 sub-b: commit the UNBOXED Smi mono row for THIS thread
+    /// after a locked Smi-answer hit (the boxed commit_probe_row's
+    /// posture verbatim: reader-private row, Release/Acquire pairing via
+    /// the shared `committed` word, stale-race can only produce a row
+    /// that FAILS validation). Called WITHOUT the state guard.
+    fn commit_mono_smi_row(&self, ka: u64, _probe_epoch: u64, sv: i64) {
+        use std::sync::atomic::Ordering;
+        // Stamp the epoch captured NOW (the locked read just observed the
+        // post-mutation dict — the commit_probe_row argument verbatim).
+        let epoch = self.mutation_epoch();
+        PROBE_ROW_SMI.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(MonoSmiRow {
+                dict_stamp: self as *const PyDict as usize as u64,
+                epoch,
+                ka,
+                value_raw: sv,
+            }));
+        });
+        // committed == epoch + 1 (shared word with the mono/mk caches —
+        // same meaning, same Release pairing; see ProbeCache).
+        self.probe_cache
+            .committed
+            .store(epoch.wrapping_add(1), Ordering::Release);
+    }
+
     /// Drop the installing thread's committed VALUE handle (retention
     /// bound: a row survives at most one epoch on the thread that minted
     /// it). Called from `bump_epoch` — i.e. under the state guard — which
@@ -2055,6 +2158,15 @@ impl PyDict {
             if let Some(row) = cell.borrow_mut().as_mut() {
                 row.value = None;
             }
+        });
+    }
+
+    /// PC stage 2 sub-b: drop this thread's unboxed Smi mono row (same
+    /// retention-bound posture as clear_probe_row; the row holds NO Gc
+    /// handle, so this is pure hygiene — correctness rides the epoch gate).
+    fn clear_mono_smi_row() {
+        PROBE_ROW_SMI.with(|cell| {
+            *cell.borrow_mut() = None;
         });
     }
 
@@ -3109,6 +3221,17 @@ thread_local! {
 // `PyDict::probe_cache_get_hashed`.
 std::thread_local! {
     static PROBE_ROW: std::cell::RefCell<Option<Box<DictProbeRow>>> =
+        std::cell::RefCell::new(None);
+}
+
+// PC stage 2 sub-b: the reader-PRIVATE unboxed Smi mono row (one per
+// thread, beside the boxed row). Same reader-private posture as PROBE_ROW:
+// no other thread reads or writes it; every consumer re-validates
+// (dict ptr, LIVE epoch, key payload) before serving. Cleared from
+// `bump_epoch` alongside the boxed row (clear_mono_smi_row) — hygiene
+// only, correctness rides the epoch gate.
+std::thread_local! {
+    static PROBE_ROW_SMI: std::cell::RefCell<Option<Box<MonoSmiRow>>> =
         std::cell::RefCell::new(None);
 }
 
