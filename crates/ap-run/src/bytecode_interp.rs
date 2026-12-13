@@ -95,6 +95,12 @@ struct Compiled {
 }
 
 thread_local! {
+    /// gh #366 (J3): const-str memo — compiled-body Arc ptr -> per-idx
+    /// Option<Value> slots (Str consts only). Same key/lifetime discipline
+    /// as BC_IC: the BC_CACHE pin keeps the pointer stable for the process;
+    /// entries die with the thread.
+    static CONST_STR_MEMO: RefCell<HashMap<usize, RefCell<Vec<Option<Value>>>>> =
+        RefCell::new(HashMap::new());
     /// def-ptr -> compiled body (None = lowerer fallback — decided ONCE per
     /// function, never re-attempted per call).
     static BC_CACHE: RefCell<HashMap<usize, Option<Arc<Compiled>>>> =
@@ -348,11 +354,21 @@ static BC_EXECS: AtomicU64 = AtomicU64::new(0);
 static BP_HIST: OnceLock<ap_bytecode::stats::OpHistogram> = OnceLock::new();
 
 /// Read once at the dispatch-loop seam (profile-only knob).
+///
+/// gh #366 (J4): was a PER-FRAME `std::env::var` — every bytecode frame
+/// entry took the process environment lock to re-read a diagnostic knob
+/// (~150-400ns/call; a noop bytecode def call measured 1.17us fixed vs
+/// CPython 0.04us, and this lock was a chunk of it). Read ONCE per process
+/// (the APX_SORT_FASTPATH / APX_DICT_BULK_FACE precedent): the knob is a
+/// launch-time toggle, never mutated mid-run.
 #[inline]
 fn bp_stats_on() -> bool {
-    std::env::var("APX_BP_STATS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    static BP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BP_ON.get_or_init(|| {
+        std::env::var("APX_BP_STATS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
 }
 
 /// Emit the top-20 pair/triple histogram table to stderr (called from the
@@ -1068,6 +1084,9 @@ fn run_frame(
     c: &Compiled,
 ) -> Result<Option<Value>, Flow> {
     let code = &c.code;
+    // gh #366 (J3): const-str memo key — the Arc pointer BC_CACHE pins for
+    // the process (stable, never aliases; see const_value_memoized).
+    let code_key = std::sync::Arc::as_ptr(&c.code) as usize;
     let n_instr = code.instrs.len();
 
     // Fixed locals vec, slot-indexed. `None` = UNBOUND (the
@@ -1264,7 +1283,7 @@ fn run_frame(
         match ins {
             // ---- constants -------------------------------------------------
             Instr::LoadConst(idx) => {
-                let v = match const_value(code, idx) {
+                let v = match const_value_memoized(code_key, code, idx) {
                     Ok(v) => v,
                     Err(f) => break Err((cur_line, f)),
                 };
@@ -2995,6 +3014,49 @@ fn cmp_ir(k: CompareOp) -> CmpOp {
 }
 
 /// Decode a const-pool entry (same shapes the walker's literal arms build).
+///
+/// gh #366 (J3): STR const memo. `Const::Str` used to mint a fresh
+/// `PyString` (Box<str> malloc + memcpy + Arc header alloc) on EVERY
+/// LoadConst execution — a str-literal receiver rode that mint per call.
+/// CPython loads const objects by pointer from its co_consts tuple: the
+/// SAME object every execution (str consts are shared, and identity
+/// `is` on a repeated literal const is True in CPython). Memoize per
+/// (compiled-body ptr, pool idx) in a thread-local table keyed by the
+/// Arc pointer the BC_CACHE already pins for the process (same lifetime
+/// discipline as the IC tables — the key never aliases, entries die with
+/// the thread). Memoizing ONLY Str: ints mint as unboxed Smi values
+/// (cheaper than a HashMap probe), and Bytes/Wtf8 are rare. Semantics:
+/// strings are immutable, and CPython's own const sharing makes the
+/// shared-object identity MORE exact, not less.
+fn const_value_memoized(code_arc_ptr: usize, code: &CodeObject, idx: u32) -> Result<Value, Flow> {
+    {
+        CONST_STR_MEMO.with(|m| {
+            let mut table = m.borrow_mut();
+            let entry = table
+                .entry(code_arc_ptr)
+                .or_insert_with(|| std::cell::RefCell::new(Vec::new()));
+            let mut vec = entry.borrow_mut();
+            let i = idx as usize;
+            if i < vec.len() {
+                if let Some(v) = &vec[i] {
+                    return Ok(v.clone());
+                }
+            } else {
+                vec.resize(i + 1, None);
+            }
+            // Decode fresh (const pool entries are never Str-None after
+            // fill; a None slot is a first-touch).
+            if let Const::Str(s) = code.consts.get(idx) {
+                let v = Value::Str(PyString::new(s.clone()));
+                vec[i] = Some(v.clone());
+                Ok(v)
+            } else {
+                const_value(code, idx)
+            }
+        })
+    }
+}
+
 fn const_value(code: &CodeObject, idx: u32) -> Result<Value, Flow> {
     match code.consts.get(idx) {
         Const::Int(i) => Ok(Value::Int(Int::from_i64(*i))),

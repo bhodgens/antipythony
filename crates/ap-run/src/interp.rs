@@ -13750,6 +13750,37 @@ fn current_registry(interp: &Arc<Interpreter>) -> Arc<FnRegistry> {
         .unwrap_or_else(|| Arc::new(FnRegistry::empty()))
 }
 
+/// gh #366 (J5): lazily-fetched registry view for bind_params. The Arc is
+/// resolved from interp.registry on FIRST use (the synthetic-entry
+/// fallback / ClosureDebug paths only); a pre-classified def never
+/// triggers the fetch, so the per-call registry Mutex hop disappears
+/// from the hot call path.
+struct LazyRegistry<'a> {
+    interp: &'a std::sync::Arc<Interpreter>,
+    cell: &'a std::cell::RefCell<Option<std::sync::Arc<FnRegistry>>>,
+}
+
+impl LazyRegistry<'_> {
+    fn resolve(&self) -> std::sync::Arc<FnRegistry> {
+        if let Some(reg) = &*self.cell.borrow() {
+            return reg.clone();
+        }
+        let reg = current_registry(self.interp);
+        *self.cell.borrow_mut() = Some(reg.clone());
+        reg
+    }
+    fn scope_of(&self, path: &str) -> Option<&'static ap_parse::ScopeInfo> {
+        self.resolve().scope_of(path)
+    }
+    fn scope_of_in(
+        &self,
+        table: Option<&'static ap_parse::ScopeInfoModule>,
+        path: &str,
+    ) -> Option<&'static ap_parse::ScopeInfo> {
+        self.resolve().scope_of_in(table, path)
+    }
+}
+
 /// 02.05a-residual: registry access for jit_hook's slot sync-back (the
 /// store_name chain takes the active FnRegistry like every tree-walker
 /// statement store).
@@ -14003,7 +14034,18 @@ fn bind_params(
     // defining frame (S-02-12/13).
     let mut my_cells: crate::frame::NameMap<CellSlot> = Default::default();
     let mut free_cells: crate::frame::NameMap<CellSlot> = Default::default();
-    let reg = current_registry(interp);
+    // gh #366 (J5): fetch the registry LAZILY. current_registry() took the
+    // registry Mutex on EVERY call even when entry.scope was pre-resolved
+    // (the common case for a plain def — reg is then used only by the
+    // ClosureDebug eprintln and the synthetic-entry scope_of_in fallback,
+    // neither of which runs here). A bytecode def call measured 1.08us
+    // fixed vs CPython 0.04us; this lock was one of six per-call Mutex
+    // round-trips on the entry path.
+    let lazy_reg = std::cell::RefCell::new(None::<std::sync::Arc<FnRegistry>>);
+    let reg = LazyRegistry {
+        interp,
+        cell: &lazy_reg,
+    };
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ClosureDebug) {
         eprintln!(
             "BIND scope={} known={}",
