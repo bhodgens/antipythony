@@ -1573,26 +1573,38 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
             Ok(())
         }
         Value::Dict(d) => {
-            // Unhashable key: exact dict-key TypeError (V043/V046 phrasing).
-            if let Err(e) = ap_obj::ops::hash(key) {
-                return Err(Flow::Raise(
-                    ExceptionValue::msg(
+            // gh #358/#359 dict-floor C1: hash ONCE. The arm previously paid
+            // `contains_key` (a full `hash_of` + guard-safe probe) and then
+            // `set` (another `hash_of` + probe) — two hashes and two probe
+            // walks per store on the dict-comp/StoreSubscript hot shape.
+            // `ap_obj::ops::hash` IS `hash::py_hash` (ops.rs:802) — the
+            // exact function `contains_key`/`set` run internally via
+            // `Self::hash_of` — and `contains_hashed`/`set_hashed` are
+            // the exact guard-safe faces those callers route into, so
+            // the observable sequence (watch-event decision probe, insert
+            // probe, epoch bump, watcher event) is byte-identical with
+            // the redundant hash/probe pair removed. Unhashable key: the
+            // hash attempt errs BEFORE any probe or watcher fire (the old
+            // first-call failure point), and the arm re-raises the
+            // V043/V046-exact TypeError the old body minted (`ops::hash`'s
+            // own PyException carries the bare `hash()` phrasing, which
+            // is a DIFFERENT byte string — the V043 text is owned here,
+            // exactly as it was pre-C1).
+            let h = match ap_obj::ops::hash(key) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Err(Flow::Raise(ExceptionValue::msg(
                         "TypeError",
                         format!(
                             "cannot use '{}' as a dict key (unhashable type: '{}')",
                             key_type_name(key),
                             key_type_name(key)
                         ),
-                    )
-                    .tap(|_| {
-                        let _ = e;
-                    }),
-                ));
-            }
-            // Plan 10 S2 slice 3: watcher events ride the store chokepoint
-            // (present/absent decides MODIFIED vs ADDED).
-            let existed = d.contains_key(key);
-            d.set(key.clone(), v.clone()).map_err(Flow::from_py)?;
+                    )));
+                }
+            };
+            let existed = d.contains_hashed(key, h as u64);
+            d.set_hashed(key.clone(), v.clone(), h as u64);
             crate::weakrefs::fire_dict_watch(obj, Some(key), Some(&v), if existed { 1 } else { 0 });
             Ok(())
         }
@@ -4106,6 +4118,34 @@ pub fn dict_get_terminal(
     key: &Value,
     default: &Value,
 ) -> Result<Value, Flow> {
+    // gh #358 dict-floor B1: the i64-band Int fast arm — the p09 dict.get
+    // shape's Big-key route. The generic walk below pays `ops::hash`
+    // (full Value dispatch) + `get_hashed`'s Smi-band miss (Big keys are
+    // outside `smi_hash_is`) + `read_with_replay`'s clone-per-candidate
+    // probe. `get_i64_raw_arm` answers with pure payload arithmetic
+    // (same terminal the JIT .get seam rides). Tri-state replay
+    // contract: hit = value verbatim; DEFINITIVE miss = the default
+    // (exactly the generic `get_hashed -> None -> default` answer);
+    // ABSTAIN (undecidable entry class per #172/#175, kill-switch off,
+    // contended try_lock) = fall through to the generic walk verbatim.
+    // An Int key is always hashable, so the Err(TypeError) unhashable
+    // path below is untouched by this arm. Kill-switch: rides
+    // APX_DICT_BC_I64 (the bytecode i64-arm knob — same A/B surface,
+    // same default ON; the dict.rs terminals keep their own switches).
+    if crate::bytecode_interp::bc_i64_arm_enabled() {
+        if let Value::Int(i) = key {
+            if let Some(raw) = i.to_i64() {
+                if raw < ap_obj::int::SMI_MIN || raw > ap_obj::int::SMI_MAX {
+                    let h = ap_obj::hash::hash_i64(raw) as u64;
+                    match d.get_i64_raw_arm(raw, h) {
+                        Ok(Some(v)) => return Ok(v),
+                        Ok(None) => return Ok(default.clone()),
+                        Err(()) => {}
+                    }
+                }
+            }
+        }
+    }
     match ap_obj::ops::hash(key) {
         Ok(h) => Ok(d
             .get_hashed(key, h as u64)

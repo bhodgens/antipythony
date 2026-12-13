@@ -507,6 +507,21 @@ fn sync_frame_line(frame: &Frame, line: u32) {
     frame.line_track.set(l);
 }
 
+/// gh #358 dict-floor A1 kill-switch: APX_DICT_BC_I64=0 disables the
+/// bytecode (Dict, i64-band Int) inline read arm AND the B1 fast arm in
+/// `methods::dict_get_terminal` — every generic path runs verbatim
+/// (byte-identical A/B). Read once per process (smi-terminal OnceLock
+/// precedent — env reads are not free on the hot path and the knob is
+/// an A/B gate, not a runtime control).
+pub(crate) fn bc_i64_arm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_BC_I64")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 fn raise_flow(class: &str, msg: impl Into<String>) -> Flow {
     Flow::Raise(ExceptionValue::msg(class, msg))
 }
@@ -1879,6 +1894,56 @@ fn run_frame(
                                 "KeyError",
                                 vec![k.clone()],
                             )));
+                        }
+                    }
+                }
+                // gh #358 dict-floor A1: the (Dict, i64-band Int) inline arm
+                // — the p09 getitem shape's Big-key route. The Smi arm above
+                // declines Int::Big keys (~7/8 of the p09 key domain: values
+                // in [2^59, 2^62)); they fell to the generic
+                // `subscript_get` hop: a discarded `subscript_key` Key mint,
+                // the full `ops::hash` dispatch, then `read_with_replay`'s
+                // `probe_safe` whose (Int, Int) candidate compare clones
+                // the Int and DEEP-clones a BigUint per probe step
+                // (`as_int` -> `eq_int` -> `cmp_int` -> `to_big`).
+                // `get_i64_raw_arm` (the PC-s1 terminal the JIT seam
+                // already rides) answers the SAME verdict with pure payload
+                // arithmetic: to_i64 exact both sides, no clone, no Key
+                // mint, one bounded try_lock. Semantics: an Int key is
+                // always hashable (hash cannot fail — no unhashable
+                // TypeError path to reproduce); the hash rides the exact
+                // `hash_i64` band logic (identity |x| < 2^61-1 with -1 ->
+                // -2, modular beyond — equal ints have equal hashes, the
+                // table invariant); hit = stored value verbatim; DEFINITIVE
+                // miss (EMPTY-terminated recurrence) = the identical
+                // KeyError ExceptionValue the Smi arm raises above
+                // (byte-exact payload: the key object itself); ABSTAIN
+                // (Bool/Float/Obj entry class per #172/#175, kill-switch
+                // off, or a contended try_lock) = fall through to the
+                // generic hop UNCHANGED (the pre-lane behavior — never a
+                // wrong answer). Kill-switch APX_DICT_BC_I64=0 disables
+                // this arm only (separate from APX_DICT_SMI_TERMINAL so
+                // the bytecode widening A/Bs alone).
+                if bc_i64_arm_enabled() {
+                    if let (Value::Dict(d), Value::Int(big)) = (&o, &k) {
+                        if let Some(raw) = big.to_i64() {
+                            if raw < ap_obj::int::SMI_MIN || raw > ap_obj::int::SMI_MAX {
+                                let h = ap_obj::hash::hash_i64(raw) as u64;
+                                match d.get_i64_raw_arm(raw, h) {
+                                    Ok(Some(v)) => {
+                                        stack.push(v);
+                                        pc += 1;
+                                        continue 'dispatch;
+                                    }
+                                    Ok(None) => {
+                                        raise_or_propagate!(Flow::Raise(ExceptionValue::new(
+                                            "KeyError",
+                                            vec![k.clone()]
+                                        )));
+                                    }
+                                    Err(()) => {}
+                                }
+                            }
                         }
                     }
                 }
