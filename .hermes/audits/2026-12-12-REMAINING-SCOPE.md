@@ -78,7 +78,22 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
   700142ac verified before+after, all suites at baseline.
 - gh #381 filed (Linux port, 33-error table) - handoff item 1.
 
-## Blocked-on-user
+## Handoff completion (2026-12-12)
+
+ALL 8 HANDOFF ITEMS DONE:
+1. Linux issue #381: filed + all 3 classes fixed + accepted (CT 140
+   green). 2. CT 140 = second build/gate host, proven. 3. PC go:
+   Phase 0 closed, stage 1 landed 4a1df66d, stage 2 priced. 4. join
+   lane: a86faf98. 5. json S3: a86faf98. 6. sweep2 ruling: gh #382
+   landed (core 9f1e9ac8 + follow-ups 29dbbdae lineage). 7. T5 R34:
+   honest negative, R35 priced. 8. bench regen: LANDED 29dbbdae -
+   45/15 -> 48 PASS / 12 FAIL (+3: md5-48K, sha256-1M, split-48K via
+   #366; join 0.726->0.808; no PASS row regressed; P09 flat as
+   expected on Tree+PA-lite route).
+Main this session: a86faf98 20dcb797 025e8ac8 18f3943b 425ebe2f
+cf179b0b 4a1df66d 29dbbdae (+fleet commits). Post-handoff priced:
+PC stage 2 (inlined probe), gh222 entry_points leaf, gh #381 CT pass
+for the last two tips.
 
 - None remaining. Owner directive lifted the two gated items:
   Phase 2 PC go/no-go (item 3) = GO; json S3 (item 5) = GO (fused
