@@ -6503,6 +6503,26 @@ fn product_rec(pools: &[Vec<Value>], depth: usize, cur: &mut Vec<Value>, out: &m
 
 fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("operator");
+    // gh #385: REVERSE-ORDER identity — when the _operator C-accel face
+    // built FIRST (import _operator before operator), its rows are the
+    // canonical objects (it copies from us when we build first, symmetric
+    // with _functools/functools). Row-copy FROM _operator INTO operator so
+    // `operator.add is _operator.add` holds in BOTH import orders; the
+    // fresh mints below are then skipped for every copied name.
+    let mut from_op = Vec::new();
+    if let Some(Value::Obj(omo)) = crate::importer::sys_modules_get("_operator") {
+        if let Some(ons) = &*omo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            for (k, v) in ons.items() {
+                if let Value::Str(sp) = &k {
+                    let n = sp.as_str();
+                    if n.starts_with("__") {
+                        continue;
+                    }
+                    from_op.push((n.to_string(), v.clone()));
+                }
+            }
+        }
+    }
     // gh #292: attrgetter/itemgetter/methodcaller are C TYPES in CPython
     // (type(operator.attrgetter).__name__ == "attrgetter"); inspect.py
     // re-imports attrgetter so the kind face rides along. Calls route
@@ -6716,6 +6736,13 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
             *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(format!("<built-in function {n}>"));
         }
+    }
+    // gh #385: apply the reverse-order row-copy LAST (after every fresh
+    // mint + repr stamp above) so each copied _operator object REPLACES
+    // its freshly-minted counterpart, and the __all__ row below rides the
+    // copied objects (`operator.__add__ is _operator.add` re-derives).
+    for (n, v) in &from_op {
+        let _ = ns.set(s(n), v.clone());
     }
     // 02.08 (s029): CPython 3.14 operator.__all__ (byte-exact order).
     let _ = ns.set(
