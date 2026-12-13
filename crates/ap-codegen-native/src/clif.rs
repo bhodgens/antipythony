@@ -3339,6 +3339,51 @@ fn emit_prefix_block(
                 let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
                 check_prefix_status(fb, r, pctx, block_id);
             }
+            // fused-loop leaf 5: the `range(n)` mint — the ARG'D Call
+            // whose callee is a same-block LoadGlobal("range") (the
+            // block_prefix_eligible leaf-5 admission). Boxed h_call with
+            // the twin's site id + stage_arg discipline, verbatim from the
+            // baseline emit (the mint runs exactly once per transfer — the
+            // OSR prefix is executed once, never re-run).
+            Inst::Call(callee, args, dst)
+                if !args.is_empty()
+                    && blk.insts.iter().any(|p| {
+                        matches!(
+                            p,
+                            Inst::LoadGlobal(n, cd) if n == "range" && cd.0 == callee.0
+                        )
+                    }) =>
+            {
+                let site_id = {
+                    let mut idx = 0usize;
+                    'outer_rng: for (bi, b) in pctx.func.blocks.iter().enumerate() {
+                        for i in &b.insts {
+                            if bi as u32 == block_id && std::ptr::eq(i, inst) {
+                                break 'outer_rng;
+                            }
+                            if specializable(i).is_some() {
+                                idx += 1;
+                            }
+                        }
+                    }
+                    idx
+                };
+                let stage = pctx.helpers["apjit_h_stage_arg"];
+                let arg_start = ARG_AREA_BASE + arg_area_reserve();
+                for (k, a) in args.iter().enumerate() {
+                    let a1 = fb.ins().iconst(types::I64, (arg_start as usize + k) as i64);
+                    let a2 = fb.ins().iconst(types::I64, temp_slot(*a));
+                    fb.ins().call(stage, &[ctx_ptr, a1, a2]);
+                }
+                let f = pctx.helpers["apjit_h_call"];
+                let a0 = fb.ins().iconst(types::I64, site_id as i64);
+                let a1 = fb.ins().iconst(types::I64, temp_slot(*callee));
+                let a2 = fb.ins().iconst(types::I64, arg_start);
+                let a3 = fb.ins().iconst(types::I64, args.len() as i64);
+                let a4 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
+                check_prefix_status(fb, r, pctx, block_id);
+            }
             Inst::Call(callee, args, dst) if args.is_empty() => {
                 // D4 (dict.build typed region): the dict-initializer Call
                 // — `acc = dict()` (zero-arg Call, callee LoadGlobal("dict")
@@ -3523,6 +3568,14 @@ fn check_prefix_status(
     let f = pctx.helpers["apjit_h_set_twin_start"];
     let a = fb.ins().iconst(types::I64, block_id as i64);
     fb.ins().call(f, &[pctx.ctx_ptr, a]);
+    // In the tier-1 fast path the tail returns status 2 and jit_call_body
+    // CALLS the twin (which reads twin_start and CONTINUES at block_id).
+    // The OSR body has no such outer twin call — its in-module BASELINE is
+    // the twin, and the baseline's block-0 dispatcher reads twin_start the
+    // same way. The prefix's failure edge therefore jumps a tail that
+    // routes the baseline dispatcher (emit_osr_prefix's dead_tail is that
+    // route when a failure can actually arrive; today's admitted prefix
+    // insts are infallible, so this edge stays cold).
     fb.ins().jump(pctx.tail, &[]);
     fb.switch_to_block(cont_b);
 }
@@ -3630,23 +3683,45 @@ pub fn compile_osr_entry_typed(
     // a second code blob for nothing).
     let _twin_disposable = compile_baseline(func)?;
     let plan = plan_function(func, info, _twin_disposable);
-    let Some(region) = plan.regions.first() else {
-        return Err(CodegenError::Unsupported(
-            "typed OSR: no typed region (boxed fallback)",
-        ));
-    };
+    // fused-loop leaf 12 (per-header region selection): pick the region
+    // CONTAINING the OSR request's header — a multi-loop function gets one
+    // typed entry PER LOOP HEADER (the tierup keyspace is (fn_key, header)),
+    // not just the first. The guard plan is index-aligned with regions.
+    let region_idx = plan
+        .regions
+        .iter()
+        .position(|r| r.contains(header.0))
+        .ok_or(CodegenError::Unsupported(
+            "typed OSR: no typed region contains the OSR header (boxed fallback)",
+        ))?;
+    let region = &plan.regions[region_idx];
     let guards = plan
         .fast_path
         .guards
-        .first()
+        .get(region_idx)
         .ok_or(CodegenError::Unsupported("typed OSR: no guard plan"))?;
-    // The region must CONTAIN the OSR header (the loop we transfer into)
-    // and start at block 0 (prefix-empty shape; prefix+OSR is a later
-    // slice). Header outside the region = the loop stays boxed — fall
-    // back.
-    if !region.contains(header.0) || region.entry.0 != 0 {
+    // The region must CONTAIN the OSR header. Entry shapes:
+    //   * entry == 0 (the slice-1 prefix-empty while shape) — the guard
+    //     chain parks block 0 on failure (boxed run from the top
+    //     re-derives identical values);
+    //   * entry E > 0 with the PREFIX-ADMISSIBLE boxed prefix [0, E)
+    //     (the leaf-5 for-head-chain shape) — the OSR prologue RUNS the
+    //     prefix boxed (the same emit_prefix_block arms the tier-1 fast
+    //     path uses: identical helpers, site ids, name ids — the range
+    //     mint + IterNew execute exactly once per transfer), then the
+    //     guard chain, then the region at E. The prefix's mint is
+    //     exact-once per transfer BY CONSTRUCTION: the OSR body is entered
+    //     once per poll transfer and its deopt continuations start at
+    //     parked blocks PAST the prefix (never a restart).
+    // Header outside the region = the loop stays boxed — fall back.
+    if !region.contains(header.0) {
         return Err(CodegenError::Unsupported(
-            "typed OSR: header outside the typed region / non-zero region entry (boxed fallback)",
+            "typed OSR: header outside the typed region (boxed fallback)",
+        ));
+    }
+    if region.entry.0 != 0 && plan.prefix_blocks.as_ref().map_or(true, |p| p.is_empty()) {
+        return Err(CodegenError::Unsupported(
+            "typed OSR: non-zero region entry without a boxed prefix (boxed fallback)",
         ));
     }
     // The OSR eligibility gate is unchanged (shared table contract).
@@ -3769,6 +3844,26 @@ pub fn compile_osr_entry_typed(
         // Cranelift's fill check fires on a pristine-unterminated
         // current block otherwise).
         fb.ins().jump(typed_entry, &[]);
+        // fused-loop leaf 5: the BOXED PREFIX [0, E) — the tier-1
+        // boxed-prefix emitter verbatim (the same helpers, site-id walk,
+        // and name table the tier-1 prefix runs). Prefix blocks are
+        // admitted only when they carry NO exception machinery; a helper
+        // failure parks twin_start and takes the in-module baseline
+        // dispatcher (the OSR tail's deopt contract). The prefix's final
+        // edge lands on the guard landing = `typed_entry`.
+        if region.entry.0 != 0 {
+            emit_osr_prefix(
+                &mut fb,
+                func,
+                region.entry.0,
+                typed_entry,
+                ctx_ptr,
+                &helper_refs,
+            )?;
+            // The prefix's terminator already jumped typed_entry; switch
+            // back so the guard chain below appends into typed_entry.
+            fb.switch_to_block(typed_entry);
+        }
         emit_typed_osr_body(
             &mut fb,
             typed_entry,
@@ -3780,6 +3875,7 @@ pub fn compile_osr_entry_typed(
             ctx_ptr,
             &helper_refs,
             fn_key,
+            &baseline_blocks,
         )?;
 
         let osr_name_table: Vec<String> = twin_name_table(func);
@@ -3845,6 +3941,7 @@ fn emit_typed_osr_body(
     ctx_ptr: Value,
     helpers: &HashMap<&'static str, FuncRef>,
     fn_key: u64,
+    baseline_blocks: &[Block],
 ) -> Result<(), CodegenError> {
     let i32_t = types::I32;
     // D5 resident homes (identical to the tier-1 fast path).
@@ -3866,6 +3963,15 @@ fn emit_typed_osr_body(
         .iter()
         .map(|&b| (b, fb.create_block()))
         .collect();
+    // fused-loop leaf 5: the split For-head's state (mirrors
+    // emit_fastpath_body's head_* locals — ONE split per region, a second
+    // is a finder bug). The slow-class block is filled after the member
+    // loop (it needs the head's Branch targets).
+    let mut osr_head_rest: Option<Block> = None;
+    let mut osr_head_slow: Option<Block> = None;
+    let mut osr_head_st_t: Option<crate::cfg::TempId> = None;
+    let mut osr_head_ret: Option<Value> = None;
+    let mut osr_head_block: Option<u32> = None;
     // The shared deopt tail: flush resident registers (guard_or_cont
     // already emitted the flush edges; this tail is for the guard CHAIN's
     // funnel) — parks twin_start = 0 (baseline runs FROM THE TOP: at OSR
@@ -4005,6 +4111,59 @@ fn emit_typed_osr_body(
                     let wide = fb.ins().uextend(types::I64, bit);
                     store_ssa_temp(dst.0, wide);
                 }
+                // fused-loop leaf 5 (for-loop OSR heads): the for-shape's
+                // region member is the HEAD block (OsrPoll + IterNext — the
+                // fixed desugar shape the finder's for_head_chain rule
+                // admits). The head rides the SAME typed seam the tier-1
+                // fast path uses (h_iter_next_t): the raw classification
+                // splits the block — fast (raw smi produced) → the rest of
+                // the head (the st Branch, resolved to member/baseline
+                // targets after the member loop); slow → the classification
+                // block (EXC → status 1; EXH → the exhausted branch edge;
+                // SENTINEL → boxed truthy(st) branch). Write-through
+                // contract identical to the tier-1 head split (the helper
+                // writes dst/st slots; the fast edge re-parks both in SSA).
+                Inst::IterNext(it, val_t, st_t) => {
+                    let f = helpers["apjit_h_iter_next_t"];
+                    let a1 = fb.ins().iconst(types::I64, (func.num_locals + it.0) as i64);
+                    let a2 = fb
+                        .ins()
+                        .iconst(types::I64, (func.num_locals + val_t.0) as i64);
+                    let a3 = fb
+                        .ins()
+                        .iconst(types::I64, (func.num_locals + st_t.0) as i64);
+                    let call = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    let r = fb.inst_results(call)[0];
+                    let exc_bit = fb.ins().iconst(types::I64, rt::ITER_EXC_BIT);
+                    let exh_bit = fb.ins().iconst(types::I64, rt::ITER_EXH_BIT);
+                    let has_exc = fb.ins().band(r, exc_bit);
+                    let has_exh = fb.ins().band(r, exh_bit);
+                    let sign = fb.ins().sshr_imm(r, 63);
+                    let neg1 = fb.ins().iconst(types::I64, -1);
+                    let has_sent = fb.ins().band(sign, neg1);
+                    let slow_a = fb.ins().bor(has_exc, has_exh);
+                    let slow_bits = fb.ins().bor(slow_a, has_sent);
+                    let slow = fb.ins().icmp_imm_s(IntCC::NotEqual, slow_bits, 0);
+                    let slow_b = fb.create_block();
+                    let fast_b = fb.create_block();
+                    fb.ins().brif(slow, slow_b, &[], fast_b, &[]);
+                    // --- fast edge: raw smi produced ---
+                    fb.switch_to_block(fast_b);
+                    let zero_v = fb.ins().iconst(types::I64, 0);
+                    store_ssa_temp(st_t.0, zero_v);
+                    store_ssa_temp(val_t.0, r);
+                    if osr_head_rest.is_some() {
+                        return Err(CodegenError::Verify(
+                            "typed OSR region contains TWO IterNext head splits — finder bug"
+                                .to_string(),
+                        ));
+                    }
+                    osr_head_rest = Some(fast_b);
+                    osr_head_slow = Some(slow_b);
+                    osr_head_st_t = Some(*st_t);
+                    osr_head_ret = Some(r);
+                    osr_head_block = Some(b);
+                }
                 other => {
                     return Err(CodegenError::Verify(format!(
                         "typed OSR region contains non-admitted inst {other:?} — finder bug"
@@ -4013,13 +4172,32 @@ fn emit_typed_osr_body(
             }
         }
         // Terminator edges.
+        // The split For-head's remainder (the st Branch) emitted into
+        // fast_b — its BRANCH edge resolves member/baseline targets here,
+        // after the full member map exists (a produced edge can target a
+        // later member block).
+        let member_target = |t: u32| -> Block {
+            if member.contains_key(&t) {
+                member[&t]
+            } else {
+                baseline_blocks[t as usize]
+            }
+        };
+        // The split head: the cursor is ALREADY in fast_b (the IterNext
+        // arm left it there — switch_to_block on the current partial
+        // block would trap), so no re-switch. Non-head members: the
+        // cursor is already in member[&b] (the loop-top switch above) —
+        // equally no re-switch. take() only consumes the split marker.
+        let _ = osr_head_rest.take();
         match &blk.term {
             Some(Terminator::Goto(t)) => {
-                fb.ins().jump(member[&t.0], &[]);
+                fb.ins().jump(member_target(t.0), &[]);
             }
             Some(Terminator::Branch(c, t, f)) => {
                 let bit = load_ssa_temp(c.0);
-                fb.ins().brif(bit, member[&t.0], &[], member[&f.0], &[]);
+                let t_clif = member_target(t.0);
+                let f_clif = member_target(f.0);
+                fb.ins().brif(bit, t_clif, &[], f_clif, &[]);
             }
             Some(Terminator::Return(v)) => {
                 // Flush residents (the boxed caller may read the frame's
@@ -4048,6 +4226,98 @@ fn emit_typed_osr_body(
                     "typed OSR region terminator {other:?} — finder bug"
                 )))
             }
+        }
+    }
+    // fused-loop leaf 5: the split For-head's SLOW-class block, byte-shape
+    // identical to the tier-1 fast path's (clif.rs emit_fastpath_body):
+    // EXC → return status 1 (already parked — exact propagation);
+    // EXH → the head's own st Branch exhausted edge (baseline copy);
+    // SENTINEL → boxed truthy(st): exhausted → baseline exit edge;
+    // produced → deopt continuation AT THE BODY BLOCK (baseline copy —
+    // the step consumed exactly one element; a restart would re-iterate).
+    // The pre-jump resident flush is the tier-1 contract verbatim.
+    if let (Some(slow_b), Some(st_t), Some(r), Some(hb)) =
+        (osr_head_slow, osr_head_st_t, osr_head_ret, osr_head_block)
+    {
+        if let Some(Terminator::Branch(_, exhausted_t, produced_f)) =
+            func.blocks[hb as usize].term.clone()
+        {
+            fb.switch_to_block(slow_b);
+            // 1. exception parked? → status 1 (no continuation, no re-step).
+            let exc_bit = fb.ins().iconst(types::I64, rt::ITER_EXC_BIT);
+            let has_exc = fb.ins().band(r, exc_bit);
+            let exc_b = fb.create_block();
+            let next1 = fb.create_block();
+            fb.ins().brif(has_exc, exc_b, &[], next1, &[]);
+            fb.switch_to_block(exc_b);
+            let one = fb.ins().iconst(i32_t, 1);
+            fb.ins().return_(&[one]);
+            // 2. exhausted (ITER_EXH_BIT)? → the st Branch's exhausted
+            //    edge (the helper wrote st == True). The exhausted target
+            //    is OUTSIDE the region (the else/after block) by the
+            //    desugar's shape → the baseline's copy of it, with the
+            //    slots the helper just wrote (st True) and the flush
+            //    below serving the residents.
+            fb.switch_to_block(next1);
+            let exh_bit = fb.ins().iconst(types::I64, rt::ITER_EXH_BIT);
+            let has_exh = fb.ins().band(r, exh_bit);
+            let exh_b = fb.create_block();
+            let next2 = fb.create_block();
+            fb.ins().brif(has_exh, exh_b, &[], next2, &[]);
+            fb.switch_to_block(exh_b);
+            {
+                let flags = cranelift::codegen::ir::MemFlagsData::new();
+                for &s in flush_ctx.slots {
+                    let Some(&home) = flush_ctx.homes.get(&s) else {
+                        continue;
+                    };
+                    let addr = fb.ins().stack_addr(types::I64, home, 0);
+                    let fv = fb.ins().load(types::I64, flags, addr, 0);
+                    let f = helpers["apjit_h_store_smi"];
+                    let a = fb.ins().iconst(types::I64, s as i64);
+                    fb.ins().call(f, &[ctx_ptr, a, fv]);
+                }
+            }
+            let exhausted_clif =
+                member_target_block(region, &member, baseline_blocks, exhausted_t.0);
+            fb.ins().jump(exhausted_clif, &[]);
+            // 3. sentinel (sign bit): a NON-smi value was produced. The
+            //    slots are already correct — branch BOXED on truthy(st).
+            fb.switch_to_block(next2);
+            let f = helpers["apjit_h_truthy_bit"];
+            let a1 = fb
+                .ins()
+                .iconst(types::I64, (func.num_locals + st_t.0) as i64);
+            let call = fb.ins().call(f, &[ctx_ptr, a1]);
+            let bit_v = fb.inst_results(call)[0];
+            let cont_b = fb.create_block();
+            fb.ins().brif(bit_v, exhausted_clif, &[], cont_b, &[]);
+            fb.switch_to_block(cont_b);
+            // produced: flush residents, park the body block, deopt —
+            // the baseline continues AT THE BODY BLOCK (never a restart:
+            // the step already consumed exactly one element; the tier-1
+            // twin-start seam contract, reused in-function).
+            {
+                let flags = cranelift::codegen::ir::MemFlagsData::new();
+                for &s in flush_ctx.slots {
+                    let Some(&home) = flush_ctx.homes.get(&s) else {
+                        continue;
+                    };
+                    let addr = fb.ins().stack_addr(types::I64, home, 0);
+                    let fv = fb.ins().load(types::I64, flags, addr, 0);
+                    let f = helpers["apjit_h_store_smi"];
+                    let a = fb.ins().iconst(types::I64, s as i64);
+                    fb.ins().call(f, &[ctx_ptr, a, fv]);
+                }
+            }
+            let f = helpers["apjit_h_set_twin_start"];
+            let a = fb.ins().iconst(types::I64, produced_f.0 as i64);
+            fb.ins().call(f, &[ctx_ptr, a]);
+            fb.ins().jump(baseline_dispatch, &[]);
+        } else {
+            return Err(CodegenError::Verify(
+                "split For-head block does not end in a Branch — finder bug".to_string(),
+            ));
         }
     }
     // The deopt tail: jump the in-module baseline dispatcher. Every
@@ -4092,6 +4362,129 @@ fn header_cont_block(region: &crate::region::TypedRegion, header: crate::cfg::Bl
     } else {
         header.0
     }
+}
+
+/// fused-loop leaf 5: the CLIF block for one cfg block id as seen from the
+/// typed OSR body — the member copy when `t` is in the region, else the
+/// in-module baseline's copy (the deopt target; identical convention to
+/// the member-terminator `member_target` closure above).
+fn member_target_block(
+    region: &crate::region::TypedRegion,
+    member: &HashMap<u32, Block>,
+    baseline_blocks: &[Block],
+    t: u32,
+) -> Block {
+    // The head's Branch targets CAN be members: the desugar's else/after
+    // block (empty, a Goto fallthrough) rides the finder's maximal
+    // eligible stretch (e.g. the range shape's block 4 → Goto return).
+    // Member target → the member copy; otherwise the in-module baseline.
+    if region.contains(t) {
+        return member[&t];
+    }
+    baseline_blocks[t as usize]
+}
+
+/// fused-loop leaf 5: the boxed prefix [0, E) of the for-head-chain OSR
+/// body. Mirrors emit_fastpath_body's prefix emission (emit_prefix_block
+/// arms + the replayed twin name table + the site-id walk) with TWO OSR
+/// differences: the name/site tables come from the OSR body's OWN tables
+/// (the same first-appearance walk), and the failure tail JUMPS the
+/// in-module baseline dispatcher (the OSR body has no outer twin call —
+/// the baseline's block-0 twin_start dispatcher IS the twin continuation;
+/// parked by h_set_twin_start in check_prefix_status, same seam). Prefix
+/// blocks are prefix-admissible at plan time (block_prefix_eligible: the
+/// range mint + IterNew + pure loads only), so the failure edge is the
+/// documented deopt exit, never a mis-continuation.
+fn emit_osr_prefix(
+    fb: &mut FunctionBuilder,
+    func: &Func,
+    entry_e: u32,
+    guard_landing: Block,
+    ctx_ptr: Value,
+    helper_refs: &HashMap<&'static str, FuncRef>,
+) -> Result<(), CodegenError> {
+    let prefix = crate::region::boxed_prefix(func, entry_e).unwrap_or_default();
+    debug_assert!(!prefix.is_empty());
+    // The prefix's name table: a replay of the twin's deterministic
+    // first-appearance interning walk (ctx.names at OSR-entry runtime is
+    // the CALLING tier-0 frame's table — built from the same walk — so
+    // the embedded ids resolve identically; the replay discipline is
+    // documented at the tier-1 prefix emitter). One leaked table for the
+    // whole prefix.
+    let prefix_names = twin_name_table(func);
+    // CLIF homes for the prefix blocks. The OSR ABI entry block already
+    // carries the transfer prologue, so block 0 gets its OWN CLIF block
+    // here (the tier-1 fast path reuses the layout entry — the OSR shape
+    // cannot: the prologue block is terminated by its jump).
+    let mut prefix_home: HashMap<u32, Block> = HashMap::new();
+    for pb in &prefix {
+        prefix_home.insert(*pb, fb.create_block());
+    }
+    let names: &'static mut Vec<String> = Box::leak(Box::new(prefix_names.clone()));
+    let mut tail_cache: Option<Block> = None;
+    // The dead tail is created BEFORE any prefix block emission (its own
+    // cursor excursion happens while `entry` — pristine-unterminated — is
+    // current, which is legal; every later switch back is explicit).
+    let tail = dead_tail(fb, &mut tail_cache);
+    for &pb in &prefix {
+        let blk = &func.blocks[pb as usize];
+        fb.switch_to_block(prefix_home[&pb]);
+        // Per-block site cursor: the specializable-inst count preceding
+        // this block in the deterministic walk.
+        let site_cursor = func.blocks[..pb as usize]
+            .iter()
+            .map(|b| {
+                b.insts
+                    .iter()
+                    .filter(|i| specializable(i).is_some())
+                    .count()
+            })
+            .sum::<usize>();
+        let mut sc = SiteCounter {
+            idx: site_cursor,
+            plan: &SlotPlan::assign(func),
+        };
+        let mut es = EmitState {
+            name_table: names,
+            site_counter: &mut sc,
+        };
+        emit_prefix_block(
+            fb,
+            &PrefixEmitCtx {
+                func,
+                names: &prefix_names,
+                ctx_ptr,
+                helpers: helper_refs,
+                tail,
+                guard_landing,
+                entry_block: entry_e,
+            },
+            blk,
+            pb,
+            &prefix_home,
+        )?;
+    }
+    Ok(())
+}
+
+/// A never-reached hand-off tail for the OSR prefix (the prefix's twin
+/// continuation edge is inoperative — the OSR body owns its own deopt
+/// machinery; prefix blocks admitted today carry no exception machinery,
+/// so nothing jumps this tail — but the emitter requires a handle).
+/// Created ONCE per prefix (a filled block would trap a second emission).
+fn dead_tail(fb: &mut FunctionBuilder, cache: &mut Option<Block>) -> Block {
+    if let Some(t) = cache {
+        return *t;
+    }
+    // Remember the caller's cursor: the tier-1 prefix contract has the
+    // current block pre-switched (emit_prefix_block never switches). The
+    // tail is filled OFF-CURSOR and the caller's position restored.
+    let t = fb.create_block();
+    fb.switch_to_block(t);
+    let zero = fb.ins().iconst(types::I32, 0);
+    fb.ins().return_(&[zero]);
+    *cache = Some(t);
+    t
 }
 //
 // The OSR entry is a BASELINE compile of the SAME cfg::Func in the OSR

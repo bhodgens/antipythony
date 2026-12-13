@@ -1840,7 +1840,34 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
     let sent = driver.request_osr(fn_key, &je.cfg.name, header, je.cfg.clone(), &mut in_flight);
     OSR_REQUESTED.with(|s| *s.borrow_mut() = in_flight);
     let _ = sent;
-    std::ptr::null() // install happens at the next call boundary (below)
+    // fused-loop leaf 12 (FIRST-POLL INSTALL, cold shape): the A-4 harness's
+    // 36.3x row is a SINGLE-call function — the loop's back-edge polls fire
+    // before any later jit_call_body boundary exists to drain the finished
+    // compile, so the old install-at-call-boundary discipline left the whole
+    // 3M-iteration loop running boxed. The enqueue above is an async-send;
+    // this same-poll drain (only for THIS key) installs the entry on the
+    // very next back-edge poll after the compile lands. Later polls find the
+    // installed entry via the installed fast path at the top. Byte-exact:
+    // identical to draining at a call boundary, just earlier; APX_SYNC_TIERUP
+    // is untouched (sync mode never reaches the async enqueue).
+    if !driver.sync_mode() {
+        if let Some(done) = driver.poll_osr(fn_key, header) {
+            match done {
+                Ok(h) => {
+                    OSR_ENTRIES.with(|m| m.borrow_mut().insert((fn_key, header), h.ptr));
+                }
+                Err(()) => {
+                    OSR_ENTRIES.with(|m| m.borrow_mut().insert((fn_key, header), std::ptr::null()));
+                    if tier_debug() {
+                        eprintln!(
+                            "[OSR] fn_key={fn_key} header={header} compile FAILED at first poll (blacklisted)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    std::ptr::null() // install happens at the next call boundary or first-poll drain (above)
 }
 
 /// Drain finished OSR compiles for every requested-but-unanswered key
