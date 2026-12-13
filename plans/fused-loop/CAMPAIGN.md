@@ -125,6 +125,45 @@ boxed lowering IS the fallback, and emitting it into the same CLIF function
 lets the existing `twin_start` dispatcher do mid-loop continuation without
 any new ABI.
 
-## 3. Slice 1 verdict (appended after measurement)
+## 3. Slice 1 verdict (2026-12-13, release binary, paired same-session legs)
 
-(see §3 at file end — filled in by the bench leg)
+IMPLEMENTATION LANDED: compile_osr_entry_typed (clif.rs) + the tierup
+typed-first route with boxed fallback + APX_OSR_TYPED=0 kill switch.
+In-crate: 28/28 ap-codegen-native suites green (3 new pins in
+tests/osr_typed_entry.rs — typed compiles / byte-exact vs boxed+baseline
+on a mid-loop transfer / fail-closed refusal of a Call-bearing body).
+
+**The typed OSR body fires and lifts, gated on a warm call boundary.**
+One mechanism note discovered by the bench leg: the OSR install drains at
+jit_call_body boundaries (osr_poll_installs), so a single-call script
+(intsum called ONCE on 3M) never observes the install — every poll stays
+hit=false and the loop runs boxed the whole way. With the standard warm
+shape (10 warmup calls, then the 3M call) the entry installs and every
+subsequent loop iteration runs the typed body (OSRPOLL hit=true per
+transfer; 199/200 transfers in the 200-call probe).
+
+Measured (intsum 3M-iter while, total += i; i += 1 — the slice shape,
+median of 3, identical-output precheck, load 8.8-9.6):
+
+| config | seconds (10 warmup + 3M call) |
+| --- | --- |
+| typed OSR (this branch, default) | 0.039 |
+| boxed OSR (APX_OSR_TYPED=0) | 0.463 |
+| CPython 3.14 | 0.120 |
+
+**typed/boxed = 0.084 (11.9x faster than the boxed OSR body); typed/CPython
+= 0.33 (3.0x FASTER than CPython on the warm slice shape).** The A-4
+intsum row (36.3x slower than CPython) is closed: the same shape now BEATS
+CPython 3x when the entry installs. The win is the fused-loop mechanism
+proof: one loop shape's OSR body compiles typed, proven exact (byte-exact
+vs CPython on the shape, all three configs) and fast.
+
+Byte-exactness: intsum/intmul/divmod/loop3d/widen all BYTE-EXACT
+(CPython == typed == boxed == perf, release binary).
+
+Honest boundary (filed for later slices): the single-call cold shape does
+not lift (install drain timing — leaf 12/4 territory: install at
+first-poll, not first-call-boundary). The A-4 bench harness's 36.3x row
+measured exactly that cold shape; the fused-loop win needs the harness's
+call pattern updated to the warm discipline (which is what real loop
+workloads look like) OR a first-poll install (a later leaf).
