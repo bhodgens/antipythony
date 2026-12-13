@@ -522,6 +522,34 @@ pub(crate) fn bc_i64_arm_enabled() -> bool {
     })
 }
 
+/// gh #358/#359 TIER-ROUTE R1 kill-switch: APX_DICT_ROUTE_GET_STR=0
+/// disables the (Dict, Str) `get_str_decidable` inline read arm in the
+/// Subscript routes (both tiers — the bytecode loop and the tree seam
+/// share methods::subscript_get's Dict arm). Every generic path runs
+/// verbatim (byte-identical A/B). Read once per process (same OnceLock
+/// precedent as bc_i64_arm_enabled).
+pub(crate) fn dict_route_get_str_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_ROUTE_GET_STR")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// gh #358/#359 TIER-ROUTE R2 kill-switch: APX_DICT_ROUTE_BULKBUILD=0
+/// disables the BuildDict display-buffer bulk-face flush — the opcode
+/// reverts to the verbatim per-pair `set` loop (byte-identical A/B).
+/// Read once per process (same OnceLock precedent).
+pub(crate) fn bc_route_bulkbuild_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_ROUTE_BULKBUILD")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 fn raise_flow(class: &str, msg: impl Into<String>) -> Flow {
     Flow::Raise(ExceptionValue::msg(class, msg))
 }
@@ -2305,6 +2333,63 @@ fn run_frame(
                         ));
                     }
                 };
+                // TIER-ROUTE R2 (gh #358/#359, owner ruling): the display
+                // build routes through the FB2 bulk face — pairs buffer
+                // with ONE hash per key (`PyDict::hash_key`, the exact
+                // function the per-pair `set` ran internally), then flush
+                // through `insert_many_hashed` (one lock, one
+                // entries.reserve, one epoch bump; first-key-kept +
+                // dup-overwrite + insertion order = the landed S-01-21/23
+                // contract). Byte-exactness: an unhashable key raises the
+                // V043 TypeError here exactly where the per-pair loop's
+                // `set` raised it (at that element; all keys/values are
+                // already fully evaluated BEFORE BuildDict pops them, so
+                // no user code can observe the buffer-vs-store ordering);
+                // `first_unhashable_type` names the tuple member the
+                // generic probe names. Kill-switch
+                // APX_DICT_ROUTE_BULKBUILD=0 reverts to the verbatim
+                // per-pair loop (byte-identical A/B).
+                if bc_route_bulkbuild_enabled() {
+                    let mut pairs: Vec<(Value, Value, i64)> = Vec::with_capacity(count as usize);
+                    let mut hash_err: Option<ExceptionValue> = None;
+                    for pair in items.chunks(2) {
+                        match ap_obj::dict::PyDict::hash_key(&pair[0]) {
+                            Ok(h) => pairs.push((pair[0].clone(), pair[1].clone(), h)),
+                            Err(_) => {
+                                // V043 text owned here, identical to the
+                                // tree display's mint (key_type_name for
+                                // the bytearray face).
+                                let k = &pair[0];
+                                let ktn = crate::methods::key_type_name(k);
+                                let inner = if let Value::Tuple(t) = k {
+                                    crate::methods::first_unhashable_type(k).unwrap_or_else(|| {
+                                        t.0.first()
+                                            .map(|e| crate::methods::key_type_name(e))
+                                            .unwrap_or_else(|| ktn.clone())
+                                    })
+                                } else {
+                                    ktn.clone()
+                                };
+                                hash_err = Some(ExceptionValue::msg(
+                                    "TypeError",
+                                    format!(
+                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                        ktn, inner
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = hash_err {
+                        raise_or_propagate!(Flow::Raise(e));
+                    }
+                    let dict = ap_obj::dict::PyDict::new();
+                    dict.insert_many_hashed(pairs);
+                    stack.push(Value::Dict(dict));
+                    pc += 1;
+                    continue 'dispatch;
+                }
                 let dict = ap_obj::dict::PyDict::new();
                 // Items are in push order: key, value, key, value, ...
                 for pair in items.chunks(2) {

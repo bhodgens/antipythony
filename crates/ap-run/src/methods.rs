@@ -393,6 +393,78 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             Ok(Value::Tuple(Gc::new(Tuple(out))))
         }
         (Value::Dict(d), _) => {
+            // TIER-ROUTE R1 (gh #358/#359, owner ruling): the (Dict, Str)
+            // inline arm — the str-key subscript shape routes through the
+            // `get_str_decidable` terminal (intern-address compare + the
+            // surrogate-safe bounded probe) with NO Key mint and no
+            // `ops::hash` Value dispatch. Semantics: a valid-&str query
+            // NEVER equals a surrogate-payload str key, and
+            // probe_str_decidable ABSTAINS (outer None) on a surrogate
+            // stored key / an Obj entry / anything it cannot statically
+            // conclude — the abstain falls to the generic body below
+            // VERBATIM (byte-identical pre-lane behavior, never a wrong
+            // answer). Hit = value verbatim. DEFINITIVE miss raises the
+            // IDENTICAL KeyError ExceptionValue the generic arm raises
+            // (the key object itself — str payloads carry no position).
+            // Kill-switch APX_DICT_ROUTE_GET_STR=0 disables this arm only
+            // (byte-identical A/B, OnceLock precedent).
+            if crate::bytecode_interp::dict_route_get_str_enabled() {
+                if let Value::Str(ks) = &key {
+                    // SURROGATE BOUNDARY (always-on): the query is a
+                    // user-supplied string — as_str() PANICS on a
+                    // WTF-8 (lone-surrogate) payload. A surrogate query
+                    // must NOT be answered by the &str terminal at all:
+                    // abstain the whole arm and replay the generic probe
+                    // (which owns the exact V043/KeyError semantics for
+                    // that key class).
+                    if let Some(q) = ks.as_str_opt() {
+                        if let Some(dec) = d.get_str_decidable(q) {
+                            match dec {
+                                Some(v) => return Ok(v),
+                                None => {
+                                    return Err(Flow::Raise(ExceptionValue::new(
+                                        "KeyError",
+                                        vec![key.clone()],
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // TIER-ROUTE R3 (gh #358/#359): the (Dict, i64-band Int) arm
+            // — TREE-tier parity with the bytecode loop's landed A1 arm.
+            // Every non-promoted caller (module-level code, cold paths,
+            // tree-fallback bodies) pays the generic probe below with a
+            // per-candidate BigUint deep clone on the p09 ~7/8 Big-key
+            // domain. `get_i64_raw_arm` answers with pure payload
+            // arithmetic. Semantics: an Int key is always hashable (no
+            // unhashable path to reproduce); hash rides the exact
+            // `hash_i64` band logic; hit = value verbatim; DEFINITIVE
+            // miss = the identical KeyError payload (the key object);
+            // ABSTAIN (undecidable entry class per #172/#175, kill-switch
+            // off, contended try_lock) = fall through to the generic body
+            // UNCHANGED. Kill-switch: rides APX_DICT_BC_I64 (the shared
+            // A1/B1/R3 A/B surface, default ON).
+            if crate::bytecode_interp::bc_i64_arm_enabled() {
+                if let Value::Int(i) = &key {
+                    if let Some(raw) = i.to_i64() {
+                        if raw < ap_obj::int::SMI_MIN || raw > ap_obj::int::SMI_MAX {
+                            let h = ap_obj::hash::hash_i64(raw) as u64;
+                            match d.get_i64_raw_arm(raw, h) {
+                                Ok(Some(v)) => return Ok(v),
+                                Ok(None) => {
+                                    return Err(Flow::Raise(ExceptionValue::new(
+                                        "KeyError",
+                                        vec![key.clone()],
+                                    )));
+                                }
+                                Err(()) => {}
+                            }
+                        }
+                    }
+                }
+            }
             // Unhashable lookup keys raise the dict-key phrasing (V043):
             // outer key type + the offending member type (CPython scans
             // tuples for the first unhashable element).
@@ -1593,12 +1665,21 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
             let h = match ap_obj::ops::hash(key) {
                 Ok(h) => h,
                 Err(_) => {
+                    // V043 exact: outer = the key's own type (bytearray face
+                    // via key_type_name), inner = the FIRST unhashable
+                    // member for tuple/list keys — the same scan the
+                    // subscript_get Dict arm runs. (The pre-C1 body minted
+                    // outer twice here — a tuple-with-list STORE key read
+                    // `unhashable type: 'tuple'` vs the pinned inner
+                    // 'list'; C1 preserved that text verbatim, this
+                    // tier-route leaf re-ran the corpus pin and caught it.)
+                    let outer = key_type_name(key);
+                    let inner = first_unhashable_type(key).unwrap_or_else(|| outer.clone());
                     return Err(Flow::Raise(ExceptionValue::msg(
                         "TypeError",
                         format!(
                             "cannot use '{}' as a dict key (unhashable type: '{}')",
-                            key_type_name(key),
-                            key_type_name(key)
+                            outer, inner
                         ),
                     )));
                 }
@@ -4118,6 +4199,20 @@ pub fn dict_get_terminal(
     key: &Value,
     default: &Value,
 ) -> Result<Value, Flow> {
+    // TIER-ROUTE R1 (gh #358/#359): the (Dict, Str) fast arm — same
+    // terminal + same abstain contract as the subscript_get str arm
+    // (get_str_decidable; surrogate query abstains via as_str_opt).
+    // DEFINITIVE miss = the default (exactly the generic
+    // get_hashed -> None -> default answer below).
+    if crate::bytecode_interp::dict_route_get_str_enabled() {
+        if let Value::Str(ks) = key {
+            if let Some(q) = ks.as_str_opt() {
+                if let Some(dec) = d.get_str_decidable(q) {
+                    return Ok(dec.unwrap_or_else(|| default.clone()));
+                }
+            }
+        }
+    }
     // gh #358 dict-floor B1: the i64-band Int fast arm — the p09 dict.get
     // shape's Big-key route. The generic walk below pays `ops::hash`
     // (full Value dispatch) + `get_hashed`'s Smi-band miss (Big keys are

@@ -5178,14 +5178,22 @@ pub(crate) fn eval_expr(
                     let k = eval_expr(interp, frame, &item.key, reg)?;
                     let v = eval_expr(interp, frame, &item.value, reg)?;
                     if ap_obj::ops::hash(&k).is_err() {
-                        // A-4: bytearray reports its own name in the dict-key
-                        // error (methods::key_type_name knows the Opaque map).
+                        // V043 exact: outer = the key's own type (A-4
+                        // bytearray face via key_type_name), inner = the
+                        // FIRST unhashable member for tuple/list keys —
+                        // the same scan the subscript_get Dict arm runs.
+                        // (This display minted outer twice: a
+                        // tuple-with-list display key read
+                        // `unhashable type: 'tuple'`; caught by the
+                        // tier-route leaf's byte-exact probe battery.)
                         let ktn = crate::methods::key_type_name(&k);
+                        let inner = crate::methods::first_unhashable_type(&k)
+                            .unwrap_or_else(|| ktn.clone());
                         return Err(raise(
                             "TypeError",
                             format!(
                                 "cannot use '{}' as a dict key (unhashable type: '{}')",
-                                ktn, ktn
+                                ktn, inner
                             ),
                         ));
                     }
@@ -17843,11 +17851,9 @@ fn class_protocol_builtin(
                     // loader class (CPython:
                     // <class '_frozen_importlib_external.SourceFileLoader'>).
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "SourceFileLoader" {
-                        return Some(Ok(
-                            crate::builtins_modules::make_source_file_loader_class(
-                                "SourceFileLoader",
-                            ),
-                        ));
+                        return Some(Ok(crate::builtins_modules::make_source_file_loader_class(
+                            "SourceFileLoader",
+                        )));
                     }
                     // gh #317: _thread lock instances report 'lock'
                     // (CPython 3.14 _thread.lock; tempfile._once_lock rides).
