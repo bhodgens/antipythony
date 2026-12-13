@@ -986,6 +986,21 @@ impl PyList {
         l
     }
 
+    /// gh #367 SB2: verbatim-storage copy (list.copy() / list(x) copy ctor
+    /// family). ONE lock acquisition, ONE storage clone: Smi storage clones
+    /// as a raw i64 memcpy (no Value minted), Boxed storage clones the
+    /// Value vec directly (per-element Gc refcount + memcpy — no classify
+    /// pass and no second memcpy). The old copy route paid items().to_vec()
+    /// (which MATERIALIZES a boxed snapshot for unboxed storage) followed
+    /// by from_vec's smi_storage_of classify, whose Boxed arm re-extends a
+    /// fresh vec from the drained raw prefix — a 1M-element Boxed copy was
+    /// three full passes; this is one.
+    pub fn copy_verbatim(&self) -> Gc<PyList> {
+        let l = Gc::new(self.clone());
+        crate::gc_gate::gc_register_pub(&Value::List(l.clone()));
+        l
+    }
+
     /// perf-p10-nursery (APX_JSON_NURSERY): UNREGISTERED mint from a fully
     /// built element vector — the json.loads nursery path for INNER arrays.
     /// Same soundness argument as PyDict::new_nursery_sized: cycle-free DAG

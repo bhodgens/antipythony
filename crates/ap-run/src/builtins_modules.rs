@@ -36105,7 +36105,19 @@ pub fn call_builtin_values(
             }
             ("pylist", "copy") => {
                 if let Value::List(l) = &recv {
-                    return Ok(list(l.items().to_vec()));
+                    // gh #367 SB2: verbatim-storage copy. The old
+                    // `l.items().to_vec()` materialized a full boxed Value
+                    // snapshot for an unboxed list, then from_vec drained it
+                    // back to raw i64s — ~1.8ms of pure box/unbox churn on
+                    // the p08 list.sort_1M row's 1M-element .copy() (and a
+                    // triple pass — to_vec + classify + re-extend — on Boxed
+                    // storage). copy_verbatim clones the storage under one
+                    // lock in one pass, both arms. Semantics identical: the
+                    // clone preserves the storage class verbatim (Smi stays
+                    // Smi — all-in-range by the 02.09c write-gate invariant;
+                    // Boxed stays Boxed), and the copy is isolated from
+                    // later mutation of the source as before.
+                    return Ok(Value::List(l.copy_verbatim()));
                 }
                 Err(raise(
                     "SystemError",
