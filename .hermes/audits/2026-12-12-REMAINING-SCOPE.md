@@ -40,6 +40,14 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
   x86_64 is fully green; CT 140 = second build/gate host (item 2 DONE).
   Acceptance comment posted on #381. 425ebe2f (#389) rides the next CT
   pass (it post-dates this build; macOS gates green on it).
+- #382 follow-ups LANDED: cf179b0b (merge fix-382-residuals 6 commits -
+  sweep-corrected loader/builtins/doc rows + SourceFileLoader route,
+  gh382_residual_faces_differential 13 tests, dir() __annotations__,
+  os.sysconf darwin table (fixed import pdb), path-stream write-through
+  + UserNext snapshot drain (fixed importlib.metadata)). Gates: probe
+  byte-identical vs CPython, 13/13 + 60/60. CT 140 pass running
+  (proc_3db4a5853ab9). Known pre-existing residual: third
+  entry_points(group=) returns [] (gh222) - left for a dedicated leaf.
 - PC stage 1: prior leaf died disk-full; WIP salvaged to
   origin/fix-pc-s1-unbox; continuation dispatched with disk discipline
   (target dir on root disk, df before builds).
