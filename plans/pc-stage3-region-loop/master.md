@@ -204,11 +204,11 @@ Output: APPROVED or a list of specific gaps.
 
 | Child | Status | Iterations | Review Notes |
 |-------|--------|------------|-------------|
-| 00T-gate-tests.md | PENDING | 0 | |
-| 01-call-shape.md | PENDING | 0 | |
-| 02-iternext-seam.md | PENDING | 0 | |
-| 03-region-admission.md | PENDING | 0 | |
-| 04-deopt-keying.md | PENDING | 0 | |
+| 00T-gate-tests.md | TESTS_VALIDATED | 1 | 3 files/10 tests, RED evidence missing-symbol+missing-tier1 (not typos); landed aa10da27 |
+| 01-call-shape.md | TESTS_VALIDATED (cleared) | 0 | Wave B dispatch next |
+| 02-iternext-seam.md | TESTS_VALIDATED (cleared) | 0 | Wave B dispatch next |
+| 03-region-admission.md | TESTS_VALIDATED (cleared) | 0 | Wave C after B |
+| 04-deopt-keying.md | TESTS_VALIDATED (cleared) | 0 | Wave B dispatch next |
 | 05-gates-bench.md | PENDING | 0 | |
 
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS |
