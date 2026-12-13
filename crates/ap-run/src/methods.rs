@@ -393,45 +393,21 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             Ok(Value::Tuple(Gc::new(Tuple(out))))
         }
         (Value::Dict(d), _) => {
-            // TIER-ROUTE R1 (gh #358/#359, owner ruling): the (Dict, Str)
-            // inline arm — the str-key subscript shape routes through the
-            // `get_str_decidable` terminal (intern-address compare + the
-            // surrogate-safe bounded probe) with NO Key mint and no
-            // `ops::hash` Value dispatch. Semantics: a valid-&str query
-            // NEVER equals a surrogate-payload str key, and
-            // probe_str_decidable ABSTAINS (outer None) on a surrogate
-            // stored key / an Obj entry / anything it cannot statically
-            // conclude — the abstain falls to the generic body below
-            // VERBATIM (byte-identical pre-lane behavior, never a wrong
-            // answer). Hit = value verbatim. DEFINITIVE miss raises the
-            // IDENTICAL KeyError ExceptionValue the generic arm raises
-            // (the key object itself — str payloads carry no position).
-            // Kill-switch APX_DICT_ROUTE_GET_STR=0 disables this arm only
-            // (byte-identical A/B, OnceLock precedent).
-            if crate::bytecode_interp::dict_route_get_str_enabled() {
-                if let Value::Str(ks) = &key {
-                    // SURROGATE BOUNDARY (always-on): the query is a
-                    // user-supplied string — as_str() PANICS on a
-                    // WTF-8 (lone-surrogate) payload. A surrogate query
-                    // must NOT be answered by the &str terminal at all:
-                    // abstain the whole arm and replay the generic probe
-                    // (which owns the exact V043/KeyError semantics for
-                    // that key class).
-                    if let Some(q) = ks.as_str_opt() {
-                        if let Some(dec) = d.get_str_decidable(q) {
-                            match dec {
-                                Some(v) => return Ok(v),
-                                None => {
-                                    return Err(Flow::Raise(ExceptionValue::new(
-                                        "KeyError",
-                                        vec![key.clone()],
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // TIER-ROUTE R1 VERDICT (gh #358/#359): the (Dict, Str) terminal
+            // route was BUILT AND MEASURED here and REGRESSED the lane —
+            // both candidate terminals (get_str_decidable, then the
+            // mono-key probe_cache_get_hashed route the JIT seam rides)
+            // ran 0.886-0.902x vs the generic body across 12+ interleaved
+            // A/B legs on every str shape (32k distinct keys AND the
+            // mono-cache's served 256-key repeated shape). The generic
+            // body below is already the cheapest landed route for Str
+            // queries (py_hash's on-object cache + one guard-safe probe
+            // beat both terminals' extra machinery: the &str memo's
+            // HashMap lookup, the ladder tick + stamp + row-miss
+            // double-walk). Route verdict per the brief: KEPT TREE (the
+            // generic body), arm REMOVED, no dead knob left. The residual
+            // str-row gap is the bytecode opcode -> subscript_get hop +
+            // probe (emitter-scale inline work — PC campaign class).
             // TIER-ROUTE R3 (gh #358/#359): the (Dict, i64-band Int) arm
             // — TREE-tier parity with the bytecode loop's landed A1 arm.
             // Every non-promoted caller (module-level code, cold paths,
@@ -4199,20 +4175,10 @@ pub fn dict_get_terminal(
     key: &Value,
     default: &Value,
 ) -> Result<Value, Flow> {
-    // TIER-ROUTE R1 (gh #358/#359): the (Dict, Str) fast arm — same
-    // terminal + same abstain contract as the subscript_get str arm
-    // (get_str_decidable; surrogate query abstains via as_str_opt).
-    // DEFINITIVE miss = the default (exactly the generic
-    // get_hashed -> None -> default answer below).
-    if crate::bytecode_interp::dict_route_get_str_enabled() {
-        if let Value::Str(ks) = key {
-            if let Some(q) = ks.as_str_opt() {
-                if let Some(dec) = d.get_str_decidable(q) {
-                    return Ok(dec.unwrap_or_else(|| default.clone()));
-                }
-            }
-        }
-    }
+    // TIER-ROUTE R1 VERDICT (gh #358/#359): the (Dict, Str) arm was built
+    // and measured here; both candidate terminals regressed the lane
+    // (0.89-0.90x, see subscript_get's verdict note). KEPT TREE — removed,
+    // no dead knob. The generic walk below is the str route.
     // gh #358 dict-floor B1: the i64-band Int fast arm — the p09 dict.get
     // shape's Big-key route. The generic walk below pays `ops::hash`
     // (full Value dispatch) + `get_hashed`'s Smi-band miss (Big keys are

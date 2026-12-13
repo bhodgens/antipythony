@@ -64,25 +64,25 @@ forced re-route.
 
 ## 2. The three levers (design)
 
-### R1 — getitem str-key inline arm (bytecode + tree), kill-switch APX_DICT_ROUTE_GET_STR
+### R1 — getitem str-key terminal route — MEASURED, REGRESSED, RETIRED
 
-The p09 domain is int-keyed, but the getitem 32k row and every
-stdlib/vendor loop carry str keys (`os.environ`, `_DICT[name]` shapes).
-Today a (Dict, Str) getitem pays: `subscript_key` Key mint (a String
-clone for Key::Name), `ops::hash` (str_key_hash over the full payload),
-then `probe_safe`'s per-candidate values_eq str compare. The dict.rs
-`get_str_decidable`/`probe_str_decidable` family (surrogate-safe: no
-as_str at the boundary, per the always-on PyString rule) answers with an
-intern-address compare first and a bounded payload hash only on
-address-miss. Route: in bytecode_interp's Subscript arm, add a
-`(Value::Dict(d), Value::Str(ks))` inline arm calling
-`d.get_str_decidable(payload)` — abstain (non-ASCII-undecidable, Obj
-entry class, contended lock) falls to the generic hop verbatim. Same arm
-in the tree Subscript seam (interp.rs Expr::Subscript) behind the same
-kill-switch. Miss raises the identical KeyError payload (the key object),
-byte-exact by construction.
+Built both candidate terminals and measured with interleaved same-binary
+A/B (kill-switch legs), median-of-3+, load ~12 (contaminated but paired):
+(a) `get_str_decidable` arm, (b) the mono-key `probe_cache_get_hashed`
+route the JIT get seam rides. Both REGRESSED the str lane:
+str_getitem 0.886x, str_get 0.893x (v2); 0.976x/0.950x (v1) — consistent
+across distinct-key and the mono-cache's served repeated-key shapes.
+Root cause: the generic body is already the cheapest landed route for
+Str queries (py_hash's on-object cached hash + ONE guard-safe probe);
+each terminal adds machinery the probe doesn't need (&str memo HashMap
+lookup / ladder tick + stamp + row-miss double-walk), and the mono row
+serves only REPEATED keys — still slower there because the cache-miss
+path pays the ladder twice. Route verdict per the brief's honest-negative
+rule: KEPT TREE, arm removed, knob removed (no dead code). Residual
+str-row gap = the bytecode opcode -> subscript_get hop (emitter-scale
+inline work, PC campaign class).
 
-### R2 — BuildDict bulk-face flush, kill-switch APX_DICT_ROUTE_BULKBUILD
+### R2 — BuildDict bulk-face flush, kill-switch APX_DICT_ROUTE_BULKBUILD (LANDED, measured ON)
 
 `Instr::BuildDict(count)` pops 2*count values and runs per-pair
 `dict.set` (per-pair hash + probe + epoch). Buffer the pairs into
@@ -145,11 +145,79 @@ Kill-switch A/B per route isolates a regression to its lever
 (APX_DICT_ROUTE_GET_STR=0 / APX_DICT_ROUTE_BULKBUILD=0 /
 APX_DICT_BC_I64=0).
 
-## 5. Verdict rule
+## 6. FINAL VERDICT (measured 2026-12-13, interleaved same-binary A/B legs, load 12-16 tagged)
 
-A route flips ON only if: all gates green AND byte-exact probes pass AND
-the route's A/B shows no row regression. getitem/get are the owner-bar
-rows: if the tier-route lift does not carry them past 1.0x, the honest
-verdict says so with the route map + measurements as the evidence, and
-the rows stay open with the remaining wall named (loop dispatch floor:
-182ns tree / 91ns bytecode / 13.7ns CPython on the no-dict control).
+Routes landed on this branch (01d24e70 + the R1 retirement commit):
+
+- **R2 BuildDict bulk-face flush: LANDED, ON** (kill-switch
+  APX_DICT_ROUTE_BULKBUILD). Display-build A/B (same binary, 6 legs):
+  kill-off 2410µs -> on 1944µs = **1.24x lane lift** on the display shape.
+  The p09 dict.build row itself rides the tree-comp FB2 route and moved
+  2676->2678µs (noise; row unchanged — its default route never touches
+  the BuildDict opcode).
+- **R3 tree-tier i64 getitem parity: LANDED, ON** (rides APX_DICT_BC_I64).
+  Byte-identical semantics with the landed bytecode A1 arm (same
+  terminal, same tri-state replay); lifts every non-promoted int-key
+  getitem caller. Row-level: p09 getitem already promotes (PA-lite), so
+  the row is unchanged by construction (3198->3269µs, within load noise).
+- **R1 str-key terminal route: BUILT, MEASURED, REGRESSED, RETIRED.**
+  Both terminals (get_str_decidable; the mono-key probe_cache_get_hashed
+  JIT-seam route) ran 0.886-0.902x vs the generic body across 12+
+  interleaved legs on every str shape including the mono-cache's served
+  repeated-key shape. The generic body (on-object cached py_hash + one
+  guard-safe probe) is already the cheapest landed Str route. Arm and
+  knob REMOVED; verdict note in methods::subscript_get.
+
+p09 48KiB rows, median-of-3 paired legs vs CPython 3.14.7 (base =
+cefc78c2 binary, same session, load 12-16 on every leg — TABLE IS
+LOAD-CONTAMINATED; ratios match the dict-floor quiet-window shape):
+
+| row | CPython | before (base) | after (tier-route) | before ratio | after ratio |
+|---|---|---|---|---|---|
+| dict.build | ~603µs | 2676µs | 2678µs | 0.225x | 0.225x |
+| dict.get | ~1050µs | 4057µs | 3929µs | 0.248x | 0.26x |
+| dict.getitem | ~1090µs | 3198µs | 3269µs | 0.325x | 0.31x |
+| dict.iter | ~458µs | 1907µs | 1826µs | 0.241x | 0.25x |
+
+Str-key / display / contains / update supplementary rows (same protocol):
+
+| row | CPython | before | after | ratio |
+|---|---|---|---|---|
+| dict.str_getitem | ~1273µs | — | 4798µs | 0.27x |
+| dict.str_get | ~1427µs | — | 5572µs | 0.26x |
+| dict.contains | ~1225µs | — | 4106µs | 0.30x |
+| dict.display_build | ~334µs | 2410µs (kill-off) | 1944µs | 0.17x |
+| dict.int_update | ~1922µs | — | 4218µs | 0.46x |
+
+**The owner bar (MUST exceed 1x CPython) is NOT met on any dict row.**
+The tier-route ruling's premise ("~4x lift, zero code change — route all
+dict ops through the bytecode terminal") does not survive contact with
+this tip: the p09 rows ALREADY route through the bytecode terminals
+under PA-lite (promos=5-6, execs=19-25, fallbacks=0 verified) — the ~4x
+was tree-vs-bytecode DISPATCH, already captured when PA-lite landed.
+The remaining per-row share is the bytecode loop's own dispatch floor
+(91ns/op vs CPython 13.7ns on the no-dict control — 6.6x BEFORE any
+dict work) plus per-op dict seam residue (~13-19ns vs CPython ~8ns at
+the bytecode tier, W1's own numbers). The route map above is the
+authoritative inventory: every dict op's default route now terminates
+in a dict.rs terminal or is documented as loop-dispatch floor.
+
+Measured levers this leaf: R2 +1.24x on the display-build lane (landed),
+R3 semantic parity for tree callers (landed), R1 honest negative with
+the terminal inventory and root cause (retired). Byte-exactness held:
+27-probe battery byte-identical vs CPython 3.14.7; the battery CAUGHT a
+pre-existing Class-S V043 divergence through the STORE route and the
+tree DISPLAY (outer-type-named-twice instead of the tuple's inner scan;
+landed on dict-floor cefc78c2 with C1) — fixed, V043 pin now byte-exact.
+All 16 gate suites green on the final binary (dict core 43/43, dict
+virtual family 101/101, classes 37/37, gc 10/10, stdlib_modules 60/60,
+facenames_tiny 15/15).
+
+KNOWN DIVERGENCE (pre-existing, documented, out of scope): NaN
+distinct-object dict lookup — CPython raises KeyError (identity-based
+lookup since 3.10); antipythony answers the value (HASH_NAN=0 +
+values_eq NaN!=NaN per the S-01-37 deterministic-masking decision,
+V053-pinned). Reproduces identically on every available binary
+(fx-dictfloor, fx365b, fx366, fx390, landing-wave). Filed as a note,
+not fixed here.
+

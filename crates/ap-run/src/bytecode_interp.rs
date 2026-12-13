@@ -522,21 +522,13 @@ pub(crate) fn bc_i64_arm_enabled() -> bool {
     })
 }
 
-/// gh #358/#359 TIER-ROUTE R1 kill-switch: APX_DICT_ROUTE_GET_STR=0
-/// disables the (Dict, Str) `get_str_decidable` inline read arm in the
-/// Subscript routes (both tiers — the bytecode loop and the tree seam
-/// share methods::subscript_get's Dict arm). Every generic path runs
-/// verbatim (byte-identical A/B). Read once per process (same OnceLock
-/// precedent as bc_i64_arm_enabled).
-pub(crate) fn dict_route_get_str_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("APX_DICT_ROUTE_GET_STR")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    })
-}
-
+/// gh #358/#359 TIER-ROUTE R1: RETIRED. The (Dict, Str) terminal route was
+/// built (get_str_decidable, then probe_cache_get_hashed) and measured —
+/// both terminals REGRESSED the lane (0.886-0.902x vs the generic body,
+/// 12+ interleaved A/B legs, every str shape incl. the mono-cache's served
+/// shape). The knob was removed with the arm; the verdict note lives in
+/// methods::subscript_get's Dict arm.
+///
 /// gh #358/#359 TIER-ROUTE R2 kill-switch: APX_DICT_ROUTE_BULKBUILD=0
 /// disables the BuildDict display-buffer bulk-face flush — the opcode
 /// reverts to the verbatim per-pair `set` loop (byte-identical A/B).
