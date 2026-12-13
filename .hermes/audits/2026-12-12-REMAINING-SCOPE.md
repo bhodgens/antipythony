@@ -80,7 +80,18 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
 
 ## Handoff completion (2026-12-12) + post-handoff round 1
 
-ALL 8 HANDOFF ITEMS DONE + post-handoff round dispatched:
+Post-handoff round LANDED (2026-12-13):
+- gh #391 fixed + CLOSED: fast_bound_mint dotted func-wired markers
+  for dict/list/set families (00619dde; gh #389 family closure).
+  Pushed through main (94de2023 lineage). gh222 17/17.
+- PC stage 2 LANDED (honest partial): inline smi-row probe emission
+  infrastructure (sub-b raw-word serve + sub-c emitter, gates all
+  green). Bench miss disclosed: mono-row design cannot own the
+  6144-distinct-key shape (#176 abstain, hash modular not identity);
+  levers recorded = mk-multi-key inline + stage-3 region-loop fusion.
+- Batch disposal DONE (see below).
+
+ALL 8 HANDOFF ITEMS DONE:
 - gh #391 filed + fixer dispatched (entry_points(group=) empty-list;
   parent probe: cp 51 entries vs impl 0 on the group path).
 - PC stage 2 dispatched (fix-pc-s2-inline-probe; 2a try_lock / 2b
