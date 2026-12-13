@@ -28,6 +28,21 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
 3. Optional bench regen (item 8) after perf lanes land: gen_report.py +
    commit; README embed follows bench_report.json.
 
+## Landing queue (gates done; merge builds + post-merge A/B in flight)
+
+- fix-359-comp: MERGED in landing-wave worktree (4f083622). Phase 0 done:
+  deterministic root cause (global-declared stores lowered as locals),
+  StoreGlobal inst + host callback; tier1 13/13, t08 226p/431xf,
+  race-stress 30/30, differential green. Unblocks PC campaign dispatch.
+- fix-364-s3: MERGED (df3e9b60). loads 48K 1.04x / 1M 1.08x vs main
+  (s3/cp 0.670/0.892); fix_json 146/146; join canary residual 0.85-1.0x
+  disclosed (repr-enum widening named as the next join lever).
+- fix-366-j1j2: MERGED (a86faf98, rebased tip ab26410b). IfExp lowering
+  un-blackholed emit() window defs; join 48KiB 0.692->0.827 full-run.
+  NOTE: stale remote branch tip 7bb7afde superseded by rebase; branch
+  content fully landed via merge - delete remote branch after push.
+- Post-merge build (proc_8d7711b74ce9) + semantic probes before push.
+
 ## Completed this session (evidence)
 
 - Handoff item 6 (stdlib-sweep2 ruling): DONE - merge NOT warranted;
