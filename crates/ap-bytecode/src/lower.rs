@@ -1541,8 +1541,33 @@ impl Lowerer {
             Expr::YieldFrom(_) => Err(Unsupported("yield from")),
             Expr::Await(_) => Err(Unsupported("await")),
             Expr::FString(_) => Err(Unsupported("f-string")),
-            Expr::IfExp(..) => Err(Unsupported("conditional expression")),
             Expr::Starred(_) => Err(Unsupported("starred expression")),
+            Expr::IfExp(cond, then_e, else_e, line) => {
+                // gh #366 (J2-lane, lowerer coverage): conditional
+                // expressions lower to a JumpIfFalse fork. CPython 3.12+
+                // compiles `A if C else B` to POP_JUMP_IF_FALSE C->B, A,
+                // JUMP_FORWARD — both branches produce exactly one value,
+                // so a plain value-jump (NOT the or-pop family: the
+                // condition is CONSUMED either way) preserves the value
+                // rule byte-exactly. This is the emit()-window shape in
+                // tests/bench/primitive/probes/p06_str.py (`gbs = nbytes /
+                // best / 1e9 if best > 0 else 0.0`) — its rejection was
+                // function-granularity, blackholing the whole emit def
+                // (join 48KiB 0.708 row) off the bytecode tier.
+                self.lower_expr(cond)?;
+                let else_j = self.emit_jump(Instr::JumpIfFalse(u32::MAX));
+                self.lower_expr(then_e)?;
+                let done_j = self.emit_jump(Instr::Jump(u32::MAX));
+                let else_at = self.instrs.len() as u32;
+                self.lower_expr(else_e)?;
+                let done = self.instrs.len() as u32;
+                self.patch_jump(else_j, else_at);
+                self.patch_jump(done_j, done);
+                if *line >= 1 {
+                    self.cur_line = *line;
+                }
+                Ok(())
+            }
             Expr::Named(..) => Err(Unsupported("walrus expression")),
         }
     }
