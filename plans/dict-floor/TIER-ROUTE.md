@@ -174,10 +174,10 @@ LOAD-CONTAMINATED; ratios match the dict-floor quiet-window shape):
 
 | row | CPython | before (base) | after (tier-route) | before ratio | after ratio |
 |---|---|---|---|---|---|
-| dict.build | ~603µs | 2676µs | 2678µs | 0.225x | 0.225x |
-| dict.get | ~1050µs | 4057µs | 3929µs | 0.248x | 0.26x |
-| dict.getitem | ~1090µs | 3198µs | 3269µs | 0.325x | 0.31x |
-| dict.iter | ~458µs | 1907µs | 1826µs | 0.241x | 0.25x |
+| dict.build | ~603µs | 2676µs | 2566µs | 0.225x | 0.224x |
+| dict.get | ~1050µs | 4057µs | 3897µs | 0.248x | 0.245x |
+| dict.getitem | ~1090µs | 3198µs | 3147µs | 0.325x | 0.29x |
+| dict.iter | ~458µs | 1907µs | 1836µs | 0.241x | 0.243x |
 
 Str-key / display / contains / update supplementary rows (same protocol):
 
