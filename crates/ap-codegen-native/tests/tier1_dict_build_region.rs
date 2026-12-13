@@ -23,7 +23,7 @@
 //! tests/probes/dict_build_region.py); this suite is the STRUCTURAL half.
 
 use ap_codegen_native::cfg::{lower_fn, Inst};
-use ap_codegen_native::clif::{compile_tier1, compile_baseline_with_osr, specializable, SiteKind};
+use ap_codegen_native::clif::{compile_baseline_with_osr, compile_tier1, specializable, SiteKind};
 use ap_codegen_native::feedback::{CellSnapshot, FeedbackState, TypeTag};
 use ap_codegen_native::infer::infer;
 use ap_codegen_native::region::{plan_regions, set_region_snapshots};
@@ -119,7 +119,9 @@ fn dictcomp_for_body_is_region_eligible_with_prefix() {
     set_region_snapshots(snaps.clone());
     let plan = plan_regions(&func, &info);
     assert!(
-        plan.regions.iter().any(|r| r.blocks.contains(&(body_idx as u32))),
+        plan.regions
+            .iter()
+            .any(|r| r.blocks.contains(&(body_idx as u32))),
         "dictcomp For-body block must be region-eligible (regions={:?} boxed={:?})",
         plan.regions,
         plan.boxed_blocks
@@ -132,8 +134,8 @@ fn dictcomp_for_body_is_region_eligible_with_prefix() {
         .find(|r| r.blocks.contains(&(body_idx as u32)))
         .expect("region present");
     let _ = region; // guards are attached in plan_function (OptimizingPlan)
-    // compile_tier1 compiles the pair (fast path + twin) — the full
-    // structural wire: region + guards + emitter.
+                    // compile_tier1 compiles the pair (fast path + twin) — the full
+                    // structural wire: region + guards + emitter.
     let t1 = compile_tier1(&func, &snaps, 9001)
         .expect("tier-1 compile must succeed")
         .expect("dictcomp shape must install a typed region");
@@ -204,7 +206,10 @@ fn call_produced_store_obj_stays_boxed() {
             Target::Name("k".into()),
             name("keys"),
             vec![Stmt::Assign(
-                vec![Target::Subscript(Box::new(name("lst")), Box::new(name("k")))],
+                vec![Target::Subscript(
+                    Box::new(name("lst")),
+                    Box::new(name("k")),
+                )],
                 name("k"),
             )],
             vec![],
@@ -227,7 +232,10 @@ fn call_produced_store_obj_stays_boxed() {
         })
         .expect("store body block");
     assert!(
-        !plan.regions.iter().any(|r| r.blocks.contains(&(body_idx as u32))),
+        !plan
+            .regions
+            .iter()
+            .any(|r| r.blocks.contains(&(body_idx as u32))),
         "a Call-produced store obj must NOT be admitted (fail-closed)"
     );
 }
@@ -270,7 +278,10 @@ fn rebound_slot_stays_boxed() {
         })
         .expect("store body block");
     assert!(
-        !plan.regions.iter().any(|r| r.blocks.contains(&(body_idx as u32))),
+        !plan
+            .regions
+            .iter()
+            .any(|r| r.blocks.contains(&(body_idx as u32))),
         "a rebound accumulator slot must NOT be admitted (fail-closed)"
     );
 }
@@ -305,7 +316,10 @@ fn cold_store_site_stays_boxed() {
         })
         .expect("store body block");
     assert!(
-        !plan.regions.iter().any(|r| r.blocks.contains(&(body_idx as u32))),
+        !plan
+            .regions
+            .iter()
+            .any(|r| r.blocks.contains(&(body_idx as u32))),
         "a cold (non-Mono) store site must NOT be admitted (fail-closed)"
     );
 }

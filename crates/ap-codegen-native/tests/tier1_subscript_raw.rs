@@ -410,7 +410,9 @@ fn strict_mode_gates_the_widened_load_smi_range() {
     assert!(plan.regions.iter().any(|r| r.blocks.len() >= 2));
     let t1 = compile_tier1(&func, &snaps, 3831)
         .expect("compile_tier1")
-        .expect("strict mode keeps the widened shape installing (gh #383 adds an edge, not a demotion)");
+        .expect(
+            "strict mode keeps the widened shape installing (gh #383 adds an edge, not a demotion)",
+        );
     assert!(t1.regions >= 1);
     rt::set_host_dict_get_i64(None);
 }

@@ -1656,43 +1656,85 @@ pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst:
     let Some(f) = dict_get_i64_fast() else {
         return GUARD_FAIL_SENTINEL;
     };
-    match f(&Value::Dict(d.clone()), key) {
-        // Int values whose magnitude fits i64 stay on the fast path: the
-        // Smi arm (payload verbatim) and the IntI64-domain Big arm
-        // (`to_i64`). Anything else (None — the IsNone sentinel-fold's
-        // invariant still requires it, Str, Float, Obj, IntBig-beyond-i64)
-        // → twin (exact).
-        Ok(v @ (Value::Int(ap_obj::Int::Smi(_)) | Value::Int(ap_obj::Int::Big(_)))) => {
-            // Variant-match classification: take the payload of whichever
-            // variant the dict holds, magnitude-checked against i64 (an
-            // IntBig-beyond-i64 value answers None → sentinel → twin).
-            let int = match &v {
-                Value::Int(i) => i,
-                _ => unreachable!("arm matched Int only"),
-            };
-            let Some(iv) = int.to_i64() else {
-                return GUARD_FAIL_SENTINEL;
-            };
-            // gh #358 W1 (F-B): verbatim write-through of the STORED
-            // boxed value — the variant the dict actually holds (the
-            // old `Int::from_i64(iv)` re-canonicalization allocated a
-            // fresh Big heap int per out-of-band access on the p09
-            // 2^62-key shape, and produced the same canonical variant
-            // the stored mint already had, per the int.rs normalization
-            // invariant). No is-identity pin exists on dict values
-            // (value_is: int identity is the -256..=256 value-cache arm,
-            // variant-blind), and the raw i64 returned below is taken
-            // from the SAME Int the box carries, so raw/box stay one
-            // consistent pair by construction.
-            ctx.slots[dst as usize] = v;
+    // PC stage 1 (DISCOUNT-TIER-PLAN §3.3, unboxed dict lane): the seam
+    // chain above minted a receiver Value::Dict clone + `Arc<PyDict>`
+    // bumps PER ACCESS and the closure's answer came back BOXED
+    // (Result<Value, String>) — a variant match + `to_i64` re-derivation
+    // the SSA register then re-consumed. The unboxed lane: the hash is
+    // computed HERE (the closure's identical hash_i64 discipline — one
+    // pure-arithmetic call), and the probe runs the UNBOXED terminal
+    // (dict.rs RawI64Get): the hit answer IS the raw payload + the
+    // write-through handle, no boxed intermediate is ever minted or
+    // matched. The seam counter advances exactly as before (the A/B
+    // contract: nkeys per getitem loop, flat under APX_NO_RAW_GETITEM).
+    let h = ap_obj::hash::hash_i64(key) as u64;
+    match d.get_i64_raw_unboxed(key, h) {
+        ap_obj::dict::RawI64Get::Hit(iv, boxed) => {
+            // gh #358 W1 (F-B): verbatim write-through of the STORED boxed
+            // value — the variant the dict actually holds (the handle the
+            // unboxed terminal cloned under the state guard; raw/box stay
+            // one consistent pair by construction — the same invariant the
+            // old variant-match documented). No is-identity pin exists on
+            // dict values (value_is: int identity is the -256..=256
+            // value-cache arm, variant-blind).
+            ctx.slots[dst as usize] = boxed;
             TIER1_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             iv
         }
-        _ => {
+        ap_obj::dict::RawI64Get::Miss => {
+            // Definitive miss: the twin owns the exact KeyError text.
             if seamdbg() {
-                eprintln!("[SEAMDBG] subscript sentinel");
+                eprintln!("[SEAMDBG] subscript miss");
             }
             GUARD_FAIL_SENTINEL
+        }
+        ap_obj::dict::RawI64Get::Abstain => {
+            // Undecidable entry class (#172/#175) / contended try_lock /
+            // kill-switch off / non-i64 VALUE class (None/Str/Float/Obj/
+            // Big-beyond-i64): replay the EXACT boxed ladder the pre-lane
+            // seam ran — the closure's verdicts (probe-cache ladder for
+            // the smi band, the raw-arm/locked path for the Big band) are
+            // reproduced verbatim, so every byte-exact boundary (KeyError
+            // text, IsNone None-value contract, #175 replay) is unchanged.
+            match f(&Value::Dict(d.clone()), key) {
+                // Int values whose magnitude fits i64 stay on the fast path: the
+                // Smi arm (payload verbatim) and the IntI64-domain Big arm
+                // (`to_i64`). Anything else (None — the IsNone sentinel-fold's
+                // invariant still requires it, Str, Float, Obj, IntBig-beyond-i64)
+                // → twin (exact).
+                Ok(v @ (Value::Int(ap_obj::Int::Smi(_)) | Value::Int(ap_obj::Int::Big(_)))) => {
+                    // Variant-match classification: take the payload of whichever
+                    // variant the dict holds, magnitude-checked against i64 (an
+                    // IntBig-beyond-i64 value answers None → sentinel → twin).
+                    let int = match &v {
+                        Value::Int(i) => i,
+                        _ => unreachable!("arm matched Int only"),
+                    };
+                    let Some(iv) = int.to_i64() else {
+                        return GUARD_FAIL_SENTINEL;
+                    };
+                    // gh #358 W1 (F-B): verbatim write-through of the STORED
+                    // boxed value — the variant the dict actually holds (the
+                    // old `Int::from_i64(iv)` re-canonicalization allocated a
+                    // fresh Big heap int per out-of-band access on the p09
+                    // 2^62-key shape, and produced the same canonical variant
+                    // the stored mint already had, per the int.rs normalization
+                    // invariant). No is-identity pin exists on dict values
+                    // (value_is: int identity is the -256..=256 value-cache arm,
+                    // variant-blind), and the raw i64 returned below is taken
+                    // from the SAME Int the box carries, so raw/box stay one
+                    // consistent pair by construction.
+                    ctx.slots[dst as usize] = v;
+                    TIER1_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    iv
+                }
+                _ => {
+                    if seamdbg() {
+                        eprintln!("[SEAMDBG] subscript sentinel");
+                    }
+                    GUARD_FAIL_SENTINEL
+                }
+            }
         }
     }
 }
