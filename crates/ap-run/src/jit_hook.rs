@@ -34,6 +34,7 @@ use ap_codegen_native::cfg;
 use ap_codegen_native::clif::{compile_tier1, JitFunc};
 use ap_codegen_native::runtime::{ExecCtx, HostCallbacks};
 use ap_codegen_native::tierup;
+use ap_obj::dict::RawI64Get;
 use ap_obj::exc::PyException;
 use ap_obj::value::Value;
 
@@ -706,20 +707,24 @@ pub fn init_tier(explicit: Option<&str>) {
                 // stored value verbatim; definitive miss = serve the
                 // default IN-PATH exactly like the boxed miss below;
                 // abstain = fall through unchanged to the boxed ladder).
+                // PC stage 1 (unboxed dict lane): the probe is the
+                // UNBOXED terminal — the hit answer is (raw, boxed)
+                // in one return (the handle cloned under the state
+                // guard), no Result<Value,String> marshalling; the bit
+                // derives from the raw payload's VALUE CLASS (None
+                // never hits — the terminal abstains on non-Int
+                // values — so a Hit is always a real not-None value
+                // → bit 1).
                 if key < ap_obj::int::SMI_MIN || key > ap_obj::int::SMI_MAX {
-                    match d.get_i64_raw_arm(key, h) {
-                        Ok(Some(v)) => {
-                            let bit = if matches!(v, ap_obj::value::Value::None) {
-                                0
-                            } else {
-                                1
-                            };
+                    match d.get_i64_raw_unboxed(key, h) {
+                        RawI64Get::Hit(_raw, v) => {
                             ctx.slots[dst_slot as usize] = v;
-                            return Ok(bit);
+                            return Ok(1);
                         }
-                        Ok(None) => {
-                            // get miss: the default in-path (bit semantics
-                            // identical to the boxed miss arm below).
+                        RawI64Get::Miss => {
+                            // get miss: the default in-path (bit
+                            // semantics identical to the boxed miss
+                            // arm below).
                             if has_dv != 0 {
                                 let dv = ctx.slots[dv_slot as usize].clone();
                                 let bit = if matches!(dv, ap_obj::value::Value::None) {
@@ -734,7 +739,7 @@ pub fn init_tier(explicit: Option<&str>) {
                                 return Ok(0);
                             }
                         }
-                        Err(()) => {}
+                        RawI64Get::Abstain => {}
                     }
                 }
                 let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
@@ -836,11 +841,20 @@ pub fn init_tier(explicit: Option<&str>) {
             // behavior verbatim). A definitive miss returns the same
             // sentinel the boxed miss returns (the twin raises the
             // exact KeyError text; the seam never renders it).
+            //
+            // PC stage 1 (unboxed dict lane): the probe is the UNBOXED
+            // terminal (`get_i64_raw_unboxed`) — the hit answer comes
+            // back as the raw payload + the write-through handle (the
+            // handle cloned under the state guard, the raw arm's fence
+            // posture), so the closure's per-access cost drops the boxed
+            // Result<Value,String> marshalling and the receiver's
+            // Value::Dict re-mint on the claimed shape. Miss/abstain
+            // replay the EXACT boxed ladder below (verdicts identical).
             if key < ap_obj::int::SMI_MIN || key > ap_obj::int::SMI_MAX {
-                match d.get_i64_raw_arm(key, h) {
-                    Ok(Some(v)) => return Ok(v),
-                    Ok(None) => return Err("KeyError: (miss)".to_string()),
-                    Err(()) => {}
+                match d.get_i64_raw_unboxed(key, h) {
+                    RawI64Get::Hit(_raw, v) => return Ok(v),
+                    RawI64Get::Miss => return Err("KeyError: (miss)".to_string()),
+                    RawI64Get::Abstain => {}
                 }
             }
             let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
