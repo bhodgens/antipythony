@@ -3393,6 +3393,29 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                         && vo.name.starts_with("<partial:"));
                     return Ok(is_partial);
                 }
+                // gh #386: the _functools face's interned Type keyed
+                // "functools.partial" (CPython: _functools.partial IS
+                // functools.partial) answers the same probe as
+                // isinstance(x, functools.partial): the vendored Python
+                // partial class instances (UserInstance named "partial")
+                // AND the '<partial:...>' marker fns. interned_type strips
+                // the dotted key to the bare name — match both spellings.
+                if matches!(t, Value::Obj(to) if to.kind == ap_obj::ObjKind::Type
+                    && matches!(to.name.as_str(), "partial" | "functools.partial"))
+                {
+                    let is_partial = match x {
+                        Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn
+                            && vo.name.starts_with("<partial:") => true,
+                        Value::Obj(vo) if vo.kind == ap_obj::ObjKind::UserInstance => {
+                            matches!(
+                                crate::classes::type_of(interp, x),
+                                Some(tc) if tc.name == "partial"
+                            )
+                        }
+                        _ => false,
+                    };
+                    return Ok(is_partial);
+                }
                 // W113 (parsel Selector._get_root_type): lxml's element
                 // CLASSES are dotted call markers in the shim; real lxml
                 // isinstance(x, etree._Element) checks the element types.
@@ -3538,6 +3561,35 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                 // Our runtime lost the ABCMeta pointer in the
                 // _collections_abc import flow, so run the equivalent
                 // structural check directly.
+                // gh #386: isinstance(functools.partial(...),
+                // _functools.partial) — CPython's _functools.partial IS
+                // functools.partial; our interned Type keyed
+                // "functools.partial" (bare name "partial") must accept the
+                // vendored Python partial-class instances (subject class
+                // name "partial"). Resolved via __class__ (type_of's
+                // class_ref may be unset on these instances).
+                if matches!(type_name_of_check(t), "partial" | "functools.partial") {
+                    let rc = crate::interp::current_interp_handle();
+                    let cn = (|| {
+                        let cv = crate::interp::attr_get_public(&rc, x, "__class__")
+                            .ok()
+                            .flatten()?;
+                        crate::interp::attr_get_public(&rc, &cv, "__name__")
+                            .ok()
+                            .flatten()
+                    })();
+                    let name_s = match cn.as_ref() {
+                        // __name__ on a class value rides the class-value
+                        // marker (Namespace/Type name); strings also accepted
+                        // for plain str names.
+                        Some(Value::Obj(no)) => Some(no.name.clone()),
+                        Some(Value::Str(sv)) => Some(sv.as_str().to_string()),
+                        _ => None,
+                    };
+                    if name_s.as_deref() == Some("partial") {
+                        return Ok(true);
+                    }
+                }
                 if let Some(xct) = crate::classes::type_of(interp, x) {
                     if crate::classes::is_dict_derived(&xct)
                         && matches!(

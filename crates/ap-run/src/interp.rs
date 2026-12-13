@@ -12249,14 +12249,31 @@ fn call_value_inner_impl(
                     }
                 }
                 // 02.04: functools.cmp_to_key wrapper called on an item —
-                // park the item and return the SAME wrapper (CPython's K
-                // instances; the sort path unwraps via the parked cmp).
+                // mint a FRESH K-instance Opaque carrying the parked cmp +
+                // the item (CPython's K instances; the sort path unwraps
+                // via the parked cmp). gh #386: the old single-shared-
+                // wrapper park aliased every key to the SAME object (each
+                // k(x) overwrote <obj>), so multi-item sorts compared the
+                // last item against itself and returned unsorted output.
                 ap_obj::ObjKind::Opaque if o.name == "functools.cmp_to_key" => {
-                    let _ = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                        Value::Str(PyString::new("<obj>")),
-                        args.first().cloned().unwrap_or(Value::None),
-                    );
-                    Ok(f.clone())
+                    let k = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "functools.cmp_to_key");
+                    {
+                        let cmp = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("<cmp>")))
+                            .unwrap_or(Value::None);
+                        let a = k.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = a.set(Value::Str(PyString::new("<cmp>")), cmp);
+                        let _ = a.set(
+                            Value::Str(PyString::new("<obj>")),
+                            args.first().cloned().unwrap_or(Value::None),
+                        );
+                    }
+                    *k.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some("<functools.cmp_to_key object>".to_string());
+                    Ok(Value::Obj(k))
                 }
                 // 02.04: weakref.finalize token called -> invoke once.
                 ap_obj::ObjKind::Opaque if o.name == "_finalize_token" => {
@@ -19052,6 +19069,20 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
         // names 'partial'/'functools.partial' as pseudo-types matching
         // partial markers.
         if matches!(t, Value::Obj(o) if o.kind == ap_obj::ObjKind::BuiltinFn
+            && matches!(o.name.as_str(), "partial" | "functools.partial"))
+        {
+            let is_partial = matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn
+                && vo.name.starts_with("<partial:"));
+            return Ok(Value::Bool(is_partial));
+        }
+        // gh #386: the _functools face binds the interned Type keyed
+        // "functools.partial" (CPython: _functools.partial IS
+        // functools.partial). interned_type strips the dotted key to the
+        // bare name — match both spellings. Partial objects are
+        // '<partial:...>' marker fns — the Type target answers the same
+        // marker probe (isinstance(functools.partial(...),
+        // _functools.partial) is True, CPython-exact).
+        if matches!(t, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type
             && matches!(o.name.as_str(), "partial" | "functools.partial"))
         {
             let is_partial = matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn

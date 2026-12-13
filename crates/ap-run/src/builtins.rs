@@ -2384,6 +2384,21 @@ fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
             if type_matches(v, want) {
                 return Ok(Value::Bool(true));
             }
+            // gh #386: the _functools face binds the interned Type keyed
+            // "functools.partial" (CPython: _functools.partial IS
+            // functools.partial). interned_type strips the dotted key to
+            // the bare "partial" name, so match both spellings. Partial
+            // objects are '<partial:...>' marker fns — the Type target
+            // answers the same marker probe (isinstance(
+            // functools.partial(...), _functools.partial) is True,
+            // CPython-exact).
+            if matches!(want, "functools.partial" | "partial") {
+                let is_partial = matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn
+                    && vo.name.starts_with("<partial:"));
+                if is_partial {
+                    return Ok(Value::Bool(true));
+                }
+            }
             // W112: a UserClass target whose metaclass defines
             // __instancecheck__ (ABCMeta in _collections_abc) must route
             // through the ABC hook - a dict SUBCLASS instance (scrapy
@@ -2500,6 +2515,17 @@ fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
             // partial) — the ap functools.partial is the '<partial:...>'
             // marker fn; match those markers.
             if o.name == "partial" {
+                let is_partial = matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn
+                    && vo.name.starts_with("<partial:"));
+                return Ok(Value::Bool(is_partial));
+            }
+            // gh #386: the _functools face binds the interned Type named
+            // "functools.partial" (CPython: _functools.partial IS
+            // functools.partial). Partial OBJECTS are the '<partial:...>'
+            // marker fns, so the Type target answers the same marker probe
+            // — isinstance(functools.partial(1,2), _functools.partial) is
+            // True, CPython-exact.
+            if o.name == "functools.partial" {
                 let is_partial = matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn
                     && vo.name.starts_with("<partial:"));
                 return Ok(Value::Bool(is_partial));
@@ -4653,7 +4679,7 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
             decorated.push((key, item));
         }
         // 02.04: functools.cmp_to_key wrappers order via the parked cmp.
-        if let Some(r) = crate::builtins_modules::sort_by_cmp_wrappers(&decorated) {
+        if let Some(r) = crate::builtins_modules::sort_by_cmp_wrappers(&decorated, reverse) {
             items = r?;
         } else {
             // s013: user __lt__ must win over the native values_cmp (a key

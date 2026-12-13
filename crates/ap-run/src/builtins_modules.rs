@@ -3998,18 +3998,31 @@ fn build__functools(_i: &crate::frame::Interpreter) -> Value {
     if !copied {
         fn1(&ns, "functools", "reduce");
     }
-    // NOTE (gh #377, recorded divergence): CPython's _functools also carries
-    // `partial` / `cmp_to_key` / `_lru_cache_wrapper`. Those rows are
-    // DELIBERATELY ABSENT here: the vendored functools.py's
-    // `from _functools import ...` arms would rebind them away from the
-    // vendored Python implementations the engine's surfaces run on —
-    // partial-OBJECT machinery lives in call_functools (not the interned
-    // type), cmp_to_key's class-K wrapper needs the Python def (a marker
-    // rebinding broke sorted(key=cmp_to_key(..)) — probe 2026-12-12), and
-    // the Python _lru_cache_wrapper is what the whole lru_cache surface
-    // (fnmatch/fractions/glob/inspect/ipaddress) runs on. Import failure
-    // keeps the vendored fallbacks — behavior > three dir() rows (same
-    // posture as the _ast.py known-extras note).
+    // gh #386: CPython's _functools also carries `partial` /
+    // `cmp_to_key` / `_lru_cache_wrapper`. The #377 divergence (rows absent
+    // here so the vendored functools.py `from _functools import ...` arms
+    // kept their Python fallbacks) is now resolved the other way: the face
+    // binds ALL THREE rows for dir() parity with the 3.14 oracle, and the
+    // VENDORED functools.py's import arms were rewritten to keep the Python
+    // implementations the engine's partial-object / class-K-sort / lru_cache
+    // surfaces run on (see vendored_stdlib/functools.py gh #386 notes).
+    //   - partial: the interned Type named "functools.partial" (oracle repr
+    //     <class 'functools.partial'>; CPython's _functools.partial IS
+    //     functools.partial). isinstance(functools.partial(...),
+    //     _functools.partial) answers True via the builtins.rs Type arm
+    //     matching the <partial:...> marker instances (CPython-exact).
+    //   - cmp_to_key: a cfunc marker named "_functools.cmp_to_key"; calls
+    //     route through call_native's "_functools" arm into call_functools
+    //     (the SAME impl the Python def rides). Oracle type is
+    //     builtin_function_or_method — cfunc1 reports that face.
+    //   - _lru_cache_wrapper: the interned Type named
+    //     "functools._lru_cache_wrapper" (oracle repr matches verbatim).
+    cfunc1(&ns, "_functools", "cmp_to_key");
+    let _ = ns.set(s("partial"), interned_type_pub("functools.partial"));
+    let _ = ns.set(
+        s("_lru_cache_wrapper"),
+        interned_type_pub("functools._lru_cache_wrapper"),
+    );
     // Placeholder: the SAME Opaque mint the functools face uses. Identity
     // with functools.Placeholder: whichever face builds FIRST mints, and
     // build_functools prefers the _functools face's rows when they exist
@@ -8418,8 +8431,9 @@ pub fn cmp_to_key_cmp(v: &Value) -> Option<Value> {
 }
 
 /// Sort `items` by cmp_to_key wrappers (key() already applied): call
-/// cmp(a_underlying, b_underlying) for the ordering.
-pub fn sort_by_cmp_wrappers(wrapped: &[(Value, Value)]) -> Option<Result<Vec<Value>, Flow>> {
+/// cmp(a_underlying, b_underlying) for the ordering. `reverse` mirrors
+/// CPython's reverse=True comparator flip (equal keys keep input order).
+pub fn sort_by_cmp_wrappers(wrapped: &[(Value, Value)], reverse: bool) -> Option<Result<Vec<Value>, Flow>> {
     let mut out: Vec<(Value, Value)> = wrapped.to_vec();
     let cmp_of = |w: &Value| match cmp_to_key_cmp(w) {
         Some(c) => c,
@@ -8453,23 +8467,30 @@ pub fn sort_by_cmp_wrappers(wrapped: &[(Value, Value)]) -> Option<Result<Vec<Val
                 other => other.clone(),
             }
         };
-        let r = crate::interp::call_value_pub(&interp, &ca, &[unwrap(&b.0)], &[]);
-        let ra = crate::interp::call_value_pub(&interp, &cb, &[unwrap(&a.0)], &[]);
-        let (rv, rav) = match (r, ra) {
-            (Ok(x), Ok(y)) => (x, y),
-            (Err(f), _) | (_, Err(f)) => {
+        // gh #386: cmp is the parked 2-arg comparator — call cmp(ua, ub)
+        // once and map the sign (the old 1-arg truthy probes raised
+        // TypeError on every real cmp lambda).
+        let ua = unwrap(&a.0);
+        let ub = unwrap(&b.0);
+        let r = crate::interp::call_value_pub(&interp, &ca, &[ua, ub], &[]);
+        let (rv, rav) = match r {
+            Ok(x) => (x.clone(), x),
+            Err(f) => {
                 result = Err(f);
                 return std::cmp::Ordering::Equal;
             }
         };
-        if rv.is_truthy() {
-            std::cmp::Ordering::Less
-        } else if rav.is_truthy() {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Equal
+        match rv.as_int().and_then(|n| n.to_i64()) {
+            Some(n) if n < 0 => std::cmp::Ordering::Less,
+            Some(n) if n > 0 => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Equal,
         }
     });
+    if reverse {
+        // ppfix-sort: CPython reverses the KEYS ARRAY pre-merge — equal-key
+        // groups keep INPUT order while the overall order descends.
+        out.reverse();
+    }
     Some(result.map(|_| out.into_iter().map(|(_, v)| v).collect()))
 }
 
@@ -30639,6 +30660,11 @@ pub fn call_native(
         "heapq" => call_heapq(fname, args, kwargs),
         "bisect" => call_bisect(fname, args, kwargs),
         "functools" => call_functools(fname, args, kwargs),
+        // gh #386: the _functools face's C rows ride the same dispatcher —
+        // _functools.cmp_to_key(...) must land in the SAME impl the Python
+        // def rides (the vendored def keeps the surface behavior; the C
+        // marker only re-exports it).
+        "_functools" => call_functools(fname, args, kwargs),
         "string" => call_string(fname, args, kwargs),
         "textwrap" => call_textwrap(fname, args, kwargs),
         "collections" => call_collections(fname, args, kwargs),
@@ -35797,30 +35823,24 @@ pub fn call_builtin_values(
                             };
                             let reverse = kw(kwargs, "reverse").map(truthy).unwrap_or(false);
                             wrapped.sort_by(|a, b| {
+                                // gh #386: the comparator is the parked 2-arg
+                                // cmp — call cmp(ua, ub) and map the sign
+                                // (the old 1-arg truthy probes raised
+                                // TypeError on every real cmp lambda).
                                 let ua = unwrap(&a.0);
                                 let ub = unwrap(&b.0);
-                                let lt = crate::interp::call_value_pub(
+                                let ord = match crate::interp::call_value_pub(
                                     &interp,
                                     &cmp,
-                                    std::slice::from_ref(&ub),
+                                    &[ua, ub],
                                     &[],
-                                )
-                                .map(|v| v.is_truthy())
-                                .unwrap_or(false);
-                                let gt = crate::interp::call_value_pub(
-                                    &interp,
-                                    &cmp,
-                                    std::slice::from_ref(&ua),
-                                    &[],
-                                )
-                                .map(|v| v.is_truthy())
-                                .unwrap_or(false);
-                                let ord = if lt {
-                                    std::cmp::Ordering::Less
-                                } else if gt {
-                                    std::cmp::Ordering::Greater
-                                } else {
-                                    std::cmp::Ordering::Equal
+                                ) {
+                                    Ok(v) => match v.as_int().and_then(|n| n.to_i64()) {
+                                        Some(n) if n < 0 => std::cmp::Ordering::Less,
+                                        Some(n) if n > 0 => std::cmp::Ordering::Greater,
+                                        _ => std::cmp::Ordering::Equal,
+                                    },
+                                    Err(_) => std::cmp::Ordering::Equal,
                                 };
                                 if reverse {
                                     ord.reverse()

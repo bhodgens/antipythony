@@ -455,7 +455,11 @@ fn new_parser(encoding: Option<String>, ns_sep: Option<u8>) -> Value {
         let _ = attrs.set(s("buffer_used"), Value::Int(ap_obj::Int::from_i64(0)));
         let _ = attrs.set(s("namespace_prefixes"), Value::Bool(false));
         let _ = attrs.set(s("specified_attributes"), Value::Bool(false));
-        let _ = attrs.set(s("intern"), Value::None);
+        // gh #387: `intern` is a real DICT (CPython ParserCreate interns all
+        // names through it; xml.dom.expatbuilder grabs
+        // parser.intern.setdefault as its _intern_setdefault — a None row
+        // made parseString die before the first handler fired).
+        let _ = attrs.set(s("intern"), Value::Dict(PyDict::new()));
         let _ = attrs.set(s("ErrorCode"), Value::Int(ap_obj::Int::from_i64(0)));
         let _ = attrs.set(s("ErrorLineNumber"), Value::Int(ap_obj::Int::from_i64(1)));
         let _ = attrs.set(s("ErrorColumnNumber"), Value::Int(ap_obj::Int::from_i64(0)));
@@ -914,6 +918,17 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                     .encoding()
                     .and_then(|r| r.ok())
                     .map(|e| String::from_utf8_lossy(e.as_ref()).into_owned());
+                // standalone: CPython hands -1 (absent) / 0 (no) / 1
+                // (yes); expatbuilder's xml_decl_handler does
+                // `if standalone >= 0` — a None row TypeErrors there.
+                let standalone = d
+                    .standalone()
+                    .map(|s| match s {
+                        Ok(cow) if cow.as_ref() == b"yes" => 1i64,
+                        Ok(_) => 0,
+                        Err(_) => -1,
+                    })
+                    .unwrap_or(-1);
                 call_handler(
                     recv,
                     "XmlDeclHandler",
@@ -922,7 +937,7 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                             .unwrap_or(Value::None),
                         enc.map(|e| Value::Str(PyString::new(e)))
                             .unwrap_or(Value::None),
-                        Value::None, // standalone: -1/0/1 in CPython; v0 None
+                        Value::Int(ap_obj::Int::from_i64(standalone)),
                     ],
                 )?;
             }
