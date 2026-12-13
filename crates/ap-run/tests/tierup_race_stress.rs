@@ -25,9 +25,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 include!("common/gate_watchdog.rs");
+mod common;
 #[path = "common/diagnostic_env.rs"]
 mod diagnostic_env;
-mod common;
 
 fn interpreter_gate() {
     gate_watchdog_acquire();

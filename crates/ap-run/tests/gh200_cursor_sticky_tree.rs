@@ -145,7 +145,11 @@ print("res:", run())
     ),
 ];
 
-const TIERS: &[(&str, &str)] = &[("tree", "APX_TIER=tree"), ("adaptive", "APX_TIER=adaptive"), ("bytecode", "APX_TIER=bytecode")];
+const TIERS: &[(&str, &str)] = &[
+    ("tree", "APX_TIER=tree"),
+    ("adaptive", "APX_TIER=adaptive"),
+    ("bytecode", "APX_TIER=bytecode"),
+];
 
 fn run_engine(src: &str, tier: &str) -> (String, String, i32) {
     let (out, err, rc) = common::run_aprun_eval_with_env(src, &[("APX_TIER", tier)]);
@@ -161,7 +165,10 @@ fn run_reference(src: &str) -> Option<(String, i32)> {
     let dir = std::env::temp_dir();
     let path = dir.join(format!("gh200_{}.py", std::process::id()));
     std::fs::write(&path, src).expect("write reference probe");
-    let out = Command::new(py).arg(&path).output().expect("spawn reference");
+    let out = Command::new(py)
+        .arg(&path)
+        .output()
+        .expect("spawn reference");
     std::fs::remove_file(&path).ok();
     Some((
         String::from_utf8_lossy(&out.stdout).into_owned(),

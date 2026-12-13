@@ -884,8 +884,10 @@ fn fast_identity_compare(a: &Value, op: CmpOp, b: &Value) -> Option<bool> {
         // immediate types are never identical (Float has no identity: two
         // floats are `is`-false; Int/None, Bool/None, Float/None, Int/Bool
         // likewise). Match value_is's `_ => false` verbatim.
-        (Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_),
-         Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_)) => false,
+        (
+            Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_),
+            Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_),
+        ) => false,
         // NOT covered here (shared walk owns them): Str, Obj (incl. the
         // NotImplemented singleton rule), List/Tuple/Dict/Set/Bytes ptr-eq,
         // Ellipsis.
@@ -1542,12 +1544,7 @@ fn run_frame(
                 }
                 let b = pop!();
                 let a = pop!();
-                let r = hop!(crate::interp::compare_values_pub(
-                    interp,
-                    &a,
-                    op_ir,
-                    &b
-                ));
+                let r = hop!(crate::interp::compare_values_pub(interp, &a, op_ir, &b));
                 stack.push(Value::Bool(r));
                 pc += 1;
             }
@@ -1962,7 +1959,12 @@ fn run_frame(
                             pc += 1;
                             continue;
                         }
-                        Err(f) => break Err((cur_line, f)),
+                        // fp-exceptions: an INLINE-CONSTRUCTED raise must
+                        // reach the exception table like the helper raises
+                        // do (raise_or_propagate) — a direct `break` would
+                        // skip the handler arc and unwind past an enclosing
+                        // try (gh #266 bytecode-arm regression).
+                        Err(f) => raise_or_propagate!(f),
                     }
                 }
                 // PRIMITIVE-RECEIVER DIRECT DISPATCH (leaf fp-calls): str/
@@ -2020,7 +2022,12 @@ fn run_frame(
                             pc += 1;
                             continue;
                         }
-                        Some(Err(f)) => break Err((cur_line, f)),
+                        // fp-exceptions: same raise_or_propagate contract as
+                        // the fast arms above — call_method's (Dict, "get")
+                        // arm now raises the gh #266 dict-key TypeError and
+                        // an inline `break` would unwind past an enclosing
+                        // try instead of finding the handler.
+                        Some(Err(f)) => raise_or_propagate!(f),
                         // call_method answered None = name unknown on
                         // this receiver. NOT always an AttributeError:
                         // e.g. dict.set_int_max_str_digits-style marker
@@ -2058,7 +2065,11 @@ fn run_frame(
                             pc += 1;
                             continue;
                         }
-                        Some(Err(f)) => break Err((cur_line, f)),
+                        // fp-exceptions: same raise_or_propagate contract —
+                        // the table arms can raise (gh #266's dict-key
+                        // TypeError rides here once the IC has pinned
+                        // PrimValues for a d.get site).
+                        Some(Err(f)) => raise_or_propagate!(f),
                         // Table claims the name but no arm answered
                         // (marker/subclass shapes) — fall to the generic
                         // route, identical semantics.

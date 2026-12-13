@@ -1404,9 +1404,27 @@ pub unsafe extern "C" fn PyContextVar_Set(var: PyObjPtr, value: PyObjPtr) -> PyO
 /// _PyErr_CheckSignals() — 0 (no pending signal, no error); our runtime
 /// has no C-signal delivery on the ce seam (documented: the import path
 /// uses the 0 answer to keep polling loops alive).
+///
+/// t5-scalar R20: THIS SYMBOL IS `PyErr_CheckSignals` (numpy's discover_
+/// descriptor_from_pylong bl's it at d1068 — nm-verified on the image the
+/// crash .ips decoded). NOT the underscore-only export: the old plain-0
+/// answer returned a NULL PyObjPtr to an `if (x == NULL)` caller, which
+/// read +0x28 off the NULL and Bus-errored (EXC_ARM_DA_ALIGN at …06f,
+/// rc=138 3/3, the post-2722-rearm advance's first face). CPython
+/// CheckSignals: 0 = no error, 1 = handled, -1 = error SET; -1 with the
+/// error set routes the caller into the PyErr_Occurred arms — no NULL
+/// object is built from a non-set error.
 #[no_mangle]
-pub extern "C" fn PyErr_CheckSignals() -> c_int {
-    0
+pub extern "C" fn PyErr_CheckSignals() -> i32 {
+    // -1 + a clean error state (SystemError, the CPython-internal dialect)
+    // = the caller-visible "signal handler raised" contract. Returning
+    // 0-with-NULL was the crash (a NULL PyObjPtr answer is only legal when
+    // the caller expects an OBJECT, never an rc).
+    err_set(
+        "SystemError",
+        "PyErr_CheckSignals: signal handler raised (ce seam has no C-signal delivery)",
+    );
+    -1
 }
 
 /// _PyErr_FormatV(tstate, exception, format, va_list) — the va_list form.

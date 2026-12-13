@@ -61,6 +61,17 @@ pub fn str_repr(s: impl AsRef<[u8]>) -> String {
                     out.push_str(&format!("\\u{:04x}", cp));
                 }
             }
+            Some(c) if is_cf_format(c as u32) => {
+                // Cf format chars (U+00AD SOFT HYPHEN, U+200B..U+200F,
+                // U+202A..U+202E, ...) are NOT printable per
+                // unicodedata.is_printable — CPython repr escapes them.
+                let cp = c as u32;
+                if cp < 0x100 {
+                    out.push_str(&format!("\\x{:02x}", cp));
+                } else {
+                    out.push_str(&format!("\\u{:04x}", cp));
+                }
+            }
             Some('\u{2028}') | Some('\u{2029}') => {
                 // LINE SEPARATOR / PARAGRAPH SEPARATOR are Zl/Zp — NOT
                 // printable per unicodedata.is_printable, so CPython repr
@@ -707,4 +718,33 @@ mod tests {
         assert_eq!(bytes_repr(b"Hi"), "b'Hi'");
         assert_eq!(bytes_repr(b"a\x7f"), "b'a\\x7f'");
     }
+}
+
+/// Cf (format) code points — NOT printable per unicodedata.is_printable
+/// (UCD 16.0.0 set; repr escapes them like CPython).
+fn is_cf_format(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }

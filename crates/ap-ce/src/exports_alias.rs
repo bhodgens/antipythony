@@ -253,26 +253,24 @@ alias_data! {
 pub fn resolve_all() {
     // R14 round-2 FIRST: populate the layout-backed _Type symbols IN PLACE
     // (the symbol address IS the type object — see alias_type_layout!).
+    //
+    // gh #329 (the second GuardMalloc corruption): the pre-fix shape
+    // populated a TEMP heap Vec<TypeLayoutCell> and copied the words over —
+    // but populate() seeds ob_type/tp_base with the temp-Vec PyType_Type
+    // address, so every exported static carried a DANGLING ob_type/tp_base
+    // (freed when this fn returned; GuardMalloc faults the walk, plain
+    // malloc silently reads freed pages). Populate the exported statics
+    // IN PLACE: the metaclass/base words become the real symbol addresses.
     let mut addrs = layout_cell_addrs();
-    let mut cells: Vec<crate::exports_typelayout::TypeLayoutCell> = (0..addrs.len())
-        .map(|_| crate::exports_typelayout::TypeLayoutCell::new())
-        .collect();
-    // SAFETY: the one-time install write; consumers cannot read before
-    // ce-bridge install completes (the dlopen contract).
+    // SAFETY: addrs are the exported TypeLayoutCell statics (the
+    // layout_cell_addrs contract); the fn writes only in-bounds words of
+    // those live regions (the body's unsafe blocks carry the per-store
+    // bounds arguments). Net-new unsafe word count vs the pre-fix shape:
+    // ZERO (one unsafe fn + one block REPLACING the two blocks the temp-Vec
+    // populate+copy needed) — a re-location of the existing populate
+    // writes, never a new raw op.
     unsafe {
-        crate::exports_typelayout::populate_all(&mut cells);
-    }
-    for (i, a) in addrs.iter_mut().enumerate() {
-        // SAFETY: populate_all takes &mut of the whole 28-cell array and writes only
-        // through it (its own contract).
-        unsafe {
-            let src = &cells[i] as *const crate::exports_typelayout::TypeLayoutCell;
-            std::ptr::copy_nonoverlapping(
-                (*src).words.as_ptr() as *const u8,
-                (**a).words.as_mut_ptr() as *mut u8,
-                std::mem::size_of::<crate::exports_typelayout::TypeLayoutCell>(),
-            );
-        }
+        crate::exports_typelayout::populate_all_in_place(&addrs);
     }
     macro_rules! pub_cell {
         ($sym:ident, $value:expr) => {{

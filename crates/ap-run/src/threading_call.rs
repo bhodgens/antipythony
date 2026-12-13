@@ -124,39 +124,41 @@ pub fn build_threading_module(interp: &crate::frame::Interpreter) -> Value {
     // matters only for repr(dict); the LIST is pinned by the differential).
     let _ = ns.set(
         s("__all__"),
-        crate::builtins_modules::list([
-            "get_ident",
-            "active_count",
-            "Condition",
-            "current_thread",
-            "enumerate",
-            "main_thread",
-            "TIMEOUT_MAX",
-            "Event",
-            "Lock",
-            "RLock",
-            "Semaphore",
-            "BoundedSemaphore",
-            "Thread",
-            "Barrier",
-            "BrokenBarrierError",
-            "Timer",
-            "ThreadError",
-            "setprofile",
-            "settrace",
-            "local",
-            "stack_size",
-            "excepthook",
-            "ExceptHookArgs",
-            "gettrace",
-            "getprofile",
-            "setprofile_all_threads",
-            "settrace_all_threads",
-            "get_native_id",
-        ]
-        .into_iter()
-        .map(|n| Value::Str(PyString::new(n)))
-        .collect()),
+        crate::builtins_modules::list(
+            [
+                "get_ident",
+                "active_count",
+                "Condition",
+                "current_thread",
+                "enumerate",
+                "main_thread",
+                "TIMEOUT_MAX",
+                "Event",
+                "Lock",
+                "RLock",
+                "Semaphore",
+                "BoundedSemaphore",
+                "Thread",
+                "Barrier",
+                "BrokenBarrierError",
+                "Timer",
+                "ThreadError",
+                "setprofile",
+                "settrace",
+                "local",
+                "stack_size",
+                "excepthook",
+                "ExceptHookArgs",
+                "gettrace",
+                "getprofile",
+                "setprofile_all_threads",
+                "settrace_all_threads",
+                "get_native_id",
+            ]
+            .into_iter()
+            .map(|n| Value::Str(PyString::new(n)))
+            .collect(),
+        ),
     );
     for f in [
         "current_thread",
@@ -227,30 +229,22 @@ pub fn build_threading_module(interp: &crate::frame::Interpreter) -> Value {
     // attrs so the differential sees the same bytes).
     let gettrace_marker = crate::builtins_modules::marker("threading.gettrace");
     if let Value::Obj(m) = &gettrace_marker {
-        let _ = m
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .set(
-                s("__doc__"),
-                Value::Str(PyString::new(
-                    "Get the trace function as set by threading.settrace().",
-                )),
-            );
+        let _ = m.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+            s("__doc__"),
+            Value::Str(PyString::new(
+                "Get the trace function as set by threading.settrace().",
+            )),
+        );
     }
     let _ = ns.set(s("gettrace"), gettrace_marker);
     let getprofile_marker = crate::builtins_modules::marker("threading.getprofile");
     if let Value::Obj(m) = &getprofile_marker {
-        let _ = m
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .set(
-                s("__doc__"),
-                Value::Str(PyString::new(
-                    "Get the profiler function as set by threading.setprofile().",
-                )),
-            );
+        let _ = m.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+            s("__doc__"),
+            Value::Str(PyString::new(
+                "Get the profiler function as set by threading.setprofile().",
+            )),
+        );
     }
     let _ = ns.set(s("getprofile"), getprofile_marker);
     // settrace/setprofile (+ _all_threads) carry CPython's docstrings too —
@@ -417,7 +411,9 @@ pub fn call_threading(
                         format!("getprofile() takes no arguments ({} given)", args.len()),
                     ));
                 }
-                let g = profile_hook_cell().lock().unwrap_or_else(|p| p.into_inner());
+                let g = profile_hook_cell()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 Ok(g.clone().unwrap_or(Value::None))
             }
             "settrace" | "setprofile" | "settrace_all_threads" | "setprofile_all_threads" => {
@@ -440,15 +436,11 @@ pub fn call_threading(
             // gh #242: deprecated aliases — warn + delegate (CPython 3.14:
             // DeprecationWarning at call, then the modern face runs).
             "currentThread" => {
-                warn_deprecated(
-                    "currentThread() is deprecated, use current_thread() instead",
-                );
+                warn_deprecated("currentThread() is deprecated, use current_thread() instead");
                 Ok(crate::threading::current_thread_value())
             }
             "activeCount" => {
-                warn_deprecated(
-                    "activeCount() is deprecated, use active_count() instead",
-                );
+                warn_deprecated("activeCount() is deprecated, use active_count() instead");
                 Ok(smi(crate::threading::active_count() as i64))
             }
             "stack_size" => {
@@ -1936,7 +1928,13 @@ pub fn build_queue_module(interp: &crate::frame::Interpreter) -> Value {
                 .unwrap_or_else(|| queue_exc_class(interp, cls)),
         );
     }
-    for cls in ["Queue", "LifoQueue", "PriorityQueue", "SimpleQueue", "_PySimpleQueue"] {
+    for cls in [
+        "Queue",
+        "LifoQueue",
+        "PriorityQueue",
+        "SimpleQueue",
+        "_PySimpleQueue",
+    ] {
         let _ = ns.set(s(cls), crate::builtins_modules::interned_type_pub(cls));
     }
     // gh #243/#244: the module attrs CPython's queue.py leaves behind —
@@ -1964,10 +1962,7 @@ pub fn build_queue_module(interp: &crate::frame::Interpreter) -> Value {
         }
     }
     for n in ["heappop", "heappush"] {
-        let _ = ns.set(
-            s(n),
-            crate::builtins_modules::marker(&format!("queue.{n}")),
-        );
+        let _ = ns.set(s(n), crate::builtins_modules::marker(&format!("queue.{n}")));
     }
     let _ = ns.set(
         s("__all__"),

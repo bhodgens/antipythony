@@ -1,0 +1,30 @@
+{
+  "shape": "gh #268 wall 2 composed big-key E2E: build `for k in ks: d[k] = k-1` then read `total += d[k]`, 4096 keys at 2^62 (all outside the smi domain), loops inside a named function (the p09 dispatch convention), probe tests/bench/tier1/probes/gh268_iteri64_e2e.py",
+  "date": "2026-12-09",
+  "leaf": "gh #268 wall 2: iter YIELD i64-domain classification (branch perf/268-yield-i64 @ worktree /private/tmp/w268-yield, base b04bce0c)",
+  "verdict": "BLOCKED-BY-CONTRACT — the C3 widening (Big to_i64()=Some -> raw v) was implemented and FALSIFIED: raw returns collide with ITER_EXC_BIT/ITER_EXH_BIT at |v|>=2^60 (a 1<<62 key returned raw read as ITER_EXH -> phantom exhaustion -> twin re-materialized the loop var as a string -> KeyError), and even in-band (2^59..2^60) raw Big yields violate the region smi-residency contracts (clif.rs guard_or_cont's 'every flushable register value is in the smi domain by construction' + h_slot_smi_v's smi entry guards): a two-typed-loop function over gate-band keys returns None from work() from the 3rd call, deterministic, byte-different vs CPython. The landed arm keeps the exact sentinel continuation for every Big yield (soundness analysis inline at runtime.rs h_iter_next_t); the i64-domain raw return is wall-4-adjacent (master.md OQ-1's out-of-band return register + finder residency widening).",
+  "branch": "perf/268-yield-i64",
+  "load": "quiet (1-min loadavg 2.71, <4 bar met)",
+  "method": "5-run medians per config per binary; identical probe; BASE = pristine b04bce0c (separate worktree /private/tmp/w268-base-check), LANDED = this tree; CPython /opt/homebrew/bin/python3.14 (3.14.7) byte-exact on stdout+rc for every config",
+  "runs_ms": {
+    "base_adaptive": 73.9,
+    "base_adaptive_killswitches": 72.0,
+    "landed_adaptive": 71.6,
+    "landed_adaptive_killswitches": 71.0
+  },
+  "counter_proof": {
+    "landed_adaptive_composed_bigkey": {
+      "TIER1-SUBSCRIPT-STEPS": "flat (no line) — the compiled get seam cannot claim: the read loop's loop var is a Big yield and the widened yield arm sentinels per element (soundness gate), so the region's fast edge never serves the get",
+      "TIER1-ELEM-STEPS": "flat — same reason",
+      "SUBSCRIPT-DISPATCH": "dict_helper=122879 generic=1 — the twin's per-element getitem dispatch routes into the widened dict seam (4096 reads x 30 reps); correctness exact, speed = the twin floor",
+      "counter_eq_nkeys": false
+    },
+    "unit_level": "the compiled-seam claim remains proven at unit level only (tier1_subscript_raw_e2e::compiled_getitem_fastpath_claims_big_keys — GREEN on the landed tree, smi keys through the compiled loop per its own 2026-12-08 note); END-TO-END with big keys stays blocked exactly as that pin's comment anticipated"
+  },
+  "byte_exact": {
+    "differential_battery": "10 shapes x 4 configs (tree / adaptive / adaptive+APX_NO_RAW_ITER / adaptive+both kill switches) byte-exact stdout+rc vs CPython 3.14.7, incl. band_compose (the corruption repro, sentinel-gated) and gate_band (iter_i64_differential.rs, GREEN)",
+    "bench_probe": "byte-exact in all 4 configs (stdout 'buildread 4096 16769024', rc 0)"
+  },
+  "perf": "landed == base within noise (71-74ms): the sentinel gate preserves the pre-leaf behavior exactly; no regression, no win — the wall's win remains unlanded pending the emitter/finder contracts",
+  "pins": "crates/ap-codegen-native/tests/tier1_iter_i64.rs: 5 GREEN (smi arm unchanged; Big all-bands sentinel incl. 1<<62/beyond-i64 with dst write-through verified; Str/None sentinel; raw seam composed shape unchanged; raw EXH/EXC st semantics unchanged)"
+}

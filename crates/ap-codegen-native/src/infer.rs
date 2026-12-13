@@ -145,14 +145,18 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                     let _ = snapshots;
                 }
                 // P09 Stage B: a MONO(Dict,IntI64) Subscript site's result
-                // is a GUARD-CHECKED smi — the typed seam returns the raw
-                // i64 (h_subscript_dict_t) and deopts on any non-smi
-                // value, so the dst temp is unboxable exactly like a
-                // SmiBin result. A site without the hot snapshot stays
-                // Unknown (boxed) — the region finder then rejects any
-                // block consuming its result. The slot numbering is the
-                // same deterministic walk (snap_idx mirrors the site
-                // count incremented above).
+                // is a GUARD-CHECKED unboxed i64 int — the typed seam
+                // returns the raw i64 (h_subscript_dict_t) and deopts on
+                // any value outside the IntI64 tag domain (None included),
+                // so the dst temp is unboxable exactly like a SmiBin
+                // result (Stage B': the VALUE domain is the full i64
+                // int range — keys up to 2^62 serve natively; the dst
+                // register holds any i64 the dict value carried). A site
+                // without the hot snapshot stays Unknown (boxed) — the
+                // region finder then rejects any block consuming its
+                // result. The slot numbering is the same deterministic
+                // walk (snap_idx mirrors the site count incremented
+                // above).
                 //
                 // D4 (dict.build typed region): a STORE site's KEY temp
                 // rides the same contract mirrored — h_set_subscript_dict_t
@@ -262,7 +266,13 @@ pub fn has_int_hotness(snapshots: &[CellSnapshot]) -> bool {
         // an IterNext here produced smi values (the dedicated `for k in d:
         // n += 1` bench shape has NO other specializable site). Only
         // h_iter_next writes the IterVal marker, so no other site shape
-        // can collide with this arm.
+        // can collide with this arm. gh #268 wall 2 (blocked): the tag is
+        // the VALUE's tag, so an i64-Big-yielding loop ALSO records
+        // (IntI64, IterVal) Mono — and the finder then admits a region the
+        // yield seam cannot serve raw (see the soundness comment at
+        // h_iter_next_t's boxed arm). No probe change lands with this
+        // leaf; the finder's admission gate for i64-band yields is the
+        // wall-4-adjacent follow-up.
         Some((TypeTag::IntI64, TypeTag::IterVal)) => s.state == FeedbackState::Mono,
         _ => false,
     })

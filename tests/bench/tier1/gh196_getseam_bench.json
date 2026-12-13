@@ -1,0 +1,64 @@
+{
+  "shape": "p09_dict workload_get (if _DICT.get(k) is not None: hit += 1), 6144-key (48KiB) and 32768-key (256KiB) rows, adaptive tier, committed probe tests/bench/primitive/probes/p09_dict.py",
+  "date": "2026-12-08",
+  "leaf": "gh #196 Stage B-prime sibling: dict.get typed-region seam (branch perf/196-getseam @ HEAD)",
+  "fix": "clif.rs fused DictGet arm: key from slot write-through to the raw i64 SSA register; NEW h_dict_get_bit_t (probe_cache_get_hashed direct reader, misses in-path, identity-preserving default); region.rs fused_dictget_isnone_shape 2-arg arm; jit_hook.rs set_host_dict_get_bit install gated by APX_NO_RAW_GET=1; TIER1_GET_STEPS counter",
+  "branch": "perf/196-getseam",
+  "load": "exploratory (1-min loadavg 7-10: sibling rustc + kvq-speed bench on the box; marked deferred-load per spec, not quiet-window)",
+  "method": "3-run medians of best-of-5 per process; identical binary for seam/twin (APX_NO_RAW_GET=1 is the only delta); CPython /opt/homebrew/bin/python3.14 (3.14.7)",
+  "runs_s": {
+    "cpython_314_get48k": 0.0001748,
+    "cpython_314_get256k": 0.0010494,
+    "ap_seam_get48k": [
+      0.00108642,
+      0.00114083,
+      0.00115058
+    ],
+    "ap_seam_get256k": [
+      0.00616454,
+      0.00591037,
+      0.00611479
+    ],
+    "ap_twin_no_raw_get_48k": [
+      0.00155237,
+      0.00145942,
+      0.00146179
+    ],
+    "ap_twin_no_raw_get_256k": [
+      0.00787913,
+      0.00782487,
+      0.00778737
+    ]
+  },
+  "medians_s": {
+    "cpython_314_get48k": 0.0001748,
+    "cpython_314_get256k": 0.0010494,
+    "ap_seam_get48k": 0.00114083,
+    "ap_seam_get256k": 0.00611479,
+    "ap_twin_get48k": 0.00146179,
+    "ap_twin_get256k": 0.00782487
+  },
+  "ratio_vs_cpython": {
+    "ap_seam_get48k": 6.526,
+    "ap_seam_get256k": 5.827,
+    "ap_twin_get48k": 8.363,
+    "ap_twin_get256k": 7.457
+  },
+  "seam_win_vs_boxed_twin_same_window": 1.28,
+  "bar": {
+    "target": "GET-STEPS==nkeys (per-loop, after tier-up warm-up), tier1>=1 retained=1; row 0.150x -> 0.5-0.9x",
+    "verdict": "COUNTERS PASS ([TIER1-GET-STEPS] steps=413184; kill-switch flat; TIERUP tier1=3 retained=3 disabled=1 pre-existing). ROW: exploratory-window medians 0.151x/0.169x vs twin 0.115x/0.128x \u2014 the seam is a 1.25-1.32x win over the boxed twin in the same window, but the 0.5-0.9x band is NOT reached: the probe-cache floor (see probe_cache_findings) plus the interpreter loop floor dominate. Band deferred-load: quiet-window re-measure owed by the orchestrator."
+  },
+  "counter_proof": {
+    "adaptive": [
+      "[TIER1-GET-STEPS] steps=413184",
+      "[TIERUP-STATS] tier0=0 queued=0 tier1=3 deferred=0 disabled=1 retained=3"
+    ],
+    "kill_switch": [
+      "(no [TIER1-GET-STEPS] line \u2014 flat at 0)",
+      "[TIERUP-STATS] tier0=0 queued=0 tier1=3 deferred=0 disabled=1 retained=3"
+    ],
+    "reading": "413184 = 6 passes x (6144 + 32768 + 32000) - 12288: the first two passes of the first get row run boxed during tier-up compilation, then every get is claimed by h_dict_get_bit_t. Under APX_NO_RAW_GET=1 the line disappears (twin serves) with identical row labels."
+  },
+  "probe_cache_findings": "spec open question 1 RESOLVED: get_hashed's D2 terminal does NOT route through the Stage C2 multi-key table for this shape ([DICT-PROBE-CACHE] hits=0 locked=413184 mk_hits=896 mk_locked=424575 \u2014 the mono TLS row answers 0% on the 32k-distinct-key shape). The multi-key table (mk_probe_get_hashed) IS wired into h_dict_get_bit_t's host body ahead of probe_cache_get_hashed; mk_hits stays near-zero because p09 keys are 62-bit multiplicative hashes (mono rows can't retain them and mk rows commit only smi-valued entries \u2014 p09 values ARE smi, but 32k distinct keys thrash the table). The residual cost is the locked get_hashed per access; the 0.5-0.9x band would need a get-path raw table with >32k-row retention \u2014 out of scope, recorded."
+}

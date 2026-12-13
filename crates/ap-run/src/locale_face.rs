@@ -391,10 +391,10 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 currency_value(v, symbol, grouping, international)
             }
             "getpreferredencoding" => {
-                // do_setlocale=True path collapses to getencoding() in the C
-                // posture (setlocale(LC_CTYPE, "") on a fixed env is a no-op
-                // returning the same UTF-8 CODESET).
-                Ok(s("UTF-8"))
+                // darwin C-posture: getpreferredencoding answers the lowercase
+                // "utf-8" CODESET while getencoding() answers "UTF-8" —
+                // distinct spellings probed from the oracle (gh #226).
+                Ok(s("utf-8"))
             }
             "setlocale" => {
                 // gh #226 completion: real libc setlocale. category int, locale

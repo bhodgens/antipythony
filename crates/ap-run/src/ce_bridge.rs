@@ -161,9 +161,7 @@ fn mint_pylong_layout_block(scalar_type: usize, n: i64) -> CeHandle {
         // ob_refcnt@0x0: immortal-shared (macro INCREF/DECREF skipped).
         std::ptr::write_unaligned(
             words.add(0),
-            std::sync::atomic::AtomicU64::new(
-                ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT,
-            ),
+            std::sync::atomic::AtomicU64::new(ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT),
         );
         // ob_type@0x8: the SCALAR TYPE block itself (numpy's
         // PyLongArrType_Type static — the callable we intercepted). This is
@@ -174,10 +172,7 @@ fn mint_pylong_layout_block(scalar_type: usize, n: i64) -> CeHandle {
             std::sync::atomic::AtomicU64::new(scalar_type as u64),
         );
         // obval@0x10: the npy_long payload (PyLongScalarObject shape).
-        std::ptr::write_unaligned(
-            words.add(2),
-            std::sync::atomic::AtomicU64::new(n as u64),
-        );
+        std::ptr::write_unaligned(words.add(2), std::sync::atomic::AtomicU64::new(n as u64));
         // The CeObject payload after the 0x20 window (the to_value route).
         let ce = raw.add(0x20) as *mut ap_ce::state::CeObject;
         std::ptr::write(
@@ -200,6 +195,551 @@ fn mint_pylong_layout_block(scalar_type: usize, n: i64) -> CeHandle {
         ap_ce::exports_pyfunc::pylong_block_register(raw as usize, ce as usize);
     }
     raw as CeHandle
+}
+
+/// t5-scalar R23 — THE CAST-INFO +0x38 SEED (the R22-classified
+/// init_cast_info+0x73c stop's face).
+///
+/// DISASSEMBLY GROUND TRUTH (this round, the live numpy .so file bytes —
+/// owner-authorized read):
+/// - init_cast_info+0x8c (0x113328): `ldr x8,[x22,#0x38]; add x1/x2…; blr
+///   x8` — the call target is the CAST-IMPLEMENTATION block's
+///   get_strided_loop FUNCTION POINTER at +0x38 (never a CString slot).
+/// - x22 = PyArray_GetCastingImpl(descr_from, descr_to)'s answer: the
+///   PyArrayMethodObject numpy's OWN PyArrayMethod_FromSpec_int built.
+///   Every +0x38 store inside FromSpec_int (d7588 stp / d75ec / d7698)
+///   writes a numpy-CODE address; the DEFAULT (no-spec-loop) value is
+///   base+0xd8448 — _boundarraymethod__simple_strided_call's shared
+///   error-epilogue, which PyErr_SetString's "cannot perform method call
+///   with the given dtypes." and answers rc<0 (the CPython-exact guard).
+/// OUR divergence: on this image the reachable cast-impl/slots block's
+/// +0x38 word can hold a stale non-code pointer (the R22 CString leak),
+/// so numpy's blr transferred into a string and Bus-errored (rc=138 3/3).
+/// THE FACE: reach the block through the LONG_Descr +0x3c8 chain the R22
+/// repairs maintain, and when its +0x38 word is NOT a plausible
+/// image-code pointer, seed numpy's OWN default guard fn there. Heap
+/// store, image-gated, idempotent (the code-shape gate never rewrites a
+/// word numpy itself filled). The LONG/band word0 repairs (d106f ->
+/// d1038) remain the PREREQUISITE — they bring the probe to this stop.
+fn seed_cast_info_loop_slot(trace: bool) {
+    let base = ap_ce::state::numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return;
+    }
+    // t5-scalar R25 — FACE (e): the [&PyLongArrType_Type+0x30] REAL-CODE-
+    // POINTER seed. R24 ground truth: the crash-time [+0x30] word is a dyld-
+    // fixup artifact — base+0x29fcdd, an UNALIGNED __cstring ref (&7==5,
+    // "numpy._core._multiarray_umath" @ 0x29fcd8) that the scalar-ctor call
+    // the type static mediates blr's into (the heap udf-block stop, rc=138
+    // 3/3). The fixup row 0x2f9228->0x8c4b8 names the INTENDED target:
+    // numpy's own object_arrtype_call (a 2-instruction stub: `ldr
+    // x0,[x0,#0x10]; b tail-call`). THE FACE: when the static's +0x30 word
+    // is not plausible image code (0, low bits set, or outside the image),
+    // store base+0x8c4b8. Content-class gated + idempotent (the stored stub
+    // is in-image and word-aligned, so the gate never rewrites it); NO
+    // pre-widening to the walk band (foreign-static wiring rule).
+    // CRITICAL pre-check: the stub loads [x0+0x10] on entry and its tail
+    // consumes that word as the new self — a 0/+0x10 there means the stub
+    // itself would fault, so face (e) stays OFF for that static.
+    {
+        // Registry path (preferred): the registered Int64 DTypeMeta's
+        // singleton descr (@+0x3A8, the same tail the R12 face reads) whose
+        // typeobj word (@+0x10) IS the PyLongArrType_Type static. Fallback:
+        // the nm ground truth static (base+0x2f9828).
+        let callable_static = ap_ce::state::dtypemeta_class_block("numpy.dtypes.Int64DType")
+            .and_then(|b| {
+                // SAFETY: registry blocks are numpy-mapped dtypemetas; +0x3A8
+                // is the singleton tail this same seam already reads.
+                let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
+                (s > 0x1000).then_some(s)
+            })
+            .map(|s| unsafe {
+                // SAFETY: s passed the mapped-plausible gate; +0x10 (typeobj)
+                // is within the descr's own allocation.
+                std::ptr::read_unaligned((s + 0x10) as *const usize)
+            })
+            .filter(|t| *t > 0x1000)
+            .unwrap_or(base + 0x2f9828);
+        if callable_static >= base && callable_static < base + 0x400000 {
+            let w10 = unsafe { std::ptr::read_unaligned((callable_static + 0x10) as *const usize) };
+            if w10 > 0x1000 {
+                let slot = callable_static + 0x30;
+                // SAFETY: slot is inside the mapped __DATA static band (the
+                // image base gate above bounds it); the store mirrors the
+                // fixup row's own intended mapping.
+                let w30 = unsafe { std::ptr::read_unaligned(slot as *const usize) };
+                let in_img = w30 >= base && w30 < base + 0x400000;
+                let plausible_code = in_img && w30 & 0x7 == 0;
+                if !plausible_code {
+                    let stub = base + 0x8c4b8; // object_arrtype_call
+                    unsafe {
+                        std::ptr::write_unaligned(slot as *mut u64, stub as u64);
+                    }
+                    if trace {
+                        eprintln!(
+                            "[t5scalar] +0x30 seeded: {w30:#x} -> {stub:#x} (static={callable_static:#x}, +0x10={w10:#x})"
+                        );
+                    }
+                } else if trace {
+                    eprintln!(
+                        "[t5scalar] +0x30 already plausible code: {w30:#x} (static={callable_static:#x})"
+                    );
+                }
+            } else if trace {
+                eprintln!(
+                    "[t5scalar] +0x30 SKIP: static +0x10 not live ({w10:#x}) — stub would fault"
+                );
+            }
+        }
+    }
+    let ld = base + 0x2f5218; // the LONG_Descr static (nm ground truth)
+                              // t5-scalar R26 — PREREQUISITE (b) LIVE DUMP + FACE (f), same seam.
+                              //
+                              // Prereq (b): read [PyArrayDescr_TypeFull+0x10] LIVE before trusting any
+                              // transfer through it. FILE TRUTH (this round's file-bytes decode, corrected
+                              // vs the R25 doc): the R25 doc's base+0x2f1510 target is WRONG — nm gives
+                              // _PyArrayDescr_TypeFull = 0x301510 (0x2f1510 is a __DATA_CONST word the
+                              // descr band OVERLAPS: the 0x78-stride overlap face from R14). The true
+                              // static's file words: +0x0=0x50000c0000000 (immortal tag), +0x8=0x0,
+                              // +0x10=0x0, +0x30=0x10254c (arraydescr_dealloc — REAL code). So the
+                              // TypeFull+0x10 slot is FILE-ZERO: a br through it would fault. The R25
+                              // doc's 0x3ce54 read was read from the WRONG (overlapped) address.
+                              //
+                              // Prereq (a) answered from the transfer-shape evidence (no lldb this
+                              // round — lldb-under-debugserver open() stall, documented in the R26 doc):
+                              // the scalar-ctor's `blr [x0+0x30]` with x0=LONG_Descr enters
+                              // gentype_dealloc. In a 3.14 PyTypeObject +0x30 IS tp_dealloc — numpy is
+                              // calling descr dealloc. numpy NEVER deallocates its own file-static
+                              // descrs (word0 = the 0x50000c0000000 static-immortal tag): the DECREF
+                              // that reached 0 on a descr numpy still owns can only come from OUR
+                              // refcount path (ce_xdecref/drop_refcnt on a foreign-shaped block the
+                              // is-faces don't classify, or a minted re-mint product sharing the descr
+                              // identity). ROOT CAUSE CLASS: our refcount path, not numpy's own walk.
+                              //
+                              // FACE (f): repair [LONG_Descr+8] (the descr's ob_type word) when it is
+                              // 0 or outside the image — target base+0x301510 (the nm-TRUE static the
+                              // file fixup names: LONG_Descr's FILE +0x8 = 0x301510, read this round).
+                              // CONTENT-CLASS gated + idempotent. NOTE the R25-doc premise that the
+                              // live [LONG_Descr+8] is "the R12/R23 re-mint product" is FALSIFIED for
+                              // THIS seed order: the descr-repair faces run before us and the trace
+                              // below prints the live word every seam pass — evidence, not guesswork.
+    unsafe {
+        let w8 = std::ptr::read_unaligned((ld + 0x8) as *const usize);
+        let w0 = std::ptr::read_unaligned(ld as *const usize);
+        // Prereq (b) live word: nm-TRUE TypeFull at +0x301510, +0x10 at +0x301520.
+        let tf10 = std::ptr::read_unaligned((base + 0x301520) as *const usize);
+        // t5-scalar R28 arm 1 — THE LIVE [LONG_Descr+0x30] WORD (never before
+        // printed live; the file value is 0x8 — see fixup_audit: LONG_Descr+0x30
+        // file word = 0x8, NOT the 0x10254c arraydescr_dealloc code word that
+        // TypeFull+0x30 carries). Our wire faces only write +0x8/+0x3a8/+0x3c8,
+        // so a live value that differs from the file 0x8 names a NEW writer.
+        // Read the +0x30 words of BOTH the LONG_Descr static AND the
+        // PyLongArrType_Type static (base+0x2f9828 — the callable at the
+        // SCALAR-CTOR stop): R25's crash shape was `blr [x0+0x30]` with
+        // x0 = the LONG-CLASS static; the crashing +0x30 may be either's.
+        // R28 A/B: gated behind APX_CE_R28_DUMP so the read itself can be
+        // excluded from a run (the read targets mapped statics, but the A/B
+        // discipline requires the off-arm to exist).
+        let r28_dump = std::env::var_os("APX_CE_R28_DUMP").is_some();
+        if r28_dump {
+            let w30 = std::ptr::read_unaligned((ld + 0x30) as *const usize);
+            let arr_static = base + 0x2f9828;
+            let arr_w30 = std::ptr::read_unaligned((arr_static + 0x30) as *const usize);
+            eprintln!(
+                "[t5scalar] R28 live +0x30: LONG_Descr+0x30={w30:#x} file=0x8 | PyLongArrType+0x30={arr_w30:#x} (statics ld={ld:#x} arr={arr_static:#x})"
+            );
+        }
+        // t5-scalar R29 arm D — the +0x30 CALL-SHAPE DECODE, arr-static
+        // slots at the seam: +0x8 (tp_name-adjacent), +0x10 (the slot
+        // object_arrtype_call ldrs on entry), +0x30 (the live
+        // gentype_dealloc writer = tp_dealloc in the 3.14 PyTypeObject
+        // layout), +0x38 (the next type slot — the plan's second dump
+        // word). Env-gated like R28 (APX_CE_R29_DUMP), reads only.
+        if std::env::var_os("APX_CE_R29_DUMP").is_some() {
+            let arr_static = base + 0x2f9828;
+            let a8 = unsafe { std::ptr::read_unaligned((arr_static + 0x8) as *const usize) };
+            let a10 = unsafe { std::ptr::read_unaligned((arr_static + 0x10) as *const usize) };
+            let a30 = unsafe { std::ptr::read_unaligned((arr_static + 0x30) as *const usize) };
+            let a38 = unsafe { std::ptr::read_unaligned((arr_static + 0x38) as *const usize) };
+            eprintln!(
+                "[t5scalar] R29 arr-static slots: +8={a8:#x} +0x10={a10:#x} +0x30={a30:#x} +0x38={a38:#x} (arr={arr_static:#x} base={base:#x})"
+            );
+        }
+        if trace {
+            eprintln!(
+                "[t5scalar] LONG_Descr live: w0={w0:#x} ob_type(+8)={w8:#x} TypeFull+0x10={tf10:#x}"
+            );
+        }
+        let in_img = w8 >= base && w8 < base + 0x400000;
+        let plausible_type = in_img && w8 & 0x7 == 0;
+        if !plausible_type {
+            let tf = base + 0x301510; // nm-TRUE &PyArrayDescr_TypeFull
+            std::ptr::write_unaligned((ld + 0x8) as *mut u64, tf as u64);
+            if trace {
+                eprintln!(
+                    "[t5scalar] face(f): descr ob_type repaired {w8:#x} -> {tf:#x} (TypeFull+0x10={tf10:#x})"
+                );
+            }
+        }
+    }
+    // SAFETY: ld is numpy's mapped image; the read is the same chain the
+    // R22 repair faces walk.
+    let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+    // The block is numpy's HEAP cast/slots product (out-of-image, like the
+    // R22-repaired blocks); an in-image word is a static — leave it alone.
+    if blk <= 0x10000 || blk & 0x7 != 0 || (blk >= base && blk < base + 0x400000) {
+        return;
+    }
+    // SAFETY: blk passed the heap-shape gate; +0x38 is within numpy's own
+    // allocation (the 0x3e8-byte dt_slots copy the wrap memcpy's — its
+    // +0x38 slot is exactly what init_cast_info blr's).
+    let w38 = unsafe { std::ptr::read_unaligned((blk + 0x38) as *const usize) };
+    let w38_is_code = w38 >= base && w38 < base + 0x400000 && w38 & 0x3 == 0;
+    if w38_is_code {
+        return;
+    }
+    let default_guard = base + 0xd8448;
+    // SAFETY: the store mirrors numpy's own FromSpec_int default
+    // (d7588 stp x11/x9 — x11 = base+0xd8448) into the same slot;
+    // idempotent via the code-shape gate above.
+    unsafe {
+        std::ptr::write_unaligned((blk + 0x38) as *mut u64, default_guard as u64);
+    }
+    if trace {
+        eprintln!(
+            "[t5scalar] cast-info +0x38 seeded: blk={blk:#x} {w38:#x} -> guard {default_guard:#x}"
+        );
+    }
+    // t5-scalar R29 arm F — THE FAULT-PC CATCHER. The .ips stream is
+    // crash-reporter-deduped/throttled this session (a poison run produced
+    // NO new .ips within 60s), so the poison differential cannot be
+    // attributed from .ips files alone. This in-runtime catcher prints the
+    // faulting pc DIRECTLY from the machine context on the first SIGSEGV/
+    // SIGBUS (sync fault) — no .ips needed. Installed at the last seam call
+    // before Pack; signal-exit discipline: the handler prints ONE line and
+    // restores SIG_DFL so the process still dies with its true signal
+    // (rc unchanged from the baseline; nothing is masked).
+    if std::env::var_os("APX_CE_R29_FAULTPC").is_some() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static INSTALLED: AtomicBool = AtomicBool::new(false);
+        if !INSTALLED.swap(true, Ordering::SeqCst) {
+            unsafe extern "C" {
+                fn sigaction(
+                    signum: i32,
+                    act: *const libc::sigaction,
+                    oldact: *mut libc::sigaction,
+                ) -> i32;
+            }
+            // SAFETY: the closure is a plain extern "C" fn; the async-signal
+            // work is a single write() of fixed-format lines (async-signal-
+            // safe) plus one atomic swap. Layout ground truth: the host's
+            // arm64 libc — uc_mcontext is a POINTER at uctx+0x30
+            // (sys/_types/_ucontext.h); inside mcontext64: es.far @0x0,
+            // es.esr @0x8, ss.x[i] @0x10+i*8, fp @0xF8, lr @0x100,
+            // sp @0x108, pc @0x110. EMPIRICALLY PINNED on this host
+            // (R30 mcprobe.c: deliberate SEGV, offsets verified first-hand;
+            // the mcprobe's R29style cross-check showed the old fixed
+            // 0xb8/0x150 windows read ucontext/stack words, NOT registers
+            // — the R29 "pc=0x120001000" decode was misread stack garbage
+            // shaped like a constant).
+            unsafe extern "C" fn r29_fault_handler(
+                signum: i32,
+                _info: *mut libc::siginfo_t,
+                uctx: *mut libc::c_void,
+            ) {
+                static CAUGHT: AtomicBool = AtomicBool::new(false);
+                if !CAUGHT.swap(true, Ordering::SeqCst) {
+                    // X0 FIRST (the R30 instrument-debt fix): capture the
+                    // mcontext pointer and x0 before any other work so the
+                    // handler prologue cannot shadow the faulting object
+                    // word. fp/lr/sp/pc follow the pinned offsets above.
+                    let mc = unsafe {
+                        std::ptr::read_unaligned((uctx as *const u8).add(0x30) as *const u64)
+                    };
+                    let line_head = format!("[t5scalar] R30 FAULT: signum={signum} ");
+                    unsafe {
+                        libc::write(
+                            2,
+                            line_head.as_ptr() as *const libc::c_void,
+                            line_head.len(),
+                        );
+                    }
+                    if mc > 0x1000 {
+                        let m = mc as *const u8;
+                        let far = unsafe { std::ptr::read_unaligned(m.add(0x0) as *const u64) };
+                        let esr = unsafe { std::ptr::read_unaligned(m.add(0x8) as *const u64) };
+                        let x0 = unsafe { std::ptr::read_unaligned(m.add(0x10) as *const u64) };
+                        let fp = unsafe { std::ptr::read_unaligned(m.add(0xF8) as *const u64) };
+                        let lr = unsafe { std::ptr::read_unaligned(m.add(0x100) as *const u64) };
+                        let sp = unsafe { std::ptr::read_unaligned(m.add(0x108) as *const u64) };
+                        let pc = unsafe { std::ptr::read_unaligned(m.add(0x110) as *const u64) };
+                        let msg = format!(
+                            "[t5scalar] R30 MC: pc={pc:#x} far={far:#x} esr={esr:#x} x0={x0:#x} sp={sp:#x} lr={lr:#x} fp={fp:#x}\n"
+                        );
+                        unsafe {
+                            libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+                        }
+                        // t5-scalar R31 — THE READ-GATED FAR-PAGE WORD DUMP
+                        // + THE MINT-REGISTRY CLASSIFICATION. pc==far==heap
+                        // (the R30 ground truth) means the blr target WORD
+                        // is the heap VA itself: the crash pc's page holds
+                        // the bytes numpy's walk jumped INTO. Read the 4
+                        // words at the pc's page-aligned base through the
+                        // shim's fault-free vm_read_overwrite (NEVER a raw
+                        // deref — a second fault inside the handler would
+                        // loop), then classify the address against the
+                        // mint snapshot published at the seam. READ-GATED
+                        // twice: (a) the address must be a plausible heap
+                        // VA (nonzero, not image-static band, page
+                        // aligned); (b) the read itself goes through
+                        // apx_read_words (KERN_INVALID_ADDRESS answers 0,
+                        // no fault loop).
+                        {
+                            static APX_READ_WORDS: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            // Resolve the shim symbol once via dlsym (the
+                            // shim is linked into this binary; the handler
+                            // resolves lazily so the extern block stays out
+                            // of the non-crash path entirely).
+                            let sym = APX_READ_WORDS.load(Ordering::SeqCst);
+                            type ReadWordsFn =
+                                unsafe extern "C" fn(u64, *mut u64, *mut u64, *mut i32);
+                            let read_words: Option<ReadWordsFn> = if sym != 0 {
+                                Some(unsafe { std::mem::transmute(sym) })
+                            } else {
+                                let name = b"apx_read_words\0";
+                                unsafe {
+                                    let h = libc::dlsym(
+                                        libc::RTLD_DEFAULT,
+                                        name.as_ptr() as *const libc::c_char,
+                                    );
+                                    if h.is_null() {
+                                        None
+                                    } else {
+                                        APX_READ_WORDS.store(h as usize, Ordering::SeqCst);
+                                        Some(std::mem::transmute(h))
+                                    }
+                                }
+                            };
+                            if let Some(read_words) = read_words {
+                                // t5-scalar R31b: ALSO the words AT the pc
+                                // (the 32-byte window containing it) — the
+                                // page BASE words are allocator metadata;
+                                // the transfer lands at pc itself, and the
+                                // window around it names the target block's
+                                // exact content class (code bytes? tag? junk
+                                // data?).
+                                let pcwin = pc & !0x1f;
+                                let mut pw = [0u64; 4];
+                                let mut pgot: u64 = 0;
+                                let mut pok: i32 = 0;
+                                unsafe { read_words(pcwin, pw.as_mut_ptr(), &mut pgot, &mut pok) };
+                                // ALSO the preceding 32-byte window (pc may sit
+                                // mid-block; the preceding words name the block
+                                // start's content class) and the exact-match
+                                // offset of pc relative to the registered mint.
+                                let mut pw2 = [0u64; 4];
+                                let mut pgot2: u64 = 0;
+                                let mut pok2: i32 = 0;
+                                unsafe {
+                                    read_words(
+                                        pcwin - 0x20,
+                                        pw2.as_mut_ptr(),
+                                        &mut pgot2,
+                                        &mut pok2,
+                                    )
+                                };
+                                let pcwin_line = if pok == 1 {
+                                    format!(
+                                        "[t5scalar] R31 PCWIN pc_window={pcwin:#x} words: {:x} {:x} {:x} {:x} prev: {}{:x} {:x} {:x} {:x}\n",
+                                        pw[0], pw[1], pw[2], pw[3],
+                                        if pok2 == 1 { "" } else { "UNREADABLE " },
+                                        pw2[0], pw2[1], pw2[2], pw2[3]
+                                    )
+                                } else {
+                                    format!(
+                                        "[t5scalar] R31 PCWIN pc_window={pcwin:#x} UNREADABLE (got={pgot})\n"
+                                    )
+                                };
+                                unsafe {
+                                    libc::write(
+                                        2,
+                                        pcwin_line.as_ptr() as *const libc::c_void,
+                                        pcwin_line.len(),
+                                    );
+                                }
+                                let page = pc & !0xfff;
+                                let mut words = [0u64; 4];
+                                let mut got: u64 = 0;
+                                let mut ok: i32 = 0;
+                                unsafe { read_words(page, words.as_mut_ptr(), &mut got, &mut ok) };
+                                if ok == 1 {
+                                    let m1 = format!(
+                                        "[t5scalar] R31 FARPAGE pc_page={page:#x} words: {:x} {:x} {:x} {:x}\n",
+                                        words[0], words[1], words[2], words[3]
+                                    );
+                                    unsafe {
+                                        libc::write(
+                                            2,
+                                            m1.as_ptr() as *const libc::c_void,
+                                            m1.len(),
+                                        );
+                                    }
+                                } else {
+                                    let m1 = format!(
+                                        "[t5scalar] R31 FARPAGE pc_page={page:#x} UNREADABLE (got={got})\n"
+                                    );
+                                    unsafe {
+                                        libc::write(
+                                            2,
+                                            m1.as_ptr() as *const libc::c_void,
+                                            m1.len(),
+                                        );
+                                    }
+                                }
+                                // THE CLASSIFICATION: the crash pc against
+                                // the published mint snapshot (exact-match
+                                // only — no locks, no guesses). Also the
+                                // LIVE chain word AT the crash: x0 is the
+                                // LONG_Descr static (R30 ground truth), so
+                                // [x0+0x3c8] read through the shim names the
+                                // descr-tail target in the exact crash
+                                // instant (the seam dump can be stale — a
+                                // later writer may re-point it before Pack).
+                                let mut cls = String::new();
+                                match ap_ce::state::mint_snapshot_classify(pc as usize) {
+                                    Some(t) => {
+                                        // t5-scalar R32 — THE LIVE-BYTES
+                                        // CROSS-CHECK (the classification
+                                        // catcher's lifetime tooth): a
+                                        // registry hit now implies the
+                                        // block is pinned for the process
+                                        // lifetime (note_minted_tag / the
+                                        // new_handle_sized deliberate leak),
+                                        // so the hit should name LIVE bytes
+                                        // of ours. Verify: word0 of a live
+                                        // CeObject mint is the emulated
+                                        // refcnt (small positive or the
+                                        // immortal tag), NOT a foreign
+                                        // control-block constant. A hit
+                                        // whose word0 is not refcnt-class
+                                        // is REPORTED as STALE — it can
+                                        // only mean a pre-R32 binary or a
+                                        // broken pin (audit signal, never
+                                        // a silent misclassification).
+                                        let w0 =
+                                            unsafe { std::ptr::read_unaligned(pc as *const u64) };
+                                        let refcnt_class =
+                                            w0 < 0x1000 || (w0 & 0xffff_ffff) & 0x8000_0000 != 0;
+                                        if refcnt_class {
+                                            cls.push_str(&format!(" pc_class={t} (live)"));
+                                        } else {
+                                            cls.push_str(&format!(
+                                                " pc_class={t}-STALE w0={w0:#x}"
+                                            ));
+                                        }
+                                    }
+                                    None => cls.push_str(" pc_class=UNREGISTERED"),
+                                }
+                                match ap_ce::state::mint_snapshot_classify(far as usize) {
+                                    Some(t) => cls.push_str(&format!(" far_class={t}")),
+                                    None => cls.push_str(" far_class=UNREGISTERED"),
+                                }
+                                // [x0+0x3c8] at the crash (read-gated) + its
+                                // class + its word0.
+                                if x0 > 0x10000 {
+                                    let mut chain = [0u64; 1];
+                                    let mut cgot: u64 = 0;
+                                    let mut cok: i32 = 0;
+                                    unsafe {
+                                        read_words(
+                                            (x0 as u64).wrapping_add(0x3c8),
+                                            chain.as_mut_ptr(),
+                                            &mut cgot,
+                                            &mut cok,
+                                        )
+                                    };
+                                    if cok == 1 && chain[0] > 0x10000 {
+                                        let ld_c8 = chain[0] as usize;
+                                        let mut cw = [0u64; 4];
+                                        let mut wgot: u64 = 0;
+                                        let mut wok: i32 = 0;
+                                        unsafe {
+                                            read_words(
+                                                ld_c8 as u64,
+                                                cw.as_mut_ptr(),
+                                                &mut wgot,
+                                                &mut wok,
+                                            )
+                                        };
+                                        let ccls = ap_ce::state::mint_snapshot_classify(ld_c8);
+                                        let chain_line = format!(
+                                            "[t5scalar] R31 CHAIN_AT_CRASH [x0+0x3c8]={ld_c8:#x} class={} w0..3: {}{:x} {:x} {:x} {:x}\n",
+                                            ccls.unwrap_or("unregistered"),
+                                            if wok == 1 { "" } else { "UNREADABLE " },
+                                            cw[0], cw[1], cw[2], cw[3]
+                                        );
+                                        cls.push_str(&chain_line);
+                                    } else {
+                                        cls.push_str(&format!(
+                                            "[t5scalar] R31 CHAIN_AT_CRASH [x0+0x3c8] unreadable (ok={cok} v={:#x})\n",
+                                            if cok == 1 { chain[0] } else { 0 }
+                                        ));
+                                    }
+                                }
+                                cls.push('\n');
+                                unsafe {
+                                    libc::write(2, cls.as_ptr() as *const libc::c_void, cls.len());
+                                }
+                            }
+                        }
+                        // Full GPR dump (x0..x28, es-relative @0x10): x0 IS
+                        // the first word read (before any format work) so
+                        // Pack's rejected-object pointer survives the
+                        // handler prologue.
+                        let mut buf = String::new();
+                        buf.push_str("[t5scalar] R30 GPR ");
+                        for i in 0..29usize {
+                            let v = unsafe {
+                                std::ptr::read_unaligned(m.add(0x10 + i * 8) as *const u64)
+                            };
+                            buf.push_str(&format!("w{i}={v:#x} "));
+                        }
+                        buf.push('\n');
+                        unsafe {
+                            libc::write(2, buf.as_ptr() as *const libc::c_void, buf.len());
+                        }
+                    } else {
+                        let msg = format!(
+                            "[t5scalar] R30 MC: uc_mcontext pointer implausible ({mc:#x}) — no register state\n"
+                        );
+                        unsafe {
+                            libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+                        }
+                    }
+                }
+                // Restore the default disposition and re-raise: the process
+                // dies with its true signal exactly as before.
+                unsafe {
+                    let mut sa: libc::sigaction = std::mem::zeroed();
+                    sa.sa_sigaction = libc::SIG_DFL;
+                    sigaction(signum, &sa, std::ptr::null_mut());
+                    libc::kill(libc::getpid(), signum);
+                }
+            }
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = r29_fault_handler as usize;
+            sa.sa_flags = libc::SA_SIGINFO;
+            for s in [libc::SIGSEGV, libc::SIGBUS] {
+                unsafe {
+                    sigaction(s, &sa, std::ptr::null_mut());
+                }
+            }
+            if trace {
+                eprintln!("[t5scalar] R29 fault-pc catcher installed");
+            }
+        }
+    }
 }
 
 /// The DType-class -> singleton-descr registry (t5-scalar follow-up, live
@@ -258,6 +798,17 @@ unsafe fn scalar_type_ctor_value(
     // InitOperators (R14 watchpoint ground truth); the repair must run on
     // the LAST event before the crashing Pack, so no once-guard here.
     ap_ce::state::wire_numpy_static_descr_tails();
+    // t5-scalar R22: ALSO repair numpy's OWN wrapped heap blocks — the wire
+    // re-asserts our shell at [LONG+0x3c8], but numpy's wrap re-installs
+    // ITS block (word0 = the unaligned relocated label) between events; the
+    // repair rewrites that block's word0 to the aligned discover ENTRY
+    // (in-place heap store, exact-word gate). Runs every identity-pack
+    // event (no once-guard) — the wrap fires per-ufunc during
+    // InitOperators. The walk-band copies get the same repair below via
+    // repair_all_numpy_descr_blocks.
+    // R22 A/B: BOTH repairs disabled at this seam (repair_all regressed
+    // strdtype 11/0 -> 8/3; A/B the LONG repair alone next).
+    let _ = trace;
     if trace && !callable.is_null() {
         let ot = unsafe { std::ptr::read_unaligned((callable as usize + 0x8) as *const usize) };
         eprintln!(
@@ -313,14 +864,13 @@ unsafe fn scalar_type_ctor_value(
         match ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle) {
             Some(n) if is_scalar_family(&n) => {
                 // Build the arg list; EXACTLY ONE numeric scalar arg.
-                let arg_handles: Vec<CeHandle> = if !args.is_null()
-                    && ap_ce::state::is_minted(args as CeHandle)
-                {
-                    ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let arg_handles: Vec<CeHandle> =
+                    if !args.is_null() && ap_ce::state::is_minted(args as CeHandle) {
+                        ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 if arg_handles.len() != 1 {
                     return None;
                 }
@@ -394,8 +944,7 @@ unsafe fn scalar_type_ctor_value(
     // The call must carry EXACTLY ONE numeric scalar argument (the
     // identity-packing shape: CallFunctionObjArgs(type, -1, NULL)); a
     // non-tuple args degrades to "no args" (the property-path posture).
-    let arg_handles: Vec<CeHandle> = if !args.is_null()
-        && ap_ce::state::is_minted(args as CeHandle)
+    let arg_handles: Vec<CeHandle> = if !args.is_null() && ap_ce::state::is_minted(args as CeHandle)
     {
         ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default()
     } else {
@@ -464,6 +1013,9 @@ unsafe fn scalar_type_ctor_value(
         Value::Bool(b) => Value::Int(ApInt::from_i64(if b { 1 } else { 0 })),
         other => other,
     };
+    // (moved-value note: `scalar` owns the converted arg value; the arms
+    // below re-borrow by ref — no second move.)
+
     // t5-scalar round 5 (live-lldb grounded 2026-12-06, second crash face):
     // the layout-block mint is DEAD. CPython's np.int64(-1) scalar is a
     // 4-word PyLongScalarObject (0x00 refcnt / 0x08 type / 0x10 obval /
@@ -503,6 +1055,59 @@ unsafe fn scalar_type_ctor_value(
     if let Value::Int(ref i) = scalar {
         if let Some(n) = i.to_i64() {
             if (-1..=1).contains(&n) {
+                // t5-scalar R23 — THE CAST-INFO +0x38 SEED (the
+                // init_cast_info+0x73c classified stop's face). Runs at the
+                // identity-pack seam, AFTER the repairs above have brought
+                // [LONG+0x3c8] to a live heap block. See the helper's
+                // disassembly-ground-truth comment.
+                seed_cast_info_loop_slot(trace);
+                // t5-scalar R31 — THE LONG-TAIL WALK AUDIT + THE MINT
+                // SNAPSHOT PUBLISH (env-gated APX_CE_R31_WALK, reads only,
+                // same run as the catcher): publish the classification
+                // snapshot FIRST (so a crash in THIS event classifies),
+                // then dump the live [LONG_Descr+0x3c8] -> [blk] ->
+                // [+0x0/+0x8/+0x38] chain AT THE SEAM. The R30 ground truth
+                // (x0 = the LONG_Descr static, pc==far==heap) makes the
+                // crash pc a word reachable FROM this chain: matching the
+                // dumped chain words against the per-run crash pc (same
+                // process, same run) names the blr source word.
+                if std::env::var_os("APX_CE_R31_WALK").is_some() {
+                    let base = ap_ce::state::numpy_image_base();
+                    if base > 0x10000 && base & 0xfff == 0 {
+                        ap_ce::state::publish_mint_snapshot(trace);
+                        let ld = base + 0x2f5218;
+                        // SAFETY: ld is numpy's mapped image (the same read
+                        // every repair face performs at this seam).
+                        let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+                        let mut line = format!(
+                            "[t5scalar] R31 WALK seam: base={base:#x} ld={ld:#x} ld_c8={blk:#x}"
+                        );
+                        if blk > 0x10000 && blk & 0x7 == 0 {
+                            // SAFETY: blk passed the heap-shape gate (the
+                            // same gate seed_cast_info_loop_slot applies).
+                            let w0 = unsafe { std::ptr::read_unaligned(blk as *const usize) };
+                            let w8 =
+                                unsafe { std::ptr::read_unaligned((blk + 0x8) as *const usize) };
+                            let w38 =
+                                unsafe { std::ptr::read_unaligned((blk + 0x38) as *const usize) };
+                            let w3a8 =
+                                unsafe { std::ptr::read_unaligned((blk + 0x3a8) as *const usize) };
+                            let _ = w3a8;
+                            line.push_str(&format!(
+                                " blk_w0={w0:#x} blk_w8={w8:#x} blk_w38={w38:#x}"
+                            ));
+                            // Name each chain word against the registry.
+                            for (label, w) in [("blk", blk), ("w0", w0), ("w8", w8), ("w38", w38)] {
+                                let c = match ap_ce::state::mint_snapshot_classify(w) {
+                                    Some(t) => t,
+                                    None => "unregistered",
+                                };
+                                line.push_str(&format!(" {label}_class={c}"));
+                            }
+                        }
+                        eprintln!("{line}");
+                    }
+                }
                 // The SIGNED scalar type word: the registered Int64
                 // dtypemeta block's singleton descr (tail @0x3A8), whose
                 // typeobj @+0x10 IS numpy's PyLongArrType_Type static —
@@ -510,15 +1115,13 @@ unsafe fn scalar_type_ctor_value(
                 // t5-scalar R12: capture the singleton itself — the
                 // LONG_Descr static (base+0x2f5218) — to anchor the
                 // __common cache at this guaranteed-reached point.
-                let int64_singleton = ap_ce::state::dtypemeta_class_block("numpy.dtypes.Int64DType")
-                    .and_then(|b| {
+                let int64_singleton =
+                    ap_ce::state::dtypemeta_class_block("numpy.dtypes.Int64DType").and_then(|b| {
                         let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
                         (s > 0x1000).then_some(s)
                     });
                 let signed_type = int64_singleton
-                    .map(|s| unsafe {
-                        std::ptr::read_unaligned((s + 0x10) as *const usize)
-                    })
+                    .map(|s| unsafe { std::ptr::read_unaligned((s + 0x10) as *const usize) })
                     .filter(|t| *t > 0x1000);
                 // THE R12 ANCHOR (fires exactly when the signed-block face
                 // is live = the identity-pack band, pre-Pack): write the
@@ -574,12 +1177,145 @@ unsafe fn scalar_type_ctor_value(
                     }
                 };
                 if trace {
-                    eprintln!(
-                        "[t5scalar] SCALAR-CTOR signed-block n={n} type={scalar_type:#x}"
-                    );
+                    eprintln!("[t5scalar] SCALAR-CTOR signed-block n={n} type={scalar_type:#x}");
                 }
                 let h = mint_pylong_layout_block(scalar_type, n);
                 if !h.is_null() {
+                    // t5-scalar R29 arm E — THE MINTED-BLOCK DUMP at the
+                    // stop pass (env-gated APX_CE_R29_DUMP, reads only):
+                    // the plan's [mint+0x0..0x40] dump — word0 (the immortal
+                    // tag), ob_type (the arr static), obval, and the first
+                    // CeObject words. Establishes exactly what Pack is fed
+                    // the instruction before the SIGSEGV.
+                    if std::env::var_os("APX_CE_R29_DUMP").is_some() {
+                        let mp = h as *const u64;
+                        let words: Vec<String> = (0..8)
+                            .map(|i| {
+                                format!("{:#x}", unsafe { std::ptr::read_unaligned(mp.add(i)) })
+                            })
+                            .collect();
+                        eprintln!(
+                            "[t5scalar] R29 mint block {:#x} [0x0..0x40]: {}",
+                            h as usize,
+                            words.join(" ")
+                        );
+                    }
+                    // t5-scalar R29 arm P — THE WORD0-POISON DIFFERENTIAL
+                    // (env-gated APX_CE_R29_POISON, a WRITE arm): overwrite
+                    // the mint's word0 immortal tag (0x50000c0000000) with
+                    // a ONE-HEX-DIGIT-OFF value (0x50000b0000000). The
+                    // crash .ips faults at pc=0x50000c0000000 — exactly the
+                    // tag value. If the poisoned run faults at pc shifted
+                    // WITH the poison, the descr/mint word0 IS the pc
+                    // (Pack consumes word0 as a code word — the
+                    // word0-tag-as-pc shape); if the fault is unchanged
+                    // (same pc / same stop), the pc comes from elsewhere
+                    // and the +0x30 call-slot shape stands. One digit off
+                    // keeps every shape-class property (immortal-band
+                    // value, nonzero, same width) so downstream consumers
+                    // behave identically up to the crash itself.
+                    if std::env::var_os("APX_CE_R29_POISON").is_some() {
+                        let mp = h as *mut u64;
+                        unsafe {
+                            std::ptr::write_unaligned(mp, 0x5000_0b00_0000_0000_u64);
+                        }
+                        if trace {
+                            eprintln!("[t5scalar] R29 poison: mint word0 -> 0x5000_0b00_0000_0000");
+                        }
+                    }
+                    // t5-scalar R30 arm L — THE LIVE-WORD0 READ at the seam
+                    // (env-gated APX_CE_R30_LIVEWORD, reads only): numpy's
+                    // OWN live scalar immortal encoding on THIS image = the
+                    // callable static's word0 ([scalar_type+0x0], the same
+                    // word CPython's np.int64 class carries; stock-CPython
+                    // ground truth 2026-12-09: statics carry
+                    // 0x50000c0000000, HEAP np.int64(1) scalars carry plain
+                    // refcnt word0=0x4). Names exactly what "numpy's live
+                    // encoding" is before the face writes it.
+                    if std::env::var_os("APX_CE_R30_LIVEWORD").is_some() {
+                        let live = unsafe { std::ptr::read_unaligned(scalar_type as *const u64) };
+                        let mintw0 = unsafe { std::ptr::read_unaligned(h as *const u64) };
+                        eprintln!(
+                            "[t5scalar] R30 liveword: numpy_static[scalar_type+0x0]={live:#x} mint_word0={mintw0:#x} ours={:#x} equal={}",
+                            ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT,
+                            live == ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT
+                        );
+                    }
+                    // t5-scalar R30 — THE MINT-BLOCK OBJECT-PRECONDITION
+                    // FACE (env-gated APX_CE_R30_FACE, a WRITE arm, priced
+                    // in NEXT-T5-SCALAR-R29.md step 1): mint the block with
+                    // numpy's LIVE scalar immortal word0 encoding instead
+                    // of our PY_IMMORTAL_SHARED_REFCNT, so PyArray_Pack's
+                    // tagged-refcount probe accepts the block. GATED: the
+                    // rewrite happens ONLY when the mint's current word0
+                    // equals OUR encoding (never clobbers a foreign word),
+                    // and the LIVE encoding is read from numpy's own static
+                    // word ([scalar_type+0x0]) — a word numpy itself
+                    // initialized at its registration; implausible reads
+                    // (0, non-aligned-tag junk) leave the mint untouched.
+                    // Idempotent (equal values are a no-op store).
+                    if std::env::var_os("APX_CE_R30_FACE").is_some() {
+                        let ours = ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT;
+                        let cur = unsafe { std::ptr::read_unaligned(h as *const u64) };
+                        if cur == ours {
+                            let live =
+                                unsafe { std::ptr::read_unaligned(scalar_type as *const u64) };
+                            // Plausibility gate on the live word: nonzero,
+                            // and either numpy's own static encoding class
+                            // (immortal band, low word bit31 set) or a small
+                            // plain refcnt (numpy heap scalars: word0=0x4 on
+                            // stock CPython 3.14) — both satisfy Pack's
+                            // tbnz w8,#0x1f probe semantics; junk does not
+                            // get copied.
+                            let immortal_class = live & 0x7fff_ffff_ffff_ffff != 0
+                                && (live & 0xffff_ffff) & 0x8000_0000 != 0;
+                            let plain_refcnt = live > 0 && live < 0x1000;
+                            if immortal_class || plain_refcnt {
+                                unsafe {
+                                    std::ptr::write_unaligned(h as *mut u64, live);
+                                }
+                                if trace {
+                                    eprintln!(
+                                        "[t5scalar] R30 face: mint word0 {cur:#x} -> live encoding {live:#x} (scalar_type={scalar_type:#x})"
+                                    );
+                                }
+                            } else if trace {
+                                eprintln!(
+                                    "[t5scalar] R30 face: live word {live:#x} implausible class — mint left at {cur:#x}"
+                                );
+                            }
+                        } else if trace {
+                            eprintln!(
+                                "[t5scalar] R30 face: mint word0 {cur:#x} != our encoding — GATE CLOSED, no write"
+                            );
+                        }
+                    }
+                    // t5-scalar R30 arm B — THE HEAP-CLASS DIFFERENTIAL
+                    // (env-gated APX_CE_R30_PLAIN, a WRITE arm): stock
+                    // CPython ground truth (measured 2026-12-09) is that a
+                    // REAL heap np.int64(1) carries a PLAIN refcnt word0
+                    // (0x4) — numpy immortalizes only its statics. If Pack's
+                    // probe wants the heap-class encoding, THIS arm passes
+                    // it while the static-class face above cannot. Same
+                    // gate discipline: only when the current word0 equals
+                    // our encoding.
+                    if std::env::var_os("APX_CE_R30_PLAIN").is_some() {
+                        let cur = unsafe { std::ptr::read_unaligned(h as *const u64) };
+                        if cur == ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT {
+                            unsafe {
+                                std::ptr::write_unaligned(h as *mut u64, 4_u64);
+                            }
+                            if trace {
+                                eprintln!(
+                                    "[t5scalar] R30 plain: mint word0 {cur:#x} -> 0x4 (numpy heap-scalar refcnt class)"
+                                );
+                            }
+                        } else if trace {
+                            eprintln!(
+                                "[t5scalar] R30 plain: mint word0 {cur:#x} != our encoding — GATE CLOSED, no write"
+                            );
+                        }
+                    }
                     // The block IS the answer (the C-layout scalar with the
                     // SIGNED ob_type numpy's discovery classifies Int64);
                     // no refcount adjustment (LOW-13 new-ref parity — the
@@ -723,9 +1459,8 @@ unsafe extern "C" fn runtime_pycall(
             if let Some(block) = ap_ce::state::dtypemeta_class_block(&n) {
                 // The singleton descr of the block (PyArray_DTypeMeta tail
                 // @0x3A8, probed per the dtypemeta arm's offsets).
-                let singleton = unsafe {
-                    std::ptr::read_unaligned((block + 0x3A8) as *const usize)
-                };
+                let singleton =
+                    unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
                 if singleton > 0x1000 {
                     return singleton as PyObjPtr;
                 }
@@ -778,8 +1513,9 @@ unsafe extern "C" fn runtime_pycall(
             unsafe { std::ptr::read_unaligned((callable as usize + OFF_FLAGS) as *const u64) };
         let dt_slots =
             unsafe { std::ptr::read_unaligned((callable as usize + OFF_DT_SLOTS) as *const usize) };
-        let singleton =
-            unsafe { std::ptr::read_unaligned((callable as usize + OFF_SINGLETON) as *const usize) };
+        let singleton = unsafe {
+            std::ptr::read_unaligned((callable as usize + OFF_SINGLETON) as *const usize)
+        };
         const NPY_DT_PARAMETRIC: u64 = 1 << 1;
         const NPY_DT_LEGACY: u64 = 1;
         // numpy's wrap: the LEGACY+PARAMETRIC bits ride the DTypeMeta tail
@@ -1882,6 +2618,13 @@ fn script_dir() -> Option<std::path::PathBuf> {
 /// ModuleNotFoundError — import_file_module's finder only knows .py.)
 pub fn ext_lib_exists(name: &str) -> bool {
     ext_seam_exists(name)
+}
+
+/// t5-scalar R32 — the deliberate-lifetime mint auditor (read-only): the
+/// ap-cli entry re-exports the registry size + the pinned-byte bound for
+/// the APX_CE_R32_MINTS shutdown report (ap-cli does not link ap-ce).
+pub fn mint_pin_report() -> (usize, usize) {
+    ap_ce::state::mint_pin_report()
 }
 
 /// dlopen the extension lib + run PyInit_<name>. Returns true when the

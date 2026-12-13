@@ -31,13 +31,12 @@ fn assert_differential(src: &str, tag: &str) {
         Some(py) => py,
         None => return,
     };
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_gh236_{}_{}.py",
-        std::process::id(),
-        tag
-    ));
+    let tmp = std::env::temp_dir().join(format!("ap_gh236_{}_{}.py", std::process::id(), tag));
     std::fs::write(&tmp, src).expect("write temp case");
-    let expected = Command::new(py).arg(&tmp).output().expect("spawn python3.14");
+    let expected = Command::new(py)
+        .arg(&tmp)
+        .output()
+        .expect("spawn python3.14");
     let actual = common::fenced_output(Command::new(ap_run_eval()).arg(&tmp));
     std::fs::remove_file(&tmp).ok();
     assert!(
@@ -215,14 +214,25 @@ fn t11_future_memory_documented_divergence() {
     let src = "import codeop\nc = codeop.Compile()\nbefore = hex(c.flags)\nc('from __future__ import annotations\\nx=1', '<i>', 'exec')\nafter = hex(c.flags)\nprint(before, after)\n";
     let tmp = std::env::temp_dir().join("ap_gh236_t11_futuremem.py");
     std::fs::write(&tmp, src).expect("write temp case");
-    let expected = Command::new(py).arg(&tmp).output().expect("spawn python3.14");
+    let expected = Command::new(py)
+        .arg(&tmp)
+        .output()
+        .expect("spawn python3.14");
     let actual = common::fenced_output(Command::new(ap_run_eval()).arg(&tmp));
     std::fs::remove_file(&tmp).ok();
     let mine = String::from_utf8_lossy(&actual.stdout).into_owned();
     let oracle = String::from_utf8_lossy(&expected.stdout).into_owned();
-    assert!(actual.status.success(), "ap-run-eval failed: {}", String::from_utf8_lossy(&actual.stderr));
+    assert!(
+        actual.status.success(),
+        "ap-run-eval failed: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
     assert_eq!(mine.trim(), "0x4200 0x4200", "our future-memory face");
-    assert_eq!(oracle.trim(), "0x4200 0x1004200", "oracle future-memory face");
+    assert_eq!(
+        oracle.trim(),
+        "0x4200 0x1004200",
+        "oracle future-memory face"
+    );
 }
 
 // 12. vendored file identity: the served codeop module's __file__ resolves

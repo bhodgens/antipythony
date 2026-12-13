@@ -41,11 +41,8 @@ fn check(name: &str, src: &str) {
         .expect("time")
         .as_nanos() as u64;
     let stamp = nanos ^ CASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_gh201_pad_{}_{}.py",
-        std::process::id(),
-        stamp
-    ));
+    let tmp =
+        std::env::temp_dir().join(format!("ap_gh201_pad_{}_{}.py", std::process::id(), stamp));
     std::fs::write(&tmp, src).expect("write temp case");
     let expected = common::diagnostic_env::clean_command(py)
         .arg(&tmp)

@@ -96,7 +96,10 @@ fn with_state<R>(f: impl FnOnce(&mut AbcState) -> R) -> R {
 /// (state rows are keyed by the interp address, which RECYCLES).
 pub fn retire_abc_state(interp: &Arc<Interpreter>) {
     let key = crate::runtime_state::interp_state_key(interp);
-    let _ = state().lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+    let _ = state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&key);
     INTERP_KEY.with(|k| k.set(0));
 }
 
@@ -159,12 +162,19 @@ fn call_subclasshook(
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Descriptor
                 && matches!(
-                    o.descr_kind.lock().unwrap_or_else(|p| p.into_inner()).as_deref(),
+                    o.descr_kind
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_deref(),
                     Some("classmethod")
                 ) =>
         {
             (
-                o.func.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_else(|| hook.clone()),
+                o.func
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| hook.clone()),
                 vec![cls_v.clone(), subclass.clone()],
             )
         }
@@ -253,7 +263,11 @@ fn subclasses_fn(interp: &Interpreter, cls_v: &Value) -> Option<Value> {
 
 /// The core algorithm — CPython 3.14 `_abc_subclasscheck` (walk order per
 /// _py_abc.py: hook -> MRO -> registry -> subclasses).
-fn subclasscheck(interp: &Interpreter, cls_v: &Value, subclass: &Value) -> Result<Value, crate::Flow> {
+fn subclasscheck(
+    interp: &Interpreter,
+    cls_v: &Value,
+    subclass: &Value,
+) -> Result<Value, crate::Flow> {
     // arg-1 must be a class (CPython raises before anything else).
     if class_ref(interp, subclass).is_none() {
         return Err(crate::builtins_modules::raise("TypeError", ERR_ARG1));
@@ -270,7 +284,9 @@ fn subclasscheck(interp: &Interpreter, cls_v: &Value, subclass: &Value) -> Resul
             return (true, false, c);
         }
         if d.negative_cache_version == c
-            && d.negative_cache.iter().any(|v| obj_ptr(v) == obj_ptr(subclass))
+            && d.negative_cache
+                .iter()
+                .any(|v| obj_ptr(v) == obj_ptr(subclass))
         {
             return (false, true, c);
         }
@@ -369,7 +385,11 @@ fn abc_issubclass_recursive(
 }
 
 /// `_abc_register(cls, subclass)`.
-fn abc_register(interp: &Interpreter, cls_v: &Value, subclass: &Value) -> Result<Value, crate::Flow> {
+fn abc_register(
+    interp: &Interpreter,
+    cls_v: &Value,
+    subclass: &Value,
+) -> Result<Value, crate::Flow> {
     // CPython checks `PyType_Check(subclass)` BEFORE anything else.
     if class_ref(interp, subclass).is_none() {
         return Err(crate::builtins_modules::raise("TypeError", ERR_REGISTER));
@@ -378,7 +398,10 @@ fn abc_register(interp: &Interpreter, cls_v: &Value, subclass: &Value) -> Result
         return Ok(subclass.clone()); // already a subclass
     }
     if direct_issubclass(interp, cls_v, subclass)? {
-        return Err(crate::builtins_modules::raise("RuntimeError", "Refusing to create an inheritance cycle"));
+        return Err(crate::builtins_modules::raise(
+            "RuntimeError",
+            "Refusing to create an inheritance cycle",
+        ));
     }
     let cls_ptr = obj_ptr(cls_v);
     with_state(|st| {
@@ -462,18 +485,16 @@ fn abc_init(interp: &Interpreter, cls: &Value) -> Result<Value, crate::Flow> {
     }
     // type.__setattr__ shape: the class-value attr set path (CPython stores
     // a frozenset; the Frozen value IS the frozenset face).
-    crate::classes::attr_set_protocol(
-        &rc,
-        cls,
-        "__abstractmethods__",
-        Value::Frozen(fs),
-    )?;
+    crate::classes::attr_set_protocol(&rc, cls, "__abstractmethods__", Value::Frozen(fs))?;
     Ok(Value::None)
 }
 
 /// getattr(value, "__isabstractmethod__", False) equivalent over the attr
 /// surface (functions/methods carry it in attrs; markers answer None).
-fn attr_is_abstract_method(rc: &Arc<crate::frame::Interpreter>, v: &Value) -> Result<bool, crate::Flow> {
+fn attr_is_abstract_method(
+    rc: &Arc<crate::frame::Interpreter>,
+    v: &Value,
+) -> Result<bool, crate::Flow> {
     match crate::interp::attr_get_public(rc, v, "__isabstractmethod__") {
         Ok(Some(x)) => Ok(x.is_truthy()),
         Ok(None) => Ok(false),
@@ -552,7 +573,10 @@ pub fn call_abc(op: &str, args: &[Value]) -> Option<crate::builtins_modules::BRe
             let (cls, sub) = match (args.first(), args.get(1)) {
                 (Some(c), Some(s2)) => (c.clone(), s2.clone()),
                 _ => {
-                    return Some(Err(crate::builtins_modules::raise("TypeError", "_abc_register() missing required argument")))
+                    return Some(Err(crate::builtins_modules::raise(
+                        "TypeError",
+                        "_abc_register() missing required argument",
+                    )))
                 }
             };
             abc_register(&interp, &cls, &sub)
@@ -561,7 +585,10 @@ pub fn call_abc(op: &str, args: &[Value]) -> Option<crate::builtins_modules::BRe
             let (cls, inst) = match (args.first(), args.get(1)) {
                 (Some(c), Some(i)) => (c.clone(), i.clone()),
                 _ => {
-                    return Some(Err(crate::builtins_modules::raise("TypeError", "_abc_instancecheck() missing required argument")))
+                    return Some(Err(crate::builtins_modules::raise(
+                        "TypeError",
+                        "_abc_instancecheck() missing required argument",
+                    )))
                 }
             };
             abc_instancecheck(&interp, &cls, &inst)
@@ -570,7 +597,10 @@ pub fn call_abc(op: &str, args: &[Value]) -> Option<crate::builtins_modules::BRe
             let (cls, sub) = match (args.first(), args.get(1)) {
                 (Some(c), Some(s2)) => (c.clone(), s2.clone()),
                 _ => {
-                    return Some(Err(crate::builtins_modules::raise("TypeError", "_abc_subclasscheck() missing required argument")))
+                    return Some(Err(crate::builtins_modules::raise(
+                        "TypeError",
+                        "_abc_subclasscheck() missing required argument",
+                    )))
                 }
             };
             subclasscheck(&interp, &cls, &sub)

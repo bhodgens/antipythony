@@ -445,6 +445,18 @@ pub fn init_tier(explicit: Option<&str>) {
                 }
             }
         }
+        // P09 tier-1 Stage C2: the MULTI-KEY probe cache first — the
+        // 32k-distinct-key loop shapes the mono-key cache serves at 0%.
+        // Smi keys only; the answer (a raw smi) is reboxed on serve. On
+        // a miss/not-admitted the mono-key cache (repeated-key shapes)
+        // and then the locked helper run EXACTLY as before, so KeyError
+        // and every non-smi class keep their byte-exact rendering below.
+        // APX_DICT_PROBE_CACHE=0 disables the whole ladder (A/B+gates).
+        if probe_cache_enabled() {
+            if let Some(smi_v) = d.mk_probe_get_hashed(k, h) {
+                return Ok(Value::Int(ap_obj::Int::Smi(smi_v)));
+            }
+        }
         // P09 tier-1 Stage C: the mono-key probe cache (the boxed path's
         // lock-free terminal). Same contract as get_hashed (hash
         // pre-validated above; V053 NaN scan already done); Smi/Str keys
@@ -583,64 +595,190 @@ pub fn init_tier(explicit: Option<&str>) {
             // Non-dict receiver: h_dict_get routes to the fallback seam.
             return Err("\u{0}FALLBACK".to_string());
         };
+        // gh #266: an unhashable key must raise CPython's dict-key TypeError
+        // (the V043 phrasing — the SAME construction interp::contains' Dict
+        // arm and the composed call_method terminal raise), not answer
+        // as-if-missing (PyDict::get maps a hash failure to None). The flat
+        // string is the seam's error channel; h_dict_get splits "Class: msg".
+        // Non-TypeError hash failures keep their own class+text.
+        if let Err(herr) = ap_obj::ops::hash(k) {
+            if herr.class == "TypeError" {
+                let outer = crate::methods::key_type_name(k);
+                let inner =
+                    crate::methods::first_unhashable_type(k).unwrap_or_else(|| outer.clone());
+                return Err(format!(
+                    "TypeError: cannot use '{}' as a dict key (unhashable type: '{}')",
+                    outer, inner
+                ));
+            }
+            return Err(flow_flat(&crate::Flow::from_py(herr)));
+        }
         let interp = crate::interp::current_interp_for_bindings_pub();
         interp.enter_call().map_err(|f| flow_flat(&f))?;
         // gh #266: the raise-carrying shared terminal — an unhashable key
         // raises the dict-key TypeError rendered through the JIT string
         // boundary (flow_flat), NOT the silent default the raw Dict::get
         // swallow answered.
-        let v = crate::methods::dict_get_terminal(d, k, dv)
-            .map_err(|f| flow_flat(&f))?;
+        let v = crate::methods::dict_get_terminal(d, k, dv).map_err(|f| flow_flat(&f))?;
         interp.exit_call();
         Ok(v)
     }));
+    // gh #196 Stage B-prime sibling: the WIDENED fused d.get host body —
+    // the RAW i64 key register's probe (h_dict_get_bit_t's callee). The
+    // exact §3.1 sequence the spec pins: inline identity hash (the body
+    // set_host_dict_get_i64 already runs for Subscript) → key reify ONCE
+    // (from_i64 canonicalizes) → probe_cache_get_hashed (the SAME #172-
+    // safe reader the subscript seam uses; NOT the d.get→hash_of→
+    // get_hashed path). Misses are served IN-PATH (get semantics):
+    // no-default → bit 0; default-present → the slot value VERBATIM
+    // (identity-preserving handle clone), bit = default is not None.
+    // Hits write the value through; a None value answers bit 0 exactly
+    // like the miss (the unit repr's discriminant check is the exact
+    // a_ptr_eq). No enter_call/exit_call pair: an int key cannot dispatch
+    // user __hash__, so no user code can run inside the probe (the
+    // recursion-accounting parity the boxed seam keeps is unobservable
+    // here by construction). APX_NO_RAW_GET=1 skips ONLY this install —
+    // the boxed twin (h_dict_get / h_dict_get_isnone_t) keeps serving,
+    // leaving a guaranteed-boxed-but-otherwise-identical binary.
+    if std::env::var("APX_NO_RAW_GET").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_dict_get_bit(Some(
+            |o, key, dv_slot, has_dv, dst_slot, ctx| {
+                let ap_obj::value::Value::Dict(d) = o else {
+                    // Non-dict receiver: sentinel → twin → composed fallback
+                    // (the real .get may be user code — os.environ etc.).
+                    return Err(());
+                };
+                // hash_i64 inline fast case: |x| < 2^61-1 the Python hash of
+                // an int is the identity (−1 → −2) — no Int reify needed.
+                let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+                    (if key == -1 { -2 } else { key }) as u64
+                } else {
+                    match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key)))
+                    {
+                        Ok(v) => v as u64,
+                        Err(_) => return Err(()),
+                    }
+                };
+                let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+                // gh #196 getseam (spec open question 1, resolved): the
+                // MONO-key probe cache serves 0% on the distinct-key bench
+                // shapes (one TLS row, 32k distinct keys → every access
+                // falls to the locked get_hashed). The Stage C2 MULTI-KEY
+                // table (mk_probe_get_hashed — the exact reader the boxed
+                // subscript seam runs first at jit_hook's subscript body)
+                // is the lock-free terminal for this shape: a raw-smi answer
+                // is never None, so a served hit is bit 1 + write-through.
+                // Not-admitted / miss / non-smi value → the mono cache and
+                // then the locked probe below own it (exact: a None-valued
+                // key answers bit 0 through probe_cache_get_hashed — mk only
+                // ever commits smi-valued rows).
+                if probe_cache_enabled() {
+                    if let Some(smi_v) = d.mk_probe_get_hashed(&kv, h) {
+                        ctx.slots[dst_slot as usize] =
+                            ap_obj::value::Value::Int(ap_obj::Int::Smi(smi_v));
+                        return Ok(1);
+                    }
+                }
+                match d.probe_cache_get_hashed(&kv, h) {
+                    Some(v) => {
+                        // Hit: bit 0 only for the None singleton VALUE (a
+                        // stored None is NOT a miss — {5: None}.get(5) is None).
+                        let bit = if matches!(v, ap_obj::value::Value::None) {
+                            0
+                        } else {
+                            1
+                        };
+                        ctx.slots[dst_slot as usize] = v;
+                        Ok(bit)
+                    }
+                    None => {
+                        // Miss: serve the default IN-PATH (a get miss is not
+                        // exceptional; KeyError does not exist for get).
+                        if has_dv != 0 {
+                            let dv = ctx.slots[dv_slot as usize].clone();
+                            let bit = if matches!(dv, ap_obj::value::Value::None) {
+                                0
+                            } else {
+                                1
+                            };
+                            ctx.slots[dst_slot as usize] = dv;
+                            Ok(bit)
+                        } else {
+                            ctx.slots[dst_slot as usize] = ap_obj::value::Value::None;
+                            Ok(0)
+                        }
+                    }
+                }
+            },
+        ));
+    }
     // P09 tier-1 Stage B: the GUARDED smi-key dict read/write (the typed
     // region's dict-subscript members). Both bodies run the #172-safe
     // probe (probe_safe + guard-released replay inside PyDict) and defer
     // every miss/unhashable/tag-flip to the twin via the sentinel — the
     // fast path never raises, so the exact KeyError/TypeError rendering
     // comes from the twin's h_subscript / h_set_subscript arms.
-    ap_codegen_native::runtime::set_host_dict_get_i64(Some(|o, key| {
-        let ap_obj::value::Value::Dict(d) = o else {
-            return Err("TypeError: dict-get-i64 seam got non-dict".to_string());
-        };
-        // hash_i64 inline fast case: for |x| < 2^61-1 the Python hash of
-        // an int is the identity (except -1 -> -2) — the exact hash the
-        // tree-walker's py_hash would produce, no Int reify needed.
-        let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-            (if key == -1 { -2 } else { key }) as u64
-        } else {
-            match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
-                Ok(v) => v as u64,
-                Err(_) => return Err("TypeError: unhashable".to_string()),
+    // Stage B' (gh #196): the READ seam serves the FULL i64 key domain
+    // (the widened h_subscript_dict_t no longer gates the key to the smi
+    // range; the hash-identity fast case + ops::hash fallback below hash
+    // ANY i64 key exactly). APX_NO_RAW_GETITEM=1 skips this install per
+    // the APX_NO_RAW_ITER precedent (A/B bench lever + a guaranteed-boxed
+    // differential mode): the typed seam reads the unwired DICT_GET_I64_FN
+    // → every subscript sentinels → the twin serves them boxed (the
+    // pre-Stage-B' binary; [TIER1-SUBSCRIPT-STEPS] stays flat).
+    if std::env::var("APX_NO_RAW_GETITEM").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_dict_get_i64(Some(|o, key| {
+            let ap_obj::value::Value::Dict(d) = o else {
+                return Err("TypeError: dict-get-i64 seam got non-dict".to_string());
+            };
+            // hash_i64 inline fast case: for |x| < 2^61-1 the Python hash of
+            // an int is the identity (except -1 -> -2) — the exact hash the
+            // tree-walker's py_hash would produce, no Int reify needed.
+            let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+                (if key == -1 { -2 } else { key }) as u64
+            } else {
+                match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
+                    Ok(v) => v as u64,
+                    Err(_) => return Err("TypeError: unhashable".to_string()),
+                }
+            };
+            let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+            match d.probe_cache_get_hashed(&kv, h) {
+                Some(v) => Ok(v),
+                None => Err("KeyError: (miss)".to_string()),
             }
-        };
-        let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
-        match d.probe_cache_get_hashed(&kv, h) {
-            Some(v) => Ok(v),
-            None => Err("KeyError: (miss)".to_string()),
-        }
-    }));
-    ap_codegen_native::runtime::set_host_dict_set_i64(Some(|o, key, v| {
-        let ap_obj::value::Value::Dict(d) = o else {
-            return Err("TypeError: dict-set-i64 seam got non-dict".to_string());
-        };
-        let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-            (if key == -1 { -2 } else { key }) as u64
-        } else {
-            match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
-                Ok(x) => x as u64,
-                Err(_) => return Err("TypeError: unhashable".to_string()),
-            }
-        };
-        let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
-        // The #172-respecting set path: PyDict::set_hashed runs
-        // find_or_claim_safe under the state guard and ABSTAINS to its own
-        // replay when a blocking eq pair is probed — this closure holds NO
-        // other lock.
-        d.set_hashed(kv, v.clone(), h);
-        Ok(())
-    }));
+        }));
+    }
+    // gh #268 wall 1: the WRITE seam install — same hash discipline as the
+    // read above (identity band |x| < 2^61-1 with −1→−2, ops::hash
+    // fallback), full i64 key domain (Stage B' symmetry; the runtime.rs
+    // smi range gate came off). APX_NO_RAW_SETITEM=1 skips this install
+    // per the APX_NO_RAW_GETITEM precedent (A/B bench lever + a
+    // guaranteed-boxed differential mode): the typed seam reads the
+    // unwired DICT_SET_I64_FN → every store sentinels → the twin serves
+    // them boxed (the pre-widening binary; [TIER1-SET-SUBSCRIPT-STEPS]
+    // stays flat). The #172-respecting set path: PyDict::set_hashed runs
+    // find_or_claim_safe under the state guard and ABSTAINS to its own
+    // replay when a blocking eq pair is probed — this closure holds NO
+    // other lock.
+    if std::env::var("APX_NO_RAW_SETITEM").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_dict_set_i64(Some(|o, key, v| {
+            let ap_obj::value::Value::Dict(d) = o else {
+                return Err("TypeError: dict-set-i64 seam got non-dict".to_string());
+            };
+            let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+                (if key == -1 { -2 } else { key }) as u64
+            } else {
+                match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
+                    Ok(x) => x as u64,
+                    Err(_) => return Err("TypeError: unhashable".to_string()),
+                }
+            };
+            let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+            d.set_hashed(kv, v.clone(), h);
+            Ok(())
+        }));
+    }
     // pp2-tier1 (s023 finding): the FULL compare protocol seam — the
     // JIT'd h_compare routes ordering ops through compare_values_pub
     // (user_compare → __lt__/__gt__ dunders), fixing the silent
@@ -1395,11 +1533,38 @@ pub fn report_line() {
     if raw_val_steps > 0 {
         eprintln!("[TIER1-RAWVAL-STEPS] steps={raw_val_steps}");
     }
+    // Stage B' (gh #196): the raw-getitem path-selection counter (advances
+    // once per subscript h_subscript_dict_t CLAIMED on the widened i64
+    // seam). Flat under APX_NO_RAW_GETITEM=1 while the boxed twin serves
+    // the elements — the same A/B proof shape as RAW-STEPS/RAWVAL-STEPS.
+    let subscript_steps = ap_codegen_native::runtime::tier1_subscript_steps();
+    if subscript_steps > 0 {
+        eprintln!("[TIER1-SUBSCRIPT-STEPS] steps={subscript_steps}");
+    }
+    // gh #268 wall 1: the WIDENED dict STORE seam selection counter
+    // (advances once per store h_set_subscript_dict_t CLAIMED on the
+    // full-i64 seam). Flat under APX_NO_RAW_SETITEM=1 while the boxed
+    // twin serves the stores — the same A/B proof shape as
+    // TIER1-SUBSCRIPT-STEPS (nonzero-only, line-set stability).
+    let set_subscript_steps = ap_codegen_native::runtime::tier1_set_subscript_steps();
+    if set_subscript_steps > 0 {
+        eprintln!("[TIER1-SET-SUBSCRIPT-STEPS] steps={set_subscript_steps}");
+    }
+    // gh #196 Stage B-prime sibling: the fused d.get TYPED-seam selection
+    // counter (advances once per get h_dict_get_bit_t served). Flat under
+    // APX_NO_RAW_GET=1 while the boxed twin keeps serving — the A/B
+    // proof (same nonzero-only line-set convention as RAW/RAWVAL).
+    let get_steps = ap_codegen_native::runtime::tier1_get_steps();
+    if get_steps > 0 {
+        eprintln!("[TIER1-GET-STEPS] steps={get_steps}");
+    }
     // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
-    // lock-free-serve share of eligible dict reads).
+    // lock-free-serve share of eligible dict reads). Stage C2: the
+    // multi-key table's own tally (the distinct-key bench shapes).
     if ap_obj::dict::probe_stats_enabled() {
         let (h, m) = ap_obj::dict::probe_cache_stats();
-        eprintln!("[DICT-PROBE-CACHE] hits={h} locked={m}");
+        let (mh, mm) = ap_obj::dict::mk_probe_stats();
+        eprintln!("[DICT-PROBE-CACHE] hits={h} locked={m} mk_hits={mh} mk_locked={mm}");
     }
     // 02.05e: the background driver's tier-state histogram (only when the
     // driver was actually started this run).
@@ -1517,7 +1682,17 @@ fn intern_class(class: &str) -> &'static str {
 
 fn flow_to_py(f: crate::Flow) -> PyException {
     match f {
-        crate::Flow::Raise(ev) => PyException::new(intern_class(&ev.class), str_args(&ev)),
+        crate::Flow::Raise(ev) => {
+            // gh #250 part A: carry the tb frames the nested interpreter
+            // call already recorded (callee frame-exit inserts) through the
+            // flattened payload — jit_call_body's boundary rebuild
+            // re-attaches them. Without this the PyException hop dropped
+            // every JIT'd callee's traceback frame (deep-raise shapes
+            // showed the caller + module frames only).
+            let mut py = PyException::new(intern_class(&ev.class), str_args(&ev));
+            py.tb_frames = ev.tb;
+            py
+        }
         _ => PyException::new("SystemError", "non-raise Flow in JIT helper"),
     }
 }
@@ -2036,6 +2211,22 @@ pub fn jit_call_body(
     // Sync locals back BEFORE mapping the result: an exception unwind
     // still leaves partially-updated locals observable to except blocks.
     store_slots_into_frame(frame, &names, &ctx, frame);
+    // gh #250 part A: sync the compiled body's last-executed source line
+    // into the frame (h_line_note wrote it per block; see runtime.rs).
+    // The frame-exit tb entry (interp.rs call_function's Err arm) and the
+    // catch-entry insert (exec_try's W112 block) both read
+    // frame.last_line — without this sync they fall back to the def line
+    // (JIT frames attributed to `def`). A body that never executed a
+    // marked block (impossible in practice — block 0 always carries the
+    // first marker when the frontend emitted one) leaves the stale value;
+    // the >0 guard keeps hand-built cfgs (tests) at their old behavior.
+    {
+        let noted = ctx.jit_line as usize;
+        if noted > 0 {
+            frame.last_line.set(noted);
+            frame.line_track.set(noted);
+        }
+    }
 
     match call_r {
         Ok(()) => {

@@ -1294,16 +1294,17 @@ impl Interpreter {
             let limit = self
                 .recursion_limit
                 .load(std::sync::atomic::Ordering::Relaxed);
-            // Issue #179: hard_cap is a CEILING (the native-stack backstop),
-            // not a floor. The old `task_d > limit.max(hard_cap)` predicate
-            // made a LOWERED sys.setrecursionlimit (e.g. 50) inert under a
-            // scheduler task — RecursionError fired at ~5242 (release
-            // hard_cap) instead of at 50, diverging from the non-task path
-            // below (which ORs the two checks) and from CPython threads.
-            // No "tasks start deep" rationale exists (git blame b60640eb:
-            // the max() was written when per-task accounting landed; task
-            // depth starts at 0 like the global counter), so mirroring the
-            // non-task predicate is the correct fix.
+            // issue #140 (RT-04) fix: min semantics, matching the sibling
+            // non-task path below (`d > limit || d > hard_cap`). The old
+            // `limit.max(hard_cap)` WAS the deliberate over-correction for
+            // spurious RecursionErrors under high task concurrency (the
+            // 10k-task T133 gate) — but that cause was removed by per-task
+            // accounting itself: `task_d` counts ONLY this task's in-flight
+            // frames, so applying the user limit per task IS CPython's
+            // per-thread recursion semantics. The max() inverted it:
+            // sys.setrecursionlimit(1000) (the default) was silently a
+            // no-op under mounted tasks, which recursed to the native hard
+            // cap (~5242 release) instead.
             if task_d as usize > limit || task_d as usize > hard_cap {
                 crate::scheduler::task_depth_add(-1);
                 return Err(crate::Flow::Raise(ExceptionValue::msg(

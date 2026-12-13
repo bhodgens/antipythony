@@ -68,6 +68,11 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
         // Exception: weakref tokens hash BY TARGET (CPython ref semantics —
         // refs to the same object dedupe in sets/dicts; WeakSet/WKD keys).
         Value::Obj(o) => {
+            // gh #223: select.kevent is UNHASHABLE in CPython (mutable
+            // fields, __hash__ = None).
+            if o.kind == crate::object::ObjKind::Opaque && o.name == "select.kevent" {
+                return Err(PyException::unhashable("select.kevent"));
+            }
             // A-4 item 1: bytearray is UNHASHABLE in CPython (mutable buffer)
             // — hash(bytearray(b'a')) raises TypeError exactly like list/dict.
             if o.kind == crate::object::ObjKind::Opaque
@@ -89,6 +94,7 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                     return Err(crate::exc::PyException {
                         class: "ValueError",
                         message: "cannot hash writable memoryview object".to_string(),
+                        tb_frames: Vec::new(),
                     });
                 }
                 if let Some(d) = crate::dict::memoryview_bytes(o) {
@@ -136,6 +142,14 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                     .or_else(|| attrs.get(&crate::Value::Str(crate::PyString::new("__ap_str__"))));
                 if let Some(crate::Value::Str(s)) = str_payload {
                     return Ok(s.py_hash());
+                }
+                // gh #249: bytes-derived instances hash as their bytes
+                // payload (CPython: bytes.__hash__ of the C layout) —
+                // B(b'k') is a dict key equal to b'k'.
+                if let Some(crate::Value::Bytes(b)) =
+                    attrs.get(&crate::Value::Str(crate::PyString::new("__ap_bytes__")))
+                {
+                    return Ok(hash_bytes(b.as_ref()));
                 }
             }
             let h = crate::value::addr_of(o) as i64;

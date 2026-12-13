@@ -161,6 +161,22 @@ pub unsafe extern "C" fn PyLong_AsLong(o: PyObjPtr) -> std::ffi::c_long {
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsLongLong(o: PyObjPtr) -> i64 {
     let h = o as CeHandle;
+    // t5-scalar R20: the CPython-layout PyLong SCALAR BLOCK face (the
+    // identity-packing mint_pylong_layout_block product — numpy's
+    // discover_descriptor_from_pylong calls this with the block whose
+    // BLOCK START is the C-layout PyLongScalarObject, deliberately NOT a
+    // minted CeObject; derefing it as a handle read the lv_tag/data word
+    // as a payload flag and Bus-errored at discover_descriptor_from_pylong
+    // +55, rc=138). Restore the Int from the block's mapped payload
+    // CeObject (the pylong-block registry — the to_value route's face).
+    if crate::exports_pyfunc::is_pylong_block(h) {
+        if let Some(ce) = crate::exports_pyfunc::pylong_block_payload(h) {
+            if let Some(v) = crate::value_conv::as_i64(ce) {
+                return v;
+            }
+        }
+        return 0;
+    }
     match crate::value_conv::as_i64(h) {
         Some(v) => v,
         None => {

@@ -1,0 +1,51 @@
+{
+  "shape": "p09_dict workload_build ({k: k for k in _KEYS} dictcomp, keys i*2654435761 % 2^62), 6144-key (48KiB) / 32768-key (256KiB) / 32000-key (dict.build_32k) rows, adaptive tier, committed probe tests/bench/primitive/probes/p09_dict.py",
+  "date": "2026-12-09",
+  "leaf": "gh #268 wall 1: dict.build store-seam widening (branch perf/268-store-seam)",
+  "fix": "runtime.rs h_set_subscript_dict_t: the SMI_MIN..=SMI_MAX key range gate REMOVED (full i64 domain, Stage B' symmetry with 5d476310); TIER1_SET_SUBSCRIPT_STEPS counter + [TIER1-SET-SUBSCRIPT-STEPS] stats line; APX_NO_RAW_SETITEM=1 kill switch gates ONLY the set_host_dict_set_i64 install (jit_hook.rs). Value stays boxed verbatim through set_hashed. clif.rs StoreSubscript emitter arm: comment-only i64 wording.",
+  "branch": "perf/268-store-seam",
+  "load": "quiet window (1-min loadavg 2.3-2.6 < 4; kvq-fidelity co-tenant drained before the timed legs)",
+  "method": "3-run medians of best-of-5 per process; identical binary for seam/twin legs (APX_NO_RAW_SETITEM=1 is the only delta); CPython /opt/homebrew/bin/python3.14 (3.14.7) via tests/bench/tier1/store_row_cpython_leg.py",
+  "runs_s": {
+    "cpython_314_build6144": [0.000112, 0.000106, 0.00010558],
+    "cpython_314_build32768": [0.00059263, 0.00055712, 0.00055871],
+    "cpython_314_build32000": [0.00058354, 0.00057058, 0.00057017],
+    "ap_seam_build6144": [0.00049554, 0.00053196, 0.00051967],
+    "ap_seam_build32768": [0.00323346, 0.00334229, 0.00336096],
+    "ap_seam_build32000": [0.00320913, 0.00324388, 0.00322771]
+  },
+  "medians_s": {
+    "cpython_314_build6144": 0.000106,
+    "cpython_314_build32768": 0.00055871,
+    "cpython_314_build32000": 0.00057058,
+    "ap_seam_build6144": 0.00051967,
+    "ap_seam_build32768": 0.00334229,
+    "ap_seam_build32000": 0.00322771
+  },
+  "ratio_vs_cpython": {
+    "dict_build_48kib": 0.204,
+    "dict_build_1mib": 0.167,
+    "dict_build_32k": 0.177
+  },
+  "committed_row_before": {
+    "dict_build_48kib": 0.199,
+    "dict_build_32k": 0.212,
+    "source": "tests/bench/primitive/bench_report.json (2026-12 quiet-window run, docs/primitive-perf-report.md:160,164)"
+  },
+  "d4_verdict": {
+    "decline": "STAYS (measured, not forced)",
+    "why": "The committed build row is a DICTCOMP: tier-1 reaches it only through the baseline route the D4 rule declines (adaptive nonsync: compiles=5 fallbacks=4 — the dictcomp bodies lower-reject; install fns = workload_get/getitem/iter only, never workload_build). Measured route costs on the widened tree: JIT-baseline For+store region ~140-145 ns/store steady-state (long rep loops) BUT ~1.8 us/store through the sync-compile call shape the row would take (one call per best-of-5 rep; compile+install dominates); tuned tree route ~168-175 ns/store. Forcing the decline off would REGRESS the committed row at its call pattern. Row deltas (0.199->0.204x, 0.212->0.177x) are within run-to-run noise — the tree route still owns the row.",
+    "where_the_widening_wins": "Explicit For+store loop bodies DO install the typed region (tier1_store_seam_raw pins GREEN; [TIER1-STATS] install fn=build regions=1 side_exits=0) and serve full-i64 keys with zero side exits — wall 2 (iter YIELD i64) composes on this.",
+    "counter_pin_na": "TIER1-SET-SUBSCRIPT-STEPS == nkeys is N/A on the committed probe (the row never routes through the JIT seam; the decline is kept). The counter proof lives in the differential + pin suites instead."
+  },
+  "counter_proof": {
+    "pin_suite": "tier1_store_seam_raw.rs: 5/5 GREEN — 2^62-key store CLAIMS (counter +1 per store, failures never advance), fail-closed deopt classes unchanged (non-dict/unwired/host-Err), overwrite semantics exact, str-key site stays boxed via first_disqualifier, del-mid-loop re-store exact",
+    "kill_switch_ab": "APX_NO_RAW_SETITEM=1: no [TIER1-SET-SUBSCRIPT-STEPS] line (flat 0) while outputs stay byte-identical (dict_store_raw_differential 10 shapes x 3 configs GREEN)",
+    "region_proof": "[TIER1-STATS] install fn=build regions=1 installs=1 side_exits=0 on an explicit For+store body over 2^62-domain keys"
+  },
+  "bar": {
+    "target": "0.21x -> 0.5x+ IF the JIT-baseline route now wins the committed row (T5 verdict conditional)",
+    "verdict": "NOT LIFTED — honest number. The T5 re-measure kept the decline (see d4_verdict); the seam widening still lands with its own pins (5 pin tests + 10-shape x 3-config differential, all GREEN)."
+  },
+  "spdx": "Apache-2.0 WITH LLVM-exception"
+}

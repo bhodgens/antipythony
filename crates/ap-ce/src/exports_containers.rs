@@ -110,6 +110,87 @@ fn bad_internal(file_line: &str) {
     );
 }
 
+/// t5-scalar R20 — THE SETITEM-SEAM __COMMON ANCHOR RE-ARM. Ground truth
+/// (R19 live trace): numpy's own lazy `__prime_global_pytype_to_type_dict`
+/// (d4618) re-zeroes the `_global_pytype_to_type_dict` cache word
+/// (base+0x32c9c8, the __common word the R12/R13 early anchor armed)
+/// MID-EXEC, and the next dict op into that cache arrives with a null
+/// receiver. When a SetItem/Contains receiver IS the cache word's current
+/// content (null or a non-dict where the R12 anchor put a dict), write the
+/// identity-stable dict block back (the R12 mint_layout_dict face) and let
+/// the caller retry against the re-armed cache — mirroring numpy's own
+/// lazy prime without the re-zero. Returns the (possibly re-armed) handle
+/// to consult, or None when the word can't be re-armed (no image base /
+/// foreign address shape) — the caller keeps its original error path.
+fn rearm_numpy_common_cache(mp: PyObjPtr) -> Option<CeHandle> {
+    // t5-scalar R23 — THE NON-NUMPY RECEIVER GATE (the strdtype 8/3
+    // regression fix). R22 BISECT ground truth: the re-arm faces THEMSELVES
+    // regress strdtype 11/0 -> 8/3 with every R22 face disabled. The
+    // suites call PyDict_SetItem/Contains with receivers that are NOT
+    // numpy's __common cache word (null or foreign dict-shaped objects in
+    // a NON-numpy process context — the suites' probe never loads the
+    // numpy image), and the old mp-is-null arm re-armed the cache word in
+    // that context: the suites pinned the NULL-RECEIVER contract
+    // (bad_internal 2722 / MISS-0) and the re-arm broke it.
+    // THE GATE: re-arm ONLY when the numpy image is actually resident
+    // (numpy_image_base() is set — it is only seeded on the numpy import
+    // path) AND the receiver matches the cache word's current content.
+    // A null receiver in a numpy-free process (the suites' world) keeps
+    // the CPython dialect the suites pin.
+    let base = crate::state::numpy_image_base();
+    if base < 0x10000 {
+        // t5-scalar R26 trace: is this the 2722 producer (no base) or a gated arm?
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[t5scalar] rearm SKIP: no image base (mp={:?})",
+                mp as usize
+            );
+        }
+        return None;
+    }
+    let cache_addr = base + 0x32c9c8;
+    // The seam contract: only re-arm when the receiver IS the cache word's
+    // content — a non-null receiver must EQUAL the word's current value
+    // (numpy's own stale-product shape); a NULL receiver is accepted ONLY
+    // on the numpy import path (the R19 trace's zeroed-word shape), which
+    // the image-residency gate above proves.
+    let cur = unsafe { std::ptr::read_unaligned(cache_addr as *const usize) };
+    if !mp.is_null() && (mp as usize) != cur {
+        // t5-scalar R26 trace: name the mismatched receiver (the 2722-then-
+        // crash mystery: R25 measured rc=138 past this gate; this round the
+        // bare runs stop AT 2722 — dump the receiver/cache shapes).
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[t5scalar] rearm SKIP: receiver {:#x} != cache cur {:#x} (base={base:#x})",
+                mp as usize, cur
+            );
+        }
+        return None;
+    }
+    if cur != 0 && crate::exports_pyfunc::is_pydict_block(cur as CeHandle) {
+        // The word already holds our dict block — hand it back (idempotent;
+        // mp was stale-null against a live word).
+        return Some(cur as CeHandle);
+    }
+    let d = crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new());
+    if d as usize <= 0x10000 {
+        return None;
+    }
+    // SAFETY: cache_addr is inside numpy's mapped writable __common; the
+    // store is the same u64 write numpy's own lazy PyDict_New path performs
+    // (d45e8) and the R12/R13 anchor faces have performed since R12.
+    unsafe {
+        std::ptr::write_unaligned(cache_addr as *mut u64, d as usize as u64);
+    }
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!(
+            "[descr-wire] __common cache RE-ARMED at the SetItem seam: base={base:#x} old={cur:#x} new={:#x}",
+            d as usize
+        );
+    }
+    Some(d)
+}
+
 fn type_name_of(h: CeHandle) -> String {
     if h.is_null() {
         return "<null>".to_string();
@@ -218,6 +299,17 @@ pub unsafe extern "C" fn PyDict_GetItem(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr
     }
     match d.get(&kv) {
         Some(v) => {
+            // t5-scalar R23: foreign-block values answer the ORIGINAL address
+            // (identity-preserving; see the registry block below). CPython's
+            // GetItem is a true borrow — the same object every time.
+            let d_addr = std::sync::Arc::as_ptr(&d) as usize;
+            if let Some(orig) = foreign_dict_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&foreign_dict_key(d_addr, &kv))
+            {
+                return *orig as PyObjPtr;
+            }
             // BORROWED on CPython: hand the same object back with NO new
             // reference. Our handle mints are per-call (from_value builds
             // a fresh CeObject per non-immortal value), so a "borrow"
@@ -261,6 +353,56 @@ pub unsafe extern "C" fn PyDict_GetItemWithError(mp: PyObjPtr, key: PyObjPtr) ->
     }
 }
 
+// ---------------------------------------------------------------------------
+// t5-scalar R23 — THE FOREIGN-VALUE DICT IDENTITY REGISTRY (the
+// init_cast_info+0x73c root cause face).
+//
+// LIVE GROUND TRUTH (this round's lldb source-mode run + memory dumps):
+// numpy's PyArray_GetCastingImpl answers the casts dict ([slots+0x68])
+// via PyDict_GetItemRef; init_cast_info then blr's [x22+0x38] as the
+// cast-impl get_strided_loop fn pointer. The dict VALUE numpy stored is
+// its own _PyObject_New(&PyBoundArrayMethod_Type) heap block — but the
+// SetItem/GetItemRef faces round-trip values through v_of ->
+// Value::Opaque("object") -> h_from_value, which re-mints a FRESH
+// CeObject (ob_refcnt=1, ob_type=&_PyBaseObject_Type cell, payload
+// carrying the opaque 'object' string). The returned handle's +0x38
+// word is payload junk (a pointer to the CString header block), and
+// numpy's blr transferred into it (EXC_BAD_ACCESS code=2 at the heap
+// 'udf' block, rc=138/139 3/3 — the R22 'CString leak' stop, re-grounded
+// this round: the leak is the DICT VALUE ROUND-TRIP, not a payload
+// over-write).
+// THE FACE: identity-preserving foreign-block dict values. SetItem
+// registers (dict_addr, Value-key-digest) -> the ORIGINAL foreign block
+// address when the value is real CPython-layout memory (the shim
+// discriminator); GetItemRef/GetItem/GetItemStringRef answer the
+// registered ORIGINAL address first (never the re-minted handle).
+// CPython-exact for correct programs: a foreign block stored and
+// fetched through OUR dict faces keeps its identity — CPython's own
+// dict guarantees this by construction.
+// ---------------------------------------------------------------------------
+
+/// (dict payload addr, key Value-digest) -> the original foreign block handle.
+/// Keyed by the dict's own address (the payload PyDict lives for the
+/// process, like numpy's statics) and the key's repr (numpy's cast keys
+/// are 2-tuples of descr tokens — repr-stable, identity-cached upstream).
+fn foreign_dict_values(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String), usize>> {
+    static T: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, String), usize>>,
+    > = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+unsafe extern "C" {
+    // The shim's fault-free discriminator (same signature the pydantic
+    // IsSubtype face uses): 1 = real CPython-layout object memory.
+    fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
+}
+
+fn foreign_dict_key(d_addr: usize, kv: &ap_obj::Value) -> (usize, String) {
+    (d_addr, ap_obj::ops::repr(kv).unwrap_or_default())
+}
+
 /// PyDict_GetItemRef: 1 present (strong ref out), 0 missing (NULL out),
 /// -1 error (unhashable key / non-dict). NULL `result` is a caller
 /// contract violation on CPython (it crashes) — we return -1 + SystemError
@@ -297,6 +439,18 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
     }
     match d.get(&kv) {
         Some(v) => {
+            // t5-scalar R23: a foreign C-block value answers the ORIGINAL
+            // registered address (never the re-minted CeObject — its +0x38
+            // slot is payload junk numpy blr's through).
+            let d_addr = std::sync::Arc::as_ptr(&d) as usize;
+            if let Some(orig) = foreign_dict_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&foreign_dict_key(d_addr, &kv))
+            {
+                *result = *orig as PyObjPtr;
+                return 1;
+            }
             *result = h_from_value(&v) as PyObjPtr;
             1
         }
@@ -326,6 +480,16 @@ pub unsafe extern "C" fn PyDict_GetItemString(dp: PyObjPtr, key: *const c_char) 
     };
     match d.get(&kv) {
         Some(v) => {
+            // t5-scalar R23: foreign-block values answer the ORIGINAL address
+            // (identity-preserving; see the registry block above).
+            let d_addr = std::sync::Arc::as_ptr(&d) as usize;
+            if let Some(orig) = foreign_dict_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&foreign_dict_key(d_addr, &kv))
+            {
+                return *orig as PyObjPtr;
+            }
             // Borrowed on CPython: fresh mint, no bump.
             h_from_value(&v) as PyObjPtr
         }
@@ -387,17 +551,40 @@ pub unsafe extern "C" fn PyDict_GetItemStringRef(
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObjPtr) -> c_int {
-    // t5-scalar R19 A/B RULING (this round): the SetItem null-receiver
-    // silent-drop face (answering 0 here) was TRIED and REVERTED — it
+    // t5-scalar R19 A/B RULING (that round): the SetItem null-receiver
+    // SILENT-DROP face (answering 0 here) was TRIED and REVERTED — it
     // lets numpy's exec flow advance into the SCALAR-CTOR band with
     // unminted callables and Bus-errors there (rc=138/139 3/3, the
-    // signal-exit face rule). The old bad_internal SystemError stop is
-    // the R19 gate's clean-rc successor stop (the next leaf's target:
-    // the __common cache word re-zeroed by numpy's own lazy PyDict_New
-    // path mid-exec — the anchor must be re-armed at the SetItem seam).
-    let Some(d) = dict_of(mp as CeHandle) else {
-        bad_internal("Objects/dictobject.c:2722");
-        return -1;
+    // signal-exit face rule).
+    // t5-scalar R20 — THE SETITEM-SEAM RE-ARM (this round): instead of
+    // dropping (or the 2722 bad_internal stop), re-arm the __common cache
+    // word when the receiver IS its zeroed/stale content (numpy's own lazy
+    // __prime_global_pytype_to_type_dict re-zeroes the R12/R13 anchor
+    // mid-exec) and retry the operation against the re-armed dict. The
+    // SetItem IS the prime on numpy's flow — the re-arm here happens
+    // BEFORE numpy's callables reach the unprimed scalar-ctor band (the
+    // R19 A/B ordering constraint). Non-cache receivers keep the CPython
+    // 2722 dialect (the measured contract, unchanged for correct programs).
+    let d = match dict_of(mp as CeHandle) {
+        Some(d) => d,
+        None => match rearm_numpy_common_cache(mp) {
+            Some(rearmed) => {
+                // SAFETY: rearmed is a live minted dict block (or the
+                // word's existing dict-block content) — dict_of's block
+                // face routes the payload.
+                match unsafe { dict_of(rearmed) } {
+                    Some(d) => d,
+                    None => {
+                        bad_internal("Objects/dictobject.c:2722");
+                        return -1;
+                    }
+                }
+            }
+            None => {
+                bad_internal("Objects/dictobject.c:2722");
+                return -1;
+            }
+        },
     };
     let Some(kv) = v_of(key as CeHandle) else {
         return -1;
@@ -405,6 +592,17 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
     let vv = v_of(item as CeHandle).unwrap_or(Value::None);
     if dict_key_hash(&kv).is_err() {
         return -1;
+    }
+    // t5-scalar R23: when the VALUE is a foreign C-layout block (numpy's
+    // bound-arraymethod / ArrayMethod heap products), register the ORIGINAL
+    // address so the getter faces answer the same block (the
+    // identity-preserving dict contract; CPython dicts never re-mint).
+    if unsafe { apx_foreign_cpython_object(item) } == 1 {
+        let d_addr = std::sync::Arc::as_ptr(&d) as usize;
+        foreign_dict_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(foreign_dict_key(d_addr, &kv), item as usize);
     }
     match d.set(kv, vv) {
         Ok(()) => {
@@ -511,18 +709,41 @@ pub unsafe extern "C" fn PyDict_Clear(mp: PyObjPtr) {
 /// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
-    let Some(d) = dict_of(mp as CeHandle) else {
-        // t5-scalar R19 — THE CACHE-RECEIVER FACE. GROUND TRUTH (objdump
-        // e8cfc): numpy's AddCastingImpl dedupe reads Contains' rc with
-        // `cbz w0 -> register`; ANY non-zero — including our -1 error rc —
-        // falls through to the PyErr_Format "A cast was already added"
-        // raise (the R18 doc had the polarity inverted; the live trace
-        // settles it: the fatal pass received mp=0x0 and the old
-        // bad_internal(-1) was misread as a cache HIT). A null/non-dict
-        // receiver answers MISS (0) — the numpy-correct flow (register
-        // again this pass).
-        return 0;
+    let d = match dict_of(mp as CeHandle) {
+        Some(d) => d,
+        None => {
+            // t5-scalar R19 — THE CACHE-RECEIVER FACE. GROUND TRUTH (objdump
+            // e8cfc): numpy's AddCastingImpl dedupe reads Contains' rc with
+            // `cbz w0 -> register`; ANY non-zero — including our -1 error rc —
+            // falls through to the PyErr_Format "A cast was already added"
+            // raise (the R18 doc had the polarity inverted; the live trace
+            // settles it: the fatal pass received mp=0x0 and the old
+            // bad_internal(-1) was misread as a cache HIT). A null/non-dict
+            // receiver answers MISS (0) — the numpy-correct flow (register
+            // again this pass).
+            // t5-scalar R20 CONSISTENCY: re-arm the __common cache word at
+            // the Contains seam too (the same zeroed/stale word the SetItem
+            // seam re-arms), so the register path that follows the MISS
+            // stores into a LIVE anchor instead of the re-zeroed word.
+            // Contains stays MISS-shaped (0) either way — the R19 gate
+            // contract is unchanged.
+            if let Some(rearmed) = rearm_numpy_common_cache(mp) {
+                // SAFETY: rearmed is a live minted dict block — dict_of's
+                // block face routes the payload.
+                if let Some(d) = unsafe { dict_of(rearmed) } {
+                    return contains_answer(d, key);
+                }
+            }
+            return 0;
+        }
     };
+    contains_answer(d, key)
+}
+
+/// The shared Contains answer body (t5-scalar R20): unconsummated key
+/// handle or unhashable key answer MISS (0) — the R19 polarity face; a
+/// hashable key answers the payload lookup 1/0.
+unsafe fn contains_answer(d: ap_obj::int::Gc<PyDict>, key: PyObjPtr) -> c_int {
     let kv_opt = if key.is_null() {
         None
     } else {
@@ -531,7 +752,7 @@ pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
     let Some(kv) = kv_opt else {
         // t5-scalar R19: an unconsummated key handle answers MISS (0),
         // never -1 (numpy's cbz polarity raises on -1 — see the receiver
-        // face comment above).
+        // face comment in PyDict_Contains).
         return 0;
     };
     if dict_key_hash(&kv).is_err() {

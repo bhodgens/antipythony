@@ -83,7 +83,6 @@ print(hashlib.sha512(b"x" * 100).hexdigest())
     );
 }
 
-
 #[test]
 fn fused_ctor_empty_data() {
     // NOTE: CPython's ctor data arg is OPTIONAL (hashlib.sha256() mints an
@@ -126,7 +125,6 @@ print(shadow.sha256(b"x"))
 "#,
     );
 }
-
 
 // ---------------------------------------------------------------- method fused arm
 
