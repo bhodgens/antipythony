@@ -107,6 +107,19 @@ pub fn reference_or_skip() -> Option<&'static str> {
 /// Sequence counter for unique temp probe filenames across a process.
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Unique temp probe path for suites that stage their OWN probe files
+/// (not through run_aprun_eval_with_env): pid + a process-wide sequence
+/// counter, so parallel test threads in the same cargo-test process never
+/// collide on the same temp filename (gh #365 pid-only keying did).
+pub fn unique_probe_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "{}_{}_{}.py",
+        tag,
+        std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Suite-level single-tenancy lock (2026-11-06 OOM mitigation 4)
 // ---------------------------------------------------------------------------

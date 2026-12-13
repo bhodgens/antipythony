@@ -81,7 +81,7 @@ fn run_mode(env: &[(&str, &str)], src: &str) -> (Vec<u8>, Vec<u8>, i32) {
 
 fn reference(src: &str) -> (Vec<u8>, Vec<u8>, i32) {
     let py = common::reference_or_skip().expect("reference_or_skip");
-    let path = std::env::temp_dir().join(format!("gh365_backend_ref_{}.py", std::process::id()));
+    let path = common::unique_probe_path("gh365_backend_ref");
     std::fs::write(&path, src).expect("write ref probe");
     let mut cmd = common::diagnostic_env::clean_command(py);
     cmd.arg("-S").arg(&path);
