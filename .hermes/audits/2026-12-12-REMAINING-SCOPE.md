@@ -34,10 +34,12 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
   (#381 -lsystem), 025e8ac8 (#368), 18f3943b (#381 errno accessor
   __error/__errno_location per-target - CT 140 found this THIRD Linux
   class post--lsystem), 425ebe2f (#389 fast_bound_mint func marker).
-- gh #389 CLOSED with evidence. gh #381 errno residual: CT 140
-  acceptance build of 18f3943b running (proc_fa7c87ef63db) - expect
-  first fully-green Linux build; #389 merge (425ebe2f) goes in the
-  NEXT CT pass.
+- gh #389 CLOSED with evidence. gh #381 errno residual LANDED (18f3943b)
+  and ACCEPTED: CT 140 build BUILD_EXIT=0 + binary smoke (version /
+  format probe / errno OSError dialect via __errno_location). Linux
+  x86_64 is fully green; CT 140 = second build/gate host (item 2 DONE).
+  Acceptance comment posted on #381. 425ebe2f (#389) rides the next CT
+  pass (it post-dates this build; macOS gates green on it).
 - PC stage 1: prior leaf died disk-full; WIP salvaged to
   origin/fix-pc-s1-unbox; continuation dispatched with disk discipline
   (target dir on root disk, df before builds).
