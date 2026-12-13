@@ -18738,26 +18738,43 @@ fn clock_errno_flow(fname: &str) -> Flow {
 /// ~4.1666e-08 / 4.2e-08 depending on the report route).
 #[cfg(target_os = "macos")]
 fn mach_timebase_tick_secs() -> f64 {
-    let mut numer: libc::mach_timebase_info_data_t =
-        libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
-    // SAFETY: mach_timebase_info with a valid out-struct; never fails with
-    // non-null outputs on darwin.
-    let rc = unsafe { libc::mach_timebase_info(&mut numer) };
-    if rc != 0 || numer.denom == 0 {
-        return 1e-9;
+    #[cfg(target_os = "macos")]
+    {
+        let mut numer: libc::mach_timebase_info_data_t =
+            libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+        // SAFETY: mach_timebase_info with a valid out-struct; never fails with
+        // non-null outputs on darwin.
+        let rc = unsafe { libc::mach_timebase_info(&mut numer) };
+        if rc != 0 || numer.denom == 0 {
+            return 1e-9;
+        }
+        // The RAW-family res syscall already answers 42ns on this host; the
+        // reference reports exactly that value (4.2e-08) — no timebase rescale.
+        // Use the syscall answer when available; fall back to the rounded tick.
+        let mut res = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_getres(2) with a valid stack timespec.
+        if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_RAW, &mut res) } == 0
+            && res.tv_nsec > 0
+        {
+            return res.tv_nsec as f64 / 1e9;
+        }
+        (numer.numer as f64 / numer.denom as f64 * 1000.0) / 1e9
     }
-    // The RAW-family res syscall already answers 42ns on this host; the
-    // reference reports exactly that value (4.2e-08) — no timebase rescale.
-    // Use the syscall answer when available; fall back to the rounded tick.
-    let mut res = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_getres(2) with a valid stack timespec.
-    if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_RAW, &mut res) } == 0 && res.tv_nsec > 0 {
-        return res.tv_nsec as f64 / 1e9;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut res = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_getres(2) with a valid stack timespec.
+        if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_RAW, &mut res) } == 0 {
+            return res.tv_sec as f64 + res.tv_nsec as f64 / 1e9;
+        }
+        1e-9
     }
-    (numer.numer as f64 / numer.denom as f64 * 1000.0) / 1e9
 }
 
 /// gh #381 (linux): no mach timebase — linux CLOCK_*_RAW resolution comes
@@ -24799,17 +24816,8 @@ unsafe fn sockaddr_tail(sa: *const libc::sockaddr) -> Option<(String, i64, Vec<i
             let sin6 = sa as *const libc::sockaddr_in6;
             let port = u16::from_be((*sin6).sin6_port) as i64;
             let mut host = String::new();
-            // Render via libc::inet_ntop (extern-declared here — the
-            // vendored libc crate does not expose it on darwin).
-            #[link(name = "system")]
-            extern "C" {
-                fn inet_ntop(
-                    af: libc::c_int,
-                    src: *const libc::c_void,
-                    dst: *mut libc::c_char,
-                    size: libc::socklen_t,
-                ) -> *const libc::c_char;
-            }
+            // Render via inet_ntop (declared in the module-level extern block
+            // below — the vendored libc crate does not expose it on darwin).
             let mut buf = [0u8; 64];
             let src = &(*sin6).sin6_addr as *const _ as *const libc::c_void;
             let rc = unsafe {
@@ -25113,7 +25121,12 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                             // (mirror of the sockaddr_tail read NOTE).
                             s_addr: u32::from_le_bytes(addr.octets()),
                         },
-                        sin_zero: [0; 8],
+                        // gh #381: sin_zero is [c_char; 8] on darwin but
+                        // [u8; 8] on Linux — cast per-target.
+                        #[cfg(target_os = "macos")]
+                        sin_zero: [0 as libc::c_char; 8],
+                        #[cfg(not(target_os = "macos"))]
+                        sin_zero: [0u8; 8],
                     };
                     unsafe {
                         libc::getnameinfo(
@@ -25366,8 +25379,10 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
 const AP_NI_MAXSERV: libc::socklen_t = 1025;
 
 /// inet_ntop/inet_pton (extern-declared — the vendored libc crate does not
-/// expose them on darwin).
-#[link(name = "system")]
+/// expose them on darwin). gh #381: `link(name = "system")` is darwin-only —
+/// libSystem.dylib exists only there; Linux's glibc provides both symbols in
+/// libc and an unconditional `-lsystem` breaks the ap-cli bin links.
+#[cfg_attr(target_os = "macos", link(name = "system"))]
 extern "C" {
     fn inet_ntop(
         af: libc::c_int,
