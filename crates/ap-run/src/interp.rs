@@ -9450,7 +9450,12 @@ fn call_value_inner_impl(
                             }
                             "getitem" => match d.get(&key) {
                                 Some(v) => Ok(v),
-                                None => Err(raise("KeyError", format!("{:?}", key))),
+                                // gh #384: bare-object payload (the {key:?}
+                                // mint produced the Rust Debug text).
+                                None => Err(Flow::Raise(ExceptionValue::new(
+                                    "KeyError",
+                                    vec![key.clone()],
+                                ))),
                             },
                             "delitem" => {
                                 let _ = d.pop(&key);

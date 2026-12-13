@@ -1347,7 +1347,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     match d.get(key) {
                         Some(v) => return Ok(v),
                         None => {
-                            return Err(raise("KeyError", format!("{:?}", key)));
+                            // gh #384: bare-object payload (CPython args[0]
+                            // IS the key; {key:?} minted Rust Debug text).
+                            return Err(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![key.clone()],
+                            )));
                         }
                     }
                 }
@@ -1370,7 +1375,11 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     match d.get(key) {
                         Some(v) => return Ok(v),
                         None => {
-                            return Err(raise("KeyError", format!("{:?}", key)));
+                            // gh #384: bare-object payload.
+                            return Err(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![key.clone()],
+                            )));
                         }
                     }
                 }
@@ -2211,12 +2220,14 @@ pub fn call_method(
                             );
                             Some(Ok(Value::None))
                         }
+                        // gh #384: bare-object KeyError payloads (the
+                        // {k:?} mint produced the Rust Debug text).
                         "__getitem__" => match d.get(&k) {
                             Some(v) => Some(Ok(v)),
-                            None => Some(Err(raise(
+                            None => Some(Err(Flow::Raise(ExceptionValue::new(
                                 "KeyError",
-                                format!("{:?}", k),
-                            ))),
+                                vec![k.clone()],
+                            )))),
                         },
                         "__delitem__" => {
                             let gone = d.pop(&k);
@@ -2229,10 +2240,10 @@ pub fn call_method(
                                 );
                                 Some(Ok(Value::None))
                             } else {
-                                Some(Err(raise(
+                                Some(Err(Flow::Raise(ExceptionValue::new(
                                     "KeyError",
-                                    format!("{:?}", k),
-                                )))
+                                    vec![k.clone()],
+                                ))))
                             }
                         }
                         "get" => {
@@ -2255,7 +2266,11 @@ pub fn call_method(
                     match name {
                         "__getitem__" | "__delitem__" => {
                             let kk = one_arg(args)?.clone();
-                            Some(Err(raise("KeyError", format!("{:?}", kk))))
+                            // gh #384: bare-object payload.
+                            Some(Err(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![kk],
+                            ))))
                         }
                         "get" => Some(Ok(args.get(1).cloned().unwrap_or(Value::None))),
                         _ => {
@@ -3384,9 +3399,18 @@ pub fn call_method(
                 }
             };
             match name {
+                // gh #384: the KeyError payload is the BARE OBJECT (CPython:
+                // args[0] is the key; str(e) reprs it via
+                // ExceptionValue::py_str's KeyError arm). The old
+                // format!("{k:?}") minted the RUST Debug text
+                // (Str(PyString("nope")) / Int(Smi(42))) as a str arg —
+                // e.args[0] printed the debug wrapper instead of the key.
                 "__getitem__" => match d.get(k) {
                     Some(v) => Some(Ok(v)),
-                    None => Some(Err(raise("KeyError", format!("{k:?}")))),
+                    None => Some(Err(Flow::Raise(ExceptionValue::new(
+                        "KeyError",
+                        vec![k.clone()],
+                    )))),
                 },
                 "__setitem__" => {
                     let v = args.get(2).cloned().unwrap_or(Value::None);
@@ -3404,6 +3428,7 @@ pub fn call_method(
                         Err(f) => Some(Err(Flow::from_py(f))),
                     }
                 }
+                // gh #384: bare-object payload (see the __getitem__ note).
                 "__delitem__" => match d.pop(k) {
                     Some(_) => {
                         crate::weakrefs::fire_dict_watch(
@@ -3414,7 +3439,10 @@ pub fn call_method(
                         );
                         Some(Ok(Value::None))
                     }
-                    None => Some(Err(raise("KeyError", format!("{k:?}")))),
+                    None => Some(Err(Flow::Raise(ExceptionValue::new(
+                        "KeyError",
+                        vec![k.clone()],
+                    )))),
                 },
                 _ => Some(crate::interp::contains(k, &Value::Dict(d.clone())).map(Value::Bool)),
             }
@@ -3423,7 +3451,12 @@ pub fn call_method(
             let k = one_arg(args)?;
             match d.get(k) {
                 Some(v) => Some(Ok(v)),
-                None => Some(Err(raise("KeyError", format!("{k:?}")))),
+                // gh #384: bare-object payload (CPython args[0] IS the key;
+                // the old {k:?} minted the Rust Debug text as a str arg).
+                None => Some(Err(Flow::Raise(ExceptionValue::new(
+                    "KeyError",
+                    vec![k.clone()],
+                )))),
             }
         }
         (Value::Dict(_), "__contains__") => {
