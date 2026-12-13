@@ -172,10 +172,35 @@ Byte-exactness argument:
   legs, CPython 3.14.7 same-session pairing; load < 4 rule enforced
   (re-pair if violated).
 
-## 7. Realistic targets (honest framing)
+## 7. Measured verdict (landed, two confirmation rounds, same-session CP pairing)
 
-Killing ~35k malloc/free pairs @1MiB prices at W3's marginal-alloc rate
-(~30-60ns/pair amortized) ≈ **1-2% of the 1MiB row**; 48K smaller. This
-leaf does NOT project the row past the 0.685x/0.872x walls — the walls are
-the per-token mint chain (escaping, section 2/3(b)) and the tiny-doc fixed
-cost. Verdict language will say exactly what moved.
+Commit 3cbb54dc (borrowed digit span). Paired median-of-3 legs, APX binary
+vs CPython 3.14.7 in the same session, p10 payloads (71,558B / 1,080,957B),
+host load ~8-9 (sustained-busy box; both rounds' CP legs stable within ±3%):
+
+| row | before (base cefc78c2) | after (3cbb54dc) | lane lift |
+|---|---|---|---|
+| json.loads 48K (71,558B) | 0.621-0.663x | **0.681-0.693x** | 1.045-1.096x |
+| json.loads 1MiB (1,080,957B) | 0.819-0.867x | **0.890-0.903x** | 1.041-1.087x |
+
+Per-parse absolute deltas: 48K 522-549 → 500-514µs; 1MiB 7,081-7,236 →
+6,516-6,896µs. Tiny-doc probe (105B doc): 2,535 → 2,502ns/parse (lane
+1.013x — the doc has 2 numeric tokens; fixed costs dominate that row as
+priced).
+
+Gates at the measured commit: fix_json **146/146** (0 mismatches),
+gh364_json_s1_s2_pins **11/11**, ap-obj lib 58/58 + cpython_differential
+25/25 + dict suites 13/11/5, ap-run gc_differential 10/10, values corpus
+53/53 (0 fails), stdlib corpus byte-identical to the landed base binary
+(6 known-red rows base-identical before and after, incl. gc018 output
+bytes diffed equal). Int/float edge sweep (i64 boundaries, 19/20-digit,
+50-digit Big, exponents, -0.0, parse_float hook) byte-identical to base
+AND to CPython 3.14.7.
+
+**The rows do NOT reach 1.10x.** The lift is real (two rounds agree, the
+CP pairing is stable) but bounded: the residual is the escaping mint
+chain (section 3(b), global PyString freelist/repr-widening — owner
+sequenced) and the per-parse fixed costs. This leaf's honest deliverable:
+the allocator-class design ruling (arena UNSOUND for returned values),
+the landed memoized-key table design record, and the transient-allocation
+slice executed with a measured 4.5-9.6% lane lift, byte-exact.
