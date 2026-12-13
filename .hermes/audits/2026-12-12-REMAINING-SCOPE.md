@@ -30,20 +30,19 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
 
 ## Landing queue (gates done; merge builds + post-merge A/B in flight)
 
-- LANDED TO MAIN: a86faf98 (#359 StoreGlobal + #364 S3 + #366 IfExp/join),
-  20dcb797 (#381 -lsystem residual: cfg_attr link + redundant inner
-  extern removed; CT 140 proved the link class live on a86faf98^),
-  025e8ac8 (#368 _py_warnings NameError bind + corpus s051).
-  Issues closed with evidence: #359, #364, #368 (comment), #382 (comment,
-  fleet-closed), #381 (comment, fleet-closed).
-- NEW FINDING gh #389 (filed): pre-existing bytecode-tier NameError
-  'pystr.format' on str.format multi-kwarg inside lowered defs -
-  exposed by the IfExp merge making timeit.Timer.__init__ lowerable;
-  timeit differential 59/1 on a86faf98; fixer dispatched
-  (fix-389-pystrfmt). Base A/B binaries preserved (base359b).
-- DISPATCHED: Phase 2 PC stage 1 (unboxed dict lane, 2 leaves:
-  fix-pc-s1-unbox emitter + fix-pc-s1-gates) per owner GO; targets
-  getitem tier-1 139-146 -> ~100-115 ns.
+- LANDED TO MAIN (sequential): a86faf98 (#359/#364/#366), 20dcb797
+  (#381 -lsystem), 025e8ac8 (#368), 18f3943b (#381 errno accessor
+  __error/__errno_location per-target - CT 140 found this THIRD Linux
+  class post--lsystem), 425ebe2f (#389 fast_bound_mint func marker).
+- gh #389 CLOSED with evidence. gh #381 errno residual: CT 140
+  acceptance build of 18f3943b running (proc_fa7c87ef63db) - expect
+  first fully-green Linux build; #389 merge (425ebe2f) goes in the
+  NEXT CT pass.
+- PC stage 1: prior leaf died disk-full; WIP salvaged to
+  origin/fix-pc-s1-unbox; continuation dispatched with disk discipline
+  (target dir on root disk, df before builds).
+- Disk reclaimed: /Volumes/tmp 100% -> 84% (38G); base359b kept as
+  gh #389 A/B evidence.
 
 ## Completed this session (evidence)
 
