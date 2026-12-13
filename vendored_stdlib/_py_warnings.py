@@ -527,6 +527,14 @@ def warn_explicit(message, category, filename, lineno,
         # fallback upstream never sees those C-shaped filters (the C accel
         # is always present there); here the vendored body IS the behavior,
         # so mirror check_matched: str filters match exactly.
+        # antipythony (gh #368): `item` is the loop variable; when the filter
+        # list is EMPTY the loop body never runs and the unrecognized-action
+        # raise below would hit NameError: name 'item' is not defined — the
+        # AST __init__ warning path (ast.Expression() etc.) then escalates a
+        # DeprecationWarning into a probe-killing RuntimeError. Bind a
+        # fallback before the loop (upstream CPython 3.12+ carries the same
+        # shape; the vendored body is the behavior here, so mirror the guard).
+        item = None
         for item in _wm._get_filters():
             action, msg, cat, mod, ln = item
             if ((msg is None or (msg == text if isinstance(msg, str) else msg.match(text))) and
