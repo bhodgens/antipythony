@@ -136,6 +136,7 @@ fn c_widened_slot_load_helper_contract() {
         8,
         HostCallbacks {
             load_global: |_c, _s, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
+            store_global: |_c, _n, _v| Ok(()),
             call: |_c, _s, _cs, _a, _ac, _d| {
                 Err(ap_obj::PyException::new("SystemError", "no host"))
             },

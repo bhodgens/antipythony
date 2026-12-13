@@ -28,6 +28,7 @@ use ap_obj::Value;
 fn host() -> HostCallbacks {
     HostCallbacks {
         load_global: |_c, _s, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
+        store_global: |_c, _n, _v| Ok(()),
         call: |_c, _s, _cs, _a, _ac, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
         load_attr: |_c, _s, _o, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
         store_attr: |_c, _s, _n, _v| Err(ap_obj::PyException::new("SystemError", "no host")),
