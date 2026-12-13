@@ -18,8 +18,8 @@
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use ap_codegen_native::deopt::{
-    note_tier1_installed, record_side_exit, reset_for_test, state_of, tier_up_allowed, word_cell,
-    DeoptKey, TierState, DEOPT_PIN_EPOCH, DEOPT_THRASH_THRESHOLD,
+    note_tier1_installed, record_side_exit, record_side_exit_keyed, reset_for_test, state_of,
+    tier_up_allowed, word_cell, DeoptKey, TierState, DEOPT_PIN_EPOCH, DEOPT_THRASH_THRESHOLD,
 };
 
 /// Read the keyed site's state via the existing word surface (the impl

@@ -99,7 +99,7 @@ impl TierState {
     }
 }
 
-/// Packed per-function deopt word (one AtomicU64 per key):
+/// Packed per-site deopt word (one AtomicU64 per key):
 /// low 8 bits = TierState discriminant; bits 8..40 = side-exit count in
 /// the CURRENT epoch; bits 40..64 = epoch counter (saturating at 2^24 —
 /// far beyond DEOPT_PIN_EPOCH's reach).
@@ -143,21 +143,51 @@ impl DeoptWord {
 static DEOPT_TABLE: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, &'static AtomicU64>>> =
     std::sync::OnceLock::new();
 
+/// Words minted from a [`DeoptKey::Header`] hash (stage-3 C2). The
+/// materialization point ([`word_for`]) consults this set: a registered
+/// header word defaults to [`TierState::Tier1`] when absent — a header
+/// with no recorded traffic means "never guard-failed", i.e. tier-1
+/// eligible — while fn keys keep the legacy Tier0 default bit-identically.
+/// Registration happens in [`DeoptKey::fn_key_word`], so EVERY path that
+/// derives a header word (record, state read, the dispatch `word_cell`)
+/// sees the same default — pin-consumption symmetry by construction.
+static HEADER_WORDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::OnceLock::new();
+
+fn register_header_word(word: u64) {
+    HEADER_WORDS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .expect("header-word registry poisoned")
+        .insert(word);
+}
+
 fn word_for(key: u64) -> &'static AtomicU64 {
     // Leak-once table of AtomicU64 cells: bounded by the number of
     // distinct function bodies that ever tier up (same bounded-per-fn
     // shape as the JitEntry cache itself). PROCESS-GLOBAL (see the
     // DEOPT_TABLE doc comment): the driver's compiler thread and the
     // mutator thread must share one table.
+    let is_header_key = HEADER_WORDS
+        .get()
+        .map(|s| {
+            s.lock()
+                .expect("header-word registry poisoned")
+                .contains(&key)
+        })
+        .unwrap_or(false);
     let cell: &'static AtomicU64 = DEOPT_TABLE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()
         .expect("deopt table poisoned")
         .entry(key)
         .or_insert_with(|| {
-            Box::leak(Box::new(AtomicU64::new(
-                DeoptWord::pack(TierState::Tier0, 0, 0).0,
-            )))
+            let default = if is_header_key {
+                TierState::Tier1
+            } else {
+                TierState::Tier0
+            };
+            Box::leak(Box::new(AtomicU64::new(DeoptWord::pack(default, 0, 0).0)))
         });
     cell
 }
@@ -299,6 +329,157 @@ pub fn thrash_counters() -> (u64, u64, u64) {
         DISABLED_PINS.load(Ordering::Relaxed),
         SIDE_EXIT_NOTES.load(Ordering::Relaxed),
     )
+}
+
+// ---------------------------------------------------------------------------
+// PC stage-3 C2 — per-header deopt keying (leaf 04-deopt-keying).
+//
+// The thrash machine above is keyed per FUNCTION; stage-3 fused loops make
+// that the difference between one guard-failing loop pinning its own header
+// Disabled and taking the whole function's tier-1 down with it. [`DeoptKey`]
+// adds a header dimension over the SAME table shape: a header key hashes to
+// its own u64 word slot, so two loops in one fn get independent epoch
+// ladders. Back-compat: [`record_side_exit`] delegates to
+// [`DeoptKey::Fn`] — the fn-keyed path is bit-identical to before. No AST
+// capture anywhere: header ids are the existing cfg BlockIds the OSR poll
+// lowering already carries as immediates (pure bookkeeping over existing
+// ids — JIT-elimination criterion).
+// ---------------------------------------------------------------------------
+
+/// Key for one deopt-accounting site: either a whole function (the
+/// legacy shape) or one (function, loop-header) site. Header ids are the
+/// cfg BlockIds the tier-0 lowering emits into poll/deopt immediates —
+/// no AST, no new identity source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeoptKey {
+    /// Whole-function accounting (legacy / non-loop sites).
+    Fn(u64),
+    /// One loop header: `(fn_key, header block id)`.
+    Header(u64, u32),
+}
+
+impl DeoptKey {
+    /// Total constructor (leaf note: fail-open to the coarser legacy
+    /// behavior, never panic — a poll site without a known header id
+    /// falls back to Fn keying).
+    pub fn header(fn_key: u64, header: Option<u32>) -> DeoptKey {
+        match header {
+            Some(h) => DeoptKey::Header(fn_key, h),
+            None => DeoptKey::Fn(fn_key),
+        }
+    }
+
+    /// The u64 word-table slot this key maps to. Fn keys pass through
+    /// VERBATIM (bit-identical legacy behavior — no transformation of the
+    /// def-pointer identity); header keys are mixed into the
+    /// high-order bits, which no live fn_key reaches (a 64-bit address
+    /// may be large, but def-pointer identities collide with this mix
+    /// only by astronomical coincidence — and a collision would merely
+    /// merge two sites' counters, the same fail-open coupling the old
+    /// per-fn keying already had between ALL of a fn's loops).
+    pub fn fn_key_word(&self) -> u64 {
+        match *self {
+            DeoptKey::Fn(k) => k,
+            DeoptKey::Header(k, h) => {
+                // SplitMix64 finalizer on (k, h): full-avalanche mix so
+                // adjacent header ids land in far-apart slots. Deterministic,
+                // allocation-free, thread-safe. ALSO registers the hash as a
+                // header word (see HEADER_WORDS): the shared materialization
+                // point then defaults it to Tier1, on every read path.
+                let mut x = k ^ (u64::from(h).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                let w = x ^ (x >> 31);
+                register_header_word(w);
+                w
+            }
+        }
+    }
+}
+
+/// ONE side-exit note from a keyed site (the per-header shape): identical
+/// state machine, key mapped through [`DeoptKey::fn_key_word`]. Loop
+/// sites pass [`DeoptKey::Header`] so a guard-failing loop pins only its
+/// own header; the legacy [`record_side_exit`] is exactly this with
+/// [`DeoptKey::Fn`].
+pub fn record_side_exit_keyed(key: &DeoptKey) -> TierState {
+    let word = word_for(key.fn_key_word());
+    SIDE_EXIT_NOTES.fetch_add(1, Ordering::Relaxed);
+    loop {
+        let cur = DeoptWord(word.load(Ordering::Relaxed));
+        let (state, count, epoch) = (cur.state(), cur.count(), cur.epoch());
+        let next = match state {
+            TierState::Disabled => return TierState::Disabled,
+            TierState::Tier0 | TierState::Queued => {
+                // No fast path runs in these states; ignore (robustness).
+                return state;
+            }
+            TierState::Tier1 | TierState::Deferred => {
+                let count = count + 1;
+                if count >= DEOPT_THRASH_THRESHOLD {
+                    let epoch = epoch + 1;
+                    if epoch >= DEOPT_PIN_EPOCH {
+                        // Pin: DISABLED permanently (counters reset).
+                        word.store(
+                            DeoptWord::pack(TierState::Disabled, 0, epoch).0,
+                            Ordering::Relaxed,
+                        );
+                        DISABLED_PINS.fetch_add(1, Ordering::Relaxed);
+                        // Probe line (machine-parseable, same channel as
+                        // [TIER1-STATS]): the pin is the leaf gate's
+                        // observable. key = the def-pointer identity.
+                        if crate::runtime::tier1_stats_enabled() {
+                            eprintln!("[TIER1-STATS] pin key={} epochs={epoch}", key.fn_key_word());
+                        }
+                        return TierState::Disabled;
+                    }
+                    // Drop to Deferred for this epoch: the jit_hook runs
+                    // the boxed baseline and re-admits the fast path only
+                    // after defer_threshold(epoch) more calls (pon's
+                    // entry-pointer restore + `threshold << epoch` retry).
+                    word.store(
+                        DeoptWord::pack(TierState::Deferred, 0, epoch).0,
+                        Ordering::Relaxed,
+                    );
+                    DEFERRED_DROPS.fetch_add(1, Ordering::Relaxed);
+                    return TierState::Deferred;
+                }
+                DeoptWord::pack(state, count, epoch)
+            }
+        };
+        // Relaxed is sufficient: the word is advisory (fail-open) and
+        // single-writer-per-call-site in practice; a lost update costs
+        // one epoch of delay at worst.
+        if word
+            .compare_exchange_weak(cur.0, next.0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return state;
+        }
+        // Lost the race (nested recursion of the same fn on one thread
+        // cannot race; 02.09 threads might): retry.
+    }
+}
+
+/// The keyed site's current tier state (the poll-side read; lookup
+/// symmetry with [`record_side_exit_keyed`]). Header sites default
+/// Tier1 when untouched (see [`HEADER_WORDS`]); Fn sites keep the
+/// legacy Tier0 default.
+pub fn state_of_keyed(key: &DeoptKey) -> TierState {
+    DeoptWord(word_for(key.fn_key_word()).load(Ordering::Relaxed)).state()
+}
+
+/// Whether the jit_hook's tier-up probe may fire for a keyed site now —
+/// the pin-consumption half of the keyed surface (same key the poll
+/// site records under; lookup symmetry).
+pub fn tier_up_allowed_keyed(key: &DeoptKey, calls_since: u64) -> bool {
+    let cur = DeoptWord(word_for(key.fn_key_word()).load(Ordering::Relaxed));
+    match cur.state() {
+        s if s.tier_up_eligible() => true,
+        TierState::Deferred => calls_since >= defer_threshold(cur.epoch()),
+        TierState::Disabled => false,
+        _ => false,
+    }
 }
 
 /// Reset the per-function table + counters (tests only).
