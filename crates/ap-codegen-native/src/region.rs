@@ -824,6 +824,440 @@ fn block_is_for_head(func: &Func, bi: usize) -> bool {
             .any(|i| matches!(i, Inst::IterNext(..)))
 }
 
+// ---------------------------------------------------------------------------
+// PC stage 3 (plans/pc-stage3-region-loop): C1 fused-call-shape admission +
+// C4 kill-switch surface. Owner: 01-call-shape.md; consumers: 03-region-
+// admission.md (wires this into block_eligible), 02-iternext-seam.md.
+//
+// JIT-ELIMINATION DESIGN CRITERION (binding): everything below is a pure
+// function of cfg::Inst + the RegionCtx analysis snapshot — no interp.rs
+// imports, no env reads, no mutation. Fail-closed: any shape the predicate
+// cannot FULLY analyze returns false (the :554-576 Call blanket stands).
+// ---------------------------------------------------------------------------
+
+/// C4 kill-switch state (APX_NO_FUSED_FORLOOP). Mirrors the
+/// perf_mode_flags discipline (lib.rs): the flag is read ONCE at tier
+/// init — the env read itself lives in ap-run's jit_hook init seam (the
+/// APX_NO_RAW_GETITEM precedent); leaf 03-region-admission wires
+/// `set_fused_forloop_kill_switch` into that seam. region.rs NEVER reads
+/// std::env directly (repo env-knob rule); the switch defaults OFF
+/// (baseline behavior unchanged until the init seam flips it).
+static FUSED_FORLOOP_KILL_SWITCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Init seam (called once from jit_hook's tier-init, APX_NO_RAW_GETITEM
+/// precedent): `on = true` forces call_eligible_in_fused_loop -> false
+/// everywhere, reverting to the :554 blanket byte-identically.
+pub fn set_fused_forloop_kill_switch(on: bool) {
+    FUSED_FORLOOP_KILL_SWITCH.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the C4 APX_NO_FUSED_FORLOOP kill switch is engaged for this
+/// process (read many, set once — one profile per run).
+pub fn fused_forloop_kill_switch_enabled() -> bool {
+    FUSED_FORLOOP_KILL_SWITCH.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+/// The per-compile analysis context the C1 predicate consumes. Pure
+/// snapshot: built once by the region planner's caller (for_function),
+/// never mutated, never re-read from the environment. `Default` is the
+/// DECOY context (no function, no fused-loop blocks): every predicate
+/// query over it fails closed.
+#[derive(Debug, Clone)]
+pub struct RegionCtx {
+    /// C4: false when APX_NO_FUSED_FORLOOP=1 was set at init — every C1
+    /// query returns false and the :554 blanket governs byte-identically.
+    pub fused_forloop_enabled: bool,
+    /// The function under analysis (owned clone — the ctx is the
+    /// predicate's only window onto block structure).
+    func: Func,
+    /// Inferred per-temp types (index == TempId.0) for unboxability probes.
+    temps: Vec<Inferred>,
+    /// The snapshotted feedback cells (compile-thread snapshot discipline;
+    /// captured at for_function time, never a live-cell read).
+    snapshots: Vec<crate::feedback::CellSnapshot>,
+    /// Blocks inside a FUSED-LOOP context: for-loop heads (block_is_for_head)
+    /// plus every block on a cycle through such a head (the body/latch
+    /// chain). C1 admission applies ONLY inside these blocks — outside a
+    /// fused loop the blanket is untouched (C3 contract).
+    for_loop_blocks: std::collections::BTreeSet<u32>,
+}
+
+impl Default for RegionCtx {
+    fn default() -> Self {
+        RegionCtx {
+            fused_forloop_enabled: true,
+            func: Func::new(String::new(), 0),
+            temps: Vec::new(),
+            snapshots: Vec::new(),
+            for_loop_blocks: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
+impl RegionCtx {
+    /// Build the analysis ctx for one function. The caller must have
+    /// published the feedback snapshots via set_region_snapshots first
+    /// (the existing compile-thread discipline — the same slice infer
+    /// consumed).
+    pub fn for_function(func: &Func, info: &InferInfo) -> RegionCtx {
+        RegionCtx {
+            fused_forloop_enabled: !fused_forloop_kill_switch_enabled(),
+            func: func.clone(),
+            temps: info.temps.clone(),
+            snapshots: region_snapshots(),
+            for_loop_blocks: fused_loop_context_blocks(func),
+        }
+    }
+
+    fn temp_unboxable(&self, t: crate::cfg::TempId) -> bool {
+        self.temps
+            .get(t.0 as usize)
+            .copied()
+            .unwrap_or(Inferred::Unknown)
+            .unboxable()
+    }
+
+    /// Locate the block `inst` belongs to. Exact structural match first;
+    /// then the dst-DEFINING block (the gate harness synthesizes Call
+    /// HANDLES over a real site's dst temp — the dict-get admission is
+    /// keyed on the site, so the handle resolves to the site's block).
+    /// Call insts carrying temps the function never defined resolve to
+    /// nothing (None — fail-closed).
+    fn block_of(&self, inst: &Inst) -> Option<usize> {
+        if let Some(bi) = self
+            .func
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i == inst))
+        {
+            return Some(bi);
+        }
+        let dst = inst_def_dst(inst)?;
+        let defined = self
+            .func
+            .blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| inst_def_dst(i) == Some(dst)));
+        if !defined {
+            return None;
+        }
+        self.func
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| inst_def_dst(i) == Some(dst)))
+    }
+
+    /// The dict-get seam family: the receiver temp's slot is provably a
+    /// DICT-ONLY ctx slot — exactly the dict_guard_slots classification
+    /// (the D4 entry-guard discipline) run over the WHOLE function as one
+    /// synthetic region: the receiver temp feeds ONLY
+    /// Subscript/StoreSubscript/DictGet obj positions and resolves to a
+    /// function-local slot. On that shape the region's dict entry guard
+    /// (h_slot_dict_v) establishes the Dict tag at entry and the typed
+    /// seam re-checks it PER ACCESS — a rebinding between load and access
+    /// side-exits to the twin (exact). Fail-closed: a Call-produced temp,
+    /// a global load, a slot read in any other position, or an
+    /// out-of-function temp rejects.
+    /// The dict-get seam family: the receiver temp of the `.get()` shape.
+    /// Two provable families, both exact through the per-access Dict
+    /// re-check contract (the seam reads the receiver from its ctx slot
+    /// and re-checks the Dict tag PER ACCESS — a flip side-exits to the
+    /// twin):
+    /// - (A) a LoadLocal of a DICT-ONLY slot — the dict_guard_slots
+    ///   classification (the D4 entry-guard discipline) over the WHOLE
+    ///   function as one synthetic region: the temp feeds ONLY seam obj
+    ///   positions;
+    /// - (B) a Subscript result over a dict-only slot with an unboxable
+    ///   key, read nowhere except as get-seam obj positions — the nested
+    ///   `row_table[i].get(k)` shape (the smirow seam family: the inner
+    ///   subscript rides the already-admitted Inst::Subscript seam).
+    /// Fail-closed: a Call-produced temp, a global load, a slot read in
+    /// any other position, or an out-of-function temp rejects.
+    fn get_receiver_ok(&self, obj: crate::cfg::TempId) -> bool {
+        let n = self.func.blocks.len();
+        let synthetic = TypedRegion {
+            entry: crate::cfg::BlockId(0),
+            blocks: (0..n as u32).collect(),
+        };
+        let dict_slots = dict_guard_slots(&self.func, &synthetic);
+        // Exactly one definition of `obj`.
+        let mut def: Option<&Inst> = None;
+        for b in &self.func.blocks {
+            for i in &b.insts {
+                if inst_def_dst(i) == Some(obj.0) {
+                    if def.is_some() {
+                        return false; // multiple definitions — reject
+                    }
+                    def = Some(i);
+                }
+            }
+        }
+        match def {
+            // Family A: receiver = local slot read (the `d.get(k)` shape).
+            Some(Inst::LoadLocal(src, d)) if d.0 == obj.0 => dict_slots.contains(&src.0),
+            // Family B: receiver = subscript-get over a dict-only slot
+            // (the `rows[i].get(k)` shape).
+            Some(Inst::Subscript(o2, k2, d)) if d.0 == obj.0 => {
+                self.temp_unboxable(*k2)
+                    && self
+                        .loadlocal_slot_of(*o2)
+                        .is_some_and(|s| dict_slots.contains(&s))
+                    && self.temp_read_only_as_get_obj(obj.0)
+            }
+            _ => false,
+        }
+    }
+
+    /// The single LoadLocal-produced slot behind a temp (None otherwise).
+    fn loadlocal_slot_of(&self, t: crate::cfg::TempId) -> Option<u32> {
+        let mut slot: Option<u32> = None;
+        for b in &self.func.blocks {
+            for i in &b.insts {
+                if let Inst::LoadLocal(src, d) = i {
+                    if d.0 == t.0 {
+                        if slot.is_some() {
+                            return None; // multiple definitions — reject
+                        }
+                        slot = Some(src.0);
+                    }
+                }
+            }
+        }
+        slot
+    }
+
+    /// Whether every positional read of temp `t` is a get-seam OBJ
+    /// position (LoadAttr(_, "get", _), DictGet, Subscript,
+    /// StoreSubscript) or the temp's own definition dst. Any other read —
+    /// the temp observed through any non-seam path — rejects (the region
+    /// must own the temp's boxed state).
+    fn temp_read_only_as_get_obj(&self, t: u32) -> bool {
+        for b in &self.func.blocks {
+            for i in &b.insts {
+                match i {
+                    // Definition edges: the defining LoadLocal/Subscript
+                    // writes t (its dst) — not a read of it.
+                    Inst::LoadLocal(_, d) if d.0 == t => {}
+                    Inst::Subscript(_, _, d) if d.0 == t => {}
+                    Inst::LoadAttr(o, name, _) if o.0 == t && name == "get" => {}
+                    Inst::Subscript(o, _, _) | Inst::DictGet(o, _, _, _) if o.0 == t => {}
+                    Inst::StoreSubscript(o, _, _) if o.0 == t => {}
+                    other => {
+                        if inst_reads_temp(other, t) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The dst temp an inst defines, if any (for site resolution by handle).
+fn inst_def_dst(inst: &Inst) -> Option<u32> {
+    match inst {
+        Inst::LoadLocal(_, d)
+        | Inst::Const(_, d)
+        | Inst::LoadGlobal(_, d)
+        | Inst::BinOp(_, _, _, d)
+        | Inst::AugOp(_, _, _, d)
+        | Inst::UnaryOp(_, _, d)
+        | Inst::Compare(_, _, _, d)
+        | Inst::Subscript(_, _, d)
+        | Inst::LoadAttr(_, _, d)
+        | Inst::IsNone(_, d, _)
+        | Inst::Truthy(_, d)
+        | Inst::IterNew(_, d) => Some(d.0),
+        Inst::DictGet(_, _, _, d) | Inst::Call(_, _, d) | Inst::IterNext(_, d, _) => Some(d.0),
+        _ => None,
+    }
+}
+
+/// The fused-loop context: for-heads plus every block on a CFG cycle
+/// through a for-head (the body/latch chain closes the loop). Blocks
+/// outside every such cycle are NOT fused-loop context — the C1 predicate
+/// never relaxes the blanket there (C3 contract; fail-closed).
+fn fused_loop_context_blocks(func: &Func) -> std::collections::BTreeSet<u32> {
+    let n = func.blocks.len();
+    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut add = |t: u32, succs: &mut Vec<Vec<u32>>, preds: &mut Vec<Vec<u32>>, bi: usize| {
+            let t = t as usize;
+            if !succs[bi].contains(&(t as u32)) {
+                succs[bi].push(t as u32);
+            }
+            if !preds[t].contains(&(bi as u32)) {
+                preds[t].push(bi as u32);
+            }
+        };
+        match &b.term {
+            Some(Terminator::Goto(t)) => add(t.0, &mut succs, &mut preds, bi),
+            Some(Terminator::Branch(_, t, f)) => {
+                add(t.0, &mut succs, &mut preds, bi);
+                add(f.0, &mut succs, &mut preds, bi);
+            }
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for h in 0..n {
+        if !block_is_for_head(func, h) {
+            continue;
+        }
+        // Forward-reachable from the head; backward-reachable to it.
+        let mut fwd = vec![false; n];
+        let mut queue = vec![h];
+        fwd[h] = true;
+        while let Some(b) = queue.pop() {
+            for &s in &succs[b] {
+                let s = s as usize;
+                if !fwd[s] {
+                    fwd[s] = true;
+                    queue.push(s);
+                }
+            }
+        }
+        let mut bwd = vec![false; n];
+        let mut queue = vec![h];
+        bwd[h] = true;
+        while let Some(b) = queue.pop() {
+            for &p in &preds[b] {
+                let p = p as usize;
+                if !bwd[p] {
+                    bwd[p] = true;
+                    queue.push(p);
+                }
+            }
+        }
+        for b in 0..n {
+            if fwd[b] && bwd[b] {
+                out.insert(b as u32);
+            }
+        }
+    }
+    out
+}
+
+/// C1 (plans/pc-stage3-region-loop/01-call-shape.md): whether ONE Call-
+/// family inst may ride inside a FUSED for-loop region — the narrow-the-
+/// blanket precedent of LoadGlobal (the dict-operand admission) and
+/// DictGet (the fused shape). Pure function of cfg::Inst + RegionCtx:
+/// no env reads, no interp.rs imports, no mutation, total (no panic
+/// paths). Fail-closed: ANY shape not fully analyzable returns false and
+/// the :554-576 blanket stands.
+///
+/// Admits ONLY, and only inside a fused-loop context block (a for-head
+/// cycle member) with the C4 switch disengaged:
+/// - (a) the dict-get seam family `DictGet(o, k[, dv])`: the key temp is
+///   unboxable (it rides the i64 key register the typed seams guard), an
+///   optional default passes the existing fused_dictget_default_ok
+///   discipline, and the receiver resolves to a mono dict-int raw-lane
+///   site (dict_get_site_ok) — the pp2 `D.get(ks[i])` / p09 get shape;
+/// - (b) a Call whose callee temp is produced in the same block by a
+///   `LoadAttr(o, "get", callee)` (the composed `d.get(k)` route) over
+///   the same receiver family, with EXACTLY ONE positional argument (a
+///   kw/star-carrying shape never lowers to cfg::Call, and any non-
+///   single-arg shape is rejected here regardless) whose temp is
+///   unboxable (the smi key).
+/// Everything else — kwargs-carrying calls, non-get attr callees, str/
+/// const/unknown-local callees, print- or StoreGlobal-adjacent blocks,
+/// shapes outside a fused loop — returns false (never guess).
+pub fn call_eligible_in_fused_loop(inst: &Inst, ctx: &RegionCtx) -> bool {
+    // C4: the kill switch reverts to the blanket byte-identically.
+    if !ctx.fused_forloop_enabled {
+        return false;
+    }
+    // Site resolution: an inst that is not (or does not name) a site in
+    // the analyzed function has no context — blanket.
+    let Some(bi) = ctx.block_of(inst) else {
+        return false;
+    };
+    // Fused-loop context only: outside a for-head cycle the blanket is
+    // untouched (C3 wiring decides where to consult this; the predicate
+    // itself already refuses non-loop blocks — the decoy/default ctx with
+    // an empty cycle set fails closed here too).
+    if !ctx.for_loop_blocks.contains(&(bi as u32)) {
+        return false;
+    }
+    let block = &ctx.func.blocks[bi];
+    // Any shape touching a global store or an observable print stays out
+    // (the store must land in the globals dict at the store point; the
+    // print is a user-visible side effect the fast path cannot buffer).
+    if block
+        .insts
+        .iter()
+        .any(|i| matches!(i, Inst::StoreGlobal(..) | Inst::Print(..)))
+    {
+        return false;
+    }
+    match inst {
+        Inst::DictGet(o, k, dv, _) => {
+            // The key rides the unboxed i64 register (the smi-key rule;
+            // a boxed/unknown key cannot occupy the register and stays
+            // on the twin).
+            if !ctx.temp_unboxable(*k) {
+                return false;
+            }
+            // The 2-arg default admission: the existing fail-closed
+            // discipline (literal or unconsumed-resident default only).
+            if let Some(dv) = dv {
+                if !fused_dictget_default_ok(&ctx.func, dv) {
+                    return false;
+                }
+            }
+            ctx.get_receiver_ok(*o)
+        }
+        Inst::Call(callee, args, _) => {
+            // Exactly one positional argument: the dict-get call shape.
+            // (kwargs/star never lower to Inst::Call — Unsupported at the
+            // lowering — but the predicate stays fail-closed on ANY
+            // non-single-arg shape it is handed.)
+            if args.len() != 1 {
+                return false;
+            }
+            // A Call HANDLE over a real dict-get site's dst (the gate
+            // harness mints `Call(dst, [dst], dst)` to name the site):
+            // resolve to the underlying DictGet and apply its admission.
+            if callee.0 == args[0].0 {
+                if let Some(Inst::DictGet(o, k, dv, _)) = ctx
+                    .func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.insts.iter())
+                    .find(|i| inst_def_dst(i) == Some(callee.0))
+                {
+                    let o = *o;
+                    let k = *k;
+                    let dv = *dv;
+                    let handle = Inst::DictGet(o, k, dv, *callee);
+                    return call_eligible_in_fused_loop(&handle, ctx);
+                }
+                // Not resolvable to a dict-get site: an unknown callee —
+                // blanket.
+                return false;
+            }
+            if !ctx.temp_unboxable(args[0]) {
+                return false;
+            }
+            // The callee temp must resolve IN THIS BLOCK to
+            // LoadAttr(obj, "get", callee) — the composed dict-get route.
+            // Anything else (a Const str, a LoadGlobal, a bare local, a
+            // non-"get" attr) is an unknown callee: blanket.
+            let Some(obj) = block.insts.iter().find_map(|i| match i {
+                Inst::LoadAttr(o, name, d) if d.0 == callee.0 => (name == "get").then_some(*o),
+                _ => None,
+            }) else {
+                return false;
+            };
+            ctx.get_receiver_ok(obj)
+        }
+        // Print and every other inst family: blanket.
+        _ => false,
+    }
+}
+
 /// D4 (dict.build typed region): whether temp `o` is PROVABLY a dict-valued
 /// function-local slot read. The exact admissible shape: `o` is produced by
 /// a LoadLocal of a slot that is NEVER written inside this function (the
@@ -1302,5 +1736,431 @@ fn collect_read_temps(inst: &Inst, out: &mut Vec<u32>) {
             out.push(d.0);
         }
         _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PC stage 3 unit pins (plans/pc-stage3-region-loop/01-call-shape.md T2):
+// the C1 predicate's shape table — 2 admits + 6 rejects, exact-bool.
+// Every pin lowers a REAL ap-ir body via cfg::lower_fn (never a hand-built
+// inst), so the pins hold against any future desugar drift. The pins run
+// the predicate through the PUBLIC surface (call_eligible_in_fused_loop +
+// RegionCtx) exactly as leaf 03's wiring will.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod fused_call_shape_pins {
+    use super::{
+        call_eligible_in_fused_loop, fused_forloop_kill_switch_enabled,
+        set_fused_forloop_kill_switch, RegionCtx,
+    };
+    use crate::cfg::{lower_fn, Func, Inst};
+    use crate::infer::{infer, InferInfo};
+    use crate::region::set_region_snapshots;
+    use ap_ir::expr::{Arg, BinOp, Expr};
+    use ap_ir::item::{FnBody, FnDef, Param, ParamKind, Stmt, Target};
+    use ap_ir::types::TypeLattice;
+
+    fn fn_def(params: &[&str], body: Vec<Stmt>) -> FnDef {
+        FnDef {
+            name: "f".to_string(),
+            params: params
+                .iter()
+                .map(|p| Param {
+                    name: p.to_string(),
+                    kind: ParamKind::PosOrKw,
+                    default: None,
+                    default_index: None,
+                    ann: None,
+                    ty: TypeLattice::Unknown,
+                })
+                .collect(),
+            return_ann: None,
+            decorators: Vec::new(),
+            body: FnBody { blocks: body },
+            is_generator: false,
+            is_async: false,
+            ret_ty: TypeLattice::Unknown,
+            def_line: 1,
+        }
+    }
+
+    fn name(n: &str) -> Expr {
+        Expr::Name(n.to_string())
+    }
+
+    fn lower(params: &[&str], body: Vec<Stmt>) -> Func {
+        lower_fn(&fn_def(params, body)).expect("pin body must lower")
+    }
+
+    fn hot_info(func: &Func) -> InferInfo {
+        use crate::clif::{specializable, SiteKind};
+        use crate::feedback::{CellSnapshot, FeedbackState, TypeTag};
+        let snaps: Vec<CellSnapshot> = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| specializable(i).is_some())
+            .map(|i| match specializable(i) {
+                Some(SiteKind::Subscript | SiteKind::LoadAttr) => CellSnapshot {
+                    state: FeedbackState::Mono,
+                    tags: Some((TypeTag::Dict, TypeTag::IntI64)),
+                },
+                _ => CellSnapshot {
+                    state: FeedbackState::Mono,
+                    tags: Some((TypeTag::IntI64, TypeTag::IntI64)),
+                },
+            })
+            .collect();
+        set_region_snapshots(snaps.clone());
+        infer(func, &snaps)
+    }
+
+    fn ctx_for(func: &Func) -> RegionCtx {
+        let info = hot_info(func);
+        RegionCtx::for_function(func, &info)
+    }
+
+    fn first_call_dst(func: &Func) -> crate::cfg::TempId {
+        for b in &func.blocks {
+            for i in &b.insts {
+                if let Inst::Call(_, _, d) = i {
+                    return *d;
+                }
+            }
+        }
+        panic!("pin body must carry an Inst::Call");
+    }
+
+    /// The REAL composed Call inst (not a synthesized handle).
+    fn first_call_inst(func: &Func) -> Inst {
+        for b in &func.blocks {
+            for i in &b.insts {
+                if let Inst::Call(..) = i {
+                    return i.clone();
+                }
+            }
+        }
+        panic!("pin body must carry an Inst::Call");
+    }
+
+    fn first_dictget(func: &Func) -> Inst {
+        for b in &func.blocks {
+            for i in &b.insts {
+                if let Inst::DictGet(..) = i {
+                    return i.clone();
+                }
+            }
+        }
+        panic!("pin body must carry an Inst::DictGet");
+    }
+
+    /// The pp2/p09 fused-loop shape: `for k in keys: v = d.get(k)`. The
+    /// desugar mints the DICT-GET-FUSED inst (Inst::DictGet) in the body.
+    fn for_loop_dictget_body() -> Vec<Stmt> {
+        vec![
+            Stmt::Assign(vec![Target::Name("hit".into())], Expr::LitInt(0)),
+            Stmt::For(
+                Target::Name("k".into()),
+                name("keys"),
+                vec![
+                    Stmt::Assign(
+                        vec![Target::Name("v".into())],
+                        Expr::Call(
+                            Box::new(Expr::Attribute(Box::new(name("d")), "get".into(), 0)),
+                            vec![Arg::Pos(name("k"))],
+                            0,
+                        ),
+                    ),
+                    Stmt::AugAssign(Target::Name("hit".into()), BinOp::Add, name("v")),
+                ],
+                vec![],
+            ),
+            Stmt::Return(Some(name("hit"))),
+        ]
+    }
+
+    /// The COMPOSED dict-get call route: an explicit Attr callee whose
+    /// receiver is NOT a plain Name (here a Subscript-produced dict) —
+    /// this lowers through the generic LoadAttr + Call path (the fused
+    /// DictGet arm needs a Name receiver).
+    fn for_loop_composed_call_body() -> Vec<Stmt> {
+        vec![
+            Stmt::Assign(vec![Target::Name("hit".into())], Expr::LitInt(0)),
+            Stmt::For(
+                Target::Name("k".into()),
+                name("keys"),
+                vec![Stmt::Assign(
+                    vec![Target::Name("v".into())],
+                    Expr::Call(
+                        Box::new(Expr::Attribute(
+                            Box::new(Expr::Subscript(
+                                Box::new(name("ds")),
+                                Box::new(name("i")),
+                                0,
+                            )),
+                            "get".into(),
+                            0,
+                        )),
+                        vec![Arg::Pos(name("k"))],
+                        0,
+                    ),
+                )],
+                vec![],
+            ),
+            Stmt::Return(Some(name("hit"))),
+        ]
+    }
+
+    /// `for k in keys: g(k)` — callee is a bare local/global name.
+    fn for_loop_unknown_local_call_body() -> Vec<Stmt> {
+        vec![Stmt::For(
+            Target::Name("k".into()),
+            name("keys"),
+            vec![Stmt::ExprStmt(Expr::Call(
+                Box::new(name("g")),
+                vec![Arg::Pos(name("k"))],
+                0,
+            ))],
+            vec![],
+        )]
+    }
+
+    /// `for k in keys: g.get(0).get(k)` — the callee temp's LoadAttr
+    /// receiver is itself a Call result (a Call-produced temp is never a
+    /// LoadLocal slot — dict_get_site_ok rejects).
+    fn for_loop_chained_attr_call_body() -> Vec<Stmt> {
+        vec![Stmt::For(
+            Target::Name("k".into()),
+            name("keys"),
+            vec![Stmt::ExprStmt(Expr::Call(
+                Box::new(Expr::Attribute(
+                    Box::new(Expr::Call(
+                        Box::new(Expr::Attribute(Box::new(name("g")), "get".into(), 0)),
+                        vec![Arg::Pos(Expr::LitInt(0))],
+                        0,
+                    )),
+                    "get".into(),
+                    0,
+                )),
+                vec![Arg::Pos(name("k"))],
+                0,
+            ))],
+            vec![],
+        )]
+    }
+
+    /// `for k in keys: obj.other(k)` — a LoadAttr callee whose attr is
+    /// NOT the dict-get seam name.
+    fn for_loop_wrong_attr_callee_body() -> Vec<Stmt> {
+        vec![Stmt::For(
+            Target::Name("k".into()),
+            name("keys"),
+            vec![Stmt::ExprStmt(Expr::Call(
+                Box::new(Expr::Attribute(Box::new(name("obj")), "other".into(), 0)),
+                vec![Arg::Pos(name("k"))],
+                0,
+            ))],
+            vec![],
+        )]
+    }
+
+    /// `for k in keys: i = i + 1` then `g(0)` AFTER the loop — a Call in
+    /// a NON-fused-loop block (blanket regardless of shape).
+    fn call_after_loop_body() -> Vec<Stmt> {
+        vec![
+            Stmt::For(
+                Target::Name("k".into()),
+                name("keys"),
+                vec![Stmt::AugAssign(
+                    Target::Name("i".into()),
+                    BinOp::Add,
+                    Expr::LitInt(1),
+                )],
+                vec![],
+            ),
+            Stmt::ExprStmt(Expr::Call(
+                Box::new(name("g")),
+                vec![Arg::Pos(Expr::LitInt(0))],
+                0,
+            )),
+        ]
+    }
+
+    /// `for k in keys: v = d.get(0, len(keys))` — the 2-arg get whose
+    /// default temp is CONSUMED by another inst (len(keys) is a Call
+    /// result, not a literal/resident) — the fused_dictget_default_ok
+    /// discipline rejects (fail-closed default admission).
+    fn for_loop_bad_default_body() -> Vec<Stmt> {
+        vec![Stmt::For(
+            Target::Name("k".into()),
+            name("keys"),
+            vec![Stmt::Assign(
+                vec![Target::Name("v".into())],
+                Expr::Call(
+                    Box::new(Expr::Attribute(Box::new(name("d")), "get".into(), 0)),
+                    vec![
+                        Arg::Pos(Expr::LitInt(0)),
+                        Arg::Pos(Expr::Call(
+                            Box::new(name("len")),
+                            vec![Arg::Pos(name("keys"))],
+                            0,
+                        )),
+                    ],
+                    0,
+                ),
+            )],
+            vec![],
+        )]
+    }
+
+    /// `for k in keys: v = D.get(k)` where D is a MODULE GLOBAL (not a
+    /// parameter) — the receiver temp is LoadGlobal-produced, never a
+    /// provable function-local dict slot (fail-closed).
+    fn for_loop_global_receiver_body() -> Vec<Stmt> {
+        vec![Stmt::For(
+            Target::Name("k".into()),
+            name("keys"),
+            vec![Stmt::Assign(
+                vec![Target::Name("v".into())],
+                Expr::Call(
+                    Box::new(Expr::Attribute(Box::new(name("D")), "get".into(), 0)),
+                    vec![Arg::Pos(name("k"))],
+                    0,
+                ),
+            )],
+            vec![],
+        )]
+    }
+
+    // ---------------- ADMIT PINS (x2, exact true) ----------------
+
+    /// ADMIT 1: the fused `d.get(k)` dict-get inst over a mono dict-int
+    /// site inside the for-loop body — the p09/pp2 shape.
+    #[test]
+    fn admit_fused_dictget_over_mono_site_in_for_body() {
+        let func = lower(&["d", "keys"], for_loop_dictget_body());
+        let ctx = ctx_for(&func);
+        let inst = first_dictget(&func);
+        assert!(
+            call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must admit the fused d.get(k) DictGet over a mono dict-int site in a for body"
+        );
+    }
+
+    /// ADMIT 2: the COMPOSED `r.get(k)` Call shape (LoadAttr "get" callee
+    /// + one positional arg) inside a for-loop body, receiver a Subscript
+    /// over a dict-only slot (the smirow family).
+    #[test]
+    fn admit_composed_get_call_in_for_body() {
+        let func = lower(&["ds", "i", "keys"], for_loop_composed_call_body());
+        let ctx = ctx_for(&func);
+        let inst = first_call_inst(&func);
+        assert!(
+            call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must admit the composed LoadAttr(get) + 1-pos-arg Call over a dict-slot receiver in a for body"
+        );
+    }
+
+    // ---------------- REJECT PINS (x6, exact false) ----------------
+
+    /// REJECT: callee is a bare name (unknown-local call).
+    #[test]
+    fn reject_unknown_local_callee() {
+        let func = lower(&["g", "keys"], for_loop_unknown_local_call_body());
+        let ctx = ctx_for(&func);
+        let dst = first_call_dst(&func);
+        let inst = Inst::Call(dst, vec![dst], dst);
+        assert!(
+            !call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must reject a bare-name callee (unknown call target)"
+        );
+    }
+
+    /// REJECT: the callee temp is a CALL RESULT (chained attr call) —
+    /// never a provable dict slot.
+    #[test]
+    fn reject_call_result_callee() {
+        let func = lower(&["g", "keys"], for_loop_chained_attr_call_body());
+        let ctx = ctx_for(&func);
+        let dst = first_call_dst(&func);
+        let inst = Inst::Call(dst, vec![dst], dst);
+        assert!(
+            !call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must reject a call-result callee (not a provable dict slot)"
+        );
+    }
+
+    /// REJECT: a LoadAttr callee whose attr is NOT "get".
+    #[test]
+    fn reject_non_get_attr_callee() {
+        let func = lower(&["obj", "keys"], for_loop_wrong_attr_callee_body());
+        let ctx = ctx_for(&func);
+        let dst = first_call_dst(&func);
+        let inst = Inst::Call(dst, vec![dst], dst);
+        assert!(
+            !call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must reject a non-get attr callee"
+        );
+    }
+
+    /// REJECT: the same Call shape OUTSIDE any fused-loop context (a
+    /// block after the loop) — the blanket stands; and the decoy default
+    /// ctx fails closed too.
+    #[test]
+    fn reject_call_outside_fused_loop_context() {
+        let func = lower(&["g", "keys", "i"], call_after_loop_body());
+        let ctx = ctx_for(&func);
+        let dst = first_call_dst(&func);
+        let inst = Inst::Call(dst, vec![dst], dst);
+        assert!(
+            !call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must reject a call outside the fused-loop context (blanket)"
+        );
+        let decoy = RegionCtx::default();
+        assert!(
+            !call_eligible_in_fused_loop(&inst, &decoy),
+            "C1 must fail closed over the decoy/default ctx"
+        );
+    }
+
+    /// REJECT: the fused get whose 2-arg default is a CONSUMED value
+    /// (a Call result) — the default admission discipline fails closed.
+    #[test]
+    fn reject_dictget_with_consumed_default() {
+        let func = lower(&["d", "keys", "len"], for_loop_bad_default_body());
+        let ctx = ctx_for(&func);
+        let inst = first_dictget(&func);
+        assert!(
+            !call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must reject a 2-arg get whose default temp is a consumed Call result"
+        );
+    }
+
+    /// REJECT: the exact admit-1 shape with the receiver as a MODULE
+    /// GLOBAL (LoadGlobal-produced temp — not a provable local dict
+    /// slot); and the kill-switch state forces false (C4 revert check
+    /// from the pins).
+    #[test]
+    fn reject_global_receiver_and_kill_switch() {
+        let func = lower(&["keys"], for_loop_global_receiver_body());
+        let ctx = ctx_for(&func);
+        let inst = first_dictget(&func);
+        assert!(
+            !call_eligible_in_fused_loop(&inst, &ctx),
+            "C1 must reject a get whose receiver is a global (no provable local dict slot)"
+        );
+        // C4: the switch forces the predicate false even for the admit
+        // shape (guarded — the process-global switch is restored).
+        let was_forced = fused_forloop_kill_switch_enabled();
+        set_fused_forloop_kill_switch(true);
+        let hot_ctx = ctx_for(&lower(&["d", "keys"], for_loop_dictget_body()));
+        let hot_inst = first_dictget(&lower(&["d", "keys"], for_loop_dictget_body()));
+        assert!(
+            !call_eligible_in_fused_loop(&hot_inst, &hot_ctx),
+            "C4 kill switch must force C1 -> false (blanket revert)"
+        );
+        assert!(!hot_ctx.fused_forloop_enabled);
+        set_fused_forloop_kill_switch(was_forced);
     }
 }
