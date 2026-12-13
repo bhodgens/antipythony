@@ -738,6 +738,15 @@ fn compiler_loop(
                     fn_key,
                 ) {
                     Ok(entry) => {
+                        // Leaf 4: arm the deopt machine for this fn_key. The
+                        // typed OSR tail notes every side-exit through
+                        // h_deopt_note(fn_key); record_side_exit only counts
+                        // from Tier1, so the install marks the word Tier1
+                        // (counters reset). No dispatch change: Tier1 is
+                        // tier-up-eligible exactly like Tier0, and a fn that
+                        // ALSO tier-1s overwrites the word identically
+                        // (note_tier1_installed is idempotent).
+                        crate::deopt::note_tier1_installed(fn_key);
                         if tier_debug() {
                             eprintln!(
                                 "[OSR-TYPED] fn {fn_name} header {header} compiled (typed body)"

@@ -1753,6 +1753,18 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
             .unwrap_or(&std::ptr::null())
     });
     if !installed.is_null() {
+        // Leaf 4 (fused-loop): the thrash gate. A typed OSR body that
+        // guard-fails on every transfer accumulates h_deopt_note notes into
+        // the deopt.rs machine; once that fn_key pins Disabled the entry
+        // stops being handed out — the shape stays boxed instead of paying
+        // transfer+guard per re-entry. Fail-open: any state except Disabled
+        // keeps the entry (a Deferred fn still OSRs; only the final pin
+        // cuts it off — same finality as the tier-1 dispatch gate).
+        if ap_codegen_native::deopt::state_of(fn_key)
+            == ap_codegen_native::deopt::TierState::Disabled
+        {
+            return std::ptr::null();
+        }
         return installed;
     }
     let requested = OSR_REQUESTED.with(|s| s.borrow().contains(&(fn_key, header)));

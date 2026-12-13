@@ -167,3 +167,59 @@ first-poll, not first-call-boundary). The A-4 bench harness's 36.3x row
 measured exactly that cold shape; the fused-loop win needs the harness's
 call pattern updated to the warm discipline (which is what real loop
 workloads look like) OR a first-poll install (a later leaf).
+
+
+## 4. Leaves 2 + 4 verdict (2026-12-13, branch perf/osr-leafs-2-4, release binary, warm discipline)
+
+LEAF 2 — mul/divmod typed OSR pins: the slice-1 mechanism extends to intmul
+and divmod UNCHANGED (no new codegen; the existing typed BinOp arms cover
+Mul via h_mul_smi checked exact, FloorDiv/Mod via the sdiv + floor-sign-fixup
+block). Pins landed in tests/osr_leaf24_pins.rs: compile + byte-exact
+(typed == boxed OSR == baseline) on mid-loop transfers at i=57 for both
+shapes, the floor-div fixup edges included (57//3 exact, 58//3 round-down,
+57%7). loop3d (bench_mandel): HONEST NEGATIVE, blocker NAMED — the body's
+`n & 255` is BinOp::BitAnd, outside the typed op set (region.rs::typed_binop:
+ADD/SUB/MUL/FLOORDIV/MOD only), which poisons the inner-loop blocks; the
+three headers (1/5/9) fall outside every admissible region (entry != 0) and
+the typed route refuses with the reason printed under APX_TIER_DEBUG. Stays
+boxed, byte-exact (CPython == typed == boxed == perf all identical on all
+four shapes).
+
+Warm-shape bench (10 cheap warmup calls + one 3M call, median of 3, wall
+clock, APX_SYNC_TIERUP unset, load 5.7-8.4):
+
+| shape | typed OSR | boxed OSR | CPython 3.14 | typed/boxed | typed/CPython |
+| --- | --- | --- | --- | --- | --- |
+| intsum | 0.026 | 0.443 | 0.112 | 17.3x faster | 4.4x faster |
+| intmul | 0.027 | 0.511 | 0.131 | 19.1x faster | 4.9x faster |
+| divmod | 0.032 | 0.723 | 0.239 | 22.8x faster | 7.5x faster |
+| loop3d | 0.111 | 0.110 | 0.038 | 1.0x (boxed; refused admission) | 0.34x |
+
+divmod/CPython closed from 1.8x-behind to 7.5x-AHEAD; intmul from 1.3x-behind
+to 4.9x-AHEAD.
+
+Mechanism note (discovered while pinning, filed for leaf 12): the typed OSR
+body currently enters at the REGION ENTRY (block 0 — admission requires
+region.entry == 0), so a mid-loop transfer RE-RUNS the loop from the function
+top with the transferred locals, discarding the pre-transfer partial state.
+For loop-local accumulators this is value-identical (total re-derives from
+0) but it re-pays the first half of the loop; the boxed OSR continues at the
+header. Byte-exactness is unaffected (all pins pass); the re-run is wasted
+work, not wrong values.
+
+LEAF 4 — deopt-thrash wiring: `h_deopt_note(fn_key)` now sits in the typed
+OSR deopt tail (clif.rs emit_typed_osr_body); the tierup typed route arms
+the per-function word (deopt::note_tier1_installed(fn_key)) at compile
+success, and osr_registry_lookup (ap-run/jit_hook.rs) stops handing out an
+entry whose fn_key pinned `Disabled` (fail-open: only the final pin cuts
+off; Deferred still OSRs). E2E proof (thrash2.py: int-loop body, then 600
+poisoned float-k calls): pin fires at epoch 8 (`[TIER1-STATS] pin key=…
+epochs=8`) and OSRPOLL hit=true count AFTER the pin is 0 (343k polls stayed
+tier-0); clean intmul run: zero pins, entry installs and stays. All results
+byte-exact vs CPython on every A/B config.
+
+Gates on this branch: ap-codegen-native 29/29 suites green (4 new pins),
+stdlib_modules 60/60, facenames_tiny 15/15, gc pinned 10/10 (gc001-010;
+gc011-020 19/20 with gc018's `<locals>` fn-repr divergence PRE-EXISTING on
+origin/main — verified against a fresh origin/main build, not caused by this
+branch), values corpus 53/53, kill-switch A/B byte-exact per shape.
