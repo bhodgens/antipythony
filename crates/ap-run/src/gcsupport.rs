@@ -733,11 +733,11 @@ fn build_gc_module_inner() -> Value {
     // gh #382 residual 2: oracle gc.__doc__ is the C-module docstring and
     // __loader__ is the _frozen_importlib.BuiltinImporter CLASS OBJECT
     // (type(x).__name__ == "type"), not the gh #243 None quartet.
-    let _ = ns.set(s("__doc__"), s("This module provides access to the garbage collector for reference cycles."));
     let _ = ns.set(
-        s("__loader__"),
-        interned_type_pub("BuiltinImporter"),
+        s("__doc__"),
+        s("This module provides access to the garbage collector for reference cycles."),
     );
+    let _ = ns.set(s("__loader__"), interned_type_pub("BuiltinImporter"));
     // gh #243/#244: the builtin-module dunder quartet (CPython gc face).
     let _ = ns.set(s("__package__"), s(""));
     let _ = ns.set(s("__spec__"), Value::None);

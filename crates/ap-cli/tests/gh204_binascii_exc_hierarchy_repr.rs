@@ -39,7 +39,7 @@ fn assert_differential(src: &str) {
         None => {
             let _ = std::fs::remove_file(&tmp);
             return; // SKIP printed by the seam, or panic under
-            // AP_REQUIRE_REFERENCE=1.
+                    // AP_REQUIRE_REFERENCE=1.
         }
     };
     let expected = Command::new(py)
@@ -150,7 +150,10 @@ raise binascii.Incomplete("tbcheck")
     for (n, src) in [("a", src_a), ("b", src_b)] {
         let tmp = std::env::temp_dir().join(format!("gh204_tb_{n}_{:?}.py", std::process::id()));
         std::fs::write(&tmp, src).expect("stage tb probe");
-        let expected = Command::new(py).arg(&tmp).output().expect("spawn reference");
+        let expected = Command::new(py)
+            .arg(&tmp)
+            .output()
+            .expect("spawn reference");
         let actual = Command::new(env!("CARGO_BIN_EXE_ap-run-eval"))
             .arg(&tmp)
             .output()

@@ -1433,15 +1433,10 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                                 // seeded a SourceFileLoader face + dict
                                 // __builtins__ that oracle dir() lacks
                                 // (also pop the body __doc__: oracle None).
-                                if let Some(li) =
-                                    crate::builtins_modules::current_interp()
-                                {
+                                if let Some(li) = crate::builtins_modules::current_interp() {
                                     let _ = ans.set(
                                         s("__loader__"),
-                                        crate::builtins::interned_type(
-                                            &li,
-                                            "BuiltinImporter",
-                                        ),
+                                        crate::builtins::interned_type(&li, "BuiltinImporter"),
                                     );
                                 }
                                 let _ = ans.pop(&s("__builtins__"));

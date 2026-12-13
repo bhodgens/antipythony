@@ -239,10 +239,7 @@ pub fn int_binop(a: &Value, op: BinOp, b: &Value) -> Option<Result<Value, PyExce
     // gh #215: bool<op>bool bitwise stays bool (CPython's PyBool slots
     // return the receiver type; True & True is True, not 1) — answer BEFORE
     // the Bool->Int fold below; any int operand widens to int as before.
-    if matches!(
-        op,
-        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
-    ) {
+    if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
         if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
             let v = match op {
                 BinOp::BitAnd => xb & yb,

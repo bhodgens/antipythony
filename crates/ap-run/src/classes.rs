@@ -3404,8 +3404,12 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                     && matches!(to.name.as_str(), "partial" | "functools.partial"))
                 {
                     let is_partial = match x {
-                        Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn
-                            && vo.name.starts_with("<partial:") => true,
+                        Value::Obj(vo)
+                            if vo.kind == ap_obj::ObjKind::BuiltinFn
+                                && vo.name.starts_with("<partial:") =>
+                        {
+                            true
+                        }
                         Value::Obj(vo) if vo.kind == ap_obj::ObjKind::UserInstance => {
                             matches!(
                                 crate::classes::type_of(interp, x),

@@ -37,11 +37,8 @@ fn assert_differential(src: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CASE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = CASE_SEQ.fetch_add(1, Ordering::SeqCst);
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_fw3_niod_case_{}_{}.py",
-        std::process::id(),
-        n
-    ));
+    let tmp =
+        std::env::temp_dir().join(format!("ap_fw3_niod_case_{}_{}.py", std::process::id(), n));
     std::fs::write(&tmp, src).expect("write temp case");
     let actual = common::fenced_output(Command::new(bin).arg(&tmp));
 
@@ -91,7 +88,7 @@ try:
     socket.if_indextoname(99999)
 except OSError as e:
     print("ifx", str(e))
-"#
+"#,
     );
 }
 
@@ -117,7 +114,7 @@ try:
     socket.create_connection(("127.0.0.1", 1), timeout=0.5, source_address=("127.0.0.1", 0))
 except ConnectionRefusedError as e:
     print("refused2", e.errno, str(e))
-"#
+"#,
     );
 }
 
@@ -184,7 +181,7 @@ with socket.socket() as ctxs:
     print(ctxs.fileno() > 0)
 print(socket.socket().getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
 print(socket.socketpair().__class__ is socket.socket if hasattr(socket, "socketpair") else "nosockpair")
-"#
+"#,
     );
 }
 
@@ -269,6 +266,6 @@ try:
 except ssl.SSLError:
     print("engine-gap-raises")
 print(issubclass(ssl.SSLError, OSError), ssl.SSLError.__mro__[1].__name__)
-"#
+"#,
     );
 }

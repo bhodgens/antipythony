@@ -50,11 +50,8 @@ fn assert_differential(src: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CASE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = CASE_SEQ.fetch_add(1, Ordering::SeqCst);
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_fw2_netio_case_{}_{}.py",
-        std::process::id(),
-        n
-    ));
+    let tmp =
+        std::env::temp_dir().join(format!("ap_fw2_netio_case_{}_{}.py", std::process::id(), n));
     std::fs::write(&tmp, src).expect("write temp case");
     let actual = common::fenced_output(Command::new(bin).arg(&tmp));
 
@@ -106,7 +103,7 @@ print(socket.has_dualstack_ipv6(), socket.getdefaulttimeout())
 print(socket._blocking_errnos, socket._LOCALHOST, socket._LOCALHOST_V6)
 print(type(socket.if_nameindex).__name__)
 print(socket.CMSG_LEN(0) > 0, socket.CMSG_SPACE(0) > socket.CMSG_LEN(0))
-"#
+"#,
     );
 }
 
@@ -123,7 +120,7 @@ print(select.KQ_FILTER_READ, select.KQ_FILTER_WRITE, select.KQ_EV_ADD, select.KQ
 print(select.KQ_NOTE_DELETE, select.KQ_NOTE_FORK, select.KQ_NOTE_EXIT)
 print(select.error is OSError)
 print(hasattr(select, "epoll"), hasattr(select, "devpoll"))
-"#
+"#,
     );
 }
 
@@ -159,7 +156,7 @@ print(ssl.SSLSession is not None, ssl.DefaultVerifyPaths is not None)
 print(ssl.SSLSocket is not None, ssl.SSLObject is not None, ssl.MemoryBIO is not None)
 print(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).verify_mode, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).protocol)
 print(ssl.RAND_bytes(4) is not None, ssl.RAND_status() == 1)
-"#
+"#,
     );
 }
 
@@ -192,7 +189,7 @@ deadline = time.time() + 5
 while not done and time.time() < deadline:
     time.sleep(0.01)
 print(done == [42], t_ident != 0)
-"#
+"#,
     );
 }
 
@@ -222,7 +219,7 @@ print(r.getproxies().get("http"))
 print(r.proxy_bypass("localhost") in (0, False, True))
 print(r.thishost is not None, r._localhost is not None)
 print(r._have_ssl in (True, False), r.ftperrors is not None)
-"#
+"#,
     );
 }
 
@@ -242,7 +239,7 @@ print(pdb._ExecutableTarget is not None, pdb._ModuleTarget is not None)
 print(pdb.CodeType is not None, pdb.ExitStack is not None, pdb.bdb is not None)
 print(pdb.deprecated is not None, pdb.TESTCMD == "import x; x.main()")
 # pdb.runcall() runs the callable under the interactive debugger (CPython blocks on stdin) — excluded; the face-only surface is asserted above.
-"#
+"#,
     );
 }
 
@@ -264,7 +261,7 @@ except zi.ZipImportError:
     print("zipimporterror-ok")
 print(zi.marshal is not None, zi.sys is not None, zi.time is not None, zi._imp is not None)
 print(zi._importing_zlib)
-"#
+"#,
     );
 }
 
@@ -282,7 +279,7 @@ print(f.parse229("229 Entering Extended Passive Mode (|||1947|)", "peer"))
 print(f.parse257('257 "/pub" is current directory'))
 print(f.FTP is not None, f.FTP_TLS is not None, f.ftpcp.__name__, f.print_line.__name__)
 print(f._GLOBAL_DEFAULT_TIMEOUT is not None)
-"#
+"#,
     );
 }
 
@@ -298,7 +295,7 @@ print(s.DEFAULT_ENTROPY, s.randbits(8) >= 0, s.choice([7]) == 7)
 print(s.compare_digest(b"a", b"a"), s.compare_digest(b"a", b"b"))
 print(s.SystemRandom is not None, s._sysrand is not None)
 print(sorted(s.__all__))
-"#
+"#,
     );
 }
 
@@ -318,6 +315,6 @@ print(g.__all__)
 print(type(g.GzipFile).__name__)
 print(g._read_exact.__name__, g.write32u.__name__, g.main.__name__)
 print(g._PaddedFile is not None, g._GzipReader is not None, g._WriteBufferStream is not None)
-"#
+"#,
     );
 }

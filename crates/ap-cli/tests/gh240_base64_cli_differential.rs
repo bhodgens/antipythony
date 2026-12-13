@@ -39,7 +39,7 @@ fn assert_differential(src: &str) {
         None => {
             let _ = std::fs::remove_file(&tmp);
             return; // SKIP printed by the seam, or panic under
-            // AP_REQUIRE_REFERENCE=1.
+                    // AP_REQUIRE_REFERENCE=1.
         }
     };
     let expected = Command::new(py)

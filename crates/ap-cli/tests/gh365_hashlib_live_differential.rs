@@ -29,11 +29,7 @@ fn assert_differential(src: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CASE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = CASE_SEQ.fetch_add(1, Ordering::SeqCst);
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_gh365_case_{}_{}.py",
-        std::process::id(),
-        n
-    ));
+    let tmp = std::env::temp_dir().join(format!("ap_gh365_case_{}_{}.py", std::process::id(), n));
     std::fs::write(&tmp, src).expect("write temp case");
     let actual = common::fenced_output(std::process::Command::new(bin).arg(&tmp));
 

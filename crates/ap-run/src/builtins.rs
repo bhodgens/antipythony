@@ -4829,8 +4829,14 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     // the _frozen_importlib.BuiltinImporter CLASS OBJECT (type ==
     // "type"); __doc__ the verbatim C-module docstring. No __builtins__
     // attr on sys (oracle: absent).
-    let _ = ns.set(Value::Str(PyString::new("__name__")), Value::Str(PyString::new("sys")));
-    let _ = ns.set(Value::Str(PyString::new("__package__")), Value::Str(PyString::new("")));
+    let _ = ns.set(
+        Value::Str(PyString::new("__name__")),
+        Value::Str(PyString::new("sys")),
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("__package__")),
+        Value::Str(PyString::new("")),
+    );
     let _ = ns.set(
         Value::Str(PyString::new("__doc__")),
         Value::Str(PyString::new(SYS_DOC)),
@@ -5472,8 +5478,14 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     // __name__/__package__ str, __spec__ a ModuleSpec face, and NO
     // __file__/__builtins__/__cached__. Previously sys carried none of these
     // (sys.__name__ itself was ABSENT).
-    let _ = ns.set(Value::Str(PyString::new("__name__")), Value::Str(PyString::new("sys")));
-    let _ = ns.set(Value::Str(PyString::new("__package__")), Value::Str(PyString::new("")));
+    let _ = ns.set(
+        Value::Str(PyString::new("__name__")),
+        Value::Str(PyString::new("sys")),
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("__package__")),
+        Value::Str(PyString::new("")),
+    );
     if let Some(li) = crate::builtins_modules::current_interp() {
         let _ = ns.set(
             Value::Str(PyString::new("__loader__")),
@@ -5484,8 +5496,14 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         let spec = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
         {
             let a = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = a.set(Value::Str(PyString::new("name")), Value::Str(PyString::new("sys")));
-            let _ = a.set(Value::Str(PyString::new("parent")), Value::Str(PyString::new("")));
+            let _ = a.set(
+                Value::Str(PyString::new("name")),
+                Value::Str(PyString::new("sys")),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("parent")),
+                Value::Str(PyString::new("")),
+            );
         }
         let _ = ns.set(Value::Str(PyString::new("__spec__")), Value::Obj(spec));
     }

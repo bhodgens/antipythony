@@ -2436,8 +2436,6 @@ pub fn marker_for(module: &str, name: &str) -> Value {
 // Re-export Arc for value_conv's Instance reconstruction.
 pub use std::sync::Arc as CeArc;
 
-
-
 /// t5-scalar R16 — THE SHARED WALK SHELLS (singleton process-lifetime).
 ///
 /// One pair of indirection shells for EVERY consumer of the descr-band

@@ -447,7 +447,7 @@ pub unsafe extern "C" fn _PyObject_GC_New(_type: PyObjPtr) -> PyObjPtr {
         unsafe {
             std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
             std::ptr::write_unaligned(raw.add(0x8) as *mut u64, _type as usize as u64); // ob_type
-            // The meta's live dt_slots — the Pack walks' only real requirement.
+                                                                                        // The meta's live dt_slots — the Pack walks' only real requirement.
             let meta = _type as usize;
             let slots = std::ptr::read_unaligned((meta + 0x3c8) as *const usize);
             if slots > 0x1000 {

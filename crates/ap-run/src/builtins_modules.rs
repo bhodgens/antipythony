@@ -3631,11 +3631,18 @@ fn build__imp(_i: &crate::frame::Interpreter) -> Value {
     // gh #382 residual 2: the oracle _imp face is BUILTIN (loader is the
     // BuiltinImporter class object; __doc__ the real C-module docstring) —
     // the explicit None consts here used to defeat the new_module tables.
-    ns_const(&ns, "__doc__", s("(Extremely) low-level import machinery bits as used by importlib."));
+    ns_const(
+        &ns,
+        "__doc__",
+        s("(Extremely) low-level import machinery bits as used by importlib."),
+    );
     ns_const(&ns, "__package__", s(""));
     ns_const(&ns, "__spec__", Value::None);
     if let Some(li) = current_interp() {
-        let _ = ns.set(s("__loader__"), crate::builtins::interned_type(&li, "BuiltinImporter"));
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins::interned_type(&li, "BuiltinImporter"),
+        );
     } else {
         ns_const(&ns, "__loader__", interned_type_pub("BuiltinImporter"));
     }
@@ -8433,7 +8440,10 @@ pub fn cmp_to_key_cmp(v: &Value) -> Option<Value> {
 /// Sort `items` by cmp_to_key wrappers (key() already applied): call
 /// cmp(a_underlying, b_underlying) for the ordering. `reverse` mirrors
 /// CPython's reverse=True comparator flip (equal keys keep input order).
-pub fn sort_by_cmp_wrappers(wrapped: &[(Value, Value)], reverse: bool) -> Option<Result<Vec<Value>, Flow>> {
+pub fn sort_by_cmp_wrappers(
+    wrapped: &[(Value, Value)],
+    reverse: bool,
+) -> Option<Result<Vec<Value>, Flow>> {
     let mut out: Vec<(Value, Value)> = wrapped.to_vec();
     let cmp_of = |w: &Value| match cmp_to_key_cmp(w) {
         Some(c) => c,
@@ -13579,23 +13589,23 @@ fn build_posix(_i: &crate::frame::Interpreter) -> Value {
             );
             // Mutations above run through PyDict's interior-mutability API
             // (set/pop take &self) — the Arc'd ns IS the live module_ns.
-            }
-            }
-            // gh #382 residual 2: the oracle posix face is BUILTIN — loader is the
-            // BuiltinImporter class object (the build_os face's FrozenImporter pick
-            // is wrong for posix specifically).
-            if let Value::Obj(o) = &v {
-            if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+        }
+    }
+    // gh #382 residual 2: the oracle posix face is BUILTIN — loader is the
+    // BuiltinImporter class object (the build_os face's FrozenImporter pick
+    // is wrong for posix specifically).
+    if let Value::Obj(o) = &v {
+        if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
             if let Some(li) = current_interp() {
-            let _ = ns.set(
-                s("__loader__"),
-                crate::builtins::interned_type(&li, "BuiltinImporter"),
-            );
+                let _ = ns.set(
+                    s("__loader__"),
+                    crate::builtins::interned_type(&li, "BuiltinImporter"),
+                );
             }
-            }
-            }
-            v
-            }
+        }
+    }
+    v
+}
 
 /// gh #212: the os/posix face expansion — the constant bands (EX_*/CLD_*/
 /// O_*/P_*/PRIO_*/SCHED_*/POSIX_SPAWN_*/F_*/ST_*/RTLD_*/SEEK_*/WEXITED
@@ -29903,7 +29913,8 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         };
                         drop(a);
                         use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p.as_str()) {
+                        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p.as_str())
+                        {
                             let _ = f.write_all(&buf);
                             let _ = f.flush();
                         }

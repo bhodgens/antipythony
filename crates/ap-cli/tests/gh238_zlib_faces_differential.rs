@@ -26,11 +26,7 @@ fn assert_differential(src: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CASE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = CASE_SEQ.fetch_add(1, Ordering::SeqCst);
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_gh238_case_{}_{}.py",
-        std::process::id(),
-        n
-    ));
+    let tmp = std::env::temp_dir().join(format!("ap_gh238_case_{}_{}.py", std::process::id(), n));
     std::fs::write(&tmp, src).expect("write temp case");
     let actual = common::fenced_output(Command::new(bin).arg(&tmp));
 
@@ -44,8 +40,7 @@ fn assert_differential(src: &str) {
         String::from_utf8_lossy(&actual.stderr),
     );
     assert_eq!(
-        expected_out,
-        actual_out,
+        expected_out, actual_out,
         "stdout mismatch for:\n{src}\nref: {expected_out:?}\nimpl: {actual_out:?}"
     );
     let _ = std::fs::remove_file(&tmp);
