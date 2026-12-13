@@ -30,18 +30,20 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
 
 ## Landing queue (gates done; merge builds + post-merge A/B in flight)
 
-- fix-359-comp: MERGED in landing-wave worktree (4f083622). Phase 0 done:
-  deterministic root cause (global-declared stores lowered as locals),
-  StoreGlobal inst + host callback; tier1 13/13, t08 226p/431xf,
-  race-stress 30/30, differential green. Unblocks PC campaign dispatch.
-- fix-364-s3: MERGED (df3e9b60). loads 48K 1.04x / 1M 1.08x vs main
-  (s3/cp 0.670/0.892); fix_json 146/146; join canary residual 0.85-1.0x
-  disclosed (repr-enum widening named as the next join lever).
-- fix-366-j1j2: MERGED (a86faf98, rebased tip ab26410b). IfExp lowering
-  un-blackholed emit() window defs; join 48KiB 0.692->0.827 full-run.
-  NOTE: stale remote branch tip 7bb7afde superseded by rebase; branch
-  content fully landed via merge - delete remote branch after push.
-- Post-merge build (proc_8d7711b74ce9) + semantic probes before push.
+- LANDED TO MAIN: a86faf98 (#359 StoreGlobal + #364 S3 + #366 IfExp/join),
+  20dcb797 (#381 -lsystem residual: cfg_attr link + redundant inner
+  extern removed; CT 140 proved the link class live on a86faf98^),
+  025e8ac8 (#368 _py_warnings NameError bind + corpus s051).
+  Issues closed with evidence: #359, #364, #368 (comment), #382 (comment,
+  fleet-closed), #381 (comment, fleet-closed).
+- NEW FINDING gh #389 (filed): pre-existing bytecode-tier NameError
+  'pystr.format' on str.format multi-kwarg inside lowered defs -
+  exposed by the IfExp merge making timeit.Timer.__init__ lowerable;
+  timeit differential 59/1 on a86faf98; fixer dispatched
+  (fix-389-pystrfmt). Base A/B binaries preserved (base359b).
+- DISPATCHED: Phase 2 PC stage 1 (unboxed dict lane, 2 leaves:
+  fix-pc-s1-unbox emitter + fix-pc-s1-gates) per owner GO; targets
+  getitem tier-1 139-146 -> ~100-115 ns.
 
 ## Completed this session (evidence)
 
