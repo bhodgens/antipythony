@@ -791,7 +791,7 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
     let mut reader = quick_xml::Reader::from_reader(buf);
     reader.config_mut().trim_text(false);
     reader.config_mut().expand_empty_elements = true;
-    let decoder = reader.decoder();
+    // quick-xml 0.42: attribute values are unescaped via normalized_value(); no decoder needed
     let ns_stack: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
     let _ = &ns_stack;
     let mut depth = 0usize;
@@ -812,7 +812,7 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
         })? {
             Event::Start(de) => {
                 let (line, col) = reader_error_position(buf, &de);
-                let raw = String::from_utf8_lossy(de.name().as_ref()).into_owned();
+                let raw = de.name().as_ref().to_string();
                 let attrs = de.attributes();
                 if slot_ordered(recv, pid) {
                     // ordered_attributes=1: [n1, v1, n2, v2, ...]
@@ -831,9 +831,9 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                                 ));
                             }
                         };
-                        let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+                        let k = a.key.as_ref().to_string();
                         let v = a
-                            .decode_and_unescape_value(decoder)
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .map_err(|e| attr_err(pid, buf, &e))?;
                         flat.push(s(&k));
                         flat.push(s(v.as_ref()));
@@ -859,9 +859,9 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                                 ));
                             }
                         };
-                        let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+                        let k = a.key.as_ref().to_string();
                         let v = a
-                            .decode_and_unescape_value(decoder)
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .map_err(|e| attr_err(pid, buf, &e))?;
                         let _ = dict.set(s(&k), s(v.as_ref()));
                     }
@@ -876,7 +876,7 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                 depth += 1;
             }
             Event::End(de) => {
-                let raw = String::from_utf8_lossy(de.name().as_ref()).into_owned();
+                let raw = de.name().as_ref().to_string();
                 call_handler(recv, "EndElementHandler", &[s(&ns_qname(pid, &raw))])?;
                 if depth == 0 {
                     return Err(set_error(pid, 9, 1, 0, "junk after document element"));
@@ -887,7 +887,7 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                 // expand_empty_elements=true converts these to Start+End;
                 // this arm is unreachable with that config but kept for
                 // safety.
-                let raw = String::from_utf8_lossy(de.name().as_ref()).into_owned();
+                let raw = de.name().as_ref().to_string();
                 call_handler(
                     recv,
                     "StartElementHandler",
@@ -896,35 +896,32 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                 call_handler(recv, "EndElementHandler", &[s(&ns_qname(pid, &raw))])?;
             }
             Event::Text(t) => {
-                let txt = String::from_utf8_lossy(t.as_ref()).into_owned();
+                let txt = t.as_ref().to_string();
                 call_handler(recv, "CharacterDataHandler", &[s(&txt)])?;
             }
             Event::CData(t) => {
-                let txt = String::from_utf8_lossy(t.as_ref()).into_owned();
+                let txt = t.as_ref().to_string();
                 call_handler(recv, "StartCdataSectionHandler", &[])?;
                 call_handler(recv, "CharacterDataHandler", &[s(&txt)])?;
                 call_handler(recv, "EndCdataSectionHandler", &[])?;
             }
             Event::Comment(t) => {
-                let txt = String::from_utf8_lossy(t.as_ref()).into_owned();
+                let txt = t.as_ref().to_string();
                 call_handler(recv, "CommentHandler", &[s(&txt)])?;
             }
             Event::Decl(d) => {
-                let ver = d
-                    .version()
-                    .ok()
-                    .map(|v| String::from_utf8_lossy(v.as_ref()).into_owned());
+                let ver = d.version().ok().map(|v| v.as_ref().to_string());
                 let enc = d
                     .encoding()
                     .and_then(|r| r.ok())
-                    .map(|e| String::from_utf8_lossy(e.as_ref()).into_owned());
+                    .map(|e| e.as_ref().to_string());
                 // standalone: CPython hands -1 (absent) / 0 (no) / 1
                 // (yes); expatbuilder's xml_decl_handler does
                 // `if standalone >= 0` — a None row TypeErrors there.
                 let standalone = d
                     .standalone()
                     .map(|s| match s {
-                        Ok(cow) if cow.as_ref() == b"yes" => 1i64,
+                        Ok(cow) if cow.as_ref() == "yes" => 1i64,
                         Ok(_) => 0,
                         Err(_) => -1,
                     })
@@ -942,7 +939,7 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                 )?;
             }
             Event::PI(t) => {
-                let raw = String::from_utf8_lossy(t.as_ref()).into_owned();
+                let raw = t.as_ref().to_string();
                 // expat splits (target, data) at the first space.
                 let (target, data) = match raw.split_once(' ') {
                     Some((a, b)) => (a, b),
@@ -954,7 +951,7 @@ fn run_event_loop(recv: &Value, pid: u64, buf: &[u8]) -> Result<(), Flow> {
                 // Minimal DTD handling: fire StartDoctypeDeclHandler with
                 // the name; parse internal-subset ENTITY declarations into
                 // the parser entity table (general entities only).
-                let raw = String::from_utf8_lossy(dt.as_ref()).into_owned();
+                let raw = dt.as_ref().to_string();
                 let name = raw.split_whitespace().nth(0).unwrap_or("").to_string();
                 {
                     let mut t = parser_table();
