@@ -51,6 +51,7 @@ fn set_subscript_helper_fails_closed_without_host() {
     // with a non-zero HelperStatus (never a silent no-op store).
     set_subscript_set_fn(None);
     let host = ap_codegen_native::runtime::HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |_c, _s, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
         call: |_c, _s, _cs, _a, _ac, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
         load_attr: |_c, _s, _o, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),

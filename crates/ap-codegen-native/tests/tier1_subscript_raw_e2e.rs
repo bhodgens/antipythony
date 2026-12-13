@@ -49,6 +49,7 @@ thread_local! {
 
 fn host_with_globals2() -> rt::HostCallbacks {
     rt::HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |ctx, _slot, name_idx, dst| {
             let name = ctx
                 .names
