@@ -446,33 +446,23 @@ fn leaf12_two_loop_headers_both_osr_eligible() {
         assert!(plan.live_count() <= ap_codegen_native::osr::OSR_MAX_LIVE);
     }
     // Per-header region selection (leaf 12): the typed route keys on the
-    // OSR request's header. HONEST ADMISSION BOUNDARY (named, never
-    // silent): header 1 (loop 1) compiles typed; header 5 (loop 2) is
-    // REFUSED because its boxed prefix [0,5) crosses loop 1's head block
-    // (OsrPoll + IterNext) — an IterNext inside a prefix is RE-RUN-UNSAFE
-    // (the twin continuation on a prefix failure would re-pull the
-    // iterator and consume an extra element; the exact hazard the tier-1
-    // boxed-prefix emitter documents). Loop 2 keeps the BOXED OSR entry
-    // (byte-exact fallback) — the A-4 two-loop shape stays correct, one
-    // loop typed one loop boxed. Named-blocker report per the campaign
-    // protocol; a suspend-aware prefix is later-slice scope (leaf 6/10
-    // territory).
-    let h1 = headers[0];
-    let entry1 = compile_osr_entry_typed(&cfg, h1, 94)
-        .unwrap_or_else(|e| panic!("typed OSR for header {h1:?} must compile: {e:?}"));
-    assert_eq!(entry1.header, h1);
-    let h2 = *headers.last().unwrap();
-    if h2 != h1 {
-        let refused = compile_osr_entry_typed(&cfg, h2, 94);
-        assert!(
-            refused.is_err(),
-            "loop-2 header {h2:?} must refuse (prefix crosses loop 1's IterNext head)"
-        );
-        // And the BOXED entry for loop 2's header still compiles — the
-        // fallback exists and is byte-exact by construction.
-        let boxed2 = compile_osr_entry(&cfg, h2).expect("boxed OSR for loop 2 compiles");
-        assert_eq!(boxed2.header, h2);
+    // OSR request's header — BOTH loop headers admit their own typed entry
+    // (each region's entry == its own header: entering at the transfer
+    // point skips ALL pre-header state, so loop 2's entry no longer needs
+    // to re-run loop 1's head — the prefix route is gone entirely).
+    for h in &headers {
+        let entry = compile_osr_entry_typed(&cfg, *h, 94)
+            .unwrap_or_else(|e| panic!("typed OSR for header {h:?} must compile: {e:?}"));
+        assert_eq!(entry.header, *h);
     }
+    // HONEST RUNTIME BOUNDARY (named, never silent): only the FIRST
+    // header's entry installs in a cold two-loop run — after the loop-1
+    // transfer, loop 2 executes inside the typed OSR body's IN-MODULE
+    // BASELINE whose polls are disabled (osr_fn_key=0: the OSR body never
+    // re-OSRs — the same discipline as the boxed entry). Both loops typed
+    // therefore needs polls inside the typed body = later-slice scope
+    // (leaf-6/10 suspend-aware territory). Byte-exactness is unaffected
+    // (the baseline continuation is the boxed-exact lowering).
 }
 
 #[test]

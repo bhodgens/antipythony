@@ -1794,6 +1794,36 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
     }
     let requested = OSR_REQUESTED.with(|s| s.borrow().contains(&(fn_key, header)));
     if requested {
+        // fused-loop leaf 12 (first-poll install): the compile may have
+        // finished AFTER the requesting poll's same-poll drain — a cold
+        // single-call fn has no later call boundary whose osr_poll_installs
+        // would drain it. EVERY subsequent back-edge poll retries the
+        // install for its own key (one driver probe per poll — the same
+        // cost class as the null return it replaces; the installed-entry
+        // fast path at the top takes over once the handle lands).
+        if let Some(driver) = tierup::try_global() {
+            if !driver.sync_mode() {
+                if let Some(done) = driver.poll_osr(fn_key, header) {
+                    match done {
+                        Ok(h) => {
+                            OSR_ENTRIES.with(|m| m.borrow_mut().insert((fn_key, header), h.ptr));
+                            return h.ptr;
+                        }
+                        Err(()) => {
+                            OSR_ENTRIES.with(|m| {
+                                m.borrow_mut().insert((fn_key, header), std::ptr::null())
+                            });
+                            if tier_debug() {
+                                eprintln!(
+                                    "[OSR] fn_key={fn_key} header={header} compile FAILED at poll (blacklisted)"
+                                );
+                            }
+                            return std::ptr::null();
+                        }
+                    }
+                }
+            }
+        }
         return std::ptr::null();
     }
     // Route the compile through the driver (process-global only). A

@@ -2046,7 +2046,7 @@ pub fn compile_tier1(
         // thread owns these). The finder keys Subscript-site admission on
         // the MONO (Dict, IntI64) probe.
         crate::region::set_region_snapshots(snapshots.to_vec());
-        crate::optimizing::plan_function(func, info, twin)
+        crate::optimizing::plan_function(func, info, twin, false)
     };
     if !crate::optimizing::has_typed_regions(&plan) {
         return Ok(None);
@@ -3682,7 +3682,7 @@ pub fn compile_osr_entry_typed(
     // own in-module boxed baseline below; a separate twin JitFunc would be
     // a second code blob for nothing).
     let _twin_disposable = compile_baseline(func)?;
-    let plan = plan_function(func, info, _twin_disposable);
+    let plan = plan_function(func, info, _twin_disposable, true);
     // fused-loop leaf 12 (per-header region selection): pick the region
     // CONTAINING the OSR request's header — a multi-loop function gets one
     // typed entry PER LOOP HEADER (the tierup keyspace is (fn_key, header)),
@@ -3714,14 +3714,24 @@ pub fn compile_osr_entry_typed(
     //     once per poll transfer and its deopt continuations start at
     //     parked blocks PAST the prefix (never a restart).
     // Header outside the region = the loop stays boxed — fall back.
-    if !region.contains(header.0) {
+    // The typed body's ENTRY POINT (the transfer-contract fix — the
+    // leaf-12 probe caught the prefix-execution route re-running pre-header
+    // state on a mid-loop transfer, resetting loop-init locals and minting
+    // a FRESH iterator: the s023 cursor-reset hazard, byte-WRONG):
+    //   * region.entry == header → enter AT THE HEADER (exact mid-loop
+    //     continuation; the buffer carries locals + live-ins for exactly
+    //     this). The for-head shape (entry 1 == header 1) and leaf-12's
+    //     loop-2 (entry 5 == header 5) land here — no pre-header code runs.
+    //   * region.entry == 0 → enter at block 0 (the prefix-empty while
+    //     shape; the init consts re-run — value-identical re-derivation
+    //     for accumulator bodies, the documented leaf-2 entry-0 contract).
+    // Any other shape (entry != 0 != header) refuses: entering anywhere
+    // else would either re-run stateful pre-header code or skip the
+    // region's entry guards.
+    if region.entry.0 != 0 && region.entry.0 != header.0 {
         return Err(CodegenError::Unsupported(
-            "typed OSR: header outside the typed region (boxed fallback)",
-        ));
-    }
-    if region.entry.0 != 0 && plan.prefix_blocks.as_ref().map_or(true, |p| p.is_empty()) {
-        return Err(CodegenError::Unsupported(
-            "typed OSR: non-zero region entry without a boxed prefix (boxed fallback)",
+            "typed OSR: region entry is neither 0 nor the OSR header (no sound entry \
+             point for the transfer; boxed fallback)",
         ));
     }
     // The OSR eligibility gate is unchanged (shared table contract).
@@ -3844,26 +3854,6 @@ pub fn compile_osr_entry_typed(
         // Cranelift's fill check fires on a pristine-unterminated
         // current block otherwise).
         fb.ins().jump(typed_entry, &[]);
-        // fused-loop leaf 5: the BOXED PREFIX [0, E) — the tier-1
-        // boxed-prefix emitter verbatim (the same helpers, site-id walk,
-        // and name table the tier-1 prefix runs). Prefix blocks are
-        // admitted only when they carry NO exception machinery; a helper
-        // failure parks twin_start and takes the in-module baseline
-        // dispatcher (the OSR tail's deopt contract). The prefix's final
-        // edge lands on the guard landing = `typed_entry`.
-        if region.entry.0 != 0 {
-            emit_osr_prefix(
-                &mut fb,
-                func,
-                region.entry.0,
-                typed_entry,
-                ctx_ptr,
-                &helper_refs,
-            )?;
-            // The prefix's terminator already jumped typed_entry; switch
-            // back so the guard chain below appends into typed_entry.
-            fb.switch_to_block(typed_entry);
-        }
         emit_typed_osr_body(
             &mut fb,
             typed_entry,
@@ -3958,6 +3948,18 @@ fn emit_typed_osr_body(
         slots: &guards.resident_slots,
         homes: &resident_homes,
     };
+    // The ENTRY-CHAIN flush context: EMPTY. At guard-chain failure no
+    // register has mutated anything — the ctx slots hold the EXACT
+    // transfer state (h_osr_load wrote them; the prefix is never re-run),
+    // which is precisely what the baseline continuation at the header
+    // needs. Flushing the (unestablished) homes here would corrupt the
+    // slots with stack garbage (the widen 2^59 deopt corrupted acc/j —
+    // the root cause of the leaf-12 diverge probe). Mid-REGION failures
+    // keep the full flush_ctx (registers hold live values there).
+    let entry_flush_ctx = FlushCtx {
+        slots: &[],
+        homes: &resident_homes,
+    };
     let member: HashMap<u32, Block> = region
         .blocks
         .iter()
@@ -3999,7 +4001,7 @@ fn emit_typed_osr_body(
             ctx_ptr,
             helpers,
             header_cont_block(region, header),
-            &flush_ctx,
+            &entry_flush_ctx,
         );
     }
     let entry_load_helper = if crate::perf_mode_flags::enabled() {
@@ -4020,7 +4022,7 @@ fn emit_typed_osr_body(
             ctx_ptr,
             helpers,
             header_cont_block(region, header),
-            &flush_ctx,
+            &entry_flush_ctx,
         );
         if let Some(&home) = resident_homes.get(slot) {
             let addr = fb.ins().stack_addr(types::I64, home, 0);
@@ -4356,12 +4358,13 @@ fn emit_typed_osr_body(
 /// into baseline block 0's own body, running the boxed loop from the top
 /// with the transferred slot state, which re-derives identical values),
 /// else the header itself.
-fn header_cont_block(region: &crate::region::TypedRegion, header: crate::cfg::BlockId) -> u32 {
-    if region.contains(header.0) && region.entry.0 == 0 {
-        0
-    } else {
-        header.0
-    }
+fn header_cont_block(_region: &crate::region::TypedRegion, header: crate::cfg::BlockId) -> u32 {
+    // Admission guarantees region.entry == header: a guard-chain failure
+    // continues at THE HEADER (the transferred slot state is exact there —
+    // the transfer delivered the true mid-loop values; no prefix re-run
+    // exists to restore from). Header 0 parks 0 (the dispatcher's
+    // fall-through arm = run from the top = block 0 = the header).
+    header.0
 }
 
 /// fused-loop leaf 5: the CLIF block for one cfg block id as seen from the
@@ -4384,108 +4387,6 @@ fn member_target_block(
     baseline_blocks[t as usize]
 }
 
-/// fused-loop leaf 5: the boxed prefix [0, E) of the for-head-chain OSR
-/// body. Mirrors emit_fastpath_body's prefix emission (emit_prefix_block
-/// arms + the replayed twin name table + the site-id walk) with TWO OSR
-/// differences: the name/site tables come from the OSR body's OWN tables
-/// (the same first-appearance walk), and the failure tail JUMPS the
-/// in-module baseline dispatcher (the OSR body has no outer twin call —
-/// the baseline's block-0 twin_start dispatcher IS the twin continuation;
-/// parked by h_set_twin_start in check_prefix_status, same seam). Prefix
-/// blocks are prefix-admissible at plan time (block_prefix_eligible: the
-/// range mint + IterNew + pure loads only), so the failure edge is the
-/// documented deopt exit, never a mis-continuation.
-fn emit_osr_prefix(
-    fb: &mut FunctionBuilder,
-    func: &Func,
-    entry_e: u32,
-    guard_landing: Block,
-    ctx_ptr: Value,
-    helper_refs: &HashMap<&'static str, FuncRef>,
-) -> Result<(), CodegenError> {
-    let prefix = crate::region::boxed_prefix(func, entry_e).unwrap_or_default();
-    debug_assert!(!prefix.is_empty());
-    // The prefix's name table: a replay of the twin's deterministic
-    // first-appearance interning walk (ctx.names at OSR-entry runtime is
-    // the CALLING tier-0 frame's table — built from the same walk — so
-    // the embedded ids resolve identically; the replay discipline is
-    // documented at the tier-1 prefix emitter). One leaked table for the
-    // whole prefix.
-    let prefix_names = twin_name_table(func);
-    // CLIF homes for the prefix blocks. The OSR ABI entry block already
-    // carries the transfer prologue, so block 0 gets its OWN CLIF block
-    // here (the tier-1 fast path reuses the layout entry — the OSR shape
-    // cannot: the prologue block is terminated by its jump).
-    let mut prefix_home: HashMap<u32, Block> = HashMap::new();
-    for pb in &prefix {
-        prefix_home.insert(*pb, fb.create_block());
-    }
-    let names: &'static mut Vec<String> = Box::leak(Box::new(prefix_names.clone()));
-    let mut tail_cache: Option<Block> = None;
-    // The dead tail is created BEFORE any prefix block emission (its own
-    // cursor excursion happens while `entry` — pristine-unterminated — is
-    // current, which is legal; every later switch back is explicit).
-    let tail = dead_tail(fb, &mut tail_cache);
-    for &pb in &prefix {
-        let blk = &func.blocks[pb as usize];
-        fb.switch_to_block(prefix_home[&pb]);
-        // Per-block site cursor: the specializable-inst count preceding
-        // this block in the deterministic walk.
-        let site_cursor = func.blocks[..pb as usize]
-            .iter()
-            .map(|b| {
-                b.insts
-                    .iter()
-                    .filter(|i| specializable(i).is_some())
-                    .count()
-            })
-            .sum::<usize>();
-        let mut sc = SiteCounter {
-            idx: site_cursor,
-            plan: &SlotPlan::assign(func),
-        };
-        let mut es = EmitState {
-            name_table: names,
-            site_counter: &mut sc,
-        };
-        emit_prefix_block(
-            fb,
-            &PrefixEmitCtx {
-                func,
-                names: &prefix_names,
-                ctx_ptr,
-                helpers: helper_refs,
-                tail,
-                guard_landing,
-                entry_block: entry_e,
-            },
-            blk,
-            pb,
-            &prefix_home,
-        )?;
-    }
-    Ok(())
-}
-
-/// A never-reached hand-off tail for the OSR prefix (the prefix's twin
-/// continuation edge is inoperative — the OSR body owns its own deopt
-/// machinery; prefix blocks admitted today carry no exception machinery,
-/// so nothing jumps this tail — but the emitter requires a handle).
-/// Created ONCE per prefix (a filled block would trap a second emission).
-fn dead_tail(fb: &mut FunctionBuilder, cache: &mut Option<Block>) -> Block {
-    if let Some(t) = cache {
-        return *t;
-    }
-    // Remember the caller's cursor: the tier-1 prefix contract has the
-    // current block pre-switched (emit_prefix_block never switches). The
-    // tail is filled OFF-CURSOR and the caller's position restored.
-    let t = fb.create_block();
-    fb.switch_to_block(t);
-    let zero = fb.ins().iconst(types::I32, 0);
-    fb.ins().return_(&[zero]);
-    *cache = Some(t);
-    t
-}
 //
 // The OSR entry is a BASELINE compile of the SAME cfg::Func in the OSR
 // ABI: `(ctx: *mut ExecCtx, buf: *const OsrTransferBuffer) -> i32`.

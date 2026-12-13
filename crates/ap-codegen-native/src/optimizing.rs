@@ -104,6 +104,7 @@ pub fn plan_function(
     func: &Func,
     info: InferInfo,
     cold_twin: crate::clif::JitFunc,
+    osr_route: bool,
 ) -> OptimizingPlan {
     let RegionPlan {
         mut regions,
@@ -121,7 +122,42 @@ pub fn plan_function(
     // (prefix block carries a re-execution-unsafe inst, or an outside
     // predecessor of E other than block 0) is still demoted, exactly as
     // the old rule did.
-    regions.retain(|r| region_prefix_admissible(func, r));
+    if osr_route {
+        // The OSR route NEVER RUNS a prefix (the typed body enters at the
+        // region entry — entry == the transfer header when E > 0), so the
+        // tier-1 prefix-eligibility requirement (block_prefix_eligible over
+        // [0, E)) does not apply: a region is retained when its entry is
+        // block 0 or when every outside predecessor is inside [0, E) (the
+        // entry edge arrives from the function's own earlier blocks, whose
+        // state the transfer buffer already carries).
+        regions.retain(|r| {
+            if r.entry.0 == 0 {
+                return true;
+            }
+            let n = func.blocks.len();
+            let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for (bi, b) in func.blocks.iter().enumerate() {
+                let mut add = |t: u32| {
+                    if !preds[t as usize].contains(&(bi as u32)) {
+                        preds[t as usize].push(bi as u32);
+                    }
+                };
+                match &b.term {
+                    Some(crate::cfg::Terminator::Goto(t)) => add(t.0),
+                    Some(crate::cfg::Terminator::Branch(_, t, f)) => {
+                        add(t.0);
+                        add(f.0);
+                    }
+                    _ => {}
+                }
+            }
+            preds[r.entry.0 as usize]
+                .iter()
+                .all(|&p| p < r.entry.0 || r.contains(p))
+        });
+    } else {
+        regions.retain(|r| region_prefix_admissible(func, r));
+    }
     let mut guards = Vec::with_capacity(regions.len());
     let mut typed_temps_set = std::collections::BTreeSet::new();
     for region in &regions {

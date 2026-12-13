@@ -228,7 +228,12 @@ fn d5_residency_plan_classification() {
     let func = lower_fn(&f).expect("lower");
     let snaps = iter_hot_snaps(&func);
     let info = infer(&func, &snaps);
-    let plan = plan_function(&func, info, compile_baseline(&func).expect("baseline"));
+    let plan = plan_function(
+        &func,
+        info,
+        compile_baseline(&func).expect("baseline"),
+        false,
+    );
     assert!(
         !plan.regions.is_empty(),
         "the dedicated iter shape must admit a typed region"
