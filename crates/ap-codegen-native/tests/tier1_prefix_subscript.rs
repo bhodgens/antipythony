@@ -249,6 +249,7 @@ fn install_globals(g: &[(&str, Value)]) {
 
 fn host_with_globals() -> ap_codegen_native::runtime::HostCallbacks {
     ap_codegen_native::runtime::HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |ctx, _slot, name_idx, dst| {
             let name = ctx
                 .names

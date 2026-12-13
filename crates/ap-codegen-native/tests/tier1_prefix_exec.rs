@@ -211,6 +211,7 @@ fn num_slots_of(func: &ap_codegen_native::cfg::Func) -> usize {
 
 fn no_host() -> ap_codegen_native::runtime::HostCallbacks {
     ap_codegen_native::runtime::HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |_c, _s, _n, _d| Err(PyException::new("SystemError", "no host")),
         call: |_c, _s, _cs, _a, _ac, _d| Err(PyException::new("SystemError", "no host")),
         load_attr: |_c, _s, _o, _n, _d| Err(PyException::new("SystemError", "no host")),
@@ -250,6 +251,7 @@ fn install_globals(g: &[(&str, Value)]) {
 
 fn host_with_globals() -> ap_codegen_native::runtime::HostCallbacks {
     ap_codegen_native::runtime::HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |ctx, _slot, name_idx, dst| {
             let name = ctx
                 .names

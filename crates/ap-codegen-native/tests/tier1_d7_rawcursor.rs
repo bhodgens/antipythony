@@ -40,6 +40,7 @@ fn mk_ctx(n: usize) -> rt::ExecCtx {
     rt::ExecCtx::new(
         n,
         rt::HostCallbacks {
+            store_global: |_ctx, _nidx, _vslot| Ok(()),
             load_global: |_c, _s, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
             call: |_c, _s, _cs, _a, _ac, _d| {
                 Err(ap_obj::PyException::new("SystemError", "no host"))

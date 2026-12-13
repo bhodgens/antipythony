@@ -84,6 +84,7 @@ fn hot_loop_body() -> Vec<Stmt> {
 
 fn no_host() -> HostCallbacks {
     HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |_c, _s, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
         call: |_c, _s, _cs, _a, _ac, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
         load_attr: |_c, _s, _o, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),

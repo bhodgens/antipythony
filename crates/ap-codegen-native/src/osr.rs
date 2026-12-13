@@ -133,6 +133,9 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             // L1: both the object AND the key/index are reads.
             Inst::Subscript(o, k, d) => (vec![*o, *k], vec![*d]),
             Inst::StoreLocal(s, _) => (vec![*s], vec![]),
+            // gh #359: StoreGlobal reads the value temp, writes nothing
+            // (the store goes to the globals dict through the host seam).
+            Inst::StoreGlobal(_, v) => (vec![*v], vec![]),
             Inst::StoreAttr(o, _, v) => (vec![*o, *v], vec![]),
             Inst::StoreSubscript(o, k, v) => (vec![*o, *k, *v], vec![]),
             Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => (vec![*a, *b], vec![*d]),
@@ -401,6 +404,8 @@ fn reads_of(i: &Inst) -> Vec<TempId> {
         | Inst::Truthy(_, d)
         | Inst::UnaryOp(_, _, d) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
+        // gh #359: StoreGlobal reads its value temp (writes the dict).
+        Inst::StoreGlobal(_, v) => vec![*v],
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],

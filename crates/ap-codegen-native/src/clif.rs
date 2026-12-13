@@ -651,6 +651,8 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_unaryop" => &[0, 0, 0],
         "apjit_h_truthy" | "apjit_h_load_local" | "apjit_h_store_local" => &[0, 0],
         "apjit_h_load_global" => &[0, 0, 0],
+        // gh #359: global-declared store (ctx, name, v).
+        "apjit_h_store_global" => &[0, 0, 0],
         "apjit_h_load_attr" => &[0, 0, 0, 0],
         "apjit_h_store_attr" => &[0, 0, 0],
         "apjit_h_print" | "apjit_h_push_exc" | "apjit_h_pop_exc" | "apjit_h_return" => &[0],
@@ -750,6 +752,10 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_load_local", h_load_local as *const u8),
         ("apjit_h_store_local", h_store_local as *const u8),
         ("apjit_h_load_global", h_load_global as *const u8),
+        // gh #359: global-declared store — writes the globals dict at the
+        // store point (tree store_name chain) instead of deferring to the
+        // fn-exit slot sync.
+        ("apjit_h_store_global", h_store_global as *const u8),
         ("apjit_h_load_attr", h_load_attr as *const u8),
         ("apjit_h_store_attr", h_store_attr as *const u8),
         ("apjit_h_call", h_call as *const u8),
@@ -1258,6 +1264,18 @@ fn emit_cfg_with_osr<M: Module>(
                     // JIT-routed call site read None as the callee.
                     let a2 = iconst!(fb, temp_slot(*dst));
                     let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
+                    check_status(fb, r, raise_target);
+                }
+                Inst::StoreGlobal(name, v) => {
+                    // gh #359: global-declared store — the host helper runs
+                    // the tree-walker's exact store_name chain so the store
+                    // is visible to nested calls at the store point (the
+                    // exit-slot sync alone left them the stale pre-call
+                    // global). Boxed; region-ineligible by the finder.
+                    let f = helpers["apjit_h_store_global"];
+                    let a1 = iconst!(fb, name_id(state.name_table, name) as i64);
+                    let a2 = iconst!(fb, temp_slot(*v));
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
                     check_status(fb, r, raise_target);
                 }
                 Inst::BinOp(op, a, b, dst) => {
