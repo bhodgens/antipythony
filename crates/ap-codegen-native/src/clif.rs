@@ -3477,7 +3477,502 @@ fn region_site_id(func: &Func, block: u32, inst: &Inst) -> usize {
 }
 
 // ===========================================================================
-// 02.05f — boxed OSR entry compilation.
+// fused-loop emission campaign, slice 1 — TYPED OSR entry compilation
+// (plans/fused-loop/CAMPAIGN.md).
+//
+// The boxed OSR entry (compile_osr_entry above) is a BASELINE compile: the
+// OSR body runs the full boxed lowering, so a 3M-iteration while loop that
+// OSRs into its body pays the boxed seam (helper call + Value clone) per op
+// — the A-4 verdict's wall (a), loop shapes 22-36x behind CPython.
+//
+// The typed OSR entry fuses the two proven halves:
+//   - the OSR ABI + transfer (osr.rs: `(ctx, buf) -> i32`, h_osr_load
+//     prologue, the SAME osr::OsrPlan table), and
+//   - the tier-1 typed body machinery (emit_fastpath_body's member arms:
+//     entry guards, D5 register residency, native arith + per-op exactness
+//     checks, write-through flush), with
+//   - the BOXED BASELINE emitted INTO THE SAME CLIF FUNCTION as the deopt
+//     target: a side-exit parks ctx.twin_start = fail_block (the 02.05c
+//     seam, reused in-function instead of across functions) and jumps the
+//     baseline's block-0 dispatcher, which continues at the failing block
+//     with the flushed slot state — the deopt contract is byte-identical
+//     to the boxed OSR's behavior (the boxed body simply continues the
+//     same loop; values, control flow, exceptions unchanged).
+//
+// Admission is FAIL-CLOSED: any shape the typed plan cannot admit returns
+// Err and the caller falls back to the boxed OSR entry (reported under
+// APX_TIER_DEBUG). Class S untouched. APX_OSR_TYPED=0 disables the route
+// at the tierup seam. Perf-mode interplay: NONE new — the body compiles
+// with the same per-mode arms the tier-1 fast path uses (strict: smi
+// domain + range gate, byte-exact; perf: P1 i64 domain + overflow ops).
+// ===========================================================================
+
+/// Compile a TYPED OSR entry for `func` entering at `header`. The body
+/// runs the typed region machinery for the loop at `header`; every
+/// side-exit continues IN THIS SAME FUNCTION through the in-module boxed
+/// baseline (twin_start seam). Fails closed (caller falls back to the
+/// boxed entry) when the shape admits no typed region covering the
+/// header, or on any lowering error.
+pub fn compile_osr_entry_typed(
+    func: &Func,
+    header: crate::cfg::BlockId,
+) -> Result<OsrEntryFunc, CodegenError> {
+    use crate::optimizing::plan_function;
+    // ---- typed planning (fail-closed admission) ----
+    // No feedback snapshots: Subscript/StoreSubscript sites stay Unknown →
+    // boxed (the finder rejects any block consuming their results) — the
+    // slice-1 admission is the pure int-arith while body.
+    let info = crate::infer::infer(func, &[]);
+    // The cold twin half of the plan is DISCARDED (the OSR body carries its
+    // own in-module boxed baseline below; a separate twin JitFunc would be
+    // a second code blob for nothing).
+    let _twin_disposable = compile_baseline(func)?;
+    let plan = plan_function(func, info, _twin_disposable);
+    let Some(region) = plan.regions.first() else {
+        return Err(CodegenError::Unsupported(
+            "typed OSR: no typed region (boxed fallback)",
+        ));
+    };
+    let guards = plan
+        .fast_path
+        .guards
+        .first()
+        .ok_or(CodegenError::Unsupported("typed OSR: no guard plan"))?;
+    // The region must CONTAIN the OSR header (the loop we transfer into)
+    // and start at block 0 (prefix-empty shape; prefix+OSR is a later
+    // slice). Header outside the region = the loop stays boxed — fall
+    // back.
+    if !region.contains(header.0) || region.entry.0 != 0 {
+        return Err(CodegenError::Unsupported(
+            "typed OSR: header outside the typed region / non-zero region entry (boxed fallback)",
+        ));
+    }
+    // The OSR eligibility gate is unchanged (shared table contract).
+    let osr_plan = crate::osr::osr_plan_resolved(func, header).ok_or(CodegenError::Unsupported(
+        "OSR: live set exceeds OSR_MAX_LIVE",
+    ))?;
+    if header.0 >= func.blocks.len() as u32 {
+        return Err(CodegenError::Verify(format!(
+            "OSR header {} out of range (blocks: {})",
+            header.0,
+            func.blocks.len()
+        )));
+    }
+
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .expect("clif.rs:1300");
+    flag_builder.set("is_pic", "false").expect("clif.rs:1302");
+    let flags = settings::Flags::new(flag_builder);
+    let isa = cranelift_native::builder()
+        .map_err(|_| CodegenError::Unsupported("native ISA unavailable"))?
+        .finish(flags)
+        .map_err(|_| CodegenError::Unsupported("ISA finish failed"))?;
+
+    let mut module =
+        cranelift_jit::JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    for (name, ptr) in helper_symbols() {
+        module.symbol(name, ptr);
+    }
+    let mut module = cranelift_jit::JITModule::new(module);
+
+    // OSR ABI: (ctx, buf) -> i32 — identical to the boxed entry (the poll
+    // call site cannot tell the two apart).
+    let sig = {
+        let mut s = cranelift::codegen::ir::Signature::new(module.isa().default_call_conv());
+        s.params.push(cranelift::codegen::ir::AbiParam::new(
+            module.isa().pointer_type(),
+        ));
+        s.params.push(cranelift::codegen::ir::AbiParam::new(
+            module.isa().pointer_type(),
+        ));
+        s.returns
+            .push(cranelift::codegen::ir::AbiParam::new(types::I32));
+        s
+    };
+    let func_id = module
+        .declare_function("apjit_fn_osr_typed", cranelift_module::Linkage::Local, &sig)
+        .map_err(|e| CodegenError::Verify(format!("declare_function osr_typed: {e}")))?;
+
+    let frontend_config = module.isa().frontend_config();
+    let mut ctx = cranelift::codegen::Context::new();
+    ctx.func = Function::with_name_signature(
+        cranelift::codegen::ir::UserFuncName::user(3, func_id.as_u32()),
+        sig,
+    );
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let abi_entry = fb.create_block();
+        fb.append_block_params_for_function_params(abi_entry);
+        fb.switch_to_block(abi_entry);
+        fb.seal_block(abi_entry);
+        let ctx_ptr = fb.block_params(abi_entry)[0];
+        let buf_ptr = fb.block_params(abi_entry)[1];
+
+        let mut helper_refs: HashMap<&'static str, FuncRef> = HashMap::new();
+        for (name, _) in helper_symbols() {
+            let hsig = helper_sig(module.isa(), name);
+            let fid = module
+                .declare_function(name, cranelift_module::Linkage::Import, &hsig)
+                .map_err(|e| CodegenError::Verify(format!("declare helper {name}: {e}")))?;
+            let fref = module.declare_func_in_func(fid, fb.func);
+            helper_refs.insert(name, fref);
+        }
+
+        // Prologue: transfer load — IDENTICAL to the boxed entry (locals
+        // in LocalId order, then live-ins ascending; the SAME OsrPlan).
+        let mut idx = 0usize;
+        for l in &osr_plan.locals {
+            let f = helper_refs["apjit_h_osr_load"];
+            let a1 = buf_ptr;
+            let a2 = fb.ins().iconst(types::I64, idx as i64);
+            let a3 = fb.ins().iconst(types::I64, l.0 as i64);
+            fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+            idx += 1;
+        }
+        for t in &osr_plan.live_in {
+            let f = helper_refs["apjit_h_osr_load"];
+            let a1 = buf_ptr;
+            let a2 = fb.ins().iconst(types::I64, idx as i64);
+            let a3 = fb
+                .ins()
+                .iconst(types::I64, func.num_locals as i64 + t.0 as i64);
+            fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+            idx += 1;
+        }
+        // Into the typed body. The body's CLIF layout entry is a FRESH
+        // block (not the ABI entry): the guard chain + region + deopt tail
+        // emit into it and it is jumped from here.
+        let typed_entry = fb.create_block();
+
+        // ---- the in-module boxed baseline (the deopt target) ----
+        // Created BEFORE the typed body so the tail can jump its block 0
+        // (the twin_start dispatcher). emit_cfg_with_osr runs with
+        // osr_fn_key = 0 (polls disabled — the baseline continuation never
+        // re-OSRs, identical to the boxed entry's body discipline). Name
+        // table: twin_name_table order, the same first-appearance walk the
+        // tier-0 frame's own table was built with — the embedded name ids
+        // resolve identically inside the calling frame's ctx.names.
+        let mut baseline_blocks = Vec::with_capacity(func.blocks.len());
+        for _ in 0..func.blocks.len() {
+            baseline_blocks.push(fb.create_block());
+        }
+        let baseline_dispatch = baseline_blocks[0];
+
+        // ---- the typed body ----
+        // ABI entry → typed body: emit the jump BEFORE the body (the
+        // prologue block must be TERMINATED before any switch_to_block —
+        // Cranelift's fill check fires on a pristine-unterminated
+        // current block otherwise).
+        fb.ins().jump(typed_entry, &[]);
+        emit_typed_osr_body(
+            &mut fb,
+            typed_entry,
+            func,
+            region,
+            guards,
+            header,
+            baseline_dispatch,
+            ctx_ptr,
+            &helper_refs,
+        )?;
+
+        let osr_name_table: Vec<String> = twin_name_table(func);
+        let mut site_counter = SiteCounter {
+            idx: 0,
+            plan: &SlotPlan::assign(func),
+        };
+        let mut emit_state = EmitState {
+            name_table: Box::leak(Box::new(osr_name_table)),
+            site_counter: &mut site_counter,
+        };
+        emit_cfg_with_osr(
+            &mut fb,
+            func,
+            &mut baseline_blocks,
+            ctx_ptr,
+            &mut module,
+            &helper_refs,
+            &mut emit_state,
+            0,
+            &mut 0usize,
+        )?;
+        fb.seal_all_blocks();
+        fb.finalize(frontend_config);
+    }
+    if let Err(e) = module.define_function(func_id, &mut ctx) {
+        let detail = match &e {
+            cranelift_module::ModuleError::Compilation(c) => format!("{c:?}"),
+            other => format!("{other}"),
+        };
+        return Err(CodegenError::Verify(format!("define osr_typed: {detail}")));
+    }
+    module
+        .finalize_definitions()
+        .map_err(|e| CodegenError::Verify(format!("finalize osr_typed: {e}")))?;
+    let ptr = module.get_finalized_function(func_id);
+    Ok(OsrEntryFunc {
+        ptr,
+        header,
+        _blob: module,
+    })
+}
+
+/// The typed OSR body: guard chain + region members + the shared deopt
+/// tail that jumps the in-module baseline dispatcher. This is the
+/// emit_fastpath_body structure narrowed to the OSR shape: no prefix
+/// (region entry == 0 enforced at admission), no exit landings, no
+/// IterNext head split, no DictGet fusion (slice-1 admission: the finder
+/// with no snapshots admits only pure int-arith blocks; the member arms
+/// for those shapes are exactly the ones the tier-1 fast path runs). The
+/// deopt tail jumps `baseline_entry` (the boxed baseline's block-0 CLIF
+/// block) instead of returning status 2 — the continuation stays INSIDE
+/// the OSR entry frame, which is what makes this a fused single function.
+#[allow(clippy::too_many_arguments)]
+fn emit_typed_osr_body(
+    fb: &mut FunctionBuilder,
+    typed_entry: Block,
+    func: &Func,
+    region: &crate::region::TypedRegion,
+    guards: &crate::optimizing::EntryGuards,
+    header: crate::cfg::BlockId,
+    baseline_dispatch: Block,
+    ctx_ptr: Value,
+    helpers: &HashMap<&'static str, FuncRef>,
+) -> Result<(), CodegenError> {
+    let i32_t = types::I32;
+    // D5 resident homes (identical to the tier-1 fast path).
+    let mut resident_homes: HashMap<u32, cranelift::codegen::ir::StackSlot> = HashMap::new();
+    for &s in &guards.resident_slots {
+        let home = fb.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ));
+        resident_homes.insert(s, home);
+    }
+    let flush_ctx = FlushCtx {
+        slots: &guards.resident_slots,
+        homes: &resident_homes,
+    };
+    let member: HashMap<u32, Block> = region
+        .blocks
+        .iter()
+        .map(|&b| (b, fb.create_block()))
+        .collect();
+    // The shared deopt tail: flush resident registers (guard_or_cont
+    // already emitted the flush edges; this tail is for the guard CHAIN's
+    // funnel) — parks twin_start = 0 (baseline runs FROM THE TOP: at OSR
+    // entry the transfer state IS the loop header's state, so a guard
+    // failure at the chain must re-run from the function top like the
+    // boxed entry would... NO: it must continue at the HEADER, which is
+    // what twin_start = header parks. The baseline's block-0 dispatcher
+    // then jumps the header block with the transferred slot state — the
+    // boxed-OSR-equivalent continuation).
+    let deopt_tail = fb.create_block();
+    fb.switch_to_block(typed_entry);
+    // Entry guard chain (mode-selective, identical helpers to tier-1).
+    // Dict slots first (none in the slice-1 admission, but the chain is
+    // shape-identical so a future admission slice keeps one code path).
+    for slot in &guards.dict_slots {
+        let f = helpers["apjit_h_slot_dict_v"];
+        let a = fb.ins().iconst(types::I64, *slot as i64);
+        let call = fb.ins().call(f, &[ctx_ptr, a]);
+        let v = fb.inst_results(call)[0];
+        let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+        guard_or_cont(
+            fb,
+            bad,
+            deopt_tail,
+            ctx_ptr,
+            helpers,
+            header_cont_block(region, header),
+            &flush_ctx,
+        );
+    }
+    let entry_load_helper = if crate::perf_mode_flags::enabled() {
+        "apjit_h_slot_i64_v"
+    } else {
+        "apjit_h_slot_smi_v"
+    };
+    for slot in &guards.guarded_slots {
+        let f = helpers[entry_load_helper];
+        let a = fb.ins().iconst(types::I64, *slot as i64);
+        let call = fb.ins().call(f, &[ctx_ptr, a]);
+        let v = fb.inst_results(call)[0];
+        let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+        guard_or_cont(
+            fb,
+            bad,
+            deopt_tail,
+            ctx_ptr,
+            helpers,
+            header_cont_block(region, header),
+            &flush_ctx,
+        );
+        if let Some(&home) = resident_homes.get(slot) {
+            let addr = fb.ins().stack_addr(types::I64, home, 0);
+            let flags = cranelift::codegen::ir::MemFlagsData::new();
+            fb.ins().store(flags, v, addr, 0);
+        }
+    }
+    // Entry-UNDEFINED resident slots (the For-target shape): no slot data
+    // exists at transfer time — park None-equivalent zeros in their homes
+    // so a spurious pre-store load reads a defined (never-observed) value.
+    for &s in &guards.entry_undefined_slots {
+        if let Some(&home) = resident_homes.get(&s) {
+            let addr = fb.ins().stack_addr(types::I64, home, 0);
+            let flags = cranelift::codegen::ir::MemFlagsData::new();
+            let zero = fb.ins().iconst(types::I64, 0);
+            fb.ins().store(flags, zero, addr, 0);
+        }
+    }
+    fb.ins().jump(member[&region.entry.0], &[]);
+
+    // ---- member blocks ----
+    for &b in &region.blocks {
+        let blk = &func.blocks[b as usize];
+        fb.switch_to_block(member[&b]);
+        for inst in &blk.insts {
+            match inst {
+                Inst::OsrPoll => {
+                    // The region IS the optimized code; the poll no-ops
+                    // (identical to the tier-1 fast path's rule).
+                }
+                Inst::Const(ConstValue::Int(v), dst) => {
+                    let v = fb.ins().iconst(types::I64, *v);
+                    store_ssa_temp(dst.0, v);
+                }
+                Inst::LoadLocal(src, dst) => {
+                    if resident_homes.contains_key(&src.0) {
+                        let home = resident_homes[&src.0];
+                        let addr = fb.ins().stack_addr(types::I64, home, 0);
+                        let flags = cranelift::codegen::ir::MemFlagsData::new();
+                        let v = fb.ins().load(types::I64, flags, addr, 0);
+                        store_ssa_temp(dst.0, v);
+                        continue;
+                    }
+                    let load_helper = if crate::perf_mode_flags::enabled() {
+                        "apjit_h_slot_i64_v"
+                    } else {
+                        "apjit_h_slot_smi_v"
+                    };
+                    let f = helpers[load_helper];
+                    let a = fb.ins().iconst(types::I64, src.0 as i64);
+                    let call = fb.ins().call(f, &[ctx_ptr, a]);
+                    let v = fb.inst_results(call)[0];
+                    let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+                    guard_or_cont(fb, bad, deopt_tail, ctx_ptr, helpers, b, &flush_ctx);
+                    store_ssa_temp(dst.0, v);
+                }
+                Inst::StoreLocal(src, dst) => {
+                    if resident_homes.contains_key(&dst.0) {
+                        let home = resident_homes[&dst.0];
+                        let v = load_ssa_temp(src.0);
+                        let addr = fb.ins().stack_addr(types::I64, home, 0);
+                        let flags = cranelift::codegen::ir::MemFlagsData::new();
+                        fb.ins().store(flags, v, addr, 0);
+                        store_ssa_temp(dst.0, v);
+                        continue;
+                    }
+                    let v = load_ssa_temp(src.0);
+                    let f = helpers["apjit_h_store_smi"];
+                    let a = fb.ins().iconst(types::I64, dst.0 as i64);
+                    fb.ins().call(f, &[ctx_ptr, a, v]);
+                }
+                Inst::BinOp(op, a, b2, dst) | Inst::AugOp(op, a, b2, dst) => {
+                    emit_typed_binop(
+                        fb, *op, a.0, b2.0, dst.0, ctx_ptr, helpers, deopt_tail, b, &flush_ctx,
+                    );
+                }
+                Inst::Compare(cop, a, b2, dst) => {
+                    let va = load_ssa_temp(a.0);
+                    let vb = load_ssa_temp(b2.0);
+                    let cc = cmp_cc(*cop);
+                    let bit = fb.ins().icmp(cc, va, vb);
+                    let wide = fb.ins().uextend(types::I64, bit);
+                    store_ssa_temp(dst.0, wide);
+                }
+                Inst::Truthy(a, dst) => {
+                    let v = load_ssa_temp(a.0);
+                    let bit = fb.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+                    let wide = fb.ins().uextend(types::I64, bit);
+                    store_ssa_temp(dst.0, wide);
+                }
+                other => {
+                    return Err(CodegenError::Verify(format!(
+                        "typed OSR region contains non-admitted inst {other:?} — finder bug"
+                    )))
+                }
+            }
+        }
+        // Terminator edges.
+        match &blk.term {
+            Some(Terminator::Goto(t)) => {
+                fb.ins().jump(member[&t.0], &[]);
+            }
+            Some(Terminator::Branch(c, t, f)) => {
+                let bit = load_ssa_temp(c.0);
+                fb.ins().brif(bit, member[&t.0], &[], member[&f.0], &[]);
+            }
+            Some(Terminator::Return(v)) => {
+                // Flush residents (the boxed caller may read the frame's
+                // locals — the tier-1 Return contract, verbatim).
+                {
+                    let flags = cranelift::codegen::ir::MemFlagsData::new();
+                    for &s in flush_ctx.slots {
+                        let Some(&home) = flush_ctx.homes.get(&s) else {
+                            continue;
+                        };
+                        let addr = fb.ins().stack_addr(types::I64, home, 0);
+                        let fv = fb.ins().load(types::I64, flags, addr, 0);
+                        let f = helpers["apjit_h_store_smi"];
+                        let a = fb.ins().iconst(types::I64, s as i64);
+                        fb.ins().call(f, &[ctx_ptr, a, fv]);
+                    }
+                }
+                let val = load_ssa_temp(v.0);
+                let f = helpers["apjit_h_return_smi"];
+                fb.ins().call(f, &[ctx_ptr, val]);
+                let zero = fb.ins().iconst(i32_t, 0);
+                fb.ins().return_(&[zero]);
+            }
+            other => {
+                return Err(CodegenError::Verify(format!(
+                    "typed OSR region terminator {other:?} — finder bug"
+                )))
+            }
+        }
+    }
+    // The deopt tail: jump the in-module baseline dispatcher. Every
+    // arrival here already flushed the resident registers and parked
+    // twin_start (guard_or_cont's fail edges: mid-region side-exits park
+    // the failing block; the guard-chain failures park cfg block 0 — the
+    // dispatcher routes to the parked block with the flushed slot state;
+    // twin_start == 0 falls through into baseline block 0's own body, the
+    // boxed-OSR-equivalent run from the top). No deopt thrash note in
+    // slice 1 (leaf 4 wires it): an OSR body deopts at most once per
+    // transfer, then the baseline runs the loop to completion with polls
+    // disabled.
+    fb.switch_to_block(deopt_tail);
+    fb.ins().jump(baseline_dispatch, &[]);
+    Ok(())
+}
+
+/// The cfg block id the guard CHAIN parks on failure: block 0 for the
+/// slice-1 admission (region entry == 0 — the dispatcher falls through
+/// into baseline block 0's own body, running the boxed loop from the top
+/// with the transferred slot state, which re-derives identical values),
+/// else the header itself.
+fn header_cont_block(region: &crate::region::TypedRegion, header: crate::cfg::BlockId) -> u32 {
+    if region.contains(header.0) && region.entry.0 == 0 {
+        0
+    } else {
+        header.0
+    }
+}
 //
 // The OSR entry is a BASELINE compile of the SAME cfg::Func in the OSR
 // ABI: `(ctx: *mut ExecCtx, buf: *const OsrTransferBuffer) -> i32`.

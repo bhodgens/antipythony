@@ -660,6 +660,36 @@ impl Drop for TierUpDriver {
 // Compiler thread
 // ===========================================================================
 
+/// The boxed OSR compile (the pre-campaign route, now the explicit
+/// fallback): compile + pin + hand-off; a compile failure blacklists the
+/// header (Err marker; the poll arm never re-requests it).
+fn compile_boxed_osr(
+    func: &crate::cfg::Func,
+    fn_key: u64,
+    header: u32,
+    fn_name: &str,
+    pinned_osr: &mut HashMap<(u64, u32), crate::clif::OsrEntryFunc>,
+) -> Result<OsrEntryHandle, ()> {
+    match crate::clif::compile_osr_entry(func, crate::cfg::BlockId(header)) {
+        Ok(entry) => {
+            pinned_osr.insert((fn_key, header), entry);
+            Ok(OsrEntryHandle {
+                ptr: pinned_osr[&(fn_key, header)].ptr,
+                header,
+            })
+        }
+        Err(e) => {
+            if tier_debug() {
+                eprintln!(
+                    "[OSR-ASYNC] fn {fn_name} header {header} compile failed \
+                     (header blacklisted): {e:?}"
+                );
+            }
+            Err(())
+        }
+    }
+}
+
 fn tier_debug() -> bool {
     std::env::var("APX_TIER_DEBUG")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -688,27 +718,45 @@ fn compiler_loop(
             snapshots,
             osr,
         } = req;
-        // 02.05f: the OSR-ENTRY compile route (no feedback, no regions —
-        // a baseline lowering in the OSR ABI). Failure blacklists the
-        // header (Err marker; the poll arm never re-requests it).
+        // 02.05f: the OSR-ENTRY compile route. fused-loop slice 1: the
+        // TYPED entry first (compile_osr_entry_typed — the loop body
+        // compiles with the tier-1 typed machinery, the boxed baseline
+        // rides in-module as the deopt target); any admission/lowering
+        // failure falls back to the BOXED entry (compile_osr_entry,
+        // byte-identical behavior to pre-campaign builds). The fallback
+        // is REPORTED under APX_TIER_DEBUG, never silent. The whole
+        // typed route is disabled by APX_OSR_TYPED=0 (the campaign kill
+        // switch — restores the boxed route verbatim).
         if let Some((fn_key, header)) = osr {
-            let outcome = match crate::clif::compile_osr_entry(&func, crate::cfg::BlockId(header)) {
-                Ok(entry) => {
-                    pinned_osr.insert((fn_key, header), entry);
-                    Ok(OsrEntryHandle {
-                        ptr: pinned_osr[&(fn_key, header)].ptr,
-                        header,
-                    })
-                }
-                Err(e) => {
-                    if tier_debug() {
-                        eprintln!(
-                            "[OSR-ASYNC] fn {fn_name} header {header} compile failed \
-                             (header blacklisted): {e:?}"
-                        );
+            let typed_requested = std::env::var("APX_OSR_TYPED")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true);
+            let outcome = if typed_requested {
+                match crate::clif::compile_osr_entry_typed(&func, crate::cfg::BlockId(header)) {
+                    Ok(entry) => {
+                        if tier_debug() {
+                            eprintln!(
+                                "[OSR-TYPED] fn {fn_name} header {header} compiled (typed body)"
+                            );
+                        }
+                        pinned_osr.insert((fn_key, header), entry);
+                        Ok(OsrEntryHandle {
+                            ptr: pinned_osr[&(fn_key, header)].ptr,
+                            header,
+                        })
                     }
-                    Err(())
+                    Err(te) => {
+                        if tier_debug() {
+                            eprintln!(
+                                "[OSR-TYPED] fn {fn_name} header {header} typed admission \
+                                 refused -> boxed fallback: {te:?}"
+                            );
+                        }
+                        compile_boxed_osr(&func, fn_key, header, &fn_name, &mut pinned_osr)
+                    }
                 }
+            } else {
+                compile_boxed_osr(&func, fn_key, header, &fn_name, &mut pinned_osr)
             };
             osr_completions.publish((fn_key, header), outcome);
             continue;
