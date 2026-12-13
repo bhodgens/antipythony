@@ -48,11 +48,18 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
   byte-identical vs CPython, 13/13 + 60/60. CT 140 pass running
   (proc_3db4a5853ab9). Known pre-existing residual: third
   entry_points(group=) returns [] (gh222) - left for a dedicated leaf.
-- PC stage 1: prior leaf died disk-full; WIP salvaged to
-  origin/fix-pc-s1-unbox; continuation dispatched with disk discipline
-  (target dir on root disk, df before builds).
-- Disk reclaimed: /Volumes/tmp 100% -> 84% (38G); base359b kept as
-  gh #389 A/B evidence.
+- PC stage 1 LANDED: 4a1df66d (merge fix-pc-s1-unbox). tier-1 getitem
+  146->124 ns/op (1.18-1.20x, row 0.17->~0.205x). Gates all green
+  (tier1 15/80t, codegen-native 27 bins, race-stress 10/10, t08
+  194p/428xf/0f, 8-suite differential, claim-count parity). Target
+  band miss disclosed (stale receiver-mint pricing); residual floor
+  = try_lock + mask-resident probe = stage-2 territory. Salvage
+  pipeline worked: disk-full death -> WIP salvage -> audit ->
+  verification -> land.
+- BENCH REGEN (item 8) DISPATCHED: branch bench-regen-20261212, full
+  64-row run on 4a1df66d + charts via committed generators + delta
+  table vs 3c26c57c. Anti-wedge rules in the brief.
+- CT 140 pass of cf179b0b running (proc_3db4a5853ab9); 4a1df66d next.
 
 ## Completed this session (evidence)
 
