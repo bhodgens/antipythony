@@ -78,7 +78,25 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
   700142ac verified before+after, all suites at baseline.
 - gh #381 filed (Linux port, 33-error table) - handoff item 1.
 
-## Handoff completion (2026-12-12)
+## Handoff completion (2026-12-12) + post-handoff round 1
+
+ALL 8 HANDOFF ITEMS DONE + post-handoff round dispatched:
+- gh #391 filed + fixer dispatched (entry_points(group=) empty-list;
+  parent probe: cp 51 entries vs impl 0 on the group path).
+- PC stage 2 dispatched (fix-pc-s2-inline-probe; 2a try_lock / 2b
+  probe walk / 2c unboxed clone; target ~60-80 ns, row 0.30-0.40x).
+- Batch disposal DONE: 13 worktrees removed (all clean+merged per
+  disposal rule), 5 merged remote branches deleted
+  (fix-382-residuals/368/359/381/364-s3), 16 aptarget caches removed.
+  /Volumes/tmp: 100% peak -> 54% (108G free). Kept: dirty/ahead
+  worktrees (fix-366-j1j2, fix-364-s3, fx380, bench-close2, landing-
+  wave, scope-register, fx-t5r34/r35/r36, fx-dictfloor, fx365b, fx366,
+  fx390 - sibling-owned or active), remote branches with unmerged
+  content (bench-regen-20261212 docs, fix-389-pystrfmt 1 commit
+  superseded-content reference, fix-366-j1j2 1 commit, fix-t5-r34 8
+  doc commits, scope-register), aptarget caches of active siblings
+  (fx-dictfloor 8.8G, fx-t5r35 4.5G, fx365b 7.6G, fx366 7.5G, fx390
+  7.1G, landing-wave 4G).
 
 ALL 8 HANDOFF ITEMS DONE:
 1. Linux issue #381: filed + all 3 classes fixed + accepted (CT 140
