@@ -11456,10 +11456,14 @@ impl<'a> JsonParser<'a> {
                     // those all carry high bits and land on the unproven
                     // branch below / from_wtf8 instead).
                     let text = unsafe { std::str::from_utf8_unchecked(b) };
-                    Value::Str(ap_obj::PyString::new_ascii(text))
+                    // gh #364 S3: single-alloc mint — token-class payloads
+                    // fuse into the PyString header (new_ascii_slice), NO
+                    // intermediate Box<str> off the doc slice.
+                    Value::Str(ap_obj::PyString::new_ascii_slice(text))
                 } else if b.is_ascii() {
-                    let text = std::str::from_utf8(b).expect("ASCII bytes are valid UTF-8");
-                    Value::Str(ap_obj::PyString::new_ascii(text))
+                    Value::Str(ap_obj::PyString::new_ascii_slice(
+                        std::str::from_utf8(b).expect("ASCII bytes are valid UTF-8"),
+                    ))
                 } else {
                     Value::Str(ap_obj::PyString::from_wtf8(b.to_vec()))
                 }
