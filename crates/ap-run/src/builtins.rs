@@ -9036,7 +9036,44 @@ pub fn call_builtin(
         "len" => builtin_len(args),
         "repr" => builtin_repr(args),
         "str" => builtin_str(args),
-        "int" => builtin_int(interp, args),
+        "int" => {
+            // gh #390: int(x, base=N) — CPython accepts the base POSITIONALLY
+            // or as a kwarg; the old call dropped kwargs entirely, so
+            // int("ff", base=16) parsed with the default base 10. Fold a
+            // `base` kwarg into positional slot 1 (CPython's __new__ binds
+            // both spellings to the same parameter); any other kwarg name
+            // keeps the pinned TypeError surface.
+            let mut iargs: Vec<Value> = args.to_vec();
+            let mut unknown_kw: Option<String> = None;
+            for (k, v) in kwargs {
+                if k == "base" {
+                    if iargs.len() >= 2 {
+                        return Err(raise(
+                            "TypeError",
+                            "int() takes at most 2 arguments (3 given)",
+                        ));
+                    }
+                    iargs.push(v.clone());
+                } else if unknown_kw.is_none() {
+                    unknown_kw.get_or_insert(k.clone());
+                }
+            }
+            if let Some(k) = unknown_kw {
+                // CPython: int() takes NO keyword other than `base` — any
+                // other kwarg name is unexpected REGARDLESS of the
+                // positional count (int(x='ff') and int(1, y=2) both raise).
+                return Err(raise(
+                    "TypeError",
+                    format!("int() got an unexpected keyword argument '{k}'"),
+                ));
+            }
+            if args.is_empty() && !kwargs.is_empty() {
+                // int(base=16) alone: CPython's pinned wording (no x to
+                // convert). Plain int() (no kwargs) stays 0 below.
+                return Err(raise("TypeError", "int() missing string argument"));
+            }
+            builtin_int(interp, &iargs)
+        }
         "float" => builtin_float(args),
         "bool" => builtin_bool(args),
         "list" => builtin_list(args),

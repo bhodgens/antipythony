@@ -34875,10 +34875,11 @@ pub fn call_builtin_values(
                 )))
             }
             ("pystr", "split") | ("pystr", "rsplit") => {
-                // D9 (memperf audit 2026-11-06): borrow receiver + separator
-                // (was: both copied in full before splitting).
-                // B2/F1 step 11: operate on CODE POINTS — a lone surrogate is
-                // one character (and never whitespace).
+                // gh #390: maxsplit binds as a KEYWORD too
+                // (functools.partial(str.split, maxsplit=1) forwards it
+                // kwarg-shaped); the old positional-only read silently
+                // ignored it. Fold it into positional slot 2. The
+                // D9/B2-F1 code-point contract below is unchanged.
                 let x = match &recv {
                     Value::Str(x) => x.clone(),
                     _ => {
@@ -34893,7 +34894,10 @@ pub fn call_builtin_values(
                     }
                 };
                 let sep_v = a(1);
-                let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
+                let maxsplit = match kwargs.iter().find(|(k, _)| k == "maxsplit") {
+                    Some((_, v)) => as_int_i64(v)?,
+                    None => a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1),
+                };
                 // fp-split-ascii (issue #136 remainder): pure-ASCII payloads
                 // map code points 1:1 to BYTES, so the whole code-point
                 // materialization (`Vec<u32>` + per-piece `Vec<u32>` +
