@@ -184,13 +184,51 @@ campaign, 14-18 leaves, gh #359 anomaly now gated by 4f083622) — this leaf
 does NOT attempt that; it floors the per-op seam cost on the routes that
 exist today. Honest-negative framing accepted by the brief.
 
-## 5. Implementation order (each step gated before the next)
+## 6. FINAL VERDICT (measured, quiet-window + noisy-window medians, 2026-12-12)
 
-1. C1 (methods.rs subscript_set Dict arm: hash-once) — smallest, pure win,
-   no admission change.
-2. A1 (Subscript inline arm widening) + B1 (dict_get_terminal i64 arm) —
-   one kill-switch pair, one probe battery.
-3. #364 quiet-window re-pair + verdict note (code only if confirmed slow).
-4. iter forced-route check + measurement table.
-5. Full gate battery + median-of-3 bench on quiet window; commit sequence
-   per step, never push.
+Landed on this branch (b1cd52ce): A1 + B1 + C1. Verdict per row:
+
+- **dict.getitem 48K: 0.286x** (base-knob 0.28x) — the A1 arm removes
+  ~2-4ns/op on the BC route (lane delta ~1.06x, BC-forced A/B 511→480µs);
+  row lift is seam-narrow. The row's 80% share is loop/name-load dispatch
+  (the same no-dict loop costs 182ns tree / 91ns bytecode / 13.7ns CP);
+  closure REQUIRES the PC tier-1 fused-loop emission campaign (14-18
+  leaves, hard precondition gh #359 comp anomaly — now gated by 4f083622)
+  or an OWNER tier-route decision. Honest negative at the row level.
+- **dict.get 48K: 0.249x** (base 0.25x) — B1 lane delta ~1.03x. Same
+  dispatch-floor attribution as getitem; plus the W1 documented
+  >32k-row-retention probe-table requirement for the D2 terminal miss
+  class. Honest negative at the row level.
+- **dict.build 48K: 0.24x** (base 0.24x) — C1 kills the duplicate
+  hash+probe per store (BC-route A/B ~1.02x); the row still rides the
+  default route whose dict-comp is the tree FB2 bulk face (already the
+  cheapest shape); the bytecode inline-comp store remains SLOWER than
+  the tree comp (617 vs 467µs) — the promoted path selects against
+  itself on this shape until comp opcodes exist (gh #359 FB1).
+- **dict.iter 48K: 0.315x** (base 0.32x) — no dict-side lever survives
+  pricing: dict-specific delta 7.8ns vs CP 1.9ns (W2), cursor already
+  raw-pull; row is loop-dispatch floor. Honest negative (documented,
+  forced-route check = the W1 harness-shape class).
+- **json.loads 48K: 0.59-0.685x / 1MiB: 0.79-0.87x** — S1+S2+S3 are all
+  LANDED (0ee44004/c90aa730, 1bcdf798/3ac5f7e5, df3e9b60). The df3e9b60
+  gate claim (1.04x/1.08x) DOES NOT REPRODUCE: a rebuilt df3e9b60 binary
+  and the current tip binary are within 1% of each other on both rows
+  (A/B against the same-session CPython legs, quiet window load <4):
+  the S3 gate numbers were measured against a different CP pairing and
+  do not survive a same-session median-of-3. Tiny-doc fixed-cost probe:
+  105-byte doc = AP 1839ns vs CP 1198ns per parse (0.65x) — the same
+  per-parse mint/fixed-cost class as the 48K row. Remaining levers are
+  the W3 NOT-NOW clause exactly as priced: the ap-obj PyString
+  allocator-class (owner-gated object-repr change) and parse_common
+  fixed-cost trims — both below the >=1.10x-rows-measured land bar
+  priced at >0.4ms of residual that code-only changes cannot reach.
+  Honest negative; the row is NOT closed by this leaf.
+
+**The 1x bar is not met on any row in this cluster.** The owner bar
+("MUST exceed 1x") is not reachable for the dict rows without the PC
+fused-loop emission campaign (emitter-scale, priced 14-18 leaves) or an
+owner tier-route ruling (route lift ~4x with zero code change — the W1
+profile's authoritative attribution). This leaf delivers: the corrected
+attribution (open addressing already exists; the floor is dispatch), the
+seam-level wins that were reachable (A1/B1/C1, all gates green,
+byte-exact), and the priced honest negative for the rest.
