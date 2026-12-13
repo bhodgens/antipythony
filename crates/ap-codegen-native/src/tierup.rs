@@ -732,7 +732,11 @@ fn compiler_loop(
                 .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                 .unwrap_or(true);
             let outcome = if typed_requested {
-                match crate::clif::compile_osr_entry_typed(&func, crate::cfg::BlockId(header)) {
+                match crate::clif::compile_osr_entry_typed(
+                    &func,
+                    crate::cfg::BlockId(header),
+                    fn_key,
+                ) {
                     Ok(entry) => {
                         if tier_debug() {
                             eprintln!(

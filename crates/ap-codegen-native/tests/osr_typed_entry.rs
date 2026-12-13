@@ -136,7 +136,7 @@ fn intsum_header_and_plan() -> (
 #[test]
 fn typed_osr_compiles_for_intsum_header() {
     let (cfg, header, _plan, _num_slots) = intsum_header_and_plan();
-    let entry = compile_osr_entry_typed(&cfg, header).expect("typed OSR compiles");
+    let entry = compile_osr_entry_typed(&cfg, header, 77).expect("typed OSR compiles");
     assert!(!entry.ptr.is_null());
     assert_eq!(entry.header, header);
 }
@@ -160,7 +160,7 @@ fn typed_osr_byte_exact_vs_boxed_and_baseline_intsum() {
     let boxed = compile_osr_entry(&cfg, header).expect("boxed OSR compiles");
 
     // The route under test: the TYPED OSR entry.
-    let typed = compile_osr_entry_typed(&cfg, header).expect("typed OSR compiles");
+    let typed = compile_osr_entry_typed(&cfg, header, 77).expect("typed OSR compiles");
 
     // Mid-loop transfer state: locals = [total=10, i=5] in LocalId order
     // (n lives at the param slot, transferred as a LOCAL by the plan —
@@ -263,7 +263,7 @@ fn typed_osr_refuses_non_int_body_fail_closed() {
     let cfg = lower_fn(&f).expect("lower");
     let headers = ap_codegen_native::osr::loop_headers(&cfg);
     if let Some(header) = headers.first() {
-        let r = compile_osr_entry_typed(&cfg, *header);
+        let r = compile_osr_entry_typed(&cfg, *header, 77);
         // EITHER the route refuses (no region — the Call poisons it) or
         // it compiles a body whose region contains no Call — the
         // fail-closed pin is: it never silently compiles a Call into the

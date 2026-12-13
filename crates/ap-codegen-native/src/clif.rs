@@ -3617,6 +3617,7 @@ fn region_site_id(func: &Func, block: u32, inst: &Inst) -> usize {
 pub fn compile_osr_entry_typed(
     func: &Func,
     header: crate::cfg::BlockId,
+    fn_key: u64,
 ) -> Result<OsrEntryFunc, CodegenError> {
     use crate::optimizing::plan_function;
     // ---- typed planning (fail-closed admission) ----
@@ -3778,6 +3779,7 @@ pub fn compile_osr_entry_typed(
             baseline_dispatch,
             ctx_ptr,
             &helper_refs,
+            fn_key,
         )?;
 
         let osr_name_table: Vec<String> = twin_name_table(func);
@@ -3842,6 +3844,7 @@ fn emit_typed_osr_body(
     baseline_dispatch: Block,
     ctx_ptr: Value,
     helpers: &HashMap<&'static str, FuncRef>,
+    fn_key: u64,
 ) -> Result<(), CodegenError> {
     let i32_t = types::I32;
     // D5 resident homes (identical to the tier-1 fast path).
@@ -4058,6 +4061,22 @@ fn emit_typed_osr_body(
     // transfer, then the baseline runs the loop to completion with polls
     // disabled.
     fb.switch_to_block(deopt_tail);
+    // Leaf 4 (fused-loop): the thrash note. Every arrival here is ONE deopt
+    // of THIS typed OSR body (a guard/exactness edge the typed machinery
+    // refused). h_deopt_note counts the side-exit into the per-function
+    // deopt machine (deopt.rs): a body that guard-fails on EVERY transfer
+    // accumulates notes, drops to Deferred, and finally pins Disabled —
+    // the tierup/registry consults that state and stops handing out the
+    // entry, so the shape stays boxed instead of paying transfer+guard per
+    // re-entry. The baseline continuation below is unchanged (the note is
+    // advisory: fail-open — a lost note costs one epoch of delay, never a
+    // wrong value). APX_OSR_TYPED=0 disables the whole route upstream, so
+    // no separate kill switch is needed here.
+    {
+        let f = helpers["apjit_h_deopt_note"];
+        let a = fb.ins().iconst(types::I64, fn_key.max(0) as i64);
+        fb.ins().call(f, &[ctx_ptr, a]);
+    }
     fb.ins().jump(baseline_dispatch, &[]);
     Ok(())
 }
