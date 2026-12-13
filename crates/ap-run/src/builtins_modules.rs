@@ -258,6 +258,33 @@ pub(crate) fn collect(v: &Value) -> Result<Vec<Value>, Flow> {
             return Ok(out);
         }
     }
+    // gh #382 battery finding: UserNext iterators (csv._reader — __iter__
+    // returns self) answer None from .next() by design; the pull goes
+    // through pull_iter's UserNext special-case. list()/sorted() route
+    // through pull_iter and worked; starmap/islice snapshots (this fn)
+    // drained empty, silently exhausting every starmap(make_file,
+    // csv.reader(...)) row (importlib.metadata files() == []). The fresh
+    // PyIterator from user_iter_to_iterator is NOT registered (table_id
+    // None) — pull obj.__next__ directly here.
+    if let crate::iter::IterState::UserNext { obj } =
+        &*it.state.lock().unwrap_or_else(|p| p.into_inner())
+    {
+        let interp = crate::interp::current_interp_for_bindings_pub();
+        let obj = obj.clone();
+        let mut out = Vec::new();
+        loop {
+            let nf = match crate::classes::special_lookup(&interp, &obj, "__next__") {
+                Some((f, _)) => f,
+                None => break,
+            };
+            match crate::interp::call_value_pub(&interp, &nf, std::slice::from_ref(&obj), &[]) {
+                Ok(x) => out.push(x),
+                Err(Flow::Raise(e)) if e.class == "StopIteration" => break,
+                Err(other) => return Err(other),
+            }
+        }
+        return Ok(out);
+    }
     let mut out = Vec::new();
     while let Some(x) = it.next() {
         out.push(x);
@@ -29448,6 +29475,26 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                                 let _ = f.flush();
                             }
                         }
+                        // gh #382 battery finding: a PATH-backed write stream
+                        // must land the bytes on disk at every write() — the
+                        // differential corpus (importlib.metadata gh222,
+                        // pdb/asyncio) writes files via expression-statement
+                        // `open(...).write(...)` with NO close()/flush(), and
+                        // reads them back through a fresh handle in the next
+                        // statement (CPython's GC-finalizer closes the
+                        // orphaned file object at statement end; our GC does
+                        // not run close()). Eager write-through keeps the
+                        // observable file face CPython-exact for every read
+                        // shape; close() still does the wholesale <buf>
+                        // rewrite (append/'rb+' semantics unchanged).
+                        else {
+                            use std::io::{Seek, SeekFrom, Write};
+                            if let Ok(mut f) = std::fs::File::create(p.as_str()) {
+                                let _ = f.seek(SeekFrom::Start(0));
+                                let _ = f.write_all(&payload);
+                                let _ = f.flush();
+                            }
+                        }
                         return Ok(i(if is_bytes_stream {
                             n as i64
                         } else {
@@ -29607,8 +29654,42 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     vec![s("fileno")],
                 )))
             }
-            // flush(): no-op (write-mode disk flush rides close()).
-            "flush" => Ok(Value::None),
+            // gh #382 battery finding: flush() on a PATH-backed write stream
+            // must push the buffered bytes to disk (importlib.metadata's
+            // PathDistribution.read_text raced the on-close write; CPython
+            // flushes at every flush()/buffered-write boundary). No-<path>
+            // streams (BytesIO/StringIO/fd-backed) keep the no-op.
+            "flush" => {
+                let path_v: Option<Value> = {
+                    if let Value::Obj(o) = required(args, "flush")? {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.get(&s("<path>")).map(|x| x.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(Value::Str(p)) = path_v {
+                    if let Value::Obj(o) = required(args, "flush")? {
+                        // The stream's LIVE buffer is the <buf> attr; the
+                        // pos is the STREAM position (== buf len for append-
+                        // mode writes). Rewrite the whole file from the buf
+                        // (a flush IS the buffered-write boundary; CPython's
+                        // BufferedWriter flush() pushes the whole buffer).
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let buf = match a.get(&s("<buf>")) {
+                            Some(Value::Bytes(b)) => b.as_ref().clone(),
+                            _ => Vec::new(),
+                        };
+                        drop(a);
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p.as_str()) {
+                            let _ = f.write_all(&buf);
+                            let _ = f.flush();
+                        }
+                    }
+                }
+                Ok(Value::None)
+            }
             // gh #325 (zipfile.ZipExtFile init probes fileobj.seekable()):
             // in-memory streams are seekable/readable; writable depends on
             // the stream being write-open (BytesIO always is).
