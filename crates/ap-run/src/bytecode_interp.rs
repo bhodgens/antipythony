@@ -992,6 +992,15 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
     // BoundMethod call route dispatches dotted markers through
     // call_named_kw -> call_builtin_values). list/dict/set families keep
     // the BARE name (methods::call_method's own arms answer those).
+    let dotted = matches!(
+        obj,
+        Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Int(_)
+            | Value::Bool(_)
+            | Value::Float(_)
+            | Value::Tuple(_)
+    );
     let mint_name = match obj {
         Value::Str(_) => format!("pystr.{name}"),
         Value::Bytes(_) => format!("pybytes.{name}"),
@@ -1001,6 +1010,23 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
         _ => name.to_string(),
     };
     let m = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, mint_name, obj.clone());
+    // gh #389: the dotted families MUST carry the dispatch marker in func —
+    // the tree tier's native_attr mint (builtins_modules.rs pystr/pybytes/
+    // pyint/pyfloat/pytuple arm) wires func = Some(marker(name)) and the
+    // BoundMethod call route then dispatches via the user-method arm with
+    // the receiver PREPENDED ([self]+args). A func-less dotted mint enters
+    // the v0 route instead: call_named_kw(&o.name, args, kwargs) hands the
+    // kwargs'd call to call_builtin_values WITHOUT the receiver — args[0]
+    // is a kwarg VALUE (or absent entirely), the (tag, fname) arms decline,
+    // and the marker surfaces as `NameError: name 'pystr.format' is not
+    // defined` (timeit.Timer.__init__ line 130, template.format(stmt=...,
+    // setup=..., init=...)). Hoisted first-class reads diverged too: the
+    // v0 positional route rendered f("a","b") on the WRONG receiver ("a"
+    // not "a-b"). Same marker the walk mint stores — one dispatch shape.
+    if dotted {
+        *m.func.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(crate::builtins_modules::marker_pub(&m.name));
+    }
     Some(Value::Obj(m))
 }
 
