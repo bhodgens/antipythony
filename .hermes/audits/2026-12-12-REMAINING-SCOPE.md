@@ -95,6 +95,14 @@ cf179b0b 4a1df66d 29dbbdae (+fleet commits). Post-handoff priced:
 PC stage 2 (inlined probe), gh222 entry_points leaf, gh #381 CT pass
 for the last two tips.
 
+## Linux CT status (final)
+
+18f3943b ACCEPTED (BUILD_EXIT=0 + smoke). cf179b0b ACCEPTED (0 errors,
+JSONDecoder + errno probes green). 4a1df66d ACCEPTED (uncontended
+rebuild BUILD_EXIT=0, 0 errors, 8m28s; version + errno probe green).
+Linux green through every code landing; 29dbbdae is docs/bench-only.
+All recorded on gh #381.
+
 - None remaining. Owner directive lifted the two gated items:
   Phase 2 PC go/no-go (item 3) = GO; json S3 (item 5) = GO (fused
   single-alloc slice only, unboxed-container table stays sequenced).
