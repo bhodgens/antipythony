@@ -76,10 +76,23 @@ mod imp {
     // EVP_MD_CTX *EVP_MD_CTX_new(void); void EVP_MD_CTX_free(EVP_MD_CTX *)
     type FnCtxNew = unsafe extern "C" fn() -> *mut c_void;
     type FnCtxFree = unsafe extern "C" fn(*mut c_void);
-    // int EVP_MD_CTX_copy_ex(EVP_MD_CTX *out, const EVP_MD_CTX *in)
+    // int EVP_MD_CTX_copy_ex(EVP_MD_CTX *out, const EVP_MD *in)
     type FnCtxCopy = unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int;
     // const EVP_MD *EVP_sha256(void); const EVP_MD *EVP_md5(void)
     type FnMd = unsafe extern "C" fn() -> *const c_void;
+    // int EVP_Digest(const void *data, size_t count, unsigned char *md,
+    //                 unsigned int *size, const EVP_MD *type, ENGINE *impl)
+    // OpenSSL 1.0.2..4.x one-shot: kernel + padding only, NO ctx
+    // alloc/init/finalize/free — the exact terminal CPython's _hashlib
+    // single-shot route reaches.
+    type FnDigest = unsafe extern "C" fn(
+        *const c_void,
+        usize,
+        *mut u8,
+        *mut u32,
+        *const c_void,
+        *const c_void,
+    ) -> c_int;
 
     struct Tables {
         init: FnInit,
@@ -90,6 +103,7 @@ mod imp {
         ctx_copy: FnCtxCopy,
         md_sha256: FnMd,
         md_md5: FnMd,
+        digest: Option<FnDigest>,
         /// Kept for provenance/diagnostics; the handle itself is leaked
         /// (process-lifetime; a dlopen'd crypto lib never needs unloading).
         #[allow(dead_code)]
@@ -256,6 +270,13 @@ mod imp {
                 unsafe { libc::dlclose(handle) };
                 continue;
             };
+            // gh #365 perf: EVP_Digest (the ctx-free one-shot) is OPTIONAL —
+            // present in every stock OpenSSL 0.9.7+ build, so the fused
+            // rows ride the ctx-free kernel in practice; an exotic
+            // libcrypto without it keeps the streaming-core one-shot
+            // (bit-identical output, just the older fixed-cost shape).
+            let digest: Option<FnDigest> = sym(handle, b"EVP_Digest")
+                .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnDigest>(p) });
             // Constructor self-test: both algorithm getters must return a
             // non-NULL method (FIPS-skew guard), and a fresh ctx must init.
             let md5_md = unsafe { md_md5() };
@@ -288,6 +309,7 @@ mod imp {
                 ctx_copy,
                 md_sha256,
                 md_md5,
+                digest,
                 handle,
                 path: cand.display().to_string(),
             });
@@ -443,7 +465,63 @@ mod imp {
     /// the fused route — builtins_modules' digest_bytes_of/hex_digest_of —
     /// must ride the SAME kernel to move the row). None => caller keeps its
     /// pure-Rust one-shot (bit-identical output).
+    ///
+    /// gh #365 perf (this change): the W5 profile priced the 48KiB rows'
+    /// miss at fixed cost, and the decomposition landed on the EVP ctx
+    /// lifecycle — the old shape paid ctx_new + DigestInit_ex +
+    /// DigestFinal_ex + ctx_free per call (~1.8us on this host, proven by
+    /// the 0-byte chain micro-probe: 1.71us vs CPython 0.33us) on top of a
+    /// kernel already at parity. `EVP_Digest` (stock OpenSSL 0.9.7+) is the
+    /// ctx-free one-shot — kernel + padding only, the exact terminal
+    /// CPython's _hashlib single-shot route reaches — so the per-call ctx
+    /// lifecycle drops out entirely. Streaming contexts (EvpCtx) keep the
+    /// old shape: live hashers need reusable state and are not the rows
+    /// that missed.
     pub fn oneshot(alg: EvpAlg, data: &[u8]) -> Option<Vec<u8>> {
+        let t = resolve()?;
+        let md = unsafe {
+            match alg {
+                EvpAlg::Md5 => (t.md_md5)(),
+                EvpAlg::Sha256 => (t.md_sha256)(),
+            }
+        };
+        if md.is_null() {
+            // FIPS-skew shape: keep the streaming-core route (it re-checks).
+            let mut ctx = EvpCtx::new(alg)?;
+            ctx.update(data);
+            let mut out = vec![0u8; alg.digest_size()];
+            ctx.finalize_own(&mut out);
+            return Some(out);
+        }
+        if let Some(digest) = t.digest {
+            // ctx-free one-shot: kernel + padding only. Zero-length data is
+            // legal (the empty-input digest; CPython hashlib.sha256(b"")
+            // pins it — EVP_Digest handles count=0 as "hash the empty
+            // message", not "no-op").
+            let mut out = vec![0u8; alg.digest_size()];
+            let mut wrote: u32 = 0;
+            // SAFETY: md is the library's own non-NULL method; data is a
+            // valid readable slice for its len; out is exactly digest_size
+            // writable bytes. Failure (OOM of internal state only) leaves
+            // zeros — never a partial digest presented as complete, the
+            // finalize_own posture.
+            let ok = unsafe {
+                (digest)(
+                    data.as_ptr() as *const c_void,
+                    data.len(),
+                    out.as_mut_ptr(),
+                    &mut wrote,
+                    md,
+                    std::ptr::null(),
+                )
+            };
+            if ok == 1 && wrote as usize == alg.digest_size() {
+                return Some(out);
+            }
+            out.fill(0);
+            return Some(out);
+        }
+        // No EVP_Digest export: legacy streaming-core shape (unchanged).
         let mut ctx = EvpCtx::new(alg)?;
         ctx.update(data);
         let mut out = vec![0u8; alg.digest_size()];
