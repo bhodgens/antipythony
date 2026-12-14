@@ -301,3 +301,87 @@ Pins: tests/osr_leaf5_12_pins.rs (6 tests — admission, byte-exact mid-loop
 transfer vs boxed+baseline, exhaustion → baseline exit edge, no-host
 fail-parity typed==boxed, per-header selection both loops compile, Call-body
 fail-closed re-pin). ap-codegen-native 32 suites green on this branch.
+
+## 6. Leaves 6 + 9 + 10 salvage verdict (2026-12-14, branch perf/osr-leafs-6-9-10)
+
+The wedged WIP (session-storage failure, recovered UNCOMMITTED on this branch)
+was GATED AND REJECTED — the WIP built clean but failed runtime soundness at
+the first honest A/B:
+
+**Leaf 10 (call-inside-loop admission): mechanism incomplete — REVERTED.**
+The WIP's region-side admission (MonoCallSite analysis: same-block LoadGlobal
+callee mint, fixed positional args, result not a Branch condition, plus the
+RegionCtx walk-order identity matching) was well-formed and fail-closed — but
+the emit_typed_osr_body member arms have NO Inst::Call arm: any body the
+admission admitted would fail closed at emit ("typed OSR region terminator
+... — finder bug" territory / unknown inst). The probes showed callloop
+byte-exact only because the admission never fired in the cold single-call
+path. Landing admission without the emitter is dead code that poisons future
+bisection. The hunk is reverted; the analysis is sound and can be re-landed
+WITH the emitter (boxed h_call through the twin site-id walk, the leaf-5
+prefix Call precedent) in a follow-up leaf.
+
+**Leaf 9 (augop hotness): NOT PRESENT in the WIP — verdict NOT ATTEMPTED
+(unchanged blocker).** The diff touches no augop/hotness site (verified by
+diff grep). The aug probe (total += i; i += 1 while-loop) does OSR and now
+runs TYPED (42x vs boxed OSR: 0.01s vs 0.42s, CPython 0.109 — the aug body
+rides the existing BinOp/AugOp shared arm), but that is the slice-1 mechanism
+working on an AugOp-bearing body, NOT the leaf-9 hotness-tag wiring; the
+leaf-9 blocker (h_augop records no feedback tags) is untouched.
+
+**Leaf 6 (generator OSR): NOT PRESENT in the WIP — verdict NOT ATTEMPTED.**
+No Suspend/resume handling anywhere in the diff. gen probe stays byte-exact
+(CPython == typed == boxed == perf) with NO lift (Suspend terminators remain
+region-ineligible per the plan; 0.71-0.73s adaptive vs CPython 0.080).
+
+**The in-typed-body poll arm: FATAL — REVERTED (the correctness kill).** The
+WIP kept the header poll LIVE inside the typed OSR body with a fast arm that
+re-entered the body's OWN entry via OSR-by-call. That is an unsound
+mechanism, not a tuning miss: the fast arm calls h_osr_poll, which returns
+the ALREADY-INSTALLED entry for (fn_key, header), and the transfer
+call_indirect's that entry — re-entering the loop body from inside itself,
+one C-level frame chain per ITERATION. Falsified twice: (1) the intsum A/B
+control (a shape leaves 1-12 all pass) stack-overflows at n>=~4000 on the
+WIP while passing at every n on the parent; (2) an lldb backtrace at the
+crash shows 30-deep recursion at the SAME JIT address through
+apjit_h_osr_poll -> osr_registry_lookup. Every poll-frame pair grows the
+stack; no deopt/exit path unwinds it. The clear()/SSA-writeback companion
+hunks were separately broken (the clear dropped SSA names the same emit
+walk still loaded — "typed region reads an undefined SSA temp" panics in the
+leaf-2/4 pins; removing the clear exposed the writeback itself as ILLEGAL
+CLIF: load_ssa_temp Values from non-dominating sibling blocks, Cranelift
+Verifier "uses value from non-dominating inst"). ALL poll hunks reverted to
+the parent (7c3487f7): the documented leaf-12 boundary stands (loop 2 runs
+in the in-module baseline, polls disabled) until a poll design exists whose
+re-entry does not grow the stack per iteration.
+
+**What WAS salvaged and committed (b6788c52): pc-stage3 leaf 03-b — the bare
+dict-get VALUE seam, cherry-picked from sibling pc-s3b WIP salvage commit
+e370ee53 (that commit fixed exactly the 2 RED C1 admit pins this branch's
+parent showed; verified RED at 7c3487f7, GREEN after the pick): infer.rs
+DictGet typing arm (Mono(Dict,IntI64) -> SmiBin, Subscript no-pre-advance
+discipline), region.rs mono_dict_int_site admission on the DictGet +
+bare-get Call arms, clif.rs h_dict_get_val_t typed seam (raw-i64 hit,
+write-through boxed handle, miss/None -> sentinel -> twin — get semantics
+exact), jit_hook host body (get_i64_raw_unboxed, #176 identity band,
+abstain -> twin).
+
+Gates on the committed state (b6788c52): ap-codegen-native 144/144 (18
+suites), stdlib_modules 60/60, facenames_tiny 15/15, gc pinned 10/10, values
+corpus 53/53, kill-switch A/B byte-identical, leaf probes byte-exact
+(CPython == typed == boxed == perf on gen/aug/callloop/twoloop/intsum).
+
+Bench (median of 3, release, APX_SYNC_TIERUP unset, probes as-committed):
+
+| shape | typed OSR | boxed OSR | CPython 3.14 | verdict |
+| --- | --- | --- | --- | --- |
+| aug (3M while, augop-only) | 0.01 | 0.42 | 0.109 | 42x vs boxed, 10.9x vs CPython (slice-1 mechanism on AugOp body) |
+| gen (1M gen loop) | 0.72 | 0.74 | 0.080 | no lift (leaf-6 blocker stands) |
+| callloop (2M call-in-loop) | 2.59 | 2.60 | 0.138 | no lift (leaf-10 blocker stands) |
+| twoloop (2x1M for-range) | byte-exact, no-regression | | | leaf-12 boundary unchanged |
+| intsum control | 0.01 | 0.43 | 0.110 | parent behavior intact |
+
+Leaf verdicts: leaf 6 NOT ATTEMPTED (no WIP code), leaf 9 NOT ATTEMPTED (no
+WIP code; aug lift is real but is the slice-1 mechanism, not the hotness
+wiring), leaf 10 REJECTED (admission without emitter = dead code; poll
+re-entry = unsound). The branch now carries leaf 03-b instead. Never pushed.
