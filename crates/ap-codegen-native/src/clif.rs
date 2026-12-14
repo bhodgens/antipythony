@@ -52,6 +52,12 @@ pub enum SiteKind {
     /// (the dedicated dict.iter bench shape). The slot id is otherwise
     /// unused (the baseline helper records; nothing speculates on it).
     IterNext,
+    /// PC stage 3 leaf 03-b: a DictGet site (the fused `d.get(k[, dv])`
+    /// desugar) records `(obj_tag, key_tag)` — the value feedback site the
+    /// bare-get typing arm reads. The baseline h_dict_get records on its
+    /// success path; the slot id also keys the typed admission
+    /// (mono_dict_int_site probe at plan time).
+    DictGet,
 }
 
 /// The shared specializable-site predicate: the ONE definition of "this
@@ -69,6 +75,12 @@ pub fn specializable(inst: &Inst) -> Option<SiteKind> {
         Inst::StoreSubscript(..) => Some(SiteKind::Subscript),
         // D5: the loop-step hotness site (see SiteKind::IterNext).
         Inst::IterNext(..) => Some(SiteKind::IterNext),
+        // PC stage 3 leaf 03-b: the fused d.get desugar owns a feedback
+        // slot (the (obj, key) tag pair the bare-get typing arm probes).
+        // Slot-count parity: the baseline DictGet emit arm (and the typed
+        // region arms) consume this counter in the same deterministic
+        // walk; infer.rs's snap_idx bookkeeping advances for it too.
+        Inst::DictGet(..) => Some(SiteKind::DictGet),
         _ => None,
     }
 }
@@ -631,6 +643,9 @@ fn i64_return(name: &str) -> bool {
             // gh #196 Stage B-prime sibling: the WIDENED fused d.get seam
             // (raw i64 key register; 0/1 bit out; sentinel convention).
             | "apjit_h_dict_get_bit_t"
+            // PC stage 3 leaf 03-b: the BARE-get VALUE seam (raw i64 key
+            // register; raw i64 VALUE out; sentinel convention).
+            | "apjit_h_dict_get_val_t"
             // Boxed-prefix lever: the typed IterNext seam (raw value/flags).
             | "apjit_h_iter_next_t"
     )
@@ -682,7 +697,7 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_augop" => &[0, 0, 0, 0],
         // P09 tier-1 Stage B: the fused d.get(k[, dv]) (obj, k, dv, dst).
         // Tier-1 loop-body leaf: gained the has_dv flag (5 extras).
-        "apjit_h_dict_get" => &[0, 0, 0, 0, 0],
+        "apjit_h_dict_get" => &[0, 0, 0, 0, 0, 0],
         // Tier-1 loop-body leaf: `x is [not] None` (a, dst, neg).
         "apjit_h_is_none" => &[0, 0, 0],
         // Tier-1 loop-body leaf: fused `d.get(k) is not None` (obj, k, dst)
@@ -692,6 +707,8 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // (obj slot, RAW i64 key, dv slot, has_dv flag, dst slot) —
         // i64-returning (the 0/1 bit; sentinel convention).
         "apjit_h_dict_get_bit_t" => &[0, 0, 0, 0, 0],
+        // PC stage 3 leaf 03-b: the BARE-get VALUE seam (obj, key, dst).
+        "apjit_h_dict_get_val_t" => &[0, 0, 0],
         // P09 tier-1 Stage B: the guarded dict-subscript family. Entry
         // guards are i64-returning (sentinel convention); the typed
         // get/set carry the unboxed smi key.
@@ -803,6 +820,11 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "apjit_h_dict_get_bit_t",
             crate::runtime::h_dict_get_bit_t as *const u8,
+        ),
+        // PC stage 3 leaf 03-b: the BARE-get VALUE seam (raw i64 value out).
+        (
+            "apjit_h_dict_get_val_t",
+            crate::runtime::h_dict_get_val_t as *const u8,
         ),
         ("apjit_h_slot_dict_v", h_slot_dict_v as *const u8),
         ("apjit_h_subscript_dict_t", h_subscript_dict_t as *const u8),
@@ -1449,7 +1471,12 @@ fn emit_cfg_with_osr<M: Module>(
                     // NO default temp; the helper's has_dv flag makes the
                     // seam use Value::None (the None is materialized at
                     // the seam, never as a Const inst in the CFG).
+                    // PC stage 3 leaf 03-b: the site's feedback slot id
+                    // rides as the first immediate (the (obj, key) tag
+                    // pair the bare-get typing arm reads; h_dict_get
+                    // records on success, same discipline as h_subscript).
                     let f = helpers["apjit_h_dict_get"];
+                    let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*o));
                     let a2 = iconst!(fb, temp_slot(*k));
                     let a3 = iconst!(
@@ -1461,7 +1488,7 @@ fn emit_cfg_with_osr<M: Module>(
                     );
                     let a4 = iconst!(fb, i64::from(dv.is_some()));
                     let a5 = iconst!(fb, temp_slot(*dst));
-                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4, a5]);
+                    let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4, a5]);
                     check_status(fb, r, raise_target);
                 }
                 Inst::IterNew(obj, dst) => {
@@ -2378,6 +2405,31 @@ fn emit_fastpath_body(
     // DictGet obj operands — the seams read the obj from the ctx slot and
     // re-check the Dict tag per access, so these loads emit no smi guard.
     let dict_load_slots = &guards.dict_slots;
+    // PC stage 3 leaf 03-b (fused-loop runtime formation): the dict seams'
+    // OBJ-slot resolver. The region LoadLocal arm SKIPS the emission for
+    // dict-guard slot loads (the loads emit no guard and no helper call —
+    // the temp's ctx slot is never written), so a seam that reads the obj
+    // through temp_slot(obj_temp) reads a NEVER-WRITTEN slot (None) and
+    // sentinels on EVERY access whose receiver came from a function-local
+    // (the production `for k in keys: total += d.get(k)` shape: `d` is a
+    // parameter). The fix: resolve the seam's obj argument to the LOCAL
+    // slot the obj temp was loaded from when (and only when) the defining
+    // LoadLocal's src is a dict-guard slot; every other producer
+    // (LoadGlobal — the slot IS written; a subscript result — the typed
+    // seam wrote the temp slot write-through) keeps temp_slot. Pure
+    // function of the cfg + the guard plan; fail-closed to the temp slot.
+    let dict_obj_slot = |t: &TempId| -> i64 {
+        for blk in &func.blocks {
+            for i in &blk.insts {
+                if let Inst::LoadLocal(src, d) = i {
+                    if d.0 == t.0 && dict_load_slots.contains(&src.0) {
+                        return src.0 as i64;
+                    }
+                }
+            }
+        }
+        temp_slot(*t)
+    };
     // The typed IterNext's remaining-block home: when the head block's
     // IterNext arm splits (fast value vs slow classification), the rest of
     // the head block (usually just the st Branch) emits into `fast_b` and
@@ -2508,6 +2560,54 @@ fn emit_fastpath_body(
                     );
                 }
                 Inst::DictGet(o, k, dv, dst) => {
+                    // PC stage 3 leaf 03-b: the BARE-get VALUE emission
+                    // FIRST (the fused-loop body shape `total += d.get(k)`).
+                    // Admission (region.rs): the C1/C3 fused-loop bare-get
+                    // arm requires the site's MONO(Dict, IntI64) feedback —
+                    // a bare DictGet WITHOUT that hot site never reaches
+                    // this region body, so the fused_pair_bit probe below
+                    // is the fused-shape discriminator, and a bare get with
+                    // a hot site but no IsNone pairing takes the VALUE seam.
+                    // Order of contract: (1) fused pair (IsNone bit) — the
+                    // gh #196 shape, bit into the IsNone's SSA temp,
+                    // misses served in-path; (2) bare VALUE — h_dict_get_
+                    // val_t, raw i64 into the dst SSA register, miss/None/
+                    // non-int VALUE side-exits to the twin (get semantics:
+                    // None is a legal answer the register cannot carry —
+                    // exact by the twin recompute).
+                    if fused_pair_bit(func, blk, dst).is_none() {
+                        // BARE VALUE get. The default (2-arg shape) stays
+                        // OUT of the typed value lane: a non-None default
+                        // is a legal miss answer the register cannot carry
+                        // — the seam sentinel-routes those to the twin by
+                        // construction (the VALUE body answers only the
+                        // no-default None-default miss via the sentinel).
+                        // The 2-arg shape with a non-None default would
+                        // WRONG-answer if served raw — but the region
+                        // admission (fused_dictget_default_ok + the hot
+                        // mono probe) admits it and the seam's Err(()) on
+                        // any default-bearing miss is exactly the twin
+                        // recompute. Keep the seam call default-blind:
+                        // pass only obj/key/dst; the host body never sees
+                        // the default (its Err covers the miss case).
+                        let f = helpers["apjit_h_dict_get_val_t"];
+                        let a1 = fb.ins().iconst(types::I64, dict_obj_slot(o));
+                        let key_v = load_ssa_temp(k.0);
+                        let a3 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                        let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3]);
+                        let v = fb.inst_results(call)[0];
+                        let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+                        guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b, &flush_ctx);
+                        // gh #383 strict-mode band gate (the Subscript
+                        // seam's contract, mirrored): the widened value
+                        // domain stays out of the strict-mode typed-BinOp
+                        // smi contract — out-of-smi-range → twin.
+                        if !crate::perf_mode_flags::enabled() {
+                            check_smi_range_or_tail(fb, v, tail, ctx_ptr, helpers, b, &flush_ctx);
+                        }
+                        store_ssa_temp(dst.0, v);
+                        continue;
+                    }
                     // Tier-1 loop-body leaf: the FUSED `d.get(k[, dv]) is
                     // not None` superinstruction (region.rs admission: the
                     // fused consumer shape — an IsNone(neg=true) LATER in
@@ -2642,7 +2742,7 @@ fn emit_fastpath_body(
                                 3, // 8-byte aligned (align_shift = log2)
                             ));
                         let f_probe = helpers["apjit_h_subscript_smirow_t"];
-                        let a1p = fb.ins().iconst(types::I64, temp_slot(*obj));
+                        let a1p = fb.ins().iconst(types::I64, dict_obj_slot(obj));
                         let key_vp = load_ssa_temp(k.0);
                         let a3p = fb.ins().iconst(types::I64, temp_slot(*dst));
                         let out_slot = fb.ins().stack_addr(types::I64, out_raw_slot, 0);
@@ -2699,7 +2799,7 @@ fn emit_fastpath_body(
                         fb.switch_to_block(miss_blk);
                     }
                     let f = helpers["apjit_h_subscript_dict_t"];
-                    let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
+                    let a1 = fb.ins().iconst(types::I64, dict_obj_slot(obj));
                     let key_v = load_ssa_temp(k.0);
                     let a3 = fb.ins().iconst(types::I64, temp_slot(*dst));
                     let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3]);
@@ -2734,7 +2834,7 @@ fn emit_fastpath_body(
                     // range gate came off; the SSA consumer is typed i64
                     // int arithmetic; the value stays boxed verbatim).
                     let f = helpers["apjit_h_set_subscript_dict_t"];
-                    let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
+                    let a1 = fb.ins().iconst(types::I64, dict_obj_slot(obj));
                     let key_v = load_ssa_temp(k.0);
                     let a3 = fb.ins().iconst(types::I64, temp_slot(*v));
                     let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3]);

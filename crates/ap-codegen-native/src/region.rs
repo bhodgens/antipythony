@@ -686,9 +686,17 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo, fused_ctx: Option<&R
                     // live inside the predicate; fail-closed). Outside a
                     // fused loop (or a None ctx) the fused-shape rule stands
                     // unchanged.
-                    let admitted = fused_ctx
-                        .is_some()
-                        && call_eligible_in_fused_loop(inst, fused_ctx.unwrap());
+                    // Leaf 03-b: the bare-get VALUE admission additionally
+                    // requires the site's own feedback to be MONO(Dict,
+                    // IntI64) — the typed bare-get seam serves only the
+                    // i64-int value domain (None answers side-exit), so a
+                    // site that has not proven mono-int stays boxed. The
+                    // FUSED shape (the IsNone pairing above) keeps the
+                    // bit-seam contract (its None answers are in-path) and
+                    // needs no site probe.
+                    let admitted = fused_ctx.is_some()
+                        && call_eligible_in_fused_loop(inst, fused_ctx.unwrap())
+                        && mono_dict_int_site(func, inst);
                     if !admitted {
                         return false;
                     }
@@ -1055,8 +1063,33 @@ impl RegionCtx {
                         .is_some_and(|s| dict_slots.contains(&s))
                     && self.temp_read_only_as_get_obj(obj.0)
             }
+            // Family C (leaf 03-b): receiver = a MONO(Dict,_) GLOBAL load
+            // whose temp feeds ONLY Subscript/DictGet obj operands — the
+            // exact LoadGlobal dict-operand lever (mono_dict_global_site +
+            // global_feeds_dict_operands) the region admission already
+            // runs for the Subscript/DictGet obj position. The typed seams
+            // re-check the Dict tag PER ACCESS (a rebinding side-exits to
+            // the twin, exact), so the admission is as sound as the
+            // existing lever; without it the p09 get row (a module-global
+            // receiver) never admits.
+            Some(Inst::LoadGlobal(..)) if self.def_block_of(obj.0).is_some_and(|bi| {
+                let blk = &self.func.blocks[bi];
+                blk.insts.iter().any(|i| {
+                    matches!(i, Inst::LoadGlobal(_, d) if d.0 == obj.0)
+                        && crate::region::mono_dict_global_site(&self.func, i)
+                        && global_feeds_dict_operands(blk, i)
+                })
+            }) => true,
             _ => false,
         }
+    }
+
+    /// The block containing the definition dst `t` (None when undefined).
+    fn def_block_of(&self, t: u32) -> Option<usize> {
+        self.func
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| inst_def_dst(i) == Some(t)))
     }
 
     /// The single LoadLocal-produced slot behind a temp (None otherwise).

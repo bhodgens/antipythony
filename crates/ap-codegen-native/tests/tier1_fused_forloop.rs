@@ -96,7 +96,9 @@ fn dict_hot_snaps(func: &ap_codegen_native::cfg::Func) -> Vec<CellSnapshot> {
         .flat_map(|b| b.insts.iter())
         .filter(|i| specializable(i).is_some())
         .map(|i| match specializable(i) {
-            Some(SiteKind::Subscript) => CellSnapshot {
+            // Leaf 03-b: the DictGet site is its own specializable kind —
+            // the (obj, key) pair the bare-get typing arm reads.
+            Some(SiteKind::Subscript) | Some(SiteKind::DictGet) => CellSnapshot {
                 state: FeedbackState::Mono,
                 tags: Some((TypeTag::Dict, TypeTag::IntI64)),
             },
