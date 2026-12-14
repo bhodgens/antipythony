@@ -193,6 +193,15 @@ fn mint_pylong_layout_block(scalar_type: usize, n: i64) -> CeHandle {
         // (ap-ce::exports_pyfunc — ap-ce owns the block registries).
         ap_ce::state::note_minted(ce as usize);
         ap_ce::exports_pyfunc::pylong_block_register(raw as usize, ce as usize);
+        // t5-scalar R36 - the mint-seam address pin (env-gated trace): the
+        // block start address, printed the instant the mint lands, so a
+        // crash-pc address can be compared against THIS run's mints.
+        if std::env::var_os("APX_CE_R36_MINTTRACE").is_some() {
+            eprintln!(
+                "[t5scalar] R36 MINT pylong block raw={:#x} ce={:#x} n={}",
+                raw as usize, ce as usize, n
+            );
+        }
     }
     raw as CeHandle
 }
@@ -627,10 +636,22 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                         // only mean a pre-R32 binary or a
                                         // broken pin (audit signal, never
                                         // a silent misclassification).
+                                        // t5-scalar R35 TIGHTEN: w0 < 0x1000
+                                        // accepted 0x5 (the foreign
+                                        // control-block shape). A real
+                                        // new_handle mint answers word0 == 1
+                                        // (ob_refcnt init); the tightened
+                                        // gate is w0==1 || small nonzero ||
+                                        // immortal-band — a foreign-shaped
+                                        // resident can no longer re-classify
+                                        // as "(live)" (an exact-snapshot hit
+                                        // with foreign bytes = ADDRESS
+                                        // COLLISION with a registered mint).
                                         let w0 =
                                             unsafe { std::ptr::read_unaligned(pc as *const u64) };
+                                        let immortal_band = (w0 >> 56) == 0x5;
                                         let refcnt_class =
-                                            w0 < 0x1000 || (w0 & 0xffff_ffff) & 0x8000_0000 != 0;
+                                            w0 == 1 || (w0 > 0 && w0 < 0x100) || immortal_band;
                                         if refcnt_class {
                                             cls.push_str(&format!(" pc_class={t} (live)"));
                                         } else {
@@ -645,8 +666,6 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                     Some(t) => cls.push_str(&format!(" far_class={t}")),
                                     None => cls.push_str(" far_class=UNREGISTERED"),
                                 }
-<<<<<<< Updated upstream
-=======
                                 // t5-scalar R34 ARM B — THE MINT-SHAPE AUDIT
                                 // (priced step 2 of NEXT-T5-SCALAR-R33.md):
                                 // when the pc names a LIVE minted block, dump
@@ -694,7 +713,48 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                         }
                                     }
                                 }
->>>>>>> Stashed changes
+                                // t5-scalar R37 ARM 1 — THE KIND-CELL
+                                // IDENTIFICATION (priced step 1 of
+                                // NEXT-T5-SCALAR-R36.md): the pc block's
+                                // word1 IS the kind CELL address — resolve
+                                // it through the full 33-cell reverse map
+                                // (kind_cell_name, handler-safe: OnceLock
+                                // build, no locks) and NAME the mint's
+                                // kind. A FunRec/pycfunc-shaped kind names
+                                // the mint numpy blr'd directly; an
+                                // Opaque/Str kind narrows the producer set
+                                // to the conversion mints. Read-only.
+                                if let Some(tag37) =
+                                    ap_ce::state::mint_snapshot_classify(pc as usize)
+                                {
+                                    if tag37.starts_with("minted") && pc > 0x10000 {
+                                        let mut kw = [0u64; 2];
+                                        let mut kgot: u64 = 0;
+                                        let mut kok: i32 = 0;
+                                        unsafe {
+                                            read_words(
+                                                pc as u64,
+                                                kw.as_mut_ptr(),
+                                                &mut kgot,
+                                                &mut kok,
+                                            )
+                                        };
+                                        if kok == 1 {
+                                            let kname = ap_ce::state::kind_cell_name(kw[1]);
+                                            let kline = format!(
+                                                "[t5scalar] R37 KINDCELL pc_block word1={:#x} kind={kname}\n",
+                                                kw[1]
+                                            );
+                                            unsafe {
+                                                libc::write(
+                                                    2,
+                                                    kline.as_ptr() as *const libc::c_void,
+                                                    kline.len(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 // [x0+0x3c8] at the crash (read-gated) + its
                                 // class + its word0.
                                 if x0 > 0x10000 {
@@ -741,8 +801,6 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                 unsafe {
                                     libc::write(2, cls.as_ptr() as *const libc::c_void, cls.len());
                                 }
-<<<<<<< Updated upstream
-=======
                                 // t5-scalar R33 — THE WIDENED CLASSIFIED SLOT-SCAN
                                 // (priced in NEXT-T5-SCALAR-R32.md step 1): dump the
                                 // FULL x0 tail [x0+0x0 .. x0+0x3e8] per-word AT the
@@ -1205,7 +1263,6 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                         }
                                     }
                                 }
->>>>>>> Stashed changes
                             }
                         }
                         // Full GPR dump (x0..x28, es-relative @0x10): x0 IS
@@ -1213,8 +1270,6 @@ fn seed_cast_info_loop_slot(trace: bool) {
                         // Pack's rejected-object pointer survives the
                         // handler prologue.
                         let mut buf = String::new();
-<<<<<<< Updated upstream
-=======
                         // t5-scalar R34 ARM A — THE SAVE-SLOT PROVENANCE
                         // FRAME CHAIN (priced step 1 of NEXT-T5-SCALAR-R33.md):
                         // sweep the stack window [sp .. sp+0x2000] per-word
@@ -1277,7 +1332,85 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                 }
                             }
                         }
->>>>>>> Stashed changes
+                        // t5-scalar R36 ARM 1 - THE PC-BLOCK PROVENANCE
+                        // (priced step 1 of NEXT-T5-SCALAR-R35.md): compare
+                        // the crash pc against EVERY registered pylong mint
+                        // block (exact hit / nearest neighbors). Decides
+                        // whether the pc names OUR scalar mint or a foreign
+                        // resident at a colliding address. Read-only.
+                        {
+                            let prov = ap_ce::exports_pyfunc::pylong_block_provenance(pc as usize);
+                            let (below_m, above_m) =
+                                ap_ce::state::mint_snapshot_neighbors(pc as usize)
+                                    .unwrap_or((0, 0));
+                            let prov = format!(
+                                "{prov}  mint-neighborhood: below={below_m:#x} (pc-b={:#x}) above={above_m:#x} (b-pc={:#x})\n",
+                                (pc as usize).saturating_sub(below_m),
+                                above_m.saturating_sub(pc as usize)
+                            );
+                            let line = format!("[t5scalar] R36 PROVENANCE pc={pc:#x}\n{prov}");
+                            unsafe {
+                                libc::write(2, line.as_ptr() as *const libc::c_void, line.len());
+                            }
+                        }
+                        // t5-scalar R37 ARM 3 - THE UNSCANNED-SLOT WALK
+                        // (priced step 3 of NEXT-T5-SCALAR-R36.md): every
+                        // holder word instrumented so far reads healthy at
+                        // the crash — sweep the FULL faulting frame
+                        // [sp .. sp+0x2000] per-word (read-gated via the
+                        // shim, fault-free) and classify each word against
+                        // the published mint snapshot; the slot whose value
+                        // EQUALS the pc is the transfer source (one
+                        // candidate by definition). Also prints the fp
+                        // window the GPR names. Read-only.
+                        if sp > 0x10000 && (sp & 0xf) == 0 {
+                            let name37 = b"apx_read_words\0";
+                            let h37 = unsafe {
+                                libc::dlsym(
+                                    libc::RTLD_DEFAULT,
+                                    name37.as_ptr() as *const libc::c_char,
+                                )
+                            };
+                            if !h37.is_null() {
+                                let read_words37: unsafe fn(u64, *mut u64, *mut u64, *mut i32) =
+                                    unsafe { std::mem::transmute(h37) };
+                                let mut sw = String::from(
+                                    "[t5scalar] R37 SLOTWALK (pc-holding slots in [sp..sp+0x2000]):\n",
+                                );
+                                let mut wwin = [0u64; 4];
+                                let mut wgot: u64 = 0;
+                                let mut wok: i32 = 0;
+                                let mut woff: u64 = 0;
+                                let mut nhits: usize = 0;
+                                while woff < 0x2000 {
+                                    unsafe {
+                                        read_words37(
+                                            sp.wrapping_add(woff),
+                                            wwin.as_mut_ptr(),
+                                            &mut wgot,
+                                            &mut wok,
+                                        )
+                                    };
+                                    if wok == 1 {
+                                        for k in 0..4usize {
+                                            let w = wwin[k];
+                                            if w == pc as u64 {
+                                                nhits += 1;
+                                                sw.push_str(&format!(
+                                                    "  sp+{:#x} == pc (TRANSFER-SOURCE SLOT)\n",
+                                                    woff + (k as u64) * 8
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    woff += 32;
+                                }
+                                sw.push_str(&format!("  ({nhits} pc-holding slots)\n"));
+                                unsafe {
+                                    libc::write(2, sw.as_ptr() as *const libc::c_void, sw.len());
+                                }
+                            }
+                        }
                         buf.push_str("[t5scalar] R30 GPR ");
                         for i in 0..29usize {
                             let v = unsafe {
@@ -1686,6 +1819,35 @@ unsafe fn scalar_type_ctor_value(
                             }
                         }
                         eprintln!("{line}");
+                    }
+                }
+                // t5-scalar R37 ARM 2 — THE MINT-PRODUCER CENSUS (env-gated
+                // APX_CE_R36_MINTTRACE, the same gate as the mint pin):
+                // drain the per-mint origin tags recorded since the last
+                // identity-pack seam event and print the TAIL (the newest
+                // mints). The pc's producer falls out by comparing the
+                // crash pc against these addresses (the handler-side
+                // PROVENANCE/KINDCELL lines carry the pc; this line carries
+                // the producer tag per address).
+                if std::env::var_os("APX_CE_R36_MINTTRACE").is_some() {
+                    let pairs = ap_ce::state::mint_census_drain();
+                    if !pairs.is_empty() {
+                        // R37 instrument refinement: the pc mint may mint
+                        // AFTER this seam drain (it does — the R36 pin fires
+                        // post-drain), so the census covers the PRECEDING
+                        // window. Print the TAIL only when small; when the
+                        // window saturated, ALSO print any pair within
+                        // 0x100000 of a probe: none (the producer answers
+                        // by elimination instead).
+                        let tail = pairs.len().saturating_sub(24);
+                        let mut c = String::from(&format!(
+                            "[t5scalar] R37 CENSUS {} mints since last seam (tail):\n",
+                            pairs.len()
+                        ));
+                        for (a, t) in pairs[tail..].iter() {
+                            c.push_str(&format!("  {a:#x} {t}\n"));
+                        }
+                        eprintln!("{c}");
                     }
                 }
                 // The SIGNED scalar type word: the registered Int64

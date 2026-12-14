@@ -447,6 +447,14 @@ pub fn note_minted_tag(addr: usize, tag: &'static str) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(addr, tag);
+    // t5-scalar R37 ARM 2: the producer-census append (bounded — the seam
+    // drains it every identity-pack event; overflow-guarded at 4096).
+    {
+        let mut log = mint_census_log().lock().unwrap_or_else(|p| p.into_inner());
+        if log.len() < 4096 {
+            log.push((addr, tag));
+        }
+    }
 }
 
 pub fn mint_origin_of(addr: usize) -> Option<&'static str> {
@@ -455,6 +463,30 @@ pub fn mint_origin_of(addr: usize) -> Option<&'static str> {
         .unwrap_or_else(|p| p.into_inner())
         .get(&addr)
         .copied()
+}
+
+/// t5-scalar R37 ARM 2 - THE MINT-PRODUCER CENSUS (priced step 2 of
+/// NEXT-T5-SCALAR-R36.md): the LAST origin tags recorded before the crash
+/// window. note_minted_tag appends (addr, tag) pairs here at EVERY mint
+/// site; the identity-pack seam drains the pairs since the previous seam
+/// event and the crash handler names the producers of the newest mints.
+/// Bounded (drained per seam event), Mutex-guarded — seam-side only, the
+/// handler reads the drained Vec via the published snapshot path instead.
+pub fn mint_census_record(addr: usize, tag: &'static str) {
+    mint_census_log()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((addr, tag));
+}
+
+/// Drain the census pairs recorded since the last call (the seam pass).
+pub fn mint_census_drain() -> Vec<(usize, &'static str)> {
+    std::mem::take(&mut mint_census_log().lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+fn mint_census_log() -> &'static std::sync::Mutex<Vec<(usize, &'static str)>> {
+    static T: OnceLock<std::sync::Mutex<Vec<(usize, &'static str)>>> = OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 fn mint_origin() -> &'static std::sync::Mutex<std::collections::HashMap<usize, &'static str>> {
@@ -571,6 +603,25 @@ pub fn publish_mint_snapshot(trace: bool) {
                 "[descr-wire] R31 mint snapshot published: {} entries",
                 cur.len()
             );
+        }
+    }
+}
+
+/// t5-scalar R36 - handler-side NEAREST-NEIGHBOR query over the same
+/// published snapshot: the registered mint addresses immediately below and
+/// above `addr`. If `addr` falls BETWEEN two registered mints and the gap
+/// is small, the pc names a region adjacent to (or inside) our mint
+/// population; if the gap is large, it names a foreign allocator region.
+pub fn mint_snapshot_neighbors(addr: usize) -> Option<(usize, usize)> {
+    let p = mint_snapshot_cell().load(std::sync::atomic::Ordering::SeqCst);
+    let v: &Vec<MintSnapshotEntry> = unsafe { p.as_ref()? };
+    let idx = v.binary_search_by_key(&addr, |e| e.0);
+    match idx {
+        Ok(i) => Some((v[i].0, v[i].0)), // exact hit
+        Err(i) => {
+            let below = if i > 0 { v[i - 1].0 } else { 0 };
+            let above = if i < v.len() { v[i].0 } else { 0 };
+            Some((below, above))
         }
     }
 }
@@ -1446,7 +1497,18 @@ pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
     let untagged = w0 & !0x7usize;
     let entry = base + 0xd1038;
     let in_discover = untagged >= entry && untagged < entry + 0x78;
-    if !(tagged && in_discover) {
+    // t5-scalar R37 — THE ALIGNED MID-PROLOGUE VARIANT (this round's decode,
+    // machine-grounded 3/3): the live shell word0 at the crash is base+0xd1040 —
+    // the discover entry +8, ALIGNED, so the tagged-gate above SKIPS it. numpy's
+    // wrap rewrites our walk shell's word0 (the R22 relocation family, the
+    // aligned member). blr to d1040 = `add x29,sp,#0x10` — BOTH stp prologue
+    // pairs skipped — discover's epilogue then loads x30 from an unmaintained
+    // stack word (the spilled descr0 = our Int mint) and RETs onto it: pc=lr=
+    // the mint, SIGBUS (the R30/R37 ground truth exactly). Repair the family
+    // member too: any word strictly inside (entry, entry+0x78] that is not the
+    // entry itself is a mid-prologue/mid-function label — rewrite to the entry.
+    let mid_entry = untagged > entry && untagged < entry + 0x78;
+    if !(tagged && in_discover) && !mid_entry {
         return false;
     }
     unsafe {
@@ -2077,30 +2139,112 @@ pub fn kind_cell_word(kind: CeKind) -> u64 {
 /// payload-derived kinds.
 pub fn kind_of_word(word: u64) -> Option<CeKind> {
     static REV: OnceLock<std::collections::HashMap<u64, CeKind>> = OnceLock::new();
-    let m = REV.get_or_init(|| {
+    let m = REV.get_or_init(|| kind_of_word_map());
+    m.get(&word).copied()
+}
+
+/// The kind -> cell-address map, shared by kind_of_word.
+fn kind_of_word_map() -> std::collections::HashMap<u64, CeKind> {
+    let mut m = std::collections::HashMap::new();
+    let pairs: [(CeKind, &str); 12] = [
+        (CeKind::Bool, "PyBool_Type"),
+        (CeKind::Int, "PyLong_Type"),
+        (CeKind::Float, "PyFloat_Type"),
+        (CeKind::Str, "PyUnicode_Type"),
+        (CeKind::Bytes, "PyBytes_Type"), // MED-4
+        (CeKind::Tuple, "PyTuple_Type"),
+        (CeKind::List, "PyList_Type"),
+        (CeKind::Dict, "PyDict_Type"),
+        (CeKind::Module, "PyModule_Type"),
+        (CeKind::CFunction, "PyCFunction_Type"),
+        (CeKind::Type, "PyType_Type"),
+        (CeKind::Instance, "PyBaseObject_Type"),
+    ];
+    for (k, n) in pairs {
+        if let Some(a) = crate::exports_alias::cell_address(n) {
+            m.insert(a as u64, k);
+        }
+    }
+    m
+}
+
+/// t5-scalar R37 — THE KIND-CELL DECODER (priced step 1 of
+/// NEXT-T5-SCALAR-R36.md): resolve a pc-block word1 (the kind CELL address
+/// a live new_handle CeObject mint carries in its ob_type word) to its
+/// layout-cell NAME. Answers "which kind of mint is this" at the crash:
+/// the full 33-cell table (kind_of_word's 12 kinds + the 21 issue-#42
+/// secondary cells a numpy-band mint may legitimately carry), falling
+/// through to the OFF-CENTER distance when the word names NO cell (the
+/// R36 evidence class: w1 lives 0x9xxxxx above every cell page).
+pub fn kind_cell_name(word: u64) -> String {
+    static NAMES: OnceLock<std::collections::HashMap<u64, &'static str>> = OnceLock::new();
+    let m = NAMES.get_or_init(|| {
         let mut m = std::collections::HashMap::new();
-        let pairs: [(CeKind, &str); 12] = [
-            (CeKind::Bool, "PyBool_Type"),
-            (CeKind::Int, "PyLong_Type"),
-            (CeKind::Float, "PyFloat_Type"),
-            (CeKind::Str, "PyUnicode_Type"),
-            (CeKind::Bytes, "PyBytes_Type"), // MED-4
-            (CeKind::Tuple, "PyTuple_Type"),
-            (CeKind::List, "PyList_Type"),
-            (CeKind::Dict, "PyDict_Type"),
-            (CeKind::Module, "PyModule_Type"),
-            (CeKind::CFunction, "PyCFunction_Type"),
-            (CeKind::Type, "PyType_Type"),
-            (CeKind::Instance, "PyBaseObject_Type"),
+        // Every LAYOUT_NAMES cell, named. kind_of_word's 12 map kind->cell;
+        // this maps cell->NAME for ALL 33 so a mint of ANY kind decodes.
+        let all: [(&str, Option<CeKind>); 33] = [
+            ("PyTuple_Type", Some(CeKind::Tuple)),
+            ("PyType_Type", Some(CeKind::Type)),
+            ("PyBaseObject_Type", Some(CeKind::Instance)),
+            ("PyList_Type", Some(CeKind::List)),
+            ("PyDict_Type", Some(CeKind::Dict)),
+            ("PyUnicode_Type", Some(CeKind::Str)),
+            ("PyLong_Type", Some(CeKind::Int)),
+            ("PyFloat_Type", Some(CeKind::Float)),
+            ("PyBool_Type", Some(CeKind::Bool)),
+            ("PyBytes_Type", Some(CeKind::Bytes)),
+            ("PySet_Type", None),
+            ("PyFrozenSet_Type", None),
+            ("PyComplex_Type", None),
+            ("PyByteArray_Type", None),
+            ("PyModule_Type", Some(CeKind::Module)),
+            ("PyCFunction_Type", Some(CeKind::CFunction)),
+            ("PyCell_Type", None),
+            ("PyCode_Type", None),
+            ("PyFrame_Type", None),
+            ("PyGen_Type", None),
+            ("PyProperty_Type", None),
+            ("PySlice_Type", None),
+            ("PyCapsule_Type", None),
+            ("PyMethod_Type", None),
+            ("PyFunction_Type", None),
+            ("PyClassMethod_Type", None),
+            ("PyStaticMethod_Type", None),
+            ("PyInstanceMethod_Type", None),
+            ("PyDictProxy_Type", None),
+            ("PyGetSetDescr_Type", None),
+            ("PyMemberDescr_Type", None),
+            ("PyMethodDescr_Type", None),
+            ("PyObject_Type", None),
         ];
-        for (k, n) in pairs {
-            if let Some(a) = crate::exports_alias::cell_address(n) {
-                m.insert(a as u64, k);
+        for (name, _) in all {
+            if let Some(a) = crate::exports_alias::cell_address(name) {
+                m.insert(a as u64, name);
             }
         }
         m
     });
-    m.get(&word).copied()
+    if let Some(name) = m.get(&word) {
+        return (*name).to_string();
+    }
+    // Off-center decode: distance to the NEAREST cell address (the cells
+    // are one exported-static band; a near-hit with a delta names an
+    // intra-cell word — a stale walk INTO the cell block; a far miss names
+    // a different allocation class entirely).
+    let mut best: Option<(&'static str, isize)> = None;
+    for (a, name) in m.iter() {
+        let d = word as isize - *a as isize;
+        let bd = best.map(|(_, bd)| bd).unwrap_or(isize::MAX);
+        if d.abs() < bd.abs() {
+            best = Some((name, d));
+        }
+    }
+    match best {
+        Some((name, d)) if d.abs() <= 0x1000 => {
+            format!("cell-adjacent {name}{d:+#x}")
+        }
+        _ => "NO-CELL (foreign/unregistered word)".to_string(),
+    }
 }
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
