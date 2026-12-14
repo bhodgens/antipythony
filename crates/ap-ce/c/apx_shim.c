@@ -272,8 +272,11 @@ long apx_PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) {
         PyErr_SetString(PyExc_SystemError, "PyType_FromSpec: NULL spec");
         return -1;
     }
-    /* Normalize: pull tp_new/tp_init/tp_dealloc/methods/getsets out. */
-    void *tp_new = 0, *tp_init = 0, *tp_dealloc = 0;
+    /* Normalize: pull tp_new/tp_init/tp_dealloc/methods/getsets/doc/getattr
+       out (GH #93: the full slot walk — doc -> __doc__, getattr -> the
+       block's tp_getattro word). */
+    void *tp_new = 0, *tp_init = 0, *tp_dealloc = 0, *tp_getattr = 0;
+    const char *tp_doc = 0;
     PyMethodDef *methods = 0;
     PyGetSetDef *getsets = 0;
     for (PyType_Slot *s = slots; s && s->pfunc; s++) {
@@ -283,14 +286,18 @@ long apx_PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) {
         case Py_tp_dealloc: tp_dealloc = s->pfunc; break;
         case Py_tp_methods: methods = (PyMethodDef *)s->pfunc; break;
         case Py_tp_getset: getsets = (PyGetSetDef *)s->pfunc; break;
+        case Py_tp_doc: tp_doc = (const char *)s->pfunc; break;
+        case Py_tp_getattr: tp_getattr = s->pfunc; break;
         default: break; /* unhandled slots fail loud below */
         }
     }
     extern long apx_type_register(const char *name, void *tp_new, void *tp_init,
                                   void *tp_dealloc, PyMethodDef *methods,
-                                  PyGetSetDef *getsets, long basicsize);
+                                  PyGetSetDef *getsets, long basicsize,
+                                  const char *tp_doc, void *tp_getattr);
     return apx_type_register(spec->name, tp_new, tp_init, tp_dealloc, methods,
-                             getsets, (long)spec->basicsize);
+                             getsets, (long)spec->basicsize, tp_doc,
+                             tp_getattr);
 }
 
 /* ------------------------------------------------------------------ */

@@ -62,6 +62,7 @@ typedef struct {
 #define Py_tp_getset  73
 #define Py_tp_repr    75
 #define Py_tp_str     76
+#define Py_tp_getattr 3
 
 typedef struct {
     const char *name;
@@ -173,6 +174,9 @@ int PyType_Ready(PyObject *);
    (usize index under the hood) or -1 with error set. */
 long apx_PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots);
 #define PyType_FromSpec(spec, slots) apx_PyType_FromSpec((spec), (slots))
+/* GH #93 identity escape: the minted heaptype BLOCK address for a
+   registered spec (0 = no block — the pre-#93 token-only shape). */
+long apx_spec_heaptype_block(long spec_index);
 
 /* ------------------------------------------------------------------ */
 /* Call surface (leaf 10.04: REAL call-backs into the runtime)         */

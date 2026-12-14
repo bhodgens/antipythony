@@ -168,7 +168,7 @@ path = "_multibytecodec.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "5e889ae21858005e9a5249a076780cdcdda8fb94881d5eccc4600aeab5200afa"
+deviated_sha256 = "2121a22c20cc62d3609152beff46212a539c53faf12f17d2db689ab38905890b"
 note = "antipythony shim with no CPython counterpart: docstring + empty exec body satisfying the native-module augment hook; the _multibytecodec mixin surface is carried by the native engine (crates/ap-run/src/mbc.rs, issue #13, a8841dc)."
 
 
@@ -218,7 +218,7 @@ path = "_py_warnings.py"
 upstream_path = "_py_warnings.py"
 status = "deviated"
 upstream_sha256 = "7728580177727fa3b295478cef4777a9d2a364c5cbd809efcea352db31144f85"
-deviated_sha256 = "33bf67c3812ba6391f969830a852d166a82d6327ab125eaa5b41bba6bcfb077d"
+deviated_sha256 = "e8a50a76929c1ebade2773ff41eac3b2b449aff6699698f12910461726d84ec6"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 3 lines - warn-path binding to the native warnings surface. Re-declared 2026-10-25 (provenance audit): hash refreshed to current bytes; diff reviewed, shim-only. Re-declared 2026-12-11 (gh #373 reconciliation): a5175e2e refreshed bytes past the recorded hash; diff reviewed."
 
 [[file]]
@@ -603,7 +603,7 @@ path = "annotationlib.py"
 upstream_path = "annotationlib.py"
 status = "deviated"
 upstream_sha256 = "1cce29393714b91e3f71571ffbedacc7f73f11ad26be10701debeb86ec059a32"
-deviated_sha256 = "f9796fa38812ff37c26aba77b5690937da72593eea0bdcf90294180ad5b1c1c1"
+deviated_sha256 = "c4b5df423c39af4bffd7c15af0f292aa2f1636aadd68c3439b9da10069852792"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): REPLACED by a self-declared minimal shim (docstring says so); CPython's uses t-strings (PEP 750), outside the v1 grammar. Re-declared 2026-10-22 (wave-5 audit): 2619a0f added the callable-obj annotations branch; shim-only. Re-declared 2026-10-25 (A-4 closeout): b5ca2fd (in-flight sibling snapshot) extended the minimal shim's callable-object annotations branch. Re-declared 2026-11-26 (T3 S2.5 wave, commit 4a270b5): ForwardRef.__owner__ assignment for typing.evaluate_forward_ref (pydantic chain requirement). Re-declared 2026-12-11 (gh #373 reconciliation): 3eae7e85 refreshed bytes past the recorded hash."
 
 [[file]]
@@ -1216,7 +1216,7 @@ path = "codecs.py"
 upstream_path = "codecs.py"
 status = "deviated"
 upstream_sha256 = "718f39b3ea68fe934214d789c5bce3005fa828040b03a72d2f715fc5e2647b7e"
-deviated_sha256 = "e3b7748207fae6d65a71df2c5731954689ca36d29ad00392f78a2fcb654604b4"
+deviated_sha256 = "373031dc73e18265cdf90400b2855fefcae1b189e40bc3f16451fb62be5dea15"
 note = "T1 chain: encode/decode helper unwrap; extended by issue #13 (a8841dc): codecs.encode/decode tuple unwrap + incremental writer wrapper glue for the native multibyte CJK engine. Re-declared 2026-12-11 (gh #373 reconciliation): 5d0f3151 refreshed bytes past the recorded hash."
 
 [[file]]
@@ -3694,7 +3694,7 @@ path = "functools.py"
 upstream_path = "functools.py"
 status = "deviated"
 upstream_sha256 = "9db56d38172c4c9e689b21cc58c8538008b09d86b682faf4dd193b529cdd79d5"
-deviated_sha256 = "52601f8a4d790babc3f5e7ab94bed5ca4b42d55c6386815c7dfc6659d3b8fd49"
+deviated_sha256 = "d8f5686093e0db603a85d3eaa6ebcabb77f8c8de03a2c6296b8f43acee4b1174"
 note = "antipythony copy of CPython functools with a 13-line deviation: WRAPPER_ASSIGNMENTS adds '__wrapped__' (CPython 3.12+, needed by inspect.unwrap + pytest fixture signature lookups) and an __annotate__ fallback to __annotations__ for PEP 749 lazy-annotate strings (W110/W111, T2)."
 
 
@@ -3822,7 +3822,7 @@ path = "http/__init__.py"
 upstream_path = "http/__init__.py"
 status = "deviated"
 upstream_sha256 = "ff5f3d443b9174909975e1c9c67573cf2ffd5fbff9fc2e28529c0601cd17ed9b"
-deviated_sha256 = "a28be1781e01419218a862abf871aa7f6bf9bae173cbe6722f4071728c9c79b3"
+deviated_sha256 = "299bcf951fdede3e77f4cbd24d8d2f9c1aa4541f51d286b03d19e80404383f47"
 note = "T1 chain: import surface adjustments"
 
 

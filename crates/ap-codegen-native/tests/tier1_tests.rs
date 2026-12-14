@@ -387,6 +387,7 @@ fn entry_guards_carry_the_loaded_slots() {
         &func,
         info,
         compile_baseline(&func).expect("baseline"),
+        false,
     );
     let guards = plan.fast_path.guards.first().expect("guard plan");
     assert!(

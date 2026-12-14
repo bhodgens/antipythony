@@ -79,4 +79,14 @@ ignore = [
     "RUSTSEC-2026-0569", "RUSTSEC-2026-0570", "RUSTSEC-2026-0571",
     "RUSTSEC-2026-0572", "RUSTSEC-2026-0573", "RUSTSEC-2026-0587",
     "RUSTSEC-2026-0592",
+    # Second wasmtime-47 advisory wave (2026-12, GHSA 15562-15581 set):
+    # same pinned-wasmtime inventory posture as the 2026-11-24 sweep above.
+    # All 14 fire only via wasmtime 47.0.4 ("version requirements that
+    # preclude updating" — spec 07 EH contract pins ^47). Fixes land in the
+    # coordinated wasmtime upgrade leaf.
+    "RUSTSEC-2026-0633", "RUSTSEC-2026-0634", "RUSTSEC-2026-0635",
+    "RUSTSEC-2026-0636", "RUSTSEC-2026-0637", "RUSTSEC-2026-0638",
+    "RUSTSEC-2026-0639", "RUSTSEC-2026-0640", "RUSTSEC-2026-0641",
+    "RUSTSEC-2026-0642", "RUSTSEC-2026-0643", "RUSTSEC-2026-0646",
+    "RUSTSEC-2026-0647", "RUSTSEC-2026-0648",
 ]

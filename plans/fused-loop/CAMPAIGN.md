@@ -223,3 +223,81 @@ stdlib_modules 60/60, facenames_tiny 15/15, gc pinned 10/10 (gc001-010;
 gc011-020 19/20 with gc018's `<locals>` fn-repr divergence PRE-EXISTING on
 origin/main — verified against a fresh origin/main build, not caused by this
 branch), values corpus 53/53, kill-switch A/B byte-exact per shape.
+
+
+
+## 5. Leaves 5 + 12 verdict (2026-12-13, branch perf/osr-leafs-5-12, release binary, cold single-call discipline, APX_SYNC_TIERUP unset)
+
+LEAF 5 — for-range typed OSR heads: the for-head-chain region admits through
+the OSR route with the typed body ENTERING AT THE HEADER (the head block:
+OsrPoll + IterNext). The head's IterNext rides the typed seam h_iter_next_t
+(the same raw classification the tier-1 fast path uses): fast edge re-parks
+val/st in SSA; slow classification routes EXC → status 1, EXH → the
+baseline's copy of the exhausted edge, SENTINEL → boxed truthy(st) with the
+deopt parked at the body block (never a restart). No pre-header code runs on
+a transfer: the prefix-execution route was PROBED AND REJECTED — re-running
+block 0 on a mid-loop transfer resets loop-init locals and mints a FRESH
+iterator (the s023 cursor-reset hazard; the widen probe caught it producing
+byte-WRONG output before the fix).
+
+THE TRANSFER-CONTRACT ENTRY RULE (the leaf-12 probe's root-cause fix, now
+the admission gate): the typed body enters at region.entry when entry == 0
+(the prefix-empty while shape — init consts re-run, value-identical
+re-derivation for accumulator bodies, the documented leaf-2 contract), or
+when entry == the requested header exactly (exact mid-loop continuation; the
+for-head and multi-loop shapes). Any other shape refuses (boxed fallback).
+The entry GUARD CHAIN deopts WITHOUT flushing the resident homes (entry_flush_ctx
+= empty): at chain failure no register has mutated — the ctx slots hold the
+exact transfer state, and flushing the never-established homes wrote stack
+garbage into the slots (the widen corruption, second half of the same probe).
+Mid-region failures keep the full flush (registers hold live values there).
+
+LEAF 12 — first-poll install + per-header region selection: (a) the OSR
+registry installs at the back-edge poll itself — the requesting poll drains
+its own key and every subsequent poll retries the install for its key (a
+cold single-call fn has no later call boundary; this is the A-4 36.3x row's
+mechanism fix); (b) compile_osr_entry_typed selects the region CONTAINING
+the requested header and (with entry==header) compiles a typed entry PER
+LOOP HEADER — both loops of a two-loop fn admit their own typed entry.
+
+HONEST RUNTIME BOUNDARY (named, never silent): only the FIRST header's
+entry installs in a cold two-loop run — after the loop-1 transfer, loop 2
+executes inside the typed OSR body's IN-MODULE BASELINE whose polls are
+disabled (osr_fn_key=0: the OSR body never re-OSRs — the same discipline as
+the boxed entry). Both loops typed needs polls inside the typed body =
+later-slice scope (leaf-6/10 suspend-aware territory). Byte-exactness
+unaffected (the baseline continuation is the boxed-exact lowering).
+
+MECHANISM NOTE (bench discipline): APX_SYNC_TIERUP=1 (the differential-
+debug mode) has NO OSR compiler thread — request_osr fails silently and the
+poll re-enqueues forever; the cold install ONLY works in async mode. All
+cold-row benches run with APX_SYNC_TIERUP unset (the campaign discipline).
+
+Measured (release binary, direct run, median of 5, byte-exact output
+precheck vs CPython 3.14 passed on EVERY config — CPython == typed == boxed
+== perf on all 7 shapes, kill switch included; load 4.2-4.9):
+
+| shape (cold single-call) | typed OSR | boxed OSR | CPython 3.14 | typed/boxed | typed/CPython |
+| --- | --- | --- | --- | --- | --- |
+| intsum (3M while) | 0.020 | 0.433 | 0.101 | 21.7x faster | 5.1x faster |
+| intmul (3M while) | 0.024 | 0.497 | 0.121 | 20.7x faster | 5.0x faster |
+| divmod (3M // %) | 0.031 | 0.708 | 0.222 | 22.8x faster | 7.2x faster |
+| forsum (3M for-range) | 0.197 | 0.294 | 0.088 | 1.5x faster | 0.45x |
+| twoloop (2x1.5M for-range) | 0.245 | 0.293 | 0.085 | 1.2x faster | 0.35x |
+| widen (3M past 2^59, cold) | 0.566 | 0.573 | 0.106 | 1.0x (entry guard deopts: boxed-identical) | 0.19x |
+| loop3d (named BitAnd blocker) | 0.087 | 0.085 | 0.026 | 1.0x (boxed; refused admission) | 0.30x |
+
+Counter proof (APX_OSR_STATS=1 / APX_TIER_STATS=1): transfers=1 on every
+shape (the cold install landed mid-loop in the single-call shape the A-4
+harness measured); forsum TIER1-ELEM-STEPS=2995744 of 3M (the typed head
+stepped ~99.86% of elements); twoloop 1494780 (loop 1 typed, loop 2 in the
+in-module baseline per the named boundary). THE A-4 36.3x COLD ROW IS
+CLOSED: intsum cold went from 36.3x BEHIND CPython to 5.1x AHEAD (typed),
+and the install now lands in the cold single-call shape. The widen cold row
+also gained exactness: the old route produced garbage on the 2^59 entry
+deopt; the enter-at-header route is byte-exact (boxed-identical, 0.99x).
+
+Pins: tests/osr_leaf5_12_pins.rs (6 tests — admission, byte-exact mid-loop
+transfer vs boxed+baseline, exhaustion → baseline exit edge, no-host
+fail-parity typed==boxed, per-header selection both loops compile, Call-body
+fail-closed re-pin). ap-codegen-native 32 suites green on this branch.

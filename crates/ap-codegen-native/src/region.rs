@@ -272,6 +272,21 @@ pub fn block_prefix_eligible(func: &Func, block: &crate::cfg::Block) -> bool {
                     .iter()
                     .any(|p| matches!(p, Inst::LoadAttr(_, _, ad) if ad.0 == callee.0))
         }
+        // fused-loop leaf 5: the `range(n)` mint — the arg'd Call whose
+        // callee is a same-block LoadGlobal("range"). Re-run safety: the
+        // boxed-prefix lever's mint precedent (failed mint mints nothing;
+        // a succeeded mint is a fresh iterator over an UNCONSUMED window —
+        // the typed OSR body never re-runs the prefix, so the mint runs
+        // EXACTLY ONCE per transfer; on the typed-OSR deopt path the
+        // prefix is not re-executed either — the twin continuation starts
+        // at the parked block, past the prefix). The mint's only consumer
+        // (IterNew) is the prefix's last inst; a re-run would mint a fresh
+        // iterator and reset the cursor — hence exact-once is a contract,
+        // pinned by leaf5's mid-transfer test (no duplicate elements).
+        Inst::Call(callee, args, _) if !args.is_empty() => block
+            .insts
+            .iter()
+            .any(|p| matches!(p, Inst::LoadGlobal(n, cd) if n == "range" && cd.0 == callee.0)),
         other => prefix_eligible_inst_verified(func, block, other),
     }) && matches!(
         block.term,
@@ -300,7 +315,15 @@ pub fn entry_reachable_from_prefix(region: &TypedRegion, outside_preds: &[u32]) 
     if region.entry.0 == 0 {
         return true;
     }
-    outside_preds.iter().all(|&p| p == 0)
+    // Every outside predecessor must be a PREFIX block ([0, E)): the
+    // prefix executes [0, E) in order, so any edge arriving from within
+    // that range is the prefix's own control flow (computed conditions,
+    // exact). The historical rule (all == 0) served the single-loop tier-1
+    // shape; fused-loop leaf 12 generalizes to multi-loop functions where
+    // loop N's entry edges arrive from loop N-1's after-blocks — all
+    // inside [0, E). An edge from >= E (a LATER block jumping back into
+    // this region's entry) still disqualifies: the prefix never runs it.
+    outside_preds.iter().all(|&p| p < region.entry.0)
 }
 
 /// One typed region.
