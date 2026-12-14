@@ -521,10 +521,9 @@ fn unsupported_expr_variants_fall_back_whole_function() {
                 },
             ]),
         ),
-        (
-            "ifexp",
-            Expr::IfExp(Box::new(lit(1)), Box::new(lit(2)), Box::new(lit(3)), 1),
-        ),
+        // ifexp LOWERS now (leaf fp-calls lineage: IfExp -> JumpIfFalse fork,
+        // gate 7bb7afde / leaf-02 JumpIfFalse shape); dedicated lowering pin:
+        // tier1_fused_forloop.rs exercises the IfExp value rule byte-exactly.
         ("starred", Expr::Starred(Box::new(name("s")))),
         ("walrus", Expr::Named(Box::new(name("w")), Box::new(lit(1)))),
     ];
