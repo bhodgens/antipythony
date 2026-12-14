@@ -117,12 +117,17 @@ fn fused_call_site(func: &ap_codegen_native::cfg::Func) -> ap_codegen_native::cf
     let mut call_dst = None;
     for b in &func.blocks {
         for i in &b.insts {
-            if let ap_codegen_native::cfg::Inst::Call(_, _, d) = i {
+            if let ap_codegen_native::cfg::Inst::DictGet(_, _, _, d) = i {
                 call_dst = Some(*d);
             }
         }
     }
-    call_dst.expect("d.get(k) body must lower to an Inst::Call site")
+    // Leaf-01 deviation (dispatch addendum): `d.get(k)` DESUGARS TO
+    // Inst::DictGet, not Inst::Call (cfg.rs's fused mint) — the C1
+    // admission and this pin both key on the DictGet site. The
+    // composed-Call route (a non-Name receiver) stays a real Inst::Call
+    // and rides the same C1 predicate; this pin names the FUSED site.
+    call_dst.expect("d.get(k) body must lower to an Inst::DictGet site (leaf-01 desugar deviation)")
 }
 
 /// F1 (T1) part one: the C1 predicate exists and admits the mono_dict
@@ -167,14 +172,15 @@ fn fused_forloop_region_forms_over_dict_get_call_body() {
     let info = infer(&func, &snaps);
     set_region_snapshots(snaps);
     let plan = plan_regions(&func, &info);
-    // The loop body block is the one carrying the Inst::Call.
+    // The loop body block is the one carrying the fused dict-get site
+    // (Inst::DictGet — the leaf-01 desugar deviation; see fused_call_site).
     let body_idx = func
         .blocks
         .iter()
         .position(|b| {
             b.insts
                 .iter()
-                .any(|i| matches!(i, ap_codegen_native::cfg::Inst::Call(..)))
+                .any(|i| matches!(i, ap_codegen_native::cfg::Inst::DictGet(..)))
         })
         .expect("call body block");
     assert!(
@@ -245,7 +251,7 @@ fn kill_switch_forces_c1_false_and_reverts_region_formation() {
             .position(|b| {
                 b.insts
                     .iter()
-                    .any(|i| matches!(i, ap_codegen_native::cfg::Inst::Call(..)))
+                    .any(|i| matches!(i, ap_codegen_native::cfg::Inst::DictGet(..)))
             })
             .expect("call body block");
         assert!(

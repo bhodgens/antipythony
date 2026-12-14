@@ -467,7 +467,10 @@ pub fn typed_augop(code: i64) -> bool {
 }
 
 /// Whether a block may be a REGION MEMBER given the inferred temp types.
-fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
+/// `fused_ctx` is the C1/C3 analysis snapshot (Option: the C1 wiring only —
+/// a None ctx keeps every historical admission rule byte-identical; the
+/// region finder passes Some for every find_regions call).
+fn block_eligible(func: &Func, bi: usize, info: &InferInfo, fused_ctx: Option<&RegionCtx>) -> bool {
     let block = &func.blocks[bi];
     for inst in &block.insts {
         match inst {
@@ -551,6 +554,19 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // Anything observable or raiseable: out. (Non-smi constants
             // — Str/Float/Bool/None — are boxed protocol values: out.)
             // LoadGlobal is handled ABOVE (the dict-operand admission).
+            // PC stage 3 C3 (leaf 03): the :554 Call blanket gains ONE
+            // narrow exception — the C1 dict-get call family (the pp2
+            // `D.get(ks[i])` composed route) consulted ONLY in fused-loop
+            // context. call_eligible_in_fused_loop is itself fail-closed:
+            // it checks the C4 kill switch, the fused-loop block set (the
+            // for-head cycle), the exact callee shape, and the receiver
+            // slot classification. Outside that context (or a None ctx)
+            // the blanket stands byte-identically (T4).
+            Inst::Call(..) if fused_ctx.is_some() => {
+                if !call_eligible_in_fused_loop(inst, fused_ctx.unwrap()) {
+                    return false;
+                }
+            }
             Inst::Call(..)
             | Inst::LoadAttr(..)
             | Inst::StoreAttr(..)
@@ -640,7 +656,19 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // consumed by the emitter (clif.rs typed arm).
             Inst::DictGet(..) => {
                 if !fused_dictget_isnone_shape(block, inst) {
-                    return false;
+                    // PC stage 3 C3 (leaf 03): the fused-loop exception —
+                    // a bare `v = d.get(k)` DictGet (no IsNone pairing) is
+                    // admitted when C1's family check passes (the fused-loop
+                    // context + kill switch + receiver slot classification
+                    // live inside the predicate; fail-closed). Outside a
+                    // fused loop (or a None ctx) the fused-shape rule stands
+                    // unchanged.
+                    let admitted = fused_ctx
+                        .is_some()
+                        && call_eligible_in_fused_loop(inst, fused_ctx.unwrap());
+                    if !admitted {
+                        return false;
+                    }
                 }
                 // The 2-arg default-temp admission (no-op for 1-arg).
                 if let Inst::DictGet(_, _, Some(dv), _) = inst {
@@ -1426,7 +1454,14 @@ fn temp_is_dict_slot_load(func: &Func, v: crate::cfg::TempId) -> bool {
 /// maximally, the single-entry rule enforced by shrinking from the right.
 pub fn find_regions(func: &Func, info: &InferInfo) -> Vec<TypedRegion> {
     let n = func.blocks.len();
-    let eligible: Vec<bool> = (0..n).map(|bi| block_eligible(func, bi, info)).collect();
+    // PC stage 3 C3: the C1/C3 fused-loop analysis snapshot — one build
+    // per finder call, shared by every block_eligible walk below. The
+    // snapshot itself is fail-closed (decoy default behavior included);
+    // the C4 kill-switch state rides inside it.
+    let fused_ctx = RegionCtx::for_function(func, info);
+    let eligible: Vec<bool> = (0..n)
+        .map(|bi| block_eligible(func, bi, info, Some(&fused_ctx)))
+        .collect();
 
     // Predecessor sets (for the single-entry check).
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
