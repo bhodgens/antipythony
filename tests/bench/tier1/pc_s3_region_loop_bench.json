@@ -1,0 +1,35 @@
+{
+  "shape": "smi-dict fused-loop probe (tests/bench/tier1/probes/pc_s3_fused_loop.py: the stage-2 smirow probe body with d[k] -> d.get(k), the leaf-01 desugar shape C1 admits in a for-head region) + p09_dict.py getitem/get rows for route attribution; 6144 accesses/leg, 2^40 identity-band keys",
+  "date": "2026-12-13",
+  "leaf": "PC stage 3 Wave D (05-gates-bench.md) \u2014 branch pc-s3-gates @ origin/main 0498626d (leaves 01-04 merged)",
+  "fix": "measured ONLY (measurement leaf; zero production diffs): C1 fused-call predicate + C3 block_eligible fused-loop exceptions + C4 APX_NO_FUSED_FORLOOP kill switch + DeoptKey per-header keying, all landed by leaves 01-04",
+  "branch": "pc-s3-gates",
+  "load": "siblings active all window (1-min load 8-12); medians of 3-5 interleaved legs, best-of-5 per leg",
+  "gates": {
+    "ap_codegen_native_full": "33 test binaries: 216 passed / 2 failed, --no-fail-fast, --test-threads=1, BYTE-IDENTICAL (same suite x pass/fail tuples) in BOTH kill-switch states (default and APX_NO_FUSED_FORLOOP=1)",
+    "disclosed_reds": "exactly the 2 documented partials: tier1_fused_forloop fused_forloop_region_forms_over_dict_get_call_body (2/3, region-formation pin, traced: DictGet dst carries no infer typing arm + no bare-get emitter value seam = leaf 03-b surface); tier1_iternext_fused t3_mixed_shape_program_byte_exact_vs_twin (4/5, harness premise falsified: one shared one-shot stepper makes hit==4 unreachable for ANY implementation - harness fix, leaf 03-b)",
+    "gh222": "17/17 both states",
+    "stdlib_modules": "60/60 both states",
+    "pins": "pp2_osr_verify_regression 2/2, tier1_loopbody_region 4/4, tier1_smirow_probe 3/3 - both states"
+  },
+  "fused_loop_probe_ns": {
+    "stage3_tip_default": 93.6,
+    "stage2_baseline_switch_on": 95.7,
+    "stage3_tip_switch_on": 96.3,
+    "cpython_3_14_7": 37.9,
+    "method": "medians of 5 (probe) / 3 (p09) interleaved legs, best-of-5 per leg, three binaries interleaved",
+    "kill_switch_ab": "default vs APX_NO_FUSED_FORLOOP=1 on the SAME tip binary: 93.6 vs 96.3 ns/op (1.03x, noise) - the switch is behavior-free where no fused region forms, as designed",
+    "vs_stage2_floor": "0.978x (inside noise, NOT a win)"
+  },
+  "verdict": "MISS on the stage-3 band (~25-45 ns loop-inclusive) - DISCLOSED, root cause CONFIRMED BY SOURCE at the merged tip: the runtime compile path never forms the fused region for the probe shape. Tier-1 compile_tier1 returns Ok(None) at runtime (TIERUP-STATS disabled=1, tier1=0 on the probe shape in every leg incl. APX_SYNC_TIERUP=1) while the same shape's region FORMS in unit tests fed synthetic Mono snapshots: the delta is exactly leaf-03's disclosed partial (a) - the DictGet dst temp carries no inferred type (infer.rs has no DictGet typing arm; h_dict_get records no feedback, so the runtime cell is Empty) so block_eligible's AugOp/StoreLocal admission rejects the body (temp_unboxable(dst)=false), and even with a typing claim the emitter has no bare-get VALUE seam (h_dict_get_bit_t emits the IsNone BIT; h_subscript raises on miss). The admission seams C1-C4 are LANDED and exact (unit pins green); the VALUE contract is the missing rung = leaf 03-b scope. WHAT STAGE 3 BOUGHT: the kill-switch A/B gate closes byte-identical (33 binaries x 2 states), the C1/C3 predicate surface + per-header deopt keying are pinned, and the t3 harness falsification is documented - the runtime measurement work is unblocked for 03-b.",
+  "route_attribution": {
+    "tier1_lane": "p09 dict.getitem 48KiB via APX_TIER=adaptive+APX_SYNC_TIERUP=1: new 128.3-132.3 vs old 132.3 ns/op (flat, inside noise; TIER1-SUBSCRIPT-STEPS=419328 + TIER1-GET-STEPS=419328 claim-count parity across ALL legs incl. the stage-2 baseline - the existing lanes are byte-stable), row vs CPython ~0.18-0.27x",
+    "default_route": "P09 via run_bench.py (Tree/PA-lite, no APX_TIER): getitem ~95.7-125.4 ns/op with the tier-1 lane UNCHANGED; default-route rows byte-flat between the stage-2 baseline and the stage-3 tip in both kill-switch states (report JSONs p09_report_OFF/ON; stage-3 touches zero default-route code - confirmed by the byte-identical gate set)",
+    "p09_report_row": "rows ride the MK-multi-key lever (out of stage-3 scope per master.md): 0.18-0.27x, unchanged"
+  },
+  "counter_parity": "[TIER1-SUBSCRIPT-STEPS] steps=419328 AND [TIER1-GET-STEPS] steps=419328 on every adaptive leg: new-tip OFF, new-tip ON, old baseline ON - identical to the stage-2 record's 419328 (the claim-per-access contract holds; no lane moved)",
+  "commits": [
+    "(this leaf) pc_s3_region_loop_bench.json + probes/pc_s3_fused_loop.py on pc-s3-gates"
+  ],
+  "row": "fused-loop probe ~94 ns/op vs the 76 ns stage-2 regionalized floor and the ~25-45 ns target: MISS - the fused region does not form at runtime yet (disclosed leaf-03 partial (a); leaf 03-b owns the Mono(Dict,IntI64) value site + bare-get emitter seam)"
+}
