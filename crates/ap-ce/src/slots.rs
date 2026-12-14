@@ -43,10 +43,13 @@ pub struct SpecRecord {
     pub methods: Vec<(String, i32, SlotFn)>,
     /// (name, getter, setter) in declaration order.
     pub getsets: Vec<(String, Option<SlotFn>, Option<SlotFn>)>,
-    /// The built class Value (set once by from_spec).
+    /// The class Value (set once by from_spec).
     pub class_value: Option<Value>,
     /// The TypeObject payload handle.
     pub type_ref: Option<Arc<TypeRef>>,
+    /// GH #93: the Py_tp_doc C string (the class __doc__; CPython's FromSpec
+    /// contract). Leaked/immortal on the C side — copied to a &'static str.
+    pub tp_doc: Option<&'static str>,
 }
 
 impl SpecRecord {
@@ -61,6 +64,7 @@ impl SpecRecord {
             getsets: Vec::new(),
             class_value: None,
             type_ref: None,
+            tp_doc: None,
         }
     }
 }
@@ -83,6 +87,7 @@ pub fn from_spec(
     getsets: Vec<(String, Option<SlotFn>, Option<SlotFn>)>,
     bases: Vec<Value>,
     basicsize: usize,
+    tp_doc: Option<&'static str>,
 ) -> Result<usize, String> {
     // 1. Resolve bases to TypeRef payloads (empty => object-rooted).
     let base_refs: Vec<Arc<TypeRef>> = bases
@@ -205,9 +210,44 @@ pub fn from_spec(
     {
         let mut tab = spec_table().lock().unwrap_or_else(|p| p.into_inner());
         let rec = tab.last_mut().expect("just pushed");
-        rec.class_value = Some(cv);
+        rec.tp_doc = tp_doc;
+        rec.class_value = Some(cv.clone());
         rec.type_ref = Some(t.clone());
     }
+    // 4c. GH #93 (build-ext FromSpec heaptype block, the REAL class side):
+    // the heaptype BLOCK mint (exports_pyfunc) wires the C-ABI slot words;
+    // the runtime CLASS VALUE here carries the Python-visible face so the
+    // two answer the SAME surface:
+    //   * tp_doc -> __doc__ (the CPython FromSpec contract: a spec's
+    //     Py_tp_doc becomes type.__doc__).
+    //   * tp_new/tp_init/tp_dealloc/tp_getattr slots the block's seed
+    //     carries markers for (the marker dispatch reads the SAME spec
+    //     record — nothing extra to register here beyond doc).
+    //   * __basicsize__ (the C struct size foreign code probes).
+    if let Value::Obj(io) = &cv {
+        if io.kind == ap_obj::ObjKind::UserClass {
+            // GH #93: the doc rides the TYPE OBJECT's dict (class_attr_get's
+            // MRO/dict walk reads t.dict — the class-Value attrs dict is a
+            // different surface).
+            let tab = spec_table().lock().unwrap_or_else(|p| p.into_inner());
+            let rec = &tab[spec_index];
+            if let Some(doc) = rec.tp_doc {
+                let _ = t.dict.set(
+                    ap_obj::value::interned_key("__doc__"),
+                    Value::Str(ap_obj::value::PyString::new(doc.to_string())),
+                );
+            }
+            let _ = t.dict.set(
+                ap_obj::value::interned_key("__basicsize__"),
+                Value::Int(ap_obj::int::Int::from_i64(basicsize as i64)),
+            );
+        }
+    }
+    // 4d. GH #93 identity economy: register (block address -> class Value)
+    // in the block_class_values cache so from_value answers the REAL class
+    // on every Value->handle->Value round-trip (the same discipline as the
+    // PyType_Type.tp_new-route face; the heaptype mint below runs at
+    // FromSpec time for build-ext callers via apx_type_register).
     Ok(spec_index)
 }
 

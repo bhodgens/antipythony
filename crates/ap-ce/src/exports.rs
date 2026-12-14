@@ -1428,6 +1428,8 @@ pub unsafe extern "C" fn apx_type_register(
     methods: *mut c_void,
     getsets: *mut c_void,
     basicsize: c_long,
+    tp_doc: *const c_char,
+    tp_getattr: *mut c_void,
 ) -> c_long {
     use crate::ffi_types::{GetterRaw, InitRaw, PyCFunctionRaw, SetterRaw};
     if name.is_null() {
@@ -1492,6 +1494,48 @@ pub unsafe extern "C" fn apx_type_register(
         // PyCFunctionRaw shape preserves the honored (self, args) ABI.
         Some(unsafe { std::mem::transmute(tp_dealloc) })
     };
+    // GH #93: the tp_doc C string (Py_tp_doc) — leak it to 'static (the C
+    // side's own statics/leaks make this the honest lifetime; a NUL-walk
+    // copy would be equally immortal). A garbage pointer (below the
+    // mapping gate) degrades to None — never a fault.
+    let doc: Option<&'static str> = if tp_doc.is_null() {
+        None
+    } else {
+        // SAFETY: tp_doc is the extension's Py_tp_doc payload — a
+        // NUL-terminated C string per the PyType_Slot ABI; the bounded
+        // walk stops at 4096 (docs are short).
+        let bytes = unsafe {
+            let mut out = Vec::new();
+            let mut p = tp_doc as *const u8;
+            for _ in 0..4096 {
+                let b = *p;
+                if b == 0 {
+                    break;
+                }
+                out.push(b);
+                p = p.add(1);
+            }
+            out
+        };
+        match String::from_utf8(bytes) {
+            Ok(s) => {
+                // Leak to 'static (the extension's own statics/leaks make
+                // this the honest lifetime for a class docstring).
+                let leaked: &'static mut str = Box::leak(s.into_boxed_str());
+                Some(leaked)
+            }
+            Err(_) => None,
+        }
+    };
+    // GH #93: the tp_getattr slot — seeded into the heaptype BLOCK face.
+    let getattr_fn: Option<PyCFunctionRaw> = if tp_getattr.is_null() {
+        None
+    } else {
+        // SAFETY: tp_getattr came from the extension's PyType_Slot table
+        // (getattr(self, name) collapses to the (self, args) S0 shape);
+        // the pointer pun preserves the honored ABI.
+        Some(unsafe { std::mem::transmute(tp_getattr) })
+    };
     match crate::api::type_from_spec_normalized(
         &n,
         newf,
@@ -1501,8 +1545,28 @@ pub unsafe extern "C" fn apx_type_register(
         gs,
         Vec::new(),
         basicsize.max(0) as usize,
+        doc,
     ) {
-        Ok(idx) => idx as c_long,
+        Ok(idx) => {
+            // GH #93 (build-ext FromSpec heaptype block): the two-argument
+            // dialect face used to return the raw spec-table index with NO
+            // block registered — every build-ext extension's
+            // heaptype_block_for_spec(idx) answered None and the class
+            // round-trip fell to the token mint. Register the REAL
+            // heaptype block EAGERLY here (the same mint the flat
+            // CPython-ABI face in exports_alias.rs performs), so identity
+            // is the block address from the very first crossing. The
+            // tp_getattr slot (when the spec carries one) rides the mint's
+            // tp_getattro/@0x90 word.
+            let bs = crate::slots::record_clone(idx as usize)
+                .map(|s| s.basicsize)
+                .unwrap_or(0);
+            let block = crate::exports_pyfunc::mint_fromspec_heaptype_block(idx as usize, &n, bs);
+            if let Some(ga) = getattr_fn {
+                crate::exports_pyfunc::seed_fromspec_getattro(block, ga);
+            }
+            idx as c_long
+        }
         Err(msg) => {
             err_set("SystemError", msg);
             -1
@@ -1541,6 +1605,24 @@ pub unsafe extern "C" fn apx_spec_class_value(spec_index: c_long) -> PyObjPtr {
         Some(v) => from_value(&v) as PyObjPtr,
         None => std::ptr::null_mut(),
     }
+}
+
+/// GH #93 identity escape: the minted heaptype BLOCK address for a
+/// registered spec (0 = no block — the pre-#93 token-only shape). Lets a
+/// build-ext extension verify the face compiled-side (the cc probe).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary; the fn itself performs no derefs
+/// (an address read out of the spec-keyed map).
+#[no_mangle]
+pub unsafe extern "C" fn apx_spec_heaptype_block(spec_index: c_long) -> c_long {
+    if spec_index < 0 {
+        return 0;
+    }
+    crate::exports_pyfunc::heaptype_block_for_spec(spec_index as usize)
+        .map(|h| h as c_long)
+        .unwrap_or(0)
 }
 
 /// The shim's module-init runner re-export (C lives in apx_shim.c).

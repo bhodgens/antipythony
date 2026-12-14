@@ -1914,8 +1914,14 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // the class object C holds and the Value the runtime
                     // holds are the same PyObject). The token mint below is
                     // dead code kept for the pre-block fallback shape only.
-                    if let Some(block) = crate::exports_pyfunc::heaptype_block_for_spec(idx) {
-                        return block;
+                    // GH #93 (t5-scalar leak guard): DType-class-named
+                    // specs answer the SINGLETON descr instead of the block
+                    // — the same posture the pre-block token mint kept for
+                    // the numpy chains.
+                    if !name.ends_with("DType") && !name.ends_with("DTypeMeta") {
+                        if let Some(block) = crate::exports_pyfunc::heaptype_block_for_spec(idx) {
+                            return block;
+                        }
                     }
                     // gh #100 ROOT FIX round 2: the C-walk face of a Type
                     // token IS a PyTypeObject to foreign code — pybind's

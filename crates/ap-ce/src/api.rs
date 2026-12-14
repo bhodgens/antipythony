@@ -355,6 +355,7 @@ pub fn type_from_spec_normalized(
     getsets: Vec<(String, Option<GetterRaw>, Option<SetterRaw>)>,
     bases: Vec<ap_obj::value::Value>,
     basicsize: usize,
+    tp_doc: Option<&'static str>,
 ) -> Result<usize, String> {
     // tp_new is PyCFunction-shaped on S0 (PyType_Slot stores void*; the
     // generic new signature reduces to (cls, args) with kwds NULL — the
@@ -393,6 +394,7 @@ pub fn type_from_spec_normalized(
             .collect(),
         bases,
         basicsize,
+        tp_doc,
     )
 }
 
