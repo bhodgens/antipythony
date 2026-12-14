@@ -841,7 +841,15 @@ pub const GUARD_FAIL_SENTINEL: i64 = i64::MIN;
 pub extern "C" fn h_slot_smi_v(ctx: &mut ExecCtx, idx: u32) -> i64 {
     match &ctx.slots[idx as usize] {
         Value::Int(ap_obj::Int::Smi(s)) => *s,
-        _ => GUARD_FAIL_SENTINEL,
+        _ => {
+            if seamdbg() {
+                eprintln!(
+                    "[SEAMDBG] slot_smi_v FAIL slot{idx} val={:?}",
+                    ctx.slots[idx as usize]
+                );
+            }
+            GUARD_FAIL_SENTINEL
+        }
     }
 }
 
@@ -1788,7 +1796,13 @@ fn dict_smirow_probe() -> Option<&'static SmiRowProbe> {
 /// it reproduces the canonical form the rest of the runtime would mint.
 #[export_name = "apjit_h_subscript_dict_t"]
 pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst: u32) -> i64 {
+    if seamdbg() {
+        eprintln!("[SEAMDBG] subscript_t obj={obj} key={key} dst={dst}");
+    }
     let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        if seamdbg() {
+            eprintln!("[SEAMDBG] subscript_t NONDICT slot{obj}");
+        }
         return GUARD_FAIL_SENTINEL;
     };
     // Stage B': the key domain is the FULL i64 register — no range gate.
@@ -1978,6 +1992,51 @@ pub extern "C" fn h_dict_get_bit_t(
     }
 }
 
+/// The BARE `v = d.get(k[, dv])` VALUE typed seam (leaf 03-b): ONE probe
+/// over the RAW i64 key register answering the VALUE (not the IsNone bit).
+/// HIT with an i64-magnitude int value → the raw i64 (the SSA register)
+/// + write-through boxing; TIER1_GET_STEPS advances. Every other answer —
+/// miss (get semantics: the default/None is a legal VALUE the unboxed
+/// register cannot carry), None-valued entry, non-dict receiver, seam
+/// unwired — returns GUARD_FAIL_SENTINEL → the twin recomputes the block
+/// boxed-exact and the None/default flows exactly. #172-safe by
+/// construction (the raw i64 terminal is the same reader the subscript
+/// seam uses; int keys cannot dispatch user __hash__).
+#[export_name = "apjit_h_dict_get_val_t"]
+pub extern "C" fn h_dict_get_val_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let f = DICT_GET_VAL_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key, dst, ctx) {
+        Ok(v) => {
+            TIER1_GET_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            v
+        }
+        Err(()) => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// Host bare-get VALUE body (ap-run's raw terminal, leaf 03-b). Hit with
+/// an i64-magnitude int value → Ok(raw) + write-through the stored boxed
+/// handle. Everything else (miss/None/non-int value/non-dict) → Err(())
+/// → the caller's sentinel → twin (exact).
+pub type HostDictGetVal =
+    fn(o: &ap_obj::value::Value, key: i64, dst_slot: u32, ctx: &mut ExecCtx) -> Result<i64, ()>;
+
+static DICT_GET_VAL_FN: std::sync::RwLock<Option<HostDictGetVal>> = std::sync::RwLock::new(None);
+
+/// Install the bare-get VALUE body (ap-run at JIT init; gated by
+/// APX_NO_RAW_GET — the same switch that gates the bit body's install).
+pub fn set_host_dict_get_val(f: Option<HostDictGetVal>) {
+    if let Ok(mut g) = DICT_GET_VAL_FN.write() {
+        *g = f;
+    }
+}
+
 /// `x is None` / `x is not None` (tier-1 loop-body leaf): the boxed
 /// baseline arm. The SAME identity surface h_compare's CMP_IS/CMP_ISNOT
 /// arm uses (`a_ptr_eq`), negated for `is not` — byte-identical with the
@@ -2088,6 +2147,7 @@ pub fn set_host_dict_get_bit(f: Option<HostDictGetBit>) {
 #[export_name = "apjit_h_dict_get"]
 pub extern "C" fn h_dict_get(
     ctx: &mut ExecCtx,
+    slot: u32,
     obj: u32,
     k: u32,
     dv: u32,
@@ -2144,6 +2204,10 @@ pub extern "C" fn h_dict_get(
     }
     match result {
         Ok(v) => {
+            // PC stage 3 leaf 03-b: record the (obj_tag, key_tag) pair on
+            // success — the value feedback site the bare-get typing arm
+            // probes (same discipline as h_subscript's Stage-A record).
+            ic_record_tag(ctx, slot, &o, Some(&key));
             ctx.slots[dst as usize] = v;
             0
         }

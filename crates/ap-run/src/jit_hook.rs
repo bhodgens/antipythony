@@ -809,6 +809,31 @@ pub fn init_tier(explicit: Option<&str>) {
                 }
             },
         ));
+        // PC stage 3 leaf 03-b: the BARE-get VALUE body (h_dict_get_val_t's
+        // callee). The raw i64 terminal ONLY: hit with an i64-magnitude
+        // int value → Ok(raw) + write-through the stored boxed handle;
+        // every miss/None/non-int value → Err(()) → the caller's sentinel
+        // → the twin (get semantics: None/default are legal answers the
+        // unboxed register cannot carry — the twin recomputes the block
+        // boxed-exact and the value flows). The probe rides the same
+        // get_i64_raw_unboxed terminal the subscript seam uses (the #176
+        // identity band + the whole-domain hash_i64 fallback inside).
+        ap_codegen_native::runtime::set_host_dict_get_val(Some(|o, key, dst_slot, ctx| {
+            let ap_obj::value::Value::Dict(d) = o else {
+                return Err(());
+            };
+            let h = ap_obj::hash::hash_i64(key) as u64;
+            match d.get_i64_raw_unboxed(key, h) {
+                ap_obj::dict::RawI64Get::Hit(raw, boxed) => {
+                    ctx.slots[dst_slot as usize] = boxed;
+                    Ok(raw)
+                }
+                // Miss (get: None is the legal answer — twin serves it
+                // boxed) / abstain (undecidable entry class, #172/#175 —
+                // twin owns the exact verdict).
+                _ => Err(()),
+            }
+        }));
     }
     // P09 tier-1 Stage B: the GUARDED smi-key dict read/write (the typed
     // region's dict-subscript members). Both bodies run the #172-safe
