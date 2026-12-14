@@ -209,7 +209,9 @@ Output: APPROVED or a list of specific gaps.
 | 02-iternext-seam.md | COMPLETE (disclosed-partial) | 2 | T1+T2 GREEN (harness Mono(Dict,Other) tag fix, zero prod changes); T3 disclosed-partial = executable pin, root cause traced (infer.rs:168 SmiLocal-all + regions[0]-only emitter; liveness not exactness); landed fc23ccf7. Fix rides leaf 03-b |
 | 03-region-admission.md | COMPLETE (partial per time-box) | 1 | landed 4e2956d2: C4 env seam + C3 wiring (Call+DictGet arms, fail-closed C1) + harness desugar fix. Remaining REDs traced: (a) fused formation needs Mono(Dict,IntI64) VALUE feedback site + bare-get emitter seam (new surface) -> 03-b; (b) t3 premise falsified (shared one-shot stepper makes hit==4 unreachable; fast==twin==0 byte-exact) -> 03-b harness fix. 17 suites/138 passed byte-identical both switch states |
 | 04-deopt-keying.md | COMPLETE | 1 | landed 6cd74818 |
-| 05-gates-bench.md | PENDING | 0 | Wave D - bench record carries the disclosed partials |
+| 05-gates-bench.md | COMPLETE | 1 | landed 5194ff65: gates byte-identical both switch states (33 bins, 216p/2f = the disclosed partials exactly), pc_s3 bench record DISCLOSED MISS (93.6 vs 95.7 noise; root cause = no DictGet feedback site + no bare-get value seam, confirmed source+runtime; claim parity 419328; default route byte-flat) |
+
+STAGE-3 SCOPE STATUS: COMPLETE. All 6 children landed on main. Disclosed partials + follow-ups: leaf 03-b (Mono(Dict,IntI64) value feedback site + bare-get emitter seam + t3 harness stepper fix) carries the remaining fused-formation REDs and the measured-band question.
 
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS |
 IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED
