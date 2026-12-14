@@ -462,6 +462,10 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 // the 0x78-stride overlap — and CFLOAT's +0x8 is one of
                 // the words this walk-band face re-asserts).
                 crate::state::set_numpy_image_base(base);
+                // t5-scalar R39: prime the immortal singletons BEFORE any
+                // numpy code runs (GetDefaultIdentity hands the raw static
+                // to BYTE_setitem with no runtime face in between).
+                crate::state::prime_immortal_singletons();
                 crate::state::wire_numpy_walk_band_tails();
                 crate::state::wire_numpy_static_descr_tails();
                 crate::state::anchor_numpy_common_cache_early(base, trace);

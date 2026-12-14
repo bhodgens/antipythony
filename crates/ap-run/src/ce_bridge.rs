@@ -379,16 +379,45 @@ fn seed_cast_info_loop_slot(trace: bool) {
                 "[t5scalar] LONG_Descr live: w0={w0:#x} ob_type(+8)={w8:#x} TypeFull+0x10={tf10:#x}"
             );
         }
+        // t5-scalar R39 — THE GATE WIDEN + TypeFull TAIL WIRE (same-instant
+        // lldb decode this round): Pack's SECOND hop (PyArray_Pack+188
+        // `ldr x8,[x8,#0x30]`, x22 = the discover result = the LONG static
+        // itself) walks [[LONG+8]+0x3c8]+0x30. The OLD gate treated an
+        // ALIGNED HEAP ob_type word (numpy's live WRAPPED Int64 DTypeMeta —
+        // exactly what dtypemeta_wrap's Py_SET_TYPE leaves there) as
+        // implausible and OVERWROTE it with &PyArrayDescr_TypeFull, whose
+        // +0x3c8 is 0 — Pack's second hop then loaded NULL and faulted at
+        // +188 (the entire classified stop; the trace line "face(f):
+        // descr ob_type repaired 0x… -> TypeFull" fired 3/3 right before
+        // it). Widen: an aligned heap pointer IS numpy's product — keep it.
         let in_img = w8 >= base && w8 < base + 0x400000;
+        let heap_meta = w8 > 0x10000 && w8 & 0x7 == 0 && !in_img;
         let plausible_type = in_img && w8 & 0x7 == 0;
-        if !plausible_type {
+        if !plausible_type && !heap_meta {
             let tf = base + 0x301510; // nm-TRUE &PyArrayDescr_TypeFull
             std::ptr::write_unaligned((ld + 0x8) as *mut u64, tf as u64);
+            // R39: TypeFull's +0x3c8 is 0 in the file and numpy never fills
+            // it (the wrap targets the descr, not the base type) — wire the
+            // walk shell so the second hop through THIS word stays live.
+            let (wmeta, _) = ap_ce::state::numpy_walk_shells();
+            let tfc8 = tf + 0x3c8;
+            let cur = unsafe { std::ptr::read_unaligned(tfc8 as *const usize) };
+            if cur == 0 && wmeta > 0x10000 {
+                // SAFETY: tf+c8 inside numpy's mapped writable __DATA (the
+                // static type band; the same store class as the R15 faces).
+                unsafe {
+                    std::ptr::write_unaligned(tfc8 as *mut u64, wmeta as u64);
+                }
+            }
             if trace {
                 eprintln!(
-                    "[t5scalar] face(f): descr ob_type repaired {w8:#x} -> {tf:#x} (TypeFull+0x10={tf10:#x})"
+                    "[t5scalar] face(f): descr ob_type repaired {w8:#x} -> {tf:#x} (TypeFull+0x10={tf10:#x}, +3c8 -> shell {wmeta:#x})"
                 );
             }
+        } else if trace && heap_meta {
+            eprintln!(
+                "[t5scalar] R39 face(f) widened: ob_type={w8:#x} heap wrapped-meta KEPT (in_img={in_img})"
+            );
         }
     }
     // SAFETY: ld is numpy's mapped image; the read is the same chain the

@@ -271,6 +271,20 @@ pub fn py_true() -> CeHandle {
     singleton_handle(&_Py_TrueStruct, CeKind::Bool)
 }
 
+/// t5-scalar R39 — THE SINGLETON PRIME (this round's machine-grounded
+/// decode): numpy's GetDefaultIdentity (get_initial_from_ufunc+0x5c) hands
+/// the RAW exported static (`&_Py_TrueStruct`) straight to BYTE_setitem
+/// with NO runtime face in between — the ob_type word is whatever the
+/// const static carries (0) unless py_true() happened to run first. The
+/// +0xab type-flag probe on ob_type=0 faulted at 0xab (BYTE_setitem+32,
+/// 3/3). PRIME all three singletons' ob_type words eagerly; idempotent
+/// (singleton_handle re-stores the same cell) and callers keep working.
+pub fn prime_immortal_singletons() {
+    let _ = singleton_handle(&_Py_NoneStruct, CeKind::None);
+    let _ = singleton_handle(&_Py_TrueStruct, CeKind::Bool);
+    let _ = singleton_handle(&_Py_FalseStruct, CeKind::Bool);
+}
+
 pub fn py_false() -> CeHandle {
     singleton_handle(&_Py_FalseStruct, CeKind::Bool)
 }
@@ -1514,9 +1528,29 @@ pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
     unsafe {
         std::ptr::write_unaligned(blk as *mut u64, entry as u64);
     }
+    // t5-scalar R39 — THE +0x30 SETITEM SEED. Same-instant lldb ground
+    // truth (this round, the Pack+188 `ldr x8,[x8,#0x30]` stop with x8=0):
+    // Pack's SECOND hop reads [dt_slots+0x30] off the SAME repaired block —
+    // numpy's real dt_slots carry the setitem fn there (the R16 ground
+    // truth: Pack transfers through slots[0] discover AND slots[0x30]
+    // setitem), but the wrap-copy block numpy memcpy'd here carries +0x30
+    // = 0 on our image. Seed it from the REAL _pylongdtype_slots static
+    // (the same store the walk shells' R16 seed performs). Exact-word-free:
+    // only written right after OUR word0 repair, so a block numpy rewrote
+    // concurrently is never touched.
+    let slots_static = base + 0x2ffd78;
+    let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
+    if setitem > 0x10000 && setitem & 0x7 == 0 {
+        // SAFETY: blk+0x30 is inside the same heap block the word0 store
+        // above already wrote (numpy's own allocation, the 0x3e8-byte
+        // dt_slots copy — its +0x30 slot is exactly what Pack reads).
+        unsafe {
+            std::ptr::write_unaligned((blk + 0x30) as *mut u64, setitem as u64);
+        }
+    }
     if trace {
         eprintln!(
-            "[descr-wire] LONG-tail heap block word0 repaired: blk={blk:#x} {w0:#x} -> discover entry {entry:#x}"
+            "[descr-wire] LONG-tail heap block word0 repaired: blk={blk:#x} {w0:#x} -> discover entry {entry:#x} setitem={setitem:#x}"
         );
     }
     true
@@ -1571,6 +1605,18 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
         if tagged && in_discover {
             unsafe {
                 std::ptr::write_unaligned(blk as *mut u64, entry as u64);
+            }
+            // t5-scalar R39 — the +0x30 setitem seed (twin of the LONG
+            // face's seed above): Pack's second hop reads [dt_slots+0x30]
+            // off EVERY repaired band block.
+            let slots_static = base + 0x2ffd78;
+            let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
+            if setitem > 0x10000 && setitem & 0x7 == 0 {
+                // SAFETY: blk+0x30 inside the same repaired heap block (the
+                // 0x3e8-byte dt_slots copy; +0x30 is Pack's setitem slot).
+                unsafe {
+                    std::ptr::write_unaligned((blk + 0x30) as *mut u64, setitem as u64);
+                }
             }
             n += 1;
         }
