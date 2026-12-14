@@ -78,9 +78,28 @@ parent (deleg_9cec48c0 wave 1, deleg_a528f893 wave 2).
   700142ac verified before+after, all suites at baseline.
 - gh #381 filed (Linux port, 33-error table) - handoff item 1.
 
-## Handoff completion (2026-12-12) + post-handoff round 1
+## Handoff completion (2026-12-12) + post-handoff rounds 1-2
 
-Post-handoff round LANDED (2026-12-13):
+PC STAGE 3 COMPLETE (2026-12-13, plan tree plans/pc-stage3-region-loop/):
+- All 6 children landed on main: gate tests (aa10da27), C1 predicate
+  (783ac891), DeoptKey (6cd74818), iternext-seam close-out (fc23ccf7),
+  Wave C wiring + kill-switch seam (4e2956d2), Wave D gates+bench
+  (5194ff65), tracking close-out (98f2220b).
+- Verdict DISCLOSED MISS on the band: fused shape 93.6 vs 95.7 baseline
+  (noise) / CPython 37.9 (row ~0.40x). Root cause confirmed source+runtime:
+  no DictGet VALUE feedback site + infer.rs has no DictGet typing arm +
+  bare-get emitter seam absent (h_dict_get_bit_t = IsNone bit only) ->
+  compile_tier1 returns None on the production shape; unit pins pass on
+  synthetic Mono snapshots only.
+- Kill-switch A/B: byte-identical both states, 33 bins/216p/2f (the 2 REDs
+  are exactly the disclosed partials). gh222 17/17, stdlib 60/60,
+  pp2/loopbody/smirow green. Claim parity 419328 both legs.
+- FOLLOW-UP LEAF 03-B (priced, exact requirements in tracking table):
+  Mono(Dict,IntI64) VALUE feedback site + bare-get emitter VALUE seam +
+  t3 harness independent-steppers fix. These unlock fused formation on
+  production shapes.
+
+Post-handoff round 1 (2026-12-13):
 - gh #391 fixed + CLOSED: fast_bound_mint dotted func-wired markers
   for dict/list/set families (00619dde; gh #389 family closure).
   Pushed through main (94de2023 lineage). gh222 17/17.
