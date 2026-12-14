@@ -394,6 +394,37 @@ pub fn mono_dict_global_site(func: &Func, inst: &crate::cfg::Inst) -> bool {
     s.state == FeedbackState::Mono && matches!(s.tags, Some((TypeTag::Dict, _)))
 }
 
+/// Leaf 03-b: whether this LoadGlobal's dst temp feeds ONLY the IterNew
+/// iterable position within its own block (the `for k in _KEYS` head
+/// mint; temps are block-local — one pass). A same-block dict-operand
+/// read or any other consumption rejects (the dict-operand lever owns
+/// that route; this arm is the pure iterable-mint route only).
+fn global_feeds_iter_new_only(block: &crate::cfg::Block, inst: &crate::cfg::Inst) -> bool {
+    let Inst::LoadGlobal(_, dst) = inst else {
+        return false;
+    };
+    let mut seen = false;
+    for i in &block.insts {
+        if std::ptr::eq(i, inst) {
+            seen = true;
+            continue;
+        }
+        if !seen {
+            continue;
+        }
+        match i {
+            Inst::IterNew(o, _) if o.0 == dst.0 => {}
+            Inst::IterNew(s, _) if s.0 == dst.0 => {}
+            other => {
+                if inst_reads_temp(other, dst.0) {
+                    return false;
+                }
+            }
+        }
+    }
+    seen
+}
+
 /// Whether this LoadGlobal's dst temp feeds ONLY Subscript/DictGet obj
 /// operands within its own block (temps are block-local — the statement-
 /// tree lowering defines and consumes each temp in one block).
@@ -494,7 +525,21 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo, fused_ctx: Option<&R
             // route: the load itself raises NameError → twin continuation
             // at the block (exact).
             Inst::LoadGlobal(..) => {
-                if !mono_dict_global_site(func, inst) || !global_feeds_dict_operands(block, inst) {
+                // Leaf 03-b: the ITERABLE side of a fused-loop head (the
+                // `_KEYS` LoadGlobal feeding IterNew) has NO dict-lever
+                // snapshot — the module-level probe shapes (`for k in
+                // _KEYS`) died exactly here: mono_dict_global_site reads
+                // an Empty cell for a list-valued global and the head
+                // chain never formed. Admit when EITHER the dict-operand
+                // lever holds (the receiver route, unchanged) OR the
+                // dst feeds ONLY an IterNew in this block (the iterable
+                // route: a pure read — the twin re-runs the load and the
+                // IterNew precedent (failed mint mints nothing) owns
+                // re-run safety; the per-access Dict tag re-checks stay
+                // on the seams, which never see this temp).
+                let dict_lever = global_feeds_dict_operands(block, inst);
+                let iterable_mint = global_feeds_iter_new_only(block, inst);
+                if !dict_lever && !iterable_mint {
                     return false;
                 }
             }
@@ -1040,23 +1085,28 @@ impl RegionCtx {
                         .is_some_and(|s| dict_slots.contains(&s))
                     && self.temp_read_only_as_get_obj(obj.0)
             }
-            // Family C (leaf 03-b): receiver = a MONO(Dict,_) GLOBAL load
-            // whose temp feeds ONLY Subscript/DictGet obj operands — the
-            // exact LoadGlobal dict-operand lever (mono_dict_global_site +
-            // global_feeds_dict_operands) the region admission already
-            // runs for the Subscript/DictGet obj position. The typed seams
-            // re-check the Dict tag PER ACCESS (a rebinding side-exits to
-            // the twin, exact), so the admission is as sound as the
-            // existing lever; without it the p09 get row (a module-global
-            // receiver) never admits.
-            Some(Inst::LoadGlobal(..)) if self.def_block_of(obj.0).is_some_and(|bi| {
-                let blk = &self.func.blocks[bi];
-                blk.insts.iter().any(|i| {
-                    matches!(i, Inst::LoadGlobal(_, d) if d.0 == obj.0)
-                        && crate::region::mono_dict_global_site(&self.func, i)
-                        && global_feeds_dict_operands(blk, i)
-                })
-            }) => true,
+            // Family C (leaf 03-b): receiver = a GLOBAL load whose temp
+            // feeds ONLY Subscript/DictGet obj operands AND whose own
+            // site feedback proved a dict-ish receiver
+            // (mono_dict_global_site — the SAME gate the region-body
+            // LoadGlobal admission runs). The typed seams re-check the
+            // Dict tag PER ACCESS (a rebinding side-exits to the twin,
+            // exact); without this arm the p09 get row (a module-global
+            // receiver) never admits. Fail-closed: a global whose site
+            // cell never proved Dict-valued stays out (the
+            // reject_global_receiver pin).
+            Some(Inst::LoadGlobal(..))
+                if self.def_block_of(obj.0).is_some_and(|bi| {
+                    let blk = &self.func.blocks[bi];
+                    blk.insts.iter().any(|i| {
+                        matches!(i, Inst::LoadGlobal(_, d) if d.0 == obj.0)
+                            && crate::region::mono_dict_global_site(&self.func, i)
+                            && global_feeds_dict_operands(blk, i)
+                    })
+                }) =>
+            {
+                true
+            }
             _ => false,
         }
     }
@@ -1746,6 +1796,13 @@ fn temp_reads_all_non_obj(func: &Func, region: &TypedRegion, t: u32) -> bool {
                         return false;
                     }
                 }
+                // Leaf 03-b: a bare-get DictGet's dst feeding an AugOp in
+                // the SAME block does not read the obj temp — the obj
+                // position check above already covered DictGet (the `o`
+                // arm); this arm is here for symmetry with the dict-operand
+                // lever's acceptance of AugOp consumers of the RESULT, not
+                // the obj. No widening: the default arm below still rejects
+                // any other non-obj read.
                 other => {
                     if inst_reads_temp(other, t) {
                         return false;
@@ -2206,17 +2263,56 @@ mod fused_call_shape_pins {
     }
 
     /// REJECT: the exact admit-1 shape with the receiver as a MODULE
-    /// GLOBAL (LoadGlobal-produced temp — not a provable local dict
-    /// slot); and the kill-switch state forces false (C4 revert check
+    /// GLOBAL whose load does NOT carry the dict-lever classification
+    /// (the global's site snapshot is Mono(IntI64, IntI64) — NOT a
+    /// dict-valued global read, so mono_dict_global_site false and the
+    /// global_feeds_dict_operands structural lever absent: this body's
+    /// load feeds ONLY the DictGet obj, but the FEEDBACK lever
+    /// (mono_dict_global_site) is the gate leaf 03-b's Family C arm
+    /// requires — a global whose cell never proved Dict-valued stays
+    /// out); and the kill-switch state forces false (C4 revert check
     /// from the pins).
     #[test]
     fn reject_global_receiver_and_kill_switch() {
+        // The pin body's D global must NOT carry a Mono(Dict, _) site
+        // snapshot AND the keys-global load must stay non-dict too (both
+        // LoadGlobal sites Empty). Family C's structural lever
+        // (global_feeds_dict_operands) alone does NOT admit: the pin
+        // asserts the FAIL-CLOSED shape where the site feedback never
+        // proved the global is a dict.
         let func = lower(&["keys"], for_loop_global_receiver_body());
-        let ctx = ctx_for(&func);
+        // overwrite the LoadGlobal site snapshots with NON-dict cells
+        use crate::clif::{specializable, SiteKind};
+        use crate::feedback::{CellSnapshot, FeedbackState, TypeTag};
+        let snaps: Vec<CellSnapshot> = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| specializable(i).is_some())
+            .map(|i| match specializable(i) {
+                Some(SiteKind::LoadGlobal) => CellSnapshot {
+                    state: FeedbackState::Empty,
+                    tags: None,
+                },
+                Some(SiteKind::Subscript | SiteKind::LoadAttr | SiteKind::DictGet) => {
+                    CellSnapshot {
+                        state: FeedbackState::Mono,
+                        tags: Some((TypeTag::Dict, TypeTag::IntI64)),
+                    }
+                }
+                _ => CellSnapshot {
+                    state: FeedbackState::Mono,
+                    tags: Some((TypeTag::IntI64, TypeTag::IntI64)),
+                },
+            })
+            .collect();
+        set_region_snapshots(snaps.clone());
+        let info = infer(&func, &snaps);
+        let ctx = RegionCtx::for_function(&func, &info);
         let inst = first_dictget(&func);
         assert!(
             !call_eligible_in_fused_loop(&inst, &ctx),
-            "C1 must reject a get whose receiver is a global (no provable local dict slot)"
+            "C1 must reject a get whose receiver global never proved dict-valued"
         );
         // C4: the switch forces the predicate false even for the admit
         // shape (guarded — the process-global switch is restored).

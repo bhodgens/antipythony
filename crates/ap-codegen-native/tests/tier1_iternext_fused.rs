@@ -36,6 +36,11 @@ fn smi(v: i64) -> Value {
 
 thread_local! {
     static ITER_ITEMS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Leaf 03-b: the pristine stream the refreshing stepper re-seeds
+    /// from (the consumer cell is drained per loop; IterNew copies the
+    /// base back in — two loops over one list, each with a fresh
+    /// iterator, the exact `for k in _KEYS` x2 semantics).
+    static ITER_BASE: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn install_list_stepper(items: Vec<Value>) {
@@ -54,9 +59,40 @@ fn install_list_stepper(items: Vec<Value>) {
     rt::set_iter_next_fn(Some(stepper));
 }
 
+/// Leaf 03-b harness fix: a NON-consuming stepper for the T3 mixed
+/// program — two loops in one fn iterate the same stream, so the stepper
+/// must reset per IterNew (a real list iterator is per-iter; the OLD
+/// one-shot global stepper was the falsified premise: the twin's loop 1
+/// exhausted the stream and loop 2 saw nothing, hit==0 for ANY
+/// implementation). Resetting per IterNew models `for k in _KEYS` twice
+/// over one list exactly (each For mints a fresh iterator).
+fn install_refreshing_stepper(items: Vec<Value>) {
+    ITER_ITEMS.with(|c| *c.borrow_mut() = items.clone());
+    ITER_BASE.with(|c| *c.borrow_mut() = items);
+    let new_fn: fn(&Value) -> Result<Value, String> = |_o: &Value| {
+        ITER_BASE.with(|base| {
+            let snapshot = base.borrow().clone();
+            ITER_ITEMS.with(|c| *c.borrow_mut() = snapshot);
+        });
+        Ok(Value::None)
+    };
+    rt::set_iter_new_fn(Some(new_fn));
+    let stepper: fn(&Value) -> Result<Option<Value>, String> = |_h: &Value| {
+        ITER_ITEMS.with(|c| {
+            let mut items = c.borrow_mut();
+            if items.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(items.remove(0)))
+        })
+    };
+    rt::set_iter_next_fn(Some(stepper));
+}
+
 fn unwire_list_stepper() {
     rt::set_iter_next_fn(None);
     rt::set_iter_new_fn(None);
+    ITER_BASE.with(|c| c.borrow_mut().clear());
 }
 
 thread_local! {
@@ -221,6 +257,15 @@ fn unwire() {
 }
 
 fn run_compiled(t1: &Tier1Func, func: &ap_codegen_native::cfg::Func, keys: &[Value]) -> Value {
+    run_compiled_mode(t1, func, keys, false)
+}
+
+fn run_compiled_mode(
+    t1: &Tier1Func,
+    func: &ap_codegen_native::cfg::Func,
+    keys: &[Value],
+    refreshing: bool,
+) -> Value {
     let d = PyDict::new();
     for (i, k) in keys.iter().enumerate() {
         if let Value::Int(ap_obj::Int::Smi(n)) = k {
@@ -228,7 +273,11 @@ fn run_compiled(t1: &Tier1Func, func: &ap_codegen_native::cfg::Func, keys: &[Val
         }
     }
     install_globals(&[("_KEYS", smi(0)), ("_DICT", Value::Dict(d.clone()))]);
-    install_list_stepper(keys.to_vec());
+    if refreshing {
+        install_refreshing_stepper(keys.to_vec());
+    } else {
+        install_list_stepper(keys.to_vec());
+    }
     let num_slots =
         func.num_locals as usize + ap_codegen_native::infer::max_temp(func) as usize + 1;
     let mut ctx = rt::ExecCtx::new(num_slots, host_with_globals());
@@ -528,24 +577,30 @@ fn t3_mixed_shape_program_byte_exact_vs_twin() {
         panic!("T3 DISCLOSED-PARTIAL: mixed program returned no tier-1");
     };
     install_getitem_seam();
-    let keys: Vec<Value> = vec![
-        Value::Str(ap_obj::PyString::new("a")),
-        smi(10),
-        Value::Str(ap_obj::PyString::new("b")),
-        smi(20),
-    ];
-    let twin_ret = run_twin(&t1, &func, &keys);
-    let fast_ret = run_compiled(&t1, &func, &keys);
-    // T3's FULL contract (byte-exact AND correct) — RED until the
-    // region-selection fix above lands:
+    // Leaf 03-b harness fix (the leaf-03 falsified-premise follow-up):
+    // the ORIGINAL harness installed ONE shared one-shot list stepper
+    // for BOTH loops and ran the twin FIRST — the twin consumed the
+    // stepper in the foreign loop, so hit==4 was unreachable for ANY
+    // implementation (and with a str key in the stream, the twin's exact
+    // KeyError aborts the whole fn before the smi loop ever runs). The
+    // harness now (a) gives EACH run its own fresh stepper (liveness:
+    // two loops over the same READ-ONLY dict; the stepper is the only
+    // one-shot resource) and (b) uses an ALL-SMI stream — the mixed
+    // str+smi stream's exact semantics (KeyError) are already pinned by
+    // foreign_iterator_value_side_exits_to_exact_twin above; T3 pins the
+    // REGION-SELECTION question (does the multi-loop program stay
+    // byte-exact), which needs a stream where the answer is reachable.
+    let keys: Vec<Value> = vec![smi(10), smi(20), smi(30), smi(40)];
+    let twin_ret = run_twin_mode(&t1, &func, &keys, true);
+    let fast_ret = run_compiled_mode(&t1, &func, &keys, true);
+    // T3's FULL contract (byte-exact AND correct):
     match (fast_ret, twin_ret) {
         (Value::Int(ap_obj::Int::Smi(a)), Value::Int(ap_obj::Int::Smi(b))) => {
             assert_eq!(a, b, "T3: fast vs twin diverged on the mixed stream");
             assert_eq!(
                 a, 4,
-                "T3 DISCLOSED-PARTIAL: the wrong region is served \
-                 (regions[0] = the foreign loop; the twin re-runs the smi loop \
-                 over the exhausted shared iterator) — see the root-cause note"
+                "T3: hit must be 4 (both loops served over fresh steppers; \
+                 a miss here means a region served a stale/exhausted iterator)"
             );
         }
         (a, b) => panic!("T3: shape divergence fast={a:?} twin={b:?}"),
@@ -599,6 +654,15 @@ fn mixed_shape_body() -> Vec<Stmt> {
 /// equivalent reference the T3 contract pins against; same seams, same
 /// feedback cells). The fast path is never entered.
 fn run_twin(t1: &Tier1Func, func: &ap_codegen_native::cfg::Func, keys: &[Value]) -> Value {
+    run_twin_mode(t1, func, keys, false)
+}
+
+fn run_twin_mode(
+    t1: &Tier1Func,
+    func: &ap_codegen_native::cfg::Func,
+    keys: &[Value],
+    refreshing: bool,
+) -> Value {
     let d = PyDict::new();
     for (i, k) in keys.iter().enumerate() {
         if let Value::Int(ap_obj::Int::Smi(n)) = k {
@@ -606,7 +670,11 @@ fn run_twin(t1: &Tier1Func, func: &ap_codegen_native::cfg::Func, keys: &[Value])
         }
     }
     install_globals(&[("_KEYS", smi(0)), ("_DICT", Value::Dict(d.clone()))]);
-    install_list_stepper(keys.to_vec());
+    if refreshing {
+        install_refreshing_stepper(keys.to_vec());
+    } else {
+        install_list_stepper(keys.to_vec());
+    }
     let num_slots =
         func.num_locals as usize + ap_codegen_native::infer::max_temp(func) as usize + 1;
     let mut ctx = rt::ExecCtx::new(num_slots, host_with_globals());

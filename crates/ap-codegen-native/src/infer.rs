@@ -118,8 +118,16 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                 // the per-arm typing below must still run for
                 // BinOp/LoadGlobal/etc.) D4: StoreSubscript rides the same
                 // no-pre-advance rule as Subscript — its match arm reads
-                // the snapshot at THIS index and advances.
-                if !matches!(inst, Inst::Subscript(..) | Inst::StoreSubscript(..)) {
+                // the snapshot at THIS index and advances. Leaf 03-b:
+                // DictGet rides the same no-pre-advance rule (its match
+                // arm reads the snapshot at THIS index and advances —
+                // with the pre-advance the arm read the NEXT site's cell
+                // (or out of bounds) and the dst stayed boxed, killing
+                // the body block's StoreLocal admission).
+                if !matches!(
+                    inst,
+                    Inst::Subscript(..) | Inst::StoreSubscript(..) | Inst::DictGet(..)
+                ) {
                     snap_idx += 1;
                 }
             }
