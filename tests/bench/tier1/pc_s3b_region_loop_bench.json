@@ -1,0 +1,37 @@
+{
+  "shape": "smi-dict fused-loop bare-get probe (probes/pc_s3_fused_loop.py: `hit += d.get(k)` for-loop, 6144 accesses/leg, 2^40 identity-band keys, params-fn dispatch shape) — the leaf-03b production shape",
+  "date": "2026-12-14",
+  "leaf": "PC stage 3 leaf 03-b — branch pc-s3b @ 73987aca (salvage e370ee53 + fix commit)",
+  "fix": "infer.rs DictGet no-pre-advance snap_idx rule (the WIP arm read the NEXT site's cell — dst stayed Unknown) + bare-get VALUE seam h_dict_get_val_t (clif.rs signature/emission + runtime.rs host body + jit_hook install) + region.rs iterable-mint LoadGlobal route (global_feeds_iter_new_only) + get_receiver_ok Family C (mono_dict_global_site gate) + t3 refreshing-stepper harness fix",
+  "branch": "pc-s3b",
+  "load": "siblings active all window (1-min load 6.6-8.7); medians of 3 interleaved legs, best-of-5 per leg",
+  "gates": {
+    "ap_codegen_native_full": "218 passed / 0 failed (--no-fail-fast, --test-threads=1) — ZERO reds; the 6 prior failures (2 pp2 OSR pins + tier1_fused_forloop region pin + t1/t2/t3) all green",
+    "kill_switch_ab": "suite x pass/fail tuples BYTE-IDENTICAL both states (218/218 tuples diffed, default vs APX_NO_FUSED_FORLOOP=1)",
+    "runtime_gate": "[TIERUP-STATS] tier0=0 queued=0 tier1=1 deferred=0 disabled=0 retained=1 on the probe shape (compile_tier1 installs where the pre-leaf binary returned disabled=1) — the stage-2-era record's gate, now green",
+    "t3": "t3_mixed_shape_program_byte_exact_vs_twin GREEN HONESTLY: refreshing stepper (per-IterNew re-seed = real list-iterator semantics), fast==twin==4 — the falsified one-shot-stepper premise replaced with a reachable contract",
+    "counter_parity": "[TIER1-GET-STEPS] steps=24576 on every adaptive leg of the fused probe (4 passes x 6144); p09_dict full probe [TIER1-SUBSCRIPT-STEPS] steps=419328 + [TIER1-GET-STEPS] steps=419328 parity with the stage-2 record (adaptive lane byte-stable)"
+  },
+  "fused_loop_probe_ns": {
+    "stage3b_tip_tier1": 45.1,
+    "fee1f9c9_baseline_tier1": 158.8,
+    "stage3b_tip_kill_switch_on": 168.9,
+    "cpython_3_14_7": 31.2,
+    "method": "median of 3 best-of-5 legs per binary, three binaries interleaved; ns/op = best_s/6144*1e9",
+    "kill_switch_ab": "tier1 45.1 vs switch-on 168.9 ns/op on the SAME tip binary — the switch cleanly reverts the fused lane (3.7x), gate is behavior-real",
+    "vs_fee1f9c9_floor": "0.284x (3.52x faster than the stage-2-era baseline binary) — HIT on the measured band",
+    "vs_cpython": "1.44x (row 0.69x of CPython 3.14.7) — inside the campaign 0.5-0.9x band, DISCLOSED HIT with the band edge noted"
+  },
+  "route_attribution": {
+    "tier1_lane": "p09_dict adaptive: [TIER1-SUBSCRIPT-STEPS] steps=419328 + [TIER1-GET-STEPS] steps=419328 — identical to the stage-2 record's 419328 (the existing getitem/iter lanes byte-stable; the NEW steps land in the fused-loop probe, not the p09 rows)",
+    "default_route": "P09 via run_bench.py (Tree/PA-lite, no APX_TIER) new-tip vs fee1f9c9 baseline: per-row deltas 0.983x-1.085x (get 1.039, getitem 1.030, build 1.047, iter 0.998) — flat within the +-10% load-noise band (both runs under load 6-8, siblings active); zero default-route code touched by the diff (infer/region/clif tier-1 admission + tier-1 seam bodies only)",
+    "p09_report_row": "rows ride the MK-multi-key lever (out of leaf-03b scope): dict.get 48KiB row ~0.196x vs CPython, unchanged from stage-2 era"
+  },
+  "verdict": "HIT — DISCLOSED: the fused-loop bare-get probe lands 45.1 ns/op vs the 158.8 ns/op fee1f9c9-era baseline binary (3.52x) and 31.2 ns/op CPython 3.14.7 (1.44x, row 0.69x) — inside the campaign 0.5-0.9x band for the FIRST time on this shape (stage-3 leaf-05's record was a disclosed 93.6-vs-95.7 noise MISS with CPython at 0.40x). Cause: the leaf-03b runtime chain (DictGet value feedback site + bare-get VALUE seam + iterable-mint/receiver-global admission routes) makes compile_tier1 install on the production shape (runtime gate tier1=1 disabled=0 where the prior record showed disabled=1). Residual gap to CPython: the twin-prefix re-execution + per-access Dict tag re-check floor; the remaining ns sits in guard-chain + boxed-prefix traffic — recorded, not hidden.",
+  "commits": [
+    "e370ee53 WIP salvage: leaf 03-b died on session-storage failure",
+    "73987aca pc-stage3 leaf-03b complete: bare-get VALUE seam + fused region formation lands on production shapes",
+    "(this commit) pc_s3b_region_loop_bench.json — DISCLOSED HIT verdict"
+  ],
+  "row": "fused-loop bare-get probe 45.1 ns/op vs 158.8 baseline (3.52x) and 31.2 CPython (1.44x): HIT on the campaign band — runtime gate tier1=1 disabled=0, kill-switch A/B byte-identical, default route flat, t3 green honestly"
+}
