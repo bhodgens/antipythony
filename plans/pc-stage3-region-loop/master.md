@@ -205,11 +205,11 @@ Output: APPROVED or a list of specific gaps.
 | Child | Status | Iterations | Review Notes |
 |-------|--------|------------|-------------|
 | 00T-gate-tests.md | TESTS_VALIDATED | 1 | 3 files/10 tests, RED evidence missing-symbol+missing-tier1 (not typos); landed aa10da27 |
-| 01-call-shape.md | TESTS_VALIDATED (cleared) | 0 | Wave B dispatch next |
-| 02-iternext-seam.md | TESTS_VALIDATED (cleared) | 0 | Wave B dispatch next |
-| 03-region-admission.md | TESTS_VALIDATED (cleared) | 0 | Wave C after B |
-| 04-deopt-keying.md | TESTS_VALIDATED (cleared) | 0 | Wave B dispatch next |
-| 05-gates-bench.md | PENDING | 0 | |
+| 01-call-shape.md | COMPLETE | 1 | landed 783ac891; deviation: d.get(k) desugars to Inst::DictGet (harness expectation rode leaf 03) |
+| 02-iternext-seam.md | COMPLETE (disclosed-partial) | 2 | T1+T2 GREEN (harness Mono(Dict,Other) tag fix, zero prod changes); T3 disclosed-partial = executable pin, root cause traced (infer.rs:168 SmiLocal-all + regions[0]-only emitter; liveness not exactness); landed fc23ccf7. Fix rides leaf 03-b |
+| 03-region-admission.md | COMPLETE (partial per time-box) | 1 | landed 4e2956d2: C4 env seam + C3 wiring (Call+DictGet arms, fail-closed C1) + harness desugar fix. Remaining REDs traced: (a) fused formation needs Mono(Dict,IntI64) VALUE feedback site + bare-get emitter seam (new surface) -> 03-b; (b) t3 premise falsified (shared one-shot stepper makes hit==4 unreachable; fast==twin==0 byte-exact) -> 03-b harness fix. 17 suites/138 passed byte-identical both switch states |
+| 04-deopt-keying.md | COMPLETE | 1 | landed 6cd74818 |
+| 05-gates-bench.md | PENDING | 0 | Wave D - bench record carries the disclosed partials |
 
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS |
 IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED
