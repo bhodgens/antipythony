@@ -400,6 +400,17 @@ pub fn init_tier(explicit: Option<&str>) {
             .unwrap_or(TierMode::Tree),
     };
     TIER_MODE.with(|t| t.set(mode));
+    // PC stage 3 (plans/pc-stage3-region-loop) C4 kill-switch init seam
+    // (leaf 03 owns the wiring; the env read lives HERE — the
+    // APX_NO_RAW_GETITEM precedent: APX_ knobs are read ONCE at tier
+    // init, surfaced to codegen through its own API surface, never
+    // re-read at compile/emit time). APX_NO_FUSED_FORLOOP=1 forces
+    // call_eligible_in_fused_loop -> false everywhere: the region.rs
+    // :554 Call/DictGet blanket governs byte-identically and no fused
+    // for-loop region forms (the kill-switch A/B is a merge gate).
+    ap_codegen_native::region::set_fused_forloop_kill_switch(
+        std::env::var("APX_NO_FUSED_FORLOOP").as_deref() == Ok("1"),
+    );
     // 02.05g (gate-run finding): the baseline JIT's subscript read was a
     // fail-closed stub — any JIT-routed body reading info["..."] /
     // seq[i] SystemError'd. Route it through the exact tree-walker
