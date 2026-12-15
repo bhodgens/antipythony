@@ -237,6 +237,12 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
                         // exec. Root cause of that stop: PyCapsule_Import
                         // NULL'd without honoring its caller's contract;
                         // fixed in exports_capsule.rs this leaf.
+                        // t5-scalar R40: the R39 face's PyErr_Clear
+                        // both-machines fix removed a stale-ERRTB masking
+                        // artifact — a cleared-and-swallowed in-slot error
+                        // (numpy's LONGDOUBLE fallback arm calls PyErr_Clear
+                        // and continues) now CORRECTLY shows no error state
+                        // here; the slot itself decides success via rc.
                         let peek = crate::exports_errtb::errtb_peek()
                             .or_else(crate::state::err_peek)
                             .map(|(c, m)| format!("{c}: {m}"))

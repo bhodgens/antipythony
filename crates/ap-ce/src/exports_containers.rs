@@ -403,6 +403,27 @@ fn foreign_dict_key(d_addr: usize, kv: &ap_obj::Value) -> (usize, String) {
     (d_addr, ap_obj::ops::repr(kv).unwrap_or_default())
 }
 
+/// t5-scalar R40: park a foreign-block value under (dict addr, key repr) so
+/// the GetItem* faces can answer the ORIGINAL block (SetNumericOps'
+/// PyCallable_Check(ufunc) contract). Called from PyDict_SetItemString when
+/// the stored value is an unminted foreign block.
+pub fn foreign_dict_values_note(d_addr: usize, key_repr: String, block: usize) {
+    foreign_dict_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((d_addr, key_repr), block);
+}
+
+/// t5-scalar R40: the dict-payload Arc address for a dict handle (the
+/// foreign-value registry's key space — the same value GetItemString's
+/// identity route computes from `dict_of`).
+pub fn dict_payload_addr_of(h: crate::state::CeHandle) -> usize {
+    match dict_of(h) {
+        Some(d) => std::sync::Arc::as_ptr(&d) as usize,
+        None => 0,
+    }
+}
+
 /// PyDict_GetItemRef: 1 present (strong ref out), 0 missing (NULL out),
 /// -1 error (unhashable key / non-dict). NULL `result` is a caller
 /// contract violation on CPython (it crashes) — we return -1 + SystemError
@@ -522,13 +543,29 @@ pub unsafe extern "C" fn PyDict_GetItemStringRef(
         return -1;
     }
     let ks = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
-    let kv = Value::Str(PyString::new(ks));
+    let kv = Value::Str(PyString::new(ks.clone()));
     let Some(d) = dict_of(mp as CeHandle) else {
         bad_internal("Objects/dictobject.c:2508");
         return -1;
     };
+    let d_addr = std::sync::Arc::as_ptr(&d) as usize;
     match d.get(&kv) {
         Some(v) => {
+            // t5-scalar R23 parity + R40: a FOREIGN-block value answers the
+            // ORIGINAL registered address (the same identity route
+            // PyDict_GetItemString carries). h_from_value would mint a FRESH
+            // runtime handle whose Value is the synthetic '<foreign object>'
+            // Str — every C-side type probe on it (PyCallable_Check in
+            // numpy's SetNumericOps!) then answers by the STR shape, not the
+            // stored object.
+            if let Some(orig) = foreign_dict_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&foreign_dict_key(d_addr, &kv))
+            {
+                *result = *orig as PyObjPtr;
+                return 1;
+            }
             *result = h_from_value(&v) as PyObjPtr;
             1
         }

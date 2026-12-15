@@ -108,7 +108,12 @@ alias_type_layout! {
     PyGetSetDescr_Type;
     PyMemberDescr_Type;
     PyMethodDescr_Type;
-    PyObject_Type;
+    // t5-scalar R40: CPython's PyObject_Type is a FUNCTION
+    // (PyObject* PyObject_Type(PyObject*)) — the exported _PyObject_Type
+    // symbol must be the function face (numpy's
+    // install_logical_ufunc_promoter CALLS it). The type-cell the band
+    // registered here is renamed below; it never served a bind.
+    PyObject_Type_Cell;
 }
 
 /// The populated layout-cell address for a _Type symbol name (the T5-mint
@@ -198,7 +203,7 @@ fn layout_cell_addrs() -> Vec<*mut crate::exports_typelayout::TypeLayoutCell> {
             as *mut crate::exports_typelayout::TypeLayoutCell,
         &PyMethodDescr_Type as *const crate::exports_typelayout::TypeLayoutCell
             as *mut crate::exports_typelayout::TypeLayoutCell,
-        &PyObject_Type as *const crate::exports_typelayout::TypeLayoutCell
+        &PyObject_Type_Cell as *const crate::exports_typelayout::TypeLayoutCell
             as *mut crate::exports_typelayout::TypeLayoutCell,
     ]
     .into_iter()

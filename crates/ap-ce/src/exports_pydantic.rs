@@ -2005,6 +2005,17 @@ pub unsafe extern "C" fn PyTraceBack_Print(_tb: PyObjPtr, _f: PyObjPtr) -> c_int
 
 /// PyCallable_Check — 1 when the runtime Value is callable-shaped.
 ///
+/// t5-scalar R40 — THE FOREIGN-BLOCK CALLABLE ARM: CPython's macro is
+/// `Py_TYPE(op)->tp_call != NULL` — a FOREIGN-shaped block (numpy's
+/// PyUFunc_Type instances, the ufunc handles InitOperators puts in the
+/// module ns) is callable when its ob_type's tp_call slot word is live.
+/// The pure-Value arms stay for runtime-shaped receivers; the
+/// unminted/foreign-block arm (to_value answers the synthetic '<foreign
+/// object>' Str — a NON-callable shape) now probes ob_type->tp_call
+/// first, CPython-exact. Measured wall: numpy's SetNumericOps does
+/// PyCallable_Check(add_ufunc) and returns -1 ("add not callable") when
+/// this face answers 0 → initumath -1 → exec slot failed silently.
+///
 /// # Safety
 ///
 /// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCallable_Check`
@@ -2013,6 +2024,45 @@ pub unsafe extern "C" fn PyTraceBack_Print(_tb: PyObjPtr, _f: PyObjPtr) -> c_int
 /// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
+    let h = o as CeHandle;
+    let foreign_shaped = !h.is_null()
+        && (crate::state::is_heaptype_instance(h) || !crate::state::is_minted(h));
+    if foreign_shaped {
+        // CPython-exact macro: Py_TYPE(op)->tp_call != NULL. SCOPE: only the
+        // numpy UFUNC instance shape (SetNumericOps' SetItem'd ufunc handles)
+        // — the ob_type block's tp_name must read "ufunc". Other foreign
+        // shapes keep the runtime arms (the broad arm regressed earlier
+        // InitOperators checks — measured this round).
+        // SAFETY: h is a plausible handle (minted-blocks excluded above);
+        // +0x8 lies inside the mapped block head.
+        let ob_type =
+            unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+        if ob_type > 0x10000 {
+            // Our OWN layout cell for PyUFunc_Type: numpy's PyUFunc_Type
+            // import binds to it (the two-level bind lands on the main
+            // binary's export), so ufunc instances carry THIS cell as
+            // ob_type. The cell stands in for the real PyUFunc_Type whose
+            // tp_call (ufunc_call) is live — answer 1.
+            if crate::exports_alias::name_for_cell(ob_type) == Some("PyUFunc_Type") {
+                return 1;
+            }
+            // Foreign mapped type block (numpy's own statics): the macro.
+            // SAFETY: ob_type is a mapped foreign type block; tp_name@+0x18
+            // is the C-string pointer word (numpy statics fill it).
+            let tp_name = unsafe { std::ptr::read_unaligned((ob_type + 0x18) as *const usize) };
+            let is_ufunc = tp_name > 0x10000 && unsafe {
+                std::ffi::CStr::from_ptr(tp_name as *const std::ffi::c_char)
+                    .to_bytes()
+                    .ends_with(b"ufunc")
+            };
+            if is_ufunc {
+                // SAFETY: ob_type is a mapped foreign type block; +0x30 is
+                // the tp_call slot word.
+                let tp_call = unsafe { std::ptr::read_unaligned((ob_type + 0x30) as *const usize) };
+                return (tp_call != 0) as c_int;
+            }
+        }
+    }
     match value_of(o) {
         Some(Value::Obj(ob)) => matches!(
             ob.kind,

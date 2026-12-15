@@ -971,8 +971,67 @@ PyObject *PyUnicode_FromFormat(const char *fmt, ...) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Py_BuildValue: the {s:i}/(ii)/s/i/O family the demand exercises.    */
+/* Py_BuildValue: the {s:i}/(ii)/s/i/O/[...] family the demand exercises.*/
 /* ------------------------------------------------------------------ */
+/* t5-scalar R40: numpy's SetNumericOps builds the ufunc signature objects
+   via "{s, [(i), (i, i), (i)]}" - a DICT whose value is a LIST of TUPLES
+   (the matmul/clip .types). The face now walks the CPython format subset:
+   '[' -> list until ']', '(' -> tuple until ')', recursive inside both.   */
+static PyObject *apx_build_one(const char **p, va_list *ap);
+
+/* Shared ( ... ) tuple walker: consumes through the matching ')'. */
+static PyObject *apx_build_tuple(const char **p, va_list *ap) {
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    int bad = 0;
+    (*p)++; /* past '(' */
+    while (**p && **p != ')' && n < 32) {
+        if (**p == ',' || **p == ' ') { (*p)++; continue; }
+        PyObject *v = apx_build_one(p, ap);
+        if (!v) { bad = 1; break; }
+        items[n++] = v;
+    }
+    if (**p == ')') (*p)++;
+    if (bad) {
+        for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
+        return NULL;
+    }
+    return apx_PyTuple_Pack(n, (PyObject *const *)items);
+}
+
+/* Shared [ ... ] list walker: consumes through the matching ']'. */
+static PyObject *apx_build_list(const char **p, va_list *ap) {
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    int bad = 0;
+    (*p)++; /* past '[' */
+    while (**p && **p != ']' && n < 32) {
+        if (**p == ',' || **p == ' ') { (*p)++; continue; }
+        PyObject *v;
+        if (**p == '(') {
+            v = apx_build_tuple(p, ap);
+        } else {
+            v = apx_build_one(p, ap);
+        }
+        if (!v) { bad = 1; break; }
+        items[n++] = v;
+    }
+    if (**p == ']') (*p)++;
+    if (bad) {
+        for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
+        return NULL;
+    }
+    extern PyObject *PyList_New(Py_ssize_t);
+    extern int PyList_SetItem(PyObject *, Py_ssize_t, PyObject *);
+    PyObject *l = PyList_New(n);
+    if (!l) {
+        for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) PyList_SetItem(l, i, items[i]); /* steals */
+    return l;
+}
+
 static PyObject *apx_build_one(const char **p, va_list *ap) {
     switch (**p) {
     case 'i':
@@ -1005,6 +1064,10 @@ static PyObject *apx_build_one(const char **p, va_list *ap) {
         Py_ssize_t len = va_arg(*ap, Py_ssize_t);
         return PyUnicode_FromStringAndSize(s, len);
     }
+    case '(':
+        return apx_build_tuple(p, ap);
+    case '[':
+        return apx_build_list(p, ap);
     default:
         PyErr_Format(PyExc_SystemError,
                      "Py_BuildValue: bad format char '%c'", **p);
@@ -1044,6 +1107,9 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
             if (*p == ',' || *p == ' ') { p++; continue; }
             PyObject *k = apx_build_one(&p, &ap);
             if (!k) { bad = 1; break; }
+            /* t5-scalar R40: the numpy signature dicts use the {s, [...]}
+               shape - a COMMA separates key and value; skip it. */
+            while (*p == ',' || *p == ' ') p++;
             PyObject *v = apx_build_one(&p, &ap);
             if (!v) { Py_DECREF(k); bad = 1; break; }
             if (PyDict_SetItem(d, k, v) != 0) {

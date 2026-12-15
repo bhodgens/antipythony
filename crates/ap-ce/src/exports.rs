@@ -771,6 +771,21 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
     // G5: convert the value BEFORE taking the write guard. `d[k] = d` is
     // legal C, and to_value on the SAME handle would need this lock's read
     // side — write-then-read on one thread blocks forever.
+    // t5-scalar R40: a FOREIGN-block value (numpy's ufunc objects —
+    // _PyObject_New products, unminted, foreign-shaped) must park its BLOCK
+    // ADDRESS before the conversion: to_value on it answers the synthetic
+    // '<foreign object>' Str, and every later reader of this key (numpy's
+    // SetNumericOps → PyCallable_Check(add_ufunc)) then probes a STR. Park
+    // (dict payload addr, key repr) -> block handle — the same registry
+    // PyDict_GetItemString's R23 identity route answers from.
+    if !v.is_null() {
+        let d_addr = crate::exports_containers::dict_payload_addr_of(h);
+        let key_repr = ap_obj::ops::repr(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+            key.clone(),
+        )))
+        .unwrap_or_default();
+        crate::exports_containers::foreign_dict_values_note(d_addr, key_repr, v as usize);
+    }
     let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
     // t5-scalar R10: the DICT-BLOCK face (the PyDict_New mint) — route the
     // set through the block's payload CeObject and keep ma_used in lockstep.
@@ -1177,7 +1192,14 @@ pub unsafe extern "C" fn PyErr_SetString(exc: PyObjPtr, msg: *const c_char) {
 /// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_Clear() {
-    crate::state::err_clear();
+    // t5-scalar R40: clear BOTH machines. numpy's LONGDOUBLE_setitem
+    // string face calls PyErr_Clear in its fallback swallow (bl PyErr_Clear
+    // at setitem+0x13c, disassembly ground truth) before the float
+    // fallback, and its caller re-raises only when PyErr_Occurred() says
+    // so. errtb_clear resets the S0 machine AND the rich ERRTB — a plain
+    // err_clear left a stale ERRTB row alive (the "expected bytes" from a
+    // prior band read back as the current error).
+    crate::exports_errtb::errtb_clear();
 }
 
 ///
@@ -1193,6 +1215,43 @@ pub unsafe extern "C" fn PyErr_Occurred() -> PyObjPtr {
     } else {
         std::ptr::null_mut()
     }
+}
+
+/// PyObject* PyObject_Type(PyObject *o) — Py_TYPE(o) with a NEW reference
+/// (CPython typeobject.c). t5-scalar R40: numpy's
+/// install_logical_ufunc_promoter calls PyObject_Type(ufunc) — the name was
+/// previously registered as a layout CELL (a DATA symbol), so the call
+/// jumped into non-executable memory (KERN_PROTECTION_FAILURE, .ips
+/// install_logical_ufunc_promoter+28 → PyObject_Type). The function face:
+/// read the ob_type word and hand back a new-ref handle on the type block.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_Type`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null answers NULL per CPython's contract (SystemError-set).
+/// Error paths write the thread-local indicator, never panic across the FFI.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Type(o: PyObjPtr) -> PyObjPtr {
+    let h = o as CeHandle;
+    if h.is_null() {
+        err_set("SystemError", "PyObject_Type: NULL argument");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: h is a plausible handle (minted or registered foreign block);
+    // +0x8 (ob_type) lies inside the mapped block head.
+    let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+    if ob_type <= 0x1000 {
+        err_set("SystemError", "PyObject_Type: ob_type not live");
+        return std::ptr::null_mut();
+    }
+    // NEW reference per CPython: bump the type block's refcount seam (the
+    // ce_newref registry counts handles; the block itself is immortal for
+    // numpy statics / our cells).
+    let th = ob_type as crate::state::CeHandle;
+    crate::state::ce_newref(th);
+    th as PyObjPtr
 }
 
 /// apx exception tokens: the header shim's PyExc_<Name> macros call these;
