@@ -1537,8 +1537,19 @@ pub fn set_host_augop(f: Option<HostAugOp>) {
 /// The augmented assignment VALUE op (`x op= e` lowering, P09 Stage B).
 /// `op` is a BinOp encoding ([`OP_ADD`] family). Success stores the result
 /// in `dst`; failure parks the exact tree-walker exception.
+/// fused-loop leaf 9: `slot` carries the feedback slot id; both operand
+/// tags feed the cell on the success path (the same 02.05b discipline as
+/// h_binop — the has_int_hotness gate reads the (cur_tag, rhs_tag) pair,
+/// which is the ONLY hotness signal an augop-only loop body carries).
 #[export_name = "apjit_h_augop"]
-pub extern "C" fn h_augop(ctx: &mut ExecCtx, op: i64, a: u32, b: u32, dst: u32) -> HelperStatus {
+pub extern "C" fn h_augop(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    op: i64,
+    a: u32,
+    b: u32,
+    dst: u32,
+) -> HelperStatus {
     let cur = ctx.slots[a as usize].clone();
     let rhs = ctx.slots[b as usize].clone();
     let f = AUGOP_FN.read().ok().and_then(|g| *g);
@@ -1552,6 +1563,7 @@ pub extern "C" fn h_augop(ctx: &mut ExecCtx, op: i64, a: u32, b: u32, dst: u32) 
     };
     match result {
         Ok(v) => {
+            ic_record_tag(ctx, slot, &cur, Some(&rhs));
             ctx.slots[dst as usize] = v;
             0
         }

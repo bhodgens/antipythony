@@ -58,6 +58,15 @@ pub enum SiteKind {
     /// success path; the slot id also keys the typed admission
     /// (mono_dict_int_site probe at plan time).
     DictGet,
+    /// fused-loop leaf 9: an AugOp site records `(cur_tag, rhs_tag)` —
+    /// the hotness signal for augop-only loop bodies (`total += i` while
+    /// shapes have NO BinOp site in the lowered cfg; before this site the
+    /// body had no specializable site at all and never reached the
+    /// has_int_hotness enqueue gate, so augop-only loops never tiered up).
+    /// The baseline h_augop records on its success path; nothing
+    /// speculates on the slot beyond the hotness gate (the typed arms
+    /// lower AugOp identically to BinOp from the static admission).
+    AugOp,
 }
 
 /// The shared specializable-site predicate: the ONE definition of "this
@@ -81,6 +90,12 @@ pub fn specializable(inst: &Inst) -> Option<SiteKind> {
         // region arms) consume this counter in the same deterministic
         // walk; infer.rs's snap_idx bookkeeping advances for it too.
         Inst::DictGet(..) => Some(SiteKind::DictGet),
+        // fused-loop leaf 9: `x op= e` owns a feedback slot — the
+        // (cur, rhs) tag pair the has_int_hotness gate reads. Slot-count
+        // parity: the baseline AugOp emit arm consumes this counter in
+        // the same deterministic walk; infer.rs's snap_idx bookkeeping
+        // advances for it (AugOp is a non-subscript site).
+        Inst::AugOp(..) => Some(SiteKind::AugOp),
         _ => None,
     }
 }
@@ -692,9 +707,11 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // (obj_tag, key_tag) pair (Stage C consumes it; Stage B only
         // feeds the cell, mirroring the read-site discipline).
         "apjit_h_set_subscript" => &[0, 0, 0, 0],
-        // P09 tier-1 Stage B: the augmented-assignment value op
-        // (op, cur, rhs, dst) — routed through ap-run's shared aug body.
-        "apjit_h_augop" => &[0, 0, 0, 0],
+        // P09 tier-1 Stage B: the augmented-assignment value op — leaf 9
+        // gained a leading feedback-slot param (slot, op, cur, rhs, dst):
+        // the site records the (cur_tag, rhs_tag) pair on success (the
+        // has_int_hotness gate reads it; nothing else speculates on it).
+        "apjit_h_augop" => &[0, 0, 0, 0, 0],
         // P09 tier-1 Stage B: the fused d.get(k[, dv]) (obj, k, dv, dst).
         // Tier-1 loop-body leaf: gained the has_dv flag (5 extras).
         "apjit_h_dict_get" => &[0, 0, 0, 0, 0, 0],
@@ -1456,12 +1473,18 @@ fn emit_cfg_with_osr<M: Module>(
                     // aug_binop_value body (S-03-26 in-place protocol), so
                     // list += / __iadd__ semantics are byte-identical with
                     // the tree-walker. The op encoding is the BinOp family.
+                    // fused-loop leaf 9: FEEDBACK SLOT — the site id rides
+                    // as the first immediate (the (cur_tag, rhs_tag) pair
+                    // h_augop records on success; the has_int_hotness gate
+                    // reads it — before this slot an augop-only loop body
+                    // had NO specializable site and never tiered up).
                     let f = helpers["apjit_h_augop"];
+                    let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, op_code(*op));
                     let a2 = iconst!(fb, temp_slot(*a));
                     let a3 = iconst!(fb, temp_slot(*b));
                     let a4 = iconst!(fb, temp_slot(*dst));
-                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4]);
+                    let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
                     check_status(fb, r, raise_target);
                 }
                 Inst::DictGet(o, k, dv, dst) => {
