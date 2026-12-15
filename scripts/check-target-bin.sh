@@ -136,6 +136,13 @@ else
   fi
 fi
 
+# gh #91 companion: stabilize the ad-hoc signature so macOS TCC grants
+# (removable-volume prompts) survive rebuilds. Runs AFTER the freshness
+# verdict - only proven-fresh binaries get touched. Both output modes.
+if [ "$verdict" = "OK" ]; then
+  "$(dirname "$0")/sign-macos.sh" "$BIN"
+fi
+
 if [ "$JSON" = 1 ]; then
   printf '{"verdict":"%s","binary":"%s","host_os":"%s","detail":"%s"}\n' \
     "$verdict" "$BIN" "$host_os" "$(printf '%s' "$detail" | tr '"' "'")"
