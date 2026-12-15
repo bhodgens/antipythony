@@ -34,52 +34,15 @@ use ap_obj::value::Value;
 use std::sync::Mutex;
 
 // ---------------------------------------------------------------------------
-// darwin SIG constants (signal.h, fixed on the platform; oracle-pinned).
+// Platform SIG constants + NSIG + the valid-signal set: gh #396 — the bands
+// moved to signal_bands.rs (darwin arm byte-identical to the gh #220
+// landing; linux arm = glibc values). sig_num()/nsig()/valid_signal_nums()
+// re-exported here for the dispatch logic below.
 // ---------------------------------------------------------------------------
 
-pub(crate) fn sig_num(name: &str) -> Option<i32> {
-    let n = match name {
-        "SIGHUP" => 1,
-        "SIGINT" => 2,
-        "SIGQUIT" => 3,
-        "SIGILL" => 4,
-        "SIGTRAP" => 5,
-        "SIGABRT" | "SIGIOT" => 6,
-        "SIGEMT" => 7,
-        "SIGFPE" => 8,
-        "SIGKILL" => 9,
-        "SIGBUS" => 10,
-        "SIGSEGV" => 11,
-        "SIGSYS" => 12,
-        "SIGPIPE" => 13,
-        "SIGALRM" => 14,
-        "SIGTERM" => 15,
-        "SIGURG" => 16,
-        "SIGSTOP" => 17,
-        "SIGTSTP" => 18,
-        "SIGCONT" => 19,
-        "SIGCHLD" => 20,
-        "SIGTTIN" => 21,
-        "SIGTTOU" => 22,
-        "SIGIO" => 23,
-        "SIGXCPU" => 24,
-        "SIGXFSZ" => 25,
-        "SIGVTALRM" => 26,
-        "SIGPROF" => 27,
-        "SIGWINCH" => 28,
-        "SIGINFO" => 29,
-        "SIGUSR1" => 30,
-        "SIGUSR2" => 31,
-        _ => return None,
-    };
-    Some(n)
-}
+pub(crate) use super::signal_bands::{nsig, sig_num};
 
-/// The darwin valid-signal set: 1..=31 (NSIG=32; 0 is not a signal).
-/// Matches CPython's valid_signals() on darwin — oracle pin: set(range(1,32)).
-fn valid_signal_nums() -> Vec<i32> {
-    (1..32).collect()
-}
+use super::signal_bands::valid_signal_nums;
 
 // ---------------------------------------------------------------------------
 // handler registry + itimer delivery state.
@@ -214,7 +177,8 @@ fn sigset_from_value(v: &Value) -> Result<libc::sigset_t, Flow> {
     debug_assert_eq!(rc, 0);
     for it in items {
         let n = as_int_i64(&it)?;
-        if n < 0 || n > 31 {
+        // gh #396: bound is NSIG-1 per platform (darwin 31, linux 64).
+        if n < 1 || n >= nsig() as i64 {
             return Err(raise(
                 "ValueError",
                 format!("signal number {n} out of range"),
@@ -229,7 +193,8 @@ fn sigset_from_value(v: &Value) -> Result<libc::sigset_t, Flow> {
 
 fn sigset_to_vec(set: &libc::sigset_t) -> Vec<i32> {
     let mut out = Vec::new();
-    for n in 1..32 {
+    // gh #396: membership sweep runs over 1..NSIG per platform.
+    for n in 1..nsig() {
         // SAFETY: sigismember on a populated sigset_t.
         let rc = unsafe { libc::sigismember(set, n) };
         if rc == 1 {
@@ -268,43 +233,13 @@ static WAKEUP_FD: std::sync::OnceLock<std::sync::atomic::AtomicI64> = std::sync:
 pub(crate) fn build__signal(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = crate::builtins_modules::new_module("_signal");
 
-    for name in [
-        "SIGHUP",
-        "SIGINT",
-        "SIGQUIT",
-        "SIGILL",
-        "SIGTRAP",
-        "SIGABRT",
-        "SIGIOT",
-        "SIGEMT",
-        "SIGFPE",
-        "SIGKILL",
-        "SIGBUS",
-        "SIGSEGV",
-        "SIGSYS",
-        "SIGPIPE",
-        "SIGALRM",
-        "SIGTERM",
-        "SIGURG",
-        "SIGSTOP",
-        "SIGTSTP",
-        "SIGCONT",
-        "SIGCHLD",
-        "SIGTTIN",
-        "SIGTTOU",
-        "SIGIO",
-        "SIGXCPU",
-        "SIGXFSZ",
-        "SIGVTALRM",
-        "SIGPROF",
-        "SIGWINCH",
-        "SIGINFO",
-        "SIGUSR1",
-        "SIGUSR2",
-    ] {
-        crate::builtins_modules::ns_const(&ns, name, i(sig_num(name).unwrap() as i64));
+    // gh #396: the SIG band names come from the platform table (linux
+    // exposes SIGCLD/SIGPOLL/SIGPWR/SIGSTKFLT/SIGRTMIN/SIGRTMAX and lacks
+    // SIGEMT/SIGINFO — the CPython 3.14 oracle dir() band per platform).
+    for (name, v) in super::signal_bands::sig_table() {
+        crate::builtins_modules::ns_const(&ns, name, i(*v as i64));
     }
-    crate::builtins_modules::ns_const(&ns, "NSIG", i(32));
+    crate::builtins_modules::ns_const(&ns, "NSIG", i(nsig() as i64));
     crate::builtins_modules::ns_const(&ns, "SIG_DFL", i(0));
     crate::builtins_modules::ns_const(&ns, "SIG_IGN", i(1));
     crate::builtins_modules::ns_const(&ns, "SIG_BLOCK", i(1));
@@ -338,7 +273,89 @@ pub(crate) fn build__signal(_i: &crate::frame::Interpreter) -> Value {
         crate::builtins_modules::cfn_ext(&ns, "_signal", "_signal", name);
     }
 
+    // gh #396: the linux-only dir(_signal) members (CPython 3.14 gates them
+    // on HAVE_SIGWAITINFO/HAVE_SIGTIMEDWAIT/struct_siginfo + pidfd; darwin
+    // lacks all four — the darwin band stays byte-identical).
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::builtins_modules::ns_const(&ns, "struct_siginfo", struct_siginfo_type());
+        for name in ["sigwaitinfo", "sigtimedwait", "pidfd_send_signal"] {
+            crate::builtins_modules::cfn_ext(&ns, "_signal", "_signal", name);
+        }
+    }
+
     crate::builtins_modules::finish(m, ns)
+}
+
+/// gh #396 (linux): the struct_siginfo structseq TYPE — CPython registers it
+/// as `signal.struct_siginfo` (7 fields: si_signo si_code si_errno si_pid
+/// si_uid si_status si_band; the class object itself sits on the module).
+#[cfg(not(target_os = "macos"))]
+fn struct_siginfo_type() -> Value {
+    use ap_obj::ObjKind;
+    let obj = ap_obj::PyObject::new(ObjKind::Type, "struct_siginfo");
+    {
+        let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = attrs.set(s("__name__"), s("struct_siginfo"));
+        let _ = attrs.set(s("__qualname__"), s("signal.struct_siginfo"));
+        let _ = attrs.set(s("__module__"), s("signal"));
+        let _ = attrs.set(
+            s("__doc__"),
+            s("struct_siginfo: Result from sigwaitinfo or sigtimedwait.\n\nThis object may be accessed either as a tuple of\n(si_signo, si_code, si_errno, si_pid, si_uid, si_status, si_band),\nor via the attributes si_signo, si_code, and so on."),
+        );
+    }
+    Value::Obj(obj)
+}
+
+/// gh #396 (linux): build a struct_siginfo INSTANCE from a libc siginfo_t
+/// (the fill_siginfo shape: tuple-of-7 + attribute access; subscripting via
+/// slice_parts so si[0] == si.si_signo).
+#[cfg(not(target_os = "macos"))]
+fn fill_siginfo(si: &libc::siginfo_t) -> Value {
+    use ap_obj::ObjKind;
+    // SAFETY: field reads on a kernel-populated siginfo_t; the union
+    // accessors (si_pid() etc.) are the aligned sifields reads.
+    let (signo, code, errno) = (si.si_signo as i64, si.si_code as i64, si.si_errno as i64);
+    let (pid, uid, status, band) = unsafe {
+        (
+            si.si_pid() as i64,
+            si.si_uid() as i64,
+            si.si_status() as i64,
+            si.si_band() as i64,
+        )
+    };
+    let vals = [signo, code, errno, pid, uid, status, band];
+    let obj = ap_obj::PyObject::new(ObjKind::Opaque, "struct_siginfo");
+    let names = [
+        "si_signo",
+        "si_code",
+        "si_errno",
+        "si_pid",
+        "si_uid",
+        "si_status",
+        "si_band",
+    ];
+    {
+        let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        for (k, v) in names.iter().zip(vals.iter()) {
+            let _ = attrs.set(s(*k), i(*v));
+        }
+        let _ = attrs.set(
+            s("<fields>"),
+            crate::builtins_modules::list(names.iter().map(|n| s(*n)).collect()),
+        );
+        let _ = attrs.set(
+            s("<values>"),
+            crate::builtins_modules::list(vals.iter().map(|x| i(*x)).collect()),
+        );
+    }
+    *obj.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
+        vals.iter().map(|x| i(*x)).collect();
+    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+        "struct_siginfo(si_signo={}, si_code={}, si_errno={}, si_pid={}, si_uid={}, si_status={}, si_band={})",
+        signo, code, errno, pid, uid, status, band
+    ));
+    Value::Obj(obj)
 }
 
 /// The `_signal` call dispatch (the call_native arm shape: closure over
@@ -378,9 +395,15 @@ pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
                     Some(Handler::Ignore) => Ok(i(1)),
                     Some(Handler::Python(v)) => Ok(v.clone()),
                     // Unregistered: the OS-birth disposition. CPython startup
-                    // leaves SIG_DFL on nearly everything; SIGCONT (19) is
-                    // ignore-at-birth on darwin.
-                    None => Ok(i(if sig == 19 { 1 } else { 0 })),
+                    // leaves SIG_DFL on nearly everything; on darwin SIGCONT
+                    // is ignore-at-birth (BSD kernel births it SIG_IGN; the
+                    // linux kernel births SIGCONT SIG_DFL — live-probed in
+                    // the pinned container). gh #396: resolved per band.
+                    None => Ok(i(if sig == sig_num("SIGCONT").unwrap_or(-1) {
+                        1
+                    } else {
+                        0
+                    })),
                 }
             }
             // alarm(n): CPython maps to ITIMER_REAL; returns the PREVIOUS
@@ -576,6 +599,86 @@ pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
                 Ok(Value::Set(st))
             }
             "default_int_handler" => Ok(Value::None),
+            // gh #396 (linux-only faces; darwin raises AttributeError via the
+            // fall-through since these names are not in its module dir).
+            #[cfg(not(target_os = "macos"))]
+            "sigwaitinfo" => {
+                let sigv = required_arg(args, "sigwaitinfo")?;
+                let mut set = sigset_from_value(sigv)?;
+                let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: sigwaitinfo(2) blocks on the stack sigset_t and
+                // fills the stack siginfo_t; rc -1 => errno surfaced.
+                let rc = unsafe { libc::sigwaitinfo(&set, &mut si) };
+                if rc == -1 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(fill_siginfo(&si))
+            }
+            #[cfg(not(target_os = "macos"))]
+            "sigtimedwait" => {
+                if args.len() < 2 {
+                    return Err(raise(
+                        "TypeError",
+                        "sigtimedwait() missing required argument: 'timeout'",
+                    ));
+                }
+                let mut set = sigset_from_value(&args[0])?;
+                let timeout = as_f64(&args[1])?;
+                if timeout < 0.0 {
+                    return Err(raise("ValueError", "timeout must be non-negative"));
+                }
+                let ts = libc::timespec {
+                    tv_sec: timeout as libc::time_t,
+                    tv_nsec: ((timeout - timeout.trunc()) * 1e9).round() as libc::c_long,
+                };
+                let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: sigtimedwait(2) with stack sigset_t/siginfo_t/timespec.
+                let rc = unsafe { libc::sigtimedwait(&mut set, &mut si, &ts) };
+                if rc == -1 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EAGAIN) {
+                        // CPython: timeout expiry => None.
+                        return Ok(Value::None);
+                    }
+                    return Err(io_flow(err));
+                }
+                Ok(fill_siginfo(&si))
+            }
+            #[cfg(not(target_os = "macos"))]
+            "pidfd_send_signal" => {
+                if args.len() < 2 {
+                    return Err(raise(
+                        "TypeError",
+                        "pidfd_send_signal() missing required argument: 'signalnum'",
+                    ));
+                }
+                let pidfd = as_int_i64(&args[0])? as libc::c_int;
+                let sig = as_int_i64(&args[1])? as libc::c_int;
+                let siginfo = args.get(2).cloned().unwrap_or(Value::None);
+                let flags = match args.get(3) {
+                    Some(v) => as_int_i64(v)? as libc::c_uint,
+                    None => 0,
+                };
+                if !matches!(siginfo, Value::None) {
+                    return Err(raise("TypeError", "siginfo must be None"));
+                }
+                // CPython routes through syscall(__NR_pidfd_send_signal, ...);
+                // SYS_pidfd_send_signal is the same number from the uapi.
+                // SAFETY: pidfd_send_signal(2) with integer args, NULL siginfo.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd,
+                        sig,
+                        std::ptr::null::<libc::c_void>(),
+                        flags,
+                    )
+                };
+                if rc < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(Value::None)
+            }
             _ => Err(raise(
                 "AttributeError",
                 format!("module '_signal' has no attribute '{fname}'"),
@@ -620,7 +723,12 @@ fn install_disposition(sig: i32, h: Handler) -> Result<Value, Flow> {
     });
     // Install the trampoline when a Python handler takes over the itimer
     // trio; sync the OS disposition otherwise. Kernel-pinned signals
-    // (SIGKILL 9 / SIGSTOP 17 / SIGCONT 19) never get an OS-level change.
+    // (SIGKILL / SIGSTOP / SIGCONT — darwin 9/17/19, linux 9/19/18)
+    // never get an OS-level change. gh #396: numbers resolved per band.
+    let sigkill = sig_num("SIGKILL").unwrap_or(9);
+    let sigstop = sig_num("SIGSTOP").unwrap_or(-1);
+    let sigcont = sig_num("SIGCONT").unwrap_or(-1);
+    let os_pinned = [sigkill, sigstop, sigcont, 11];
     match &h {
         Handler::Python(_) if matches!(sig, 14 | 26 | 27) => {
             // SAFETY: signal(2) with the C trampoline (no captures).
@@ -628,13 +736,13 @@ fn install_disposition(sig: i32, h: Handler) -> Result<Value, Flow> {
                 libc::signal(sig, trampoline as libc::sighandler_t);
             }
         }
-        Handler::Default if !matches!(sig, 9 | 11 | 17 | 19) => {
+        Handler::Default if !os_pinned.contains(&sig) => {
             // SAFETY: signal(2) with SIG_DFL.
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
             }
         }
-        Handler::Ignore if !matches!(sig, 9 | 11 | 17 | 19) => {
+        Handler::Ignore if !os_pinned.contains(&sig) => {
             // SAFETY: signal(2) with SIG_IGN.
             unsafe {
                 libc::signal(sig, libc::SIG_IGN);

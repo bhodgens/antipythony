@@ -73,6 +73,12 @@ fn assert_differential(src: &str) {
 // ----------------------------------------------------------------- gh #338 --
 
 #[test]
+// gh #338 pins DARWIN socket constants (AF_LINK/AF_SYSTEM/AF_ROUTE are macOS address
+// families; the linux reference CPython has no AF_LINK) - the differential is darwin-
+// content, so it runs only where the constants exist. Ubuntu CI runs this job and the
+// platform CPython diverges by construction (gh #394 Linux-port lineage made the ubuntu
+// job run this suite for the first time).
+#[cfg(target_os = "macos")]
 fn gh338_socket_face_differential() {
     common::interpreter_gate();
     assert_differential(

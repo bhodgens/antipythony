@@ -35,9 +35,15 @@ mod gh214_names;
 mod gh214_tables;
 
 // gh #220: the _signal face (alarm/setitimer/pthread_sigmask/strsignal/
-// valid_signals + the darwin SIG band + ItimerError). Real libc calls.
+// valid_signals + the platform SIG bands + ItimerError). Real libc calls.
 #[path = "signal_mod.rs"]
 pub(crate) mod signal_mod;
+
+// gh #396: the per-platform SIG constant bands + NSIG + valid-signal set
+// (darwin arm byte-identical to the gh #220 landing; linux arm carries the
+// glibc values, three-way verified — see the module's header comment).
+#[path = "signal_platform_bands.rs"]
+pub(crate) mod signal_bands;
 
 use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
@@ -13181,42 +13187,28 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         ns_const(&ns, k, i(v));
     }
     ns_const(&ns, "TMP_MAX", i(10000));
-    // A-1 item 5: signal constants for os.kill (darwin values; the
-    // posix common set - RustPython exposes these from libc consts).
+    // A-1 item 5: signal constants for os.kill (platform values — gh #396:
+    // the posix common set, resolved per band so linux kill/raise use the
+    // glibc numbers; the band lives in signal_bands.rs).
     // gh #212 dir(os) byte-exactness: CPython 3.14's dir(os) carries NO
     // SIG*/NSIG names (signals live on the signal module) and no
     // O_NOINHERIT/O_TEMPORARY/PRIO_TTY/pipe2 (windows/linux-only). The
     // names stay callable (os.kill's face + posix_spawn dispatch read
     // them) but builtin_dir's os-module filter keeps them out of dir().
-    for (k, v) in [
-        ("SIGABRT", 6),
-        ("SIGALRM", 14),
-        ("SIGBUS", 10),
-        ("SIGCHLD", 20),
-        ("SIGCONT", 19),
-        ("SIGFPE", 8),
-        ("SIGHUP", 1),
-        ("SIGILL", 4),
-        ("SIGINT", 2),
-        ("SIGKILL", 9),
-        ("SIGPIPE", 13),
-        ("SIGQUIT", 3),
-        ("SIGSEGV", 11),
-        ("SIGSTOP", 17),
-        ("SIGSYS", 12),
-        ("SIGTERM", 15),
-        ("SIGTRAP", 5),
-        ("SIGTSTP", 18),
-        ("SIGTTIN", 21),
-        ("SIGTTOU", 22),
-        ("SIGURG", 16),
-        ("SIGUSR1", 30),
-        ("SIGUSR2", 31),
-        ("SIGXCPU", 24),
-        ("SIGXFSZ", 25),
-        ("NSIG", 32),
-    ] {
-        ns_const(&ns, k, i(v));
+    {
+        let band: &[(&str, i64)] =
+            &[("NSIG", crate::builtins_modules::signal_bands::nsig() as i64)]
+                .into_iter()
+                .chain(
+                    crate::builtins_modules::signal_bands::sig_table()
+                        .iter()
+                        .filter(|(n, _)| *n != "SIGRTMIN" && *n != "SIGRTMAX")
+                        .map(|(n, v)| (*n, *v as i64)),
+                )
+                .collect::<Vec<_>>();
+        for (k, v) in band {
+            ns_const(&ns, k, i(*v));
+        }
     }
     // environ: a plain dict (environb shares the class → isinstance holds).
     let env = PyDict::new();
