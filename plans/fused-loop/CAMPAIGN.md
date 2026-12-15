@@ -543,3 +543,45 @@ facenames_tiny 15/15, gc 10/10, values corpus 53/53, kill-switch A/B +
 7-shape battery (intsum/intmul/divmod/aug + cmp_lt/cmp_ne/truthy) all
 CPython == tier0 == bytecode == typed == boxed == perf byte-identical.
 Never pushed.
+
+## 9. LEAF 14 — the consolidated geomean verdict (2026-12-15, branch
+perf/osr-leaf14, release binary at 0335e6f3, cold single-call + warm
+10-call disciplines, APX_SYNC_TIERUP unset, load 3-4)
+
+THE CONSOLIDATED BENCH IS THE DELIVERABLE: tests/bench/fusedloop/
+run_consolidated.py — 14 shapes (the A-4 eight minus the widened_calls_big
+duplicate + forsum/twoloop + aug + the leaf-11 compare-exit trio + dictget),
+5 config families (cpython, cold-typed, cold-boxed, tier0, warm typed/boxed),
+median of 3, byte-exact precheck with SKIP-on-diverge. Results:
+results.tsv + results.json (machine rows); full analysis +
+tables: VERDICT.md (same dir).
+
+GEOMEAN vs CPython 3.14 over the 13 measurable shapes: **cold-typed 0.661x
+(1.51x AHEAD)**, cold-boxed 3.79x behind, tier0 5.34x behind; warm geomean
+typed 0.869x / boxed 4.87x. Seven shapes AHEAD 4.7-7.2x (intsum 0.21x,
+intmul 0.21x, divmod 0.14x, aug 0.15x, cmp_lt 0.15x, cmp_ne 0.16x,
+truthy_exit 0.15x) — the A-4 wall shapes went from 22-36x BEHIND to
+ahead-of-CPython. Six shapes BEHIND with named blockers: loop3d 3.38x
+(BitAnd outside the typed op set), forsum 2.38x / twoloop 3.02x (for-head
+entry cost floor + the leaf-12 no-poll-in-typed-body boundary), smi_calls
+5.11x / widened_calls 4.97x (call-in-loop: leaf-10 admission still has no
+emitter), dictget 2.33x (dispatch-floor bound, leaf-13 verdict unchanged),
+widen (cold exact boxed-identical; the strict tier-1 smi-gate never
+re-arms past 2^59 — the leaf-3 row unlanded on the tier-1 route).
+
+**REGRESSION FOUND BY THIS BENCH (the warm config did what no cold
+battery could):** warm widen under strict adaptive on any binary carrying
+leaf 9 (18c66440) prints the WRONG result (3000000 where CPython prints
+576463752303423488). Deterministic. Bisected: eafc0077 EXACT -> 5372b869
+WRONG; the mechanism is leaf 9's augop hotness tags letting the widen body
+reach has_int_hotness -> a TIER-1 fast path compiles for the first time,
+and the strict tier-1 smi-range side-exit mishandles the 2^59-crossing
+accumulator. NOT an OSR bug: APX_OSR_OFF=1 still wrong (transfers=0,
+tier1=1); tree/bytecode exact; PERF MODE EXACT (no smi gate in the i64
+domain). Probe: probes/leaf14_warm_widen_repro.py (exit 1 = diverged, as
+on this tip — the fix leaf flips it). Filed here as the named blocker;
+fix scope in VERDICT.md.
+
+Gates on this branch: ap-codegen-native 228/228 (36 suites), ap-run lib
+36/36, stdlib_modules 60/60, facenames_tiny 15/15, gc 10/10, osr_gate 2/2,
+leaf13 differential 10/10, values corpus 53/53. Never pushed.
