@@ -25602,7 +25602,11 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         "if_indextoname() index out of range",
                     ));
                 }
-                let mut buf = [0i8; libc::IF_NAMESIZE];
+                // c_char-generic: [i8] hard-fails on aarch64-linux (c_char = u8
+                // there; x86_64-linux + darwin keep c_char = i8, so this is a
+                // no-op for the CI runner — gh #401 container verification hit
+                // it on the aarch64 rust:1.94.0 image).
+                let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
                 let p = unsafe { libc::if_indextoname(idx as u32, buf.as_mut_ptr()) };
                 if p.is_null() {
                     // darwin errno: ENXIO(6) "Device not configured".
