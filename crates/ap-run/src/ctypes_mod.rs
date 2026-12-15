@@ -157,7 +157,21 @@ pub(crate) fn dlsym_pub(handle: u64, sym: &str) -> Result<i64, String> {
     // dlsym call; dlerror() read once immediately after.
     let fnp = unsafe { libc::dlsym(ptr, csym.as_ptr()) };
     if fnp.is_null() {
-        return Err(format!("dlsym({handle:#x}, {sym}): symbol not found"));
+        // gh #401: CPython's _FuncPtr ctor surfaces the platform dlerror()
+        // text verbatim — on darwin that is "dlsym(0x…, sym): symbol not
+        // found" (the old synthesized string), on glibc it is
+        // "<objfile>: undefined symbol: <sym>". Serve the REAL dlerror so
+        // the t5_ctypes A2 differential matches the local reference on both
+        // platforms; the synthesized string stays only as a dlerror()==NULL
+        // fallback (same shape the other dlsym sites use).
+        let msg = unsafe {
+            let p = libc::dlerror();
+            match p.is_null() {
+                false => std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned(),
+                true => format!("dlsym({handle:#x}, {sym}): symbol not found"),
+            }
+        };
+        return Err(msg);
     }
     Ok(fnp as usize as i64)
 }
