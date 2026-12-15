@@ -549,6 +549,9 @@ int apx_cstr_plausible(const void *addr) {
 #include <sys/uio.h>
 #include <sys/types.h>
 #include <unistd.h>
+/* gh #182 follow-up: the /proc/self/mem read-only-page fallback in
+ * apx_linux_range_readable (open/pread/close). */
+#include <fcntl.h>
 
 /* apx_cstr_plausible is defined later in this band (same layout as the
    Apple band's forward declaration before apx_foreign_cpython_type). */
@@ -556,14 +559,43 @@ int apx_cstr_plausible(const void *addr);
 
 /* 1 = the whole [addr, addr+len) range is readable (fault-free),
  * 0 = any part is unmapped/unreadable. Same contract shape as the
- * Apple band's vm_read_overwrite usage. */
+ * Apple band's vm_read_overwrite usage.
+ *
+ * gh #182 follow-up (the alloc-family red's true root): process_vm_readv
+ * ALONE does NOT satisfy this contract on modern kernels. The remote-iove
+ * self-read pins the remote pages with pin_user_pages_remote, and kernels
+ * refuse FOLL_FORCE without FOLL_WRITE for pinned GUP — a private
+ * READ-ONLY mapping (the program's rodata, where Rust byte-string
+ * literals like a foreign type's tp_name live) answers EFAULT even though
+ * the bytes are perfectly readable (verified live on linux/x86_64 6.x:
+ * rodata EFAULT 1..512B, stack/bss full success). macOS never sees this:
+ * vm_read_overwrite reads rodata like any mapped page. The divergence
+ * made apx_cstr_plausible answer 0 for rodata tp_names on Linux, so
+ * apx_foreign_cpython_type classified zero-family UNREADY static type
+ * images (ob_type == 0 -> the object probe already missed) as NOT
+ * foreign, PyModule_AddType fell to the in-process name route (which
+ * still returns 0!), and foreign_type_ready_and_add — the only writer
+ * of the tp_alloc@0x130 slot family — never ran:
+ * foreign_static_type_ready_seeds_alloc_family panicked tp_alloc == 0
+ * 3/3 on the ubuntu x86_64 runner while the sibling tp_dict pin passed
+ * (its image's ob_type is a large pointer -> the object probe fires on
+ * the writable stack image; it never walks rodata).
+ *
+ * Fallback: pread(2) on /proc/self/mem. The kernel services that read
+ * through access_remote_vm in the ptrace posture, which reads private
+ * read-only pages fault-free (unmapped ranges answer EIO/ENODEV, never
+ * fault). Open/close per call: the fallback fires only when the
+ * process_vm_readv fast path EFAULTed (rodata-shaped reads on the
+ * AddType/attr walks — tens of calls per classification), so the two
+ * extra syscalls are noise, and a per-call fd keeps the helper free of
+ * first-call static-init races under the parallel test binaries. */
 static int apx_linux_range_readable(const void *addr, size_t len) {
     if ((uintptr_t)addr < 4096) {
         return 0;
     }
-    /* Remote-I/O form with riov = NULL: EFAULT on any unmapped byte
-     * of the range — exactly the vm_read_overwrite KERN_INVALID_ADDRESS
-     * contract. Covers the whole span with one remote iovec. */
+    /* Fast path: remote-I/O form with riov = NULL-local — EFAULT on any
+     * unmapped byte of the range, full length on writable/shared memory.
+     * Covers the whole span with one remote iovec. */
     struct iovec liov;
     struct iovec riov;
     liov.iov_base = (void *)(uintptr_t)addr;
@@ -571,7 +603,26 @@ static int apx_linux_range_readable(const void *addr, size_t len) {
     riov.iov_base = (void *)(uintptr_t)addr;
     riov.iov_len = len;
     ssize_t n = process_vm_readv(getpid(), &liov, 1, &riov, 1, 0);
-    return n == (ssize_t)len ? 1 : 0;
+    if (n == (ssize_t)len) {
+        return 1;
+    }
+    /* Read-only-page fallback (see block comment): /proc/self/mem pread
+     * at the address-as-offset. Verdict byte-identical to the Apple
+     * face: full readable span -> 1, anything the kernel refuses -> 0. */
+    int fd = open("/proc/self/mem", O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    unsigned char sink[512];
+    if (len > sizeof(sink)) {
+        /* Bounded callers pass <= 296; refuse absurd spans rather than
+         * grow an unbounded stack buffer. */
+        close(fd);
+        return 0;
+    }
+    ssize_t got = pread(fd, sink, len, (off_t)(uintptr_t)addr);
+    close(fd);
+    return got == (ssize_t)len ? 1 : 0;
 }
 
 /* gh #89 contract (byte-identical verdicts to the Apple face): reads
