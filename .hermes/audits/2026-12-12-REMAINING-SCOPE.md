@@ -143,6 +143,25 @@ cf179b0b 4a1df66d 29dbbdae (+fleet commits). Post-handoff priced:
 PC stage 2 (inlined probe), gh222 entry_points leaf, gh #381 CT pass
 for the last two tips.
 
+## FINAL CLOSE-OUT (2026-12-15)
+
+CI GREEN on main @ 4efc3988/6c87bad1/9fd01b15 lineage (the iterate-until-green loop):
+- Landed this campaign on main: stage-3 plan tree + 6 leaves (aa10da27, 783ac891,
+  6cd74818, fc23ccf7, 4e2956d2, 5194ff65, 98f2220b), leaf 03-b (15a3550a lineage),
+  gh #391 (d1b35498), gh #393/#394 (aaab16b7), probe_bin config-read (e4d23200),
+  fence re-price restoration + cc-flags platform-split (85f999e7, 6c87bad1, 4efc3988),
+  unsafe baseline (0335e6f3), zlib gate (77512fc6), gh212 gate (655e2b09),
+  gh338 fw3 gates (2acebabc).
+- Issues closed: #381 #382 #384-#398 as evidenced; open priced: #395 follow-up
+  (linux heap profile), #398 (zlib upgrade), #401-adjacent t5_ctypes (fleet),
+  t5_release_chain_smoke SIGSEGV (pre-existing, priced).
+- PC campaign verdict: stage-3 infrastructure landed; fused-formation on production
+  shapes = leaf 03-b follow-up (Mono value feedback site + bare-get VALUE seam +
+  t3 harness steppers) - exact requirements in the tracking table.
+- Disposal: 13+13 worktrees removed, 11 merged remote branches deleted, ~28 cargo
+  target caches removed. /Volumes/tmp 100% peak -> 54-60%. Remaining trees: dirty
+  (sibling-owned or active), T5 R-round lineage, my register.
+
 ## Linux CT status (final)
 
 18f3943b ACCEPTED (BUILD_EXIT=0 + smoke). cf179b0b ACCEPTED (0 errors,
