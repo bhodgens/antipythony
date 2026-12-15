@@ -5,7 +5,9 @@
 //! Three pins, first-hand vs CPython 3.14.7 (numpy 2.4.3 staged at
 //! /Users/caimlas/.venv/lib/python3.14/site-packages):
 //!
-//! 1. THE DTYPEMETA-CLASSIFIER PIN: `import numpy` on the release binary
+//! 1. THE DTYPEMETA-CLASSIFIER PIN (macOS-gated, gh #396b — see the gate
+//!    note on pin 1: the numpy staging path is host-content): `import
+//!    numpy` on the release binary
 //!    gets PAST the StringDType ctor wall — the exec slot must NOT fail
 //!    with "created class without payload" (the pre-fix stop: to_value
 //!    minted the malloc'd PyArray_DTypeMeta as a plain payload-less
@@ -58,8 +60,16 @@ const BAND: &str = "(\"BoolDType\", \"ByteDType\", \"UByteDType\", \"ShortDType\
 
 // ---------------------------------------------------------------------------
 // Pin 1: the ctor-wall advance gate (RED-first vs the pre-leaf stop).
+//
+// macOS-gated (gh #396b, CI 49601861176): same class as the t5_addtype
+// pin-1 gate — the probe's sys.path insert is the OWNER's macOS numpy
+// staging path (site_packages()); on ubuntu no wheel is staged, `import
+// numpy` dies ModuleNotFoundError before any exec-slot work, and the
+// probe's stdout is empty. Host-content gate precedent: 655e2b09/2acebabc/
+// 77512fc6.
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 #[test]
 fn strdtype_exec_gets_past_ctor_wall() {
     common::interpreter_gate();
@@ -98,8 +108,12 @@ except Exception as e:
 // ---------------------------------------------------------------------------
 // Pin 2: the legacy-wrap registration band holds (no regression of the
 // addtype leaf while the ctor face serves the class calls).
+//
+// macOS-gated (gh #396b): same staging-path class as pin 1 — see that gate
+// note.
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 #[test]
 fn strdtype_legacy_band_still_registered() {
     common::interpreter_gate();
