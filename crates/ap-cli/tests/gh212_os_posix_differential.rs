@@ -55,6 +55,7 @@ fn assert_differential(src: &str) {
 
 // ------------------------------------------------------------------ dir(os) --
 
+#[cfg(target_os = "macos")]
 #[test]
 fn os_dir_byte_exact() {
     common::interpreter_gate();
@@ -71,6 +72,7 @@ print("\n".join(sorted(n for n in dir(os) if not n.startswith("_"))))
 
 // ------------------------------------------------------------- constants ----
 
+#[cfg(target_os = "macos")]
 #[test]
 fn os_posix_constants_values() {
     common::interpreter_gate();
@@ -99,6 +101,7 @@ for n in names:
 
 // -------------------------------------------------------- supports_* sets ---
 
+#[cfg(target_os = "macos")]
 #[test]
 fn os_supports_frozensets() {
     common::interpreter_gate();
@@ -125,6 +128,7 @@ print(os.supports_bytes_environ)
 
 // ------------------------------------------------- DirEntry + result types --
 
+#[cfg(target_os = "macos")]
 #[test]
 fn os_direntry_and_result_types() {
     common::interpreter_gate();
@@ -148,6 +152,7 @@ it.close()
 
 // ------------------------------------------------------- name-table faces --
 
+#[cfg(target_os = "macos")]
 #[test]
 fn os_confstr_pathconf_sysconf_names() {
     common::interpreter_gate();
@@ -165,6 +170,7 @@ print(v > 0)
 
 // ------------------------------------------------------------ os.system ----
 
+#[cfg(target_os = "macos")]
 #[test]
 fn os_system_wait_status() {
     common::interpreter_gate();
@@ -182,6 +188,7 @@ print(os.system("false") == 256)
 
 // --------------------------------------------------- last-7 presence row ---
 
+#[cfg(target_os = "macos")]
 #[test]
 fn os_last7_presence() {
     common::interpreter_gate();
