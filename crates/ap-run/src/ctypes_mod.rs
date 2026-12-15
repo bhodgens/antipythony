@@ -144,8 +144,13 @@ fn slot_ptr(key: u64) -> Option<*mut std::ffi::c_void> {
 }
 
 /// Public dlsym (classes.rs's _FuncPtr ctor face resolves the symbol at
-/// construction). Returns the raw address as i64; Err text on miss (the
-/// CPython-exact "dlsym(handle, sym): symbol not found" shape).
+/// construction). Returns the raw address as i64; Err text on miss — the
+/// dlerror() text passed through VERBATIM (CPython's _ctypes.c
+/// `dlerror()` passthrough in _ctypes_get_dlsym/_FuncPtr ctor paths: darwin
+/// formats it as "dlsym(0x..., sym): symbol not found", glibc as
+/// "<libpath>: undefined symbol: <sym>" — never synthesize a platform
+/// format here; gh #401 A2: the hardcoded darwin string leaked the darwin
+/// prefix onto linux where CPython passes glibc's dlerror through).
 pub(crate) fn dlsym_pub(handle: u64, sym: &str) -> Result<i64, String> {
     let Some(ptr) = slot_ptr(handle) else {
         return Err(format!("invalid handle {handle}"));
@@ -154,16 +159,17 @@ pub(crate) fn dlsym_pub(handle: u64, sym: &str) -> Result<i64, String> {
         return Err("embedded null byte in symbol name".to_string());
     };
     // SAFETY (dlopen FFI): ptr live from the table; csym live across the
-    // dlsym call; dlerror() read once immediately after.
-    let fnp = unsafe { libc::dlsym(ptr, csym.as_ptr()) };
+    // dlsym call. CPython's ctypes_dlfcn.h GetProcAddress contract: call
+    // dlerror() once BEFORE dlsym to clear stale state, then once after to
+    // read — a stale message from an earlier failed dlopen must not leak
+    // into this miss's AttributeError.
+    let fnp = unsafe {
+        libc::dlerror();
+        libc::dlsym(ptr, csym.as_ptr())
+    };
     if fnp.is_null() {
-        // gh #401: CPython's _FuncPtr ctor surfaces the platform dlerror()
-        // text verbatim — on darwin that is "dlsym(0x…, sym): symbol not
-        // found" (the old synthesized string), on glibc it is
-        // "<objfile>: undefined symbol: <sym>". Serve the REAL dlerror so
-        // the t5_ctypes A2 differential matches the local reference on both
-        // platforms; the synthesized string stays only as a dlerror()==NULL
-        // fallback (same shape the other dlsym sites use).
+        // SAFETY: per dlsym(3), dlerror() returns NULL or a valid C string;
+        // read exactly once right after the failed call.
         let msg = unsafe {
             let p = libc::dlerror();
             match p.is_null() {

@@ -4811,6 +4811,33 @@ pub(crate) const SYS_DOC: &str = "This module provides access to some objects us
 /// Build the `sys` module object (S-05-4/S-05-6 provisional: argv minimal,
 /// maxsize, version_info, hash_info, int/float_info, recursion controls,
 /// exit).
+/// gh #401: the REAL `sys.platform` (CPython's SYS_PLATFORM configure-time
+/// constant: uname sysname lowered — "darwin" on macOS, "linux" on Linux,
+/// "freebsd" ... ). The old hardcoded "darwin" fired vendored ctypes'
+/// legacy OS-X-10.3 DEFAULT_MODE arm on linux (uname release "6.x" < 8 =>
+/// RTLD_GLOBAL) and mis-keyed every sys.platform-gated vendored branch on
+/// non-darwin hosts. Fallback to std::env::consts::OS when uname(2) fails.
+fn sys_platform_value() -> Value {
+    // SAFETY: std::mem::zeroed() on the plain-old-data libc::utsname struct
+    // (fixed byte arrays) — all-zero is valid per the C API; uname(2) writes
+    // only within the struct on rc == 0.
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    let sysname = if unsafe { libc::uname(&mut uts) } == 0 {
+        // Byte-slice read (linux c_char = i8, macOS = i8/u8 alias) — same
+        // shape as builtins_modules::uname_tuple's field reader.
+        let bytes: Vec<u8> = uts
+            .sysname
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).to_lowercase()
+    } else {
+        std::env::consts::OS.to_string()
+    };
+    Value::Str(PyString::new(&*sysname))
+}
+
 pub fn make_sys_module(interp: &Interpreter) -> Value {
     let m = ap_obj::PyObject::new(ap_obj::ObjKind::Module, "sys");
     let ns = PyDict::new();
@@ -4861,19 +4888,19 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         )),
     );
     // 02.03b-fix: sys.path config surface (sysconfig/site paths read it).
+    // gh #401: sys.platform is the REAL platform (uname sysname lowered,
+    // CPython's SYS_PLATFORM: "darwin" on macOS, "linux" on glibc) — the
+    // hardcoded "darwin" made vendored ctypes' legacy OS-X-10.3 arm fire on
+    // linux (uname release "6.x" < 8 => DEFAULT_MODE = RTLD_GLOBAL = 256,
+    // the t5_ctypes_rtld_constants_differential red).
+    // The loop's string-tuple shape expects &str; sys.platform is dynamic
+    // (gh #401), so set it separately and keep the tuple str-only.
+    let _ = ns.set(Value::Str(PyString::new("platform")), sys_platform_value());
     for (k, v) in [
         ("base_prefix", "/usr/local"),
         ("base_exec_prefix", "/usr/local"),
         ("prefix", "/usr/local"),
         ("exec_prefix", "/usr/local"),
-        // gh #401: sys.platform must name the HOST platform (CPython-exact).
-        // It was darwin-pinned, so on linux the vendored ctypes shim's
-        // legacy-darwin branch fired (uname release 6.x < 8) and served
-        // DEFAULT_MODE = RTLD_GLOBAL (256) instead of RTLD_LOCAL (0).
-        #[cfg(target_os = "macos")]
-        ("platform", "darwin"),
-        #[cfg(not(target_os = "macos"))]
-        ("platform", "linux"),
         // T1-d (packaging.tags sys_tags): CPython's macOS builds carry an
         // empty abiflags (the "m"/"d" suffixes are gone in 3.8+).
         ("abiflags", ""),
@@ -4956,17 +4983,7 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("float_repr_style")),
         Value::Str(PyString::new("short")),
     );
-    // gh #401: second sys.platform pin (same platform-split as the sys.path
-    // config surface above) — this overwrite ran AFTER any earlier setting
-    // and re-pinned "darwin" on every platform.
-    let _ = ns.set(
-        Value::Str(PyString::new("platform")),
-        Value::Str(PyString::new(if cfg!(target_os = "macos") {
-            "darwin"
-        } else {
-            "linux"
-        })),
-    );
+    let _ = ns.set(Value::Str(PyString::new("platform")), sys_platform_value());
     let _ = ns.set(
         Value::Str(PyString::new("version")),
         Value::Str(PyString::new(
@@ -5222,19 +5239,10 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             Value::Str(PyString::new("cpython-314")),
         );
         // T1-d (sysconfig._get_sysconfigdata_name): multiarch suffix so the
-        // vendored _sysconfigdata__<platform>_<multiarch> module resolves.
-        // gh #401: platform-split alongside sys.platform — CPython linux
-        // carries the gnu triple (x86_64-linux-gnu / aarch64-linux-gnu).
-        let multiarch = if cfg!(target_os = "macos") {
-            "darwin"
-        } else if cfg!(target_arch = "aarch64") {
-            "aarch64-linux-gnu"
-        } else {
-            "x86_64-linux-gnu"
-        };
+        // vendored _sysconfigdata__darwin_darwin module resolves.
         let _ = attrs.set(
             Value::Str(PyString::new("_multiarch")),
-            Value::Str(PyString::new(multiarch)),
+            Value::Str(PyString::new("darwin")),
         );
         let _ = attrs.set(
             Value::Str(PyString::new("version")),
