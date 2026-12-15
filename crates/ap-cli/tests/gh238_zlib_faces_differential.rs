@@ -84,6 +84,17 @@ print([n for n in names if n not in noise])
 // The face STRUCTURE stays pinned by the sibling tests in this file (types, equality
 // invariant, VERSION absence, dir() presence - all green on ubuntu 49587993915).
 // macOS-only until a structure-only normalization variant lands (gh #398 candidate).
+//
+// gh #398 decision (2026-12-15, fix/397-398-linux): the pinned strings stay
+// "1.2.12" — they must stay byte-exact vs the PINNED reference interpreter on
+// this host (/opt/homebrew/bin/python3.14 reports 1.2.12: it links Apple
+// libSystem's zlib, not Homebrew's 1.3.2), and moving the face to 1.3.1 would
+// regress this green differential gate. The engine (flate2/zlib-rs 0.6.9) is
+// 1.3.x-class and exposes no version string of its own, so the face value is a
+// build-environment report by construction — exactly what 77512fc6 documented.
+// The ubuntu side of the issue (red version differential) is already resolved by
+// that cfg-gate; upgrading the vendored ENGINE is a supply-chain concern tracked
+// separately from the version FACE.
 #[cfg(target_os = "macos")]
 fn zlib_version_faces_differential() {
     common::interpreter_gate();
