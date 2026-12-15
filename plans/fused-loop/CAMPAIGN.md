@@ -462,3 +462,84 @@ Leaf-13+ follow-up note (from the leaf-7 probe): OSR_REQUESTED should
 move into the driver (process-global, already Mutex'd) when workers
 reach the JIT, so a cold (fn_key, header) compiles exactly once across
 racing threads.
+
+## 8. Leaves 11 + 13 verdict (2026-12-14, branch perf/osr-leafs-11-13)
+
+LEAF 11 — Compare/Bool boxing on region exit: **MEASURED NO-OP — the typed
+OSR body already exits compare/bool branches on the native bit; documented
++ pinned, no codegen change.** The measure-first question ("does the exit
+path pay a per-iteration h_truthy_bit?") answers NO by code reading
+confirmed by measurement: in `emit_typed_osr_body` (clif.rs) `Inst::Compare`
+emits the raw icmp into the block-local SSA map and the `Terminator::Branch`
+arm `brif`s that bit DIRECTLY — no boxing, no helper call, per iteration.
+`Inst::Truthy` folds identically (`!= 0` on the raw register). The only
+`h_truthy_bit` calls in the OSR entry are the boxed lowering's own
+terminator (by design — the baseline IS boxed) and the leaf-5 for-head
+SENTINEL slow path (once per TRANSFER, never per iteration). A Bool-typed
+temp that would need re-boxing (stored to a local) is refused at admission
+(`Inferred::Bool` is not unboxable — region.rs `temp_unboxable`), so the
+boxed lowering keeps it exact. Compare-exit shapes were already typed by
+the slice-1 admission (region.rs admits relational Compare over unboxable
+operands; `cmp_cc` maps Lt/LtE/Gt/GtE/Eq/NotEq to native IntCCs).
+
+Measured (probes/leaf11_cmpexit_fn.py + leaf11_shape_{lt,ne,truthy}.py,
+adaptive tier, cold single-call, median of 3, byte-exact output precheck
+vs CPython 3.14 on EVERY config, load 8.5-11.8):
+
+| shape (3M-iter) | typed OSR | boxed OSR | typed/boxed |
+| --- | --- | --- | --- |
+| cmp_lt (`while i < n`) | 0.017 | 0.464 | 27x faster (0.037x) |
+| cmp_ne (`while i != n`) | 0.018 | 0.349 | 19x faster (0.051x) |
+| truthy (`while n - i`) | 0.019 | 0.361 | 19x faster (0.053x) |
+| all three (one probe) | 0.037 | 1.168 | 32x faster (0.032x); typed/CPython 0.116 (8.6x ahead) |
+
+Counter proof: `[OSR-STATS] transfers=3` on the combined probe (every
+compare-exit shape installs and transfers typed). The lift is far over the
+1.1x land bar — and it is the EXISTING slice-1 mechanism, not a new one;
+the leaf's honest verdict is "no re-box existed to remove". Pins:
+tests/osr_leaf11_cmpexit_pins.rs (compile + mid-loop transfer at i=57
+byte-exact typed == boxed == baseline for all three shapes).
+
+LEAF 13 — bytecode-route dict op parity: **PARITY HOLDS on every route —
+verified + pinned; zero code change needed.** Route inventory at this tip
+(the tier-route leaf's R3 getitem parity arm was the last missing piece):
+
+| op | bytecode route | tree route | shared terminal? |
+| --- | --- | --- | --- |
+| getitem `d[k]` | smi arm (get_hashed, identity hash, -1→-2) + A1 i64 arm (get_i64_raw_arm, KeyError payload = the key object) | subscript_get Dict arm: R3 i64 arm (SAME get_i64_raw_arm, SAME KeyError) + ops::hash-once get_hashed | YES (dict.rs terminals, shared APX_DICT_BC_I64 knob) |
+| get `d.get(k[,dv])` | LoadAttrCall fast arm → dict_get_terminal | call_method arm + the fused issue-#39 arm → dict_get_terminal | YES (one function, B1 arm inside) |
+| contains `k in d` | Instr::Compare In → compare_values_pub → interp::contains Dict arm | identical | YES (one function: hash once + contains_hashed + the V043 dict-key TypeError phrasing) |
+| store `d[k]=v` | Instr::StoreSubscript → subscript_set | Stmt::Assign → subscript_set | YES (one function) |
+| delitem `del d[k]` | lowerer REFUSES Stmt::Del (lower.rs) — the del-in-loop shape only exists on the tree route; a promoted module keeps del fns tree-dispatched | interp.rs → subscript_del | YES (no bytecode del route exists to diverge) |
+| build | BuildDict (R2 bulk-face, kill-switched to the verbatim per-pair loop) | dictcomp FB2 / display per-pair→FB2 | SAME FB2 terminal both sides |
+
+Tier-up therefore cannot change observable behavior mid-loop: the arms the
+bytecode loop runs and the functions the tree walker calls converge on the
+same dict.rs / methods.rs terminals with identical tri-state replay
+contracts (hit = value verbatim; definitive miss = the identical
+KeyError/default; abstain = fall through to the generic body verbatim).
+Differential proof (crates/ap-run/tests/
+leaf13_dict_route_parity_differential.rs): a loop battery over
+get/getitem/contains/store/delitem + an error-path battery (KeyError
+payload on getitem/del miss, the dict-key TypeError phrasing through
+get/contains/store) run under tier0/tree, bytecode, adaptive (tier-up +
+typed OSR mid-loop), adaptive+APX_OSR_TYPED=0, adaptive+APX_DICT_BC_I64=0,
+adaptive+APX_DICT_SMI_TERMINAL=0, adaptive+APX_DICT_ROUTE_BULKBUILD=0 and
+adaptive+APX_NO_FUSED_FORLOOP=1 — EVERY config byte-identical to live
+CPython 3.14 (stdout + stderr + rc), 10/10 tests green.
+
+Supplementary (manual, release binary): 2M-iter dict loop battery byte-exact
+on adaptive (transfers=4, dict_helper=1999999 generic=1), bytecode
+(BC-STATS compiles=4 execs=4), tree, and default (PA-lite) routes;
+leaf13 perf rows typed-vs-boxed 0.99-1.00x (parity rows are dispatch-floor
+bound, no typed dict arm in the OSR body — the slice-1 admission refuses
+Subscript sites with no snapshots, so dict-op loops OSR into the boxed
+in-module baseline; byte-identical by the baseline-is-the-boxed-lowering
+contract).
+
+Gates on this branch: ap-codegen-native 228/228 (37 suites, 1 new pin
+file), leaf13 differential 10/10 (new suite), stdlib_modules 60/60,
+facenames_tiny 15/15, gc 10/10, values corpus 53/53, kill-switch A/B +
+7-shape battery (intsum/intmul/divmod/aug + cmp_lt/cmp_ne/truthy) all
+CPython == tier0 == bytecode == typed == boxed == perf byte-identical.
+Never pushed.
