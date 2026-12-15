@@ -44,8 +44,21 @@ fn site_packages() -> &'static str {
 // DType classes registered (the _add_dtype_helper setattr side effects —
 // np.dtypes.BoolDType et al exist) even though the import later fails at
 // the NEXT wall. Pre-fix: BoolDType (wrap #1) never registered.
+//
+// macOS-gated (gh #396b, CI 49601861176): the probe hardcodes the OWNER's
+// macOS numpy staging path (`site_packages()` above; the numpy wheel + its
+// darwin .so exist only there). On ubuntu CI no wheel is staged: `import
+// numpy` raises ModuleNotFoundError BEFORE any dtypemeta work, the except
+// arm's `import numpy.dtypes` dies the same way, and the probe exits with
+// EMPTY stdout — a red that measures staging, not the wall. The pin's
+// ground truth is also mac-specific: the >=16-of-25 band and the exec-slot
+// wall sequence were measured against the darwin _multiarray_umath image
+// (the t5 numpy chain leaves' probe target). Follows the suite-gating
+// precedent for host-content pins (gh212 655e2b09, fw3 2acebabc, gh238
+// 77512fc6); pin 2 below stays platform-neutral and runs on ubuntu.
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 #[test]
 fn addtype_exec_gets_past_dtypemeta_add_helper_wall() {
     common::interpreter_gate();
