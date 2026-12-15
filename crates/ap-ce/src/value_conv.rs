@@ -111,6 +111,12 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             crate::state::note_dtypemeta_class(&format!("numpy.{}DType", cc), h as usize);
             crate::state::note_dtypemeta_class(&format!("numpy.{}", cc), h as usize);
         }
+        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+            eprintln!(
+                "[r47] foreign-type class-token mint block={:#x} name={}",
+                h as usize, name
+            );
+        }
         let v = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name));
         crate::state::block_class_values()
             .lock()

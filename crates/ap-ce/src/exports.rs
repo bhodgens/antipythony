@@ -823,6 +823,118 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                         )
                     };
                 }
+                // T5-R47 (the flatiter/generic class-getset band, the .base
+                // wall): ALSO walk the block's tp_getset table (+0xf8,
+                // cross-validated against the R42 tp_methods@0xe8 /
+                // tp_base@0x100 / tp_dict@0x108 anchors). PyGetSetDef =
+                // {name*, get, set, doc*, closure*} = 40 bytes; the
+                // sentinel is a NULL name. One bounded walk per block
+                // (the same 4096-row backstop as the tp_methods walk),
+                // into the identity-keyed getset registry — the
+                // class_attr_get face reads it through the Arc-identity
+                // reverse bridge, so answering stays gated on the REAL
+                // image carrying the row (the R46 name-table face's
+                // dtypes-band derailment mechanism, priced and closed).
+                // SAFETY: vh is probed-mapped foreign image memory; every
+                // row read is a bounded unaligned word read; the NULL-name
+                // sentinel terminates before any OOB (CPython ABI).
+                // tp_members (+0xf0) too: numpy.flatiter.base is a
+                // MEMBER_DESCRIPTOR (PyMemberDef table row), not a getset —
+                // ground-truthed on live 3.14.7 (numpy 2.4.3): flatiter
+                // tp_getset = {index, coords}, tp_members = {base};
+                // broadcast.ndim is a members row; ndarray/generic/dtype
+                // .base are getset rows. PyMemberDef on 3.14 = 40 bytes
+                // {name*, type@8, offset@16, flags@24, doc*@32} (live-table
+                // ground truth: broadcast = {numiter, nd, ndim} at stride
+                // 40), name at +0, NULL-name sentinel.
+                let tpmem = unsafe { std::ptr::read_unaligned((vh as usize + 0xf0) as *const u64) }
+                    as usize;
+                if tpmem >= 0x1000 {
+                    let mut mnames: Vec<String> = Vec::new();
+                    let mut mi = 0usize;
+                    loop {
+                        let name_ptr =
+                            unsafe { std::ptr::read_unaligned((tpmem + mi * 40) as *const u64) };
+                        if name_ptr < 0x1000 {
+                            break;
+                        }
+                        // SAFETY: the PyMemberDef name slot points into the
+                        // extension's static strings (CPython ABI).
+                        let mname = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        if !mname.is_empty() {
+                            mnames.push(mname);
+                        }
+                        mi += 1;
+                        if mi > 4096 {
+                            break; // corrupt-table backstop
+                        }
+                    }
+                    for mn in &mnames {
+                        let mut reg = crate::state::foreign_tp_getsets()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let entry = reg.entry(vh as usize).or_default();
+                        if !entry.iter().any(|n| n == mn) {
+                            entry.push(mn.clone());
+                        }
+                        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                            eprintln!("[r47] TPMEMBER-ROW type={:#x} name={}", vh as usize, mn);
+                        }
+                    }
+                }
+                let tpgs = unsafe { std::ptr::read_unaligned((vh as usize + 0xf8) as *const u64) }
+                    as usize;
+                if tpgs >= 0x1000 {
+                    let mut names: Vec<String> = Vec::new();
+                    let mut i = 0usize;
+                    loop {
+                        let name_ptr =
+                            unsafe { std::ptr::read_unaligned((tpgs + i * 40) as *const u64) };
+                        if name_ptr < 0x1000 {
+                            break;
+                        }
+                        // SAFETY: tp_name words in a real PyGetSetDef table
+                        // point into the extension's static strings (the
+                        // CPython ABI contract; the same posture the
+                        // tp_methods walk reads).
+                        let gname = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        if !gname.is_empty() {
+                            names.push(gname);
+                        }
+                        i += 1;
+                        if i > 4096 {
+                            break; // corrupt-table backstop (CPython tables are small)
+                        }
+                    }
+                    if !names.is_empty() {
+                        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                            eprintln!(
+                                "[r47] TPGETSET-ROW type={:#x} names={:?}",
+                                vh as usize, names
+                            );
+                        }
+                        // MERGE (not insert — the tp_members walk above may
+                        // have already seeded this entry; an insert would
+                        // clobber the merged member names).
+                        let mut reg = crate::state::foreign_tp_getsets()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let entry = reg.entry(vh as usize).or_default();
+                        for n in &names {
+                            if !entry.iter().any(|e| e == n) {
+                                entry.push(n.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
         // t5-scalar R41: ALSO park under the OWNING module handle when the

@@ -2407,6 +2407,85 @@ pub fn is_foreign_type_class_value(o: &std::sync::Arc<ap_obj::object::PyObject>)
         })
 }
 
+/// T5-R47 — THE FOREIGN-CLASS tp_getset IMAGE REGISTRY (the band-safe
+/// mechanism). For every foreign static type block parked into a module ns
+/// (the R42 SetItemString face), the block's tp_getset TABLE (+0xf8,
+/// PyGetSetDef = {name*, get, set, doc*, closure*} = 40 bytes, NULL-name
+/// sentinel) is walked ONCE at park time into (block address -> getset
+/// names). The ap-run class_attr_get face consults THIS table — keyed by
+/// the block address recovered through the Arc-identity reverse bridge —
+/// instead of a NAME-KEYED table. R46 priced the difference: a name-table
+/// face plus class_ref population answered __base__-family names during
+/// numpy's dtypes C registration band and derailed it 25 -> 2 (the parent's
+/// AttributeError is swallowed by numpy's try/except; the image answer is
+/// NOT); the registry keyed by block identity only ever answers the names
+/// the real C image itself carries, so the dtypes band's foreign meta
+/// classes (which carry NO tp_getset rows named base/coords/...) keep the
+/// parent-exact AttributeError.
+pub fn foreign_tp_getsets_note(block: usize, names: Vec<String>) {
+    foreign_tp_getsets()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(block, names);
+}
+
+pub fn foreign_tp_getsets(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<String>>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, Vec<String>>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// T5-R47: does the foreign type-image block behind this class Value carry
+/// a tp_getset row named `name`? The block is recovered through the
+/// heaptype reverse bridge FIRST (heaptype blocks) and then through the
+/// block_class_values keyspace (the plain foreign static type blocks —
+/// numpy's flatiter/generic/ndarray/dtype). None = this class Value is not
+/// a foreign token at all; Some(false) = foreign token whose image carries
+/// no such getset (the parent-exact AttributeError posture).
+pub fn foreign_class_has_getset(
+    o: &std::sync::Arc<ap_obj::object::PyObject>,
+    name: &str,
+) -> Option<bool> {
+    let mut blocks: Vec<usize> = Vec::new();
+    if let Some(b) = heaptype_block_for_class_value(o) {
+        blocks.push(b as usize);
+    }
+    let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
+    for (blk, v) in block_class_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+    {
+        if let ap_obj::value::Value::Obj(io) = v {
+            if std::sync::Arc::as_ptr(io) as *const u8 as usize == me {
+                blocks.push(*blk);
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let reg = foreign_tp_getsets()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hit = blocks.iter().any(|b| {
+        reg.get(b)
+            .map(|ns| ns.iter().any(|n| n == name))
+            .unwrap_or(false)
+    });
+    if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+        eprintln!(
+            "[r47] has_getset blocks={:?} name={} reg-hits={:?} hit={}",
+            blocks,
+            name,
+            blocks.iter().map(|b| reg.get(b).map(|ns| ns.len()).unwrap_or(0)).collect::<Vec<_>>(),
+            hit
+        );
+    }
+    Some(hit)
+}
+
 /// The plain CeObject Type-token registry (T5-RELSGV): Type mints whose
 /// ob_type WORD is the PyType_Type cell — visually identical to a foreign
 /// PyTypeObject. The to_value foreign-type sniff must not borrow these as

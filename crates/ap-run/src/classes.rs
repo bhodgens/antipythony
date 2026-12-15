@@ -5096,6 +5096,52 @@ fn class_attr_get(
         let w = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("numpy.ufunc.{name}"));
         return Ok(Value::Obj(w));
     }
+    // T5-R47 — THE FOREIGN-CLASS tp_getset IMAGE FACE (the '.base' wall,
+    // the band-safe mechanism R46 priced). add_newdoc('numpy._core',
+    // 'flatiter', ('base', …)) fetches the tp_getset DESCRIPTOR off the
+    // foreign-type class token; the parent build's AttributeError here is
+    // what kept the probe at this stop. THE R46 LESSON: a NAME-TABLE face
+    // plus class_ref population answered __base__-family names during
+    // numpy's dtypes C registration band (where the parent's AttributeError
+    // is swallowed by numpy's try/except) and derailed the band 25 → 2.
+    // THE BAND-SAFE SHAPE: the answer is gated on the REAL C image — the
+    // block's own tp_getset table (walked at park time into
+    // state::foreign_tp_getsets, keyed by block address) must carry a row
+    // NAMED exactly `name`. The dtypes band's foreign meta classes carry no
+    // tp_getset rows named base/coords/T/…, so this face stays silent there
+    // and the parent-exact AttributeError (swallowed, registration-preserving)
+    // is raised — while numpy's own flatiter/generic/ndarray/dtype images,
+    // which DO carry those rows, answer. NO class_ref population: the token
+    // keeps its parent-exact None class_ref posture; this arm runs BEFORE
+    // the class protocol is consulted, in class_attr_get, so the protocol
+    // never answers anything.
+    let getset_image_on = std::env::var_os("APX_CE_R47_GETSET_OFF").is_none();
+    if getset_image_on {
+        if let Value::Obj(cvo) = cls_v {
+            let has = ap_ce::state::foreign_class_has_getset(cvo, name);
+            if std::env::var_os("APX_CE_R47_TRACE").is_some() && name == "base" {
+                eprintln!("[r47] has_getset t={} name={} -> {:?}", t.name, name, has);
+            }
+            if let Some(true) = has {
+                // The BuiltinFn-marker kind (the R46 segv lesson, live A/B):
+                // a Descriptor-kind marker crossing into numpy's C
+                // add_docstring Py_TYPE dispatch crashed 3/3; BuiltinFn
+                // markers pass. The dotted name rides the same dispatch
+                // shape; _add_docstring only gates on EXISTENCE.
+                if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                    eprintln!(
+                        "[r47] class_attr_get IMAGE-GETSET t={} name={}",
+                        t.name, name
+                    );
+                }
+                let w = ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("numpy.getset.{name}"),
+                );
+                return Ok(Value::Obj(w));
+            }
+        }
+    }
     if std::env::var_os("APX_CE_R46_TRACE").is_some() {
         eprintln!(
             "[r46] class_attr_get MISS t={} name={} foreign={}",
