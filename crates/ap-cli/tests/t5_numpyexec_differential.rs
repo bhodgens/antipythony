@@ -145,7 +145,16 @@ fn numpyexec_capsule_import_datetime_capi() {
     std::fs::write(&c, CAPSULE_C).expect("write C");
     let so = dir.join("npexmod.so");
     let st = Command::new("cc")
-        .args(["-shared", "-fPIC", "-undefined", "dynamic_lookup", "-o"])
+        .args({
+            let mut a = vec!["-shared".to_string(), "-fPIC".to_string()];
+            // -undefined dynamic_lookup is darwin-cc-only (gh #116 G10 form).
+            if cfg!(target_os = "macos") {
+                a.push("-undefined".to_string());
+                a.push("dynamic_lookup".to_string());
+            }
+            a.push("-o".to_string());
+            a
+        })
         .arg(&so)
         .arg(&c)
         .arg(&inc)

@@ -168,7 +168,17 @@ PyMODINIT_FUNC PyInit_apxnullalias(void) { return PyModule_Create(&DEF); }
     .expect("write ext source");
     let so = dir.join("apxnullalias.so");
     let cc = Command::new("cc")
-        .args(["-shared", "-undefined", "dynamic_lookup", "-arch", "arm64"])
+        .args({
+            let mut a = vec!["-shared".to_string()];
+            // -undefined dynamic_lookup + -arch arm64 are darwin-cc-only.
+            if cfg!(target_os = "macos") {
+                a.push("-undefined".to_string());
+                a.push("dynamic_lookup".to_string());
+                a.push("-arch".to_string());
+                a.push("arm64".to_string());
+            }
+            a
+        })
         .arg("-I")
         .args(
             inc.split_whitespace()

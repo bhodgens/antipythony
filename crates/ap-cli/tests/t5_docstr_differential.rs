@@ -117,8 +117,13 @@ fn t5_docstr_pycfunc_arm_byte_exact_vs_cpython() {
         .arg(&dc)
         .arg("-o")
         .arg(&cpy_so)
-        .arg("-undefined")
-        .arg("dynamic_lookup")
+        // -undefined dynamic_lookup is darwin-ld-only; on linux the embed
+        // ldflags already link libpython.
+        .args(if cfg!(target_os = "macos") {
+            vec!["-undefined".to_string(), "dynamic_lookup".to_string()]
+        } else {
+            Vec::new()
+        })
         .output()
         .expect("spawn cc (CPython arm)");
     assert!(

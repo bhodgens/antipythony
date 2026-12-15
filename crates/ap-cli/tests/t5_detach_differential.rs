@@ -146,8 +146,13 @@ fn t5_detach_foreign_metatype_addobject_byte_exact_vs_cpython() {
         .arg(&dc)
         .arg("-o")
         .arg(&cpy_so)
-        .arg("-undefined")
-        .arg("dynamic_lookup")
+        // -undefined dynamic_lookup is darwin-ld-only; on linux the embed
+        // ldflags already link libpython (the extension resolves against it).
+        .args(if cfg!(target_os = "macos") {
+            vec!["-undefined".to_string(), "dynamic_lookup".to_string()]
+        } else {
+            Vec::new()
+        })
         .output()
         .expect("spawn cc (CPython arm)");
     assert!(
