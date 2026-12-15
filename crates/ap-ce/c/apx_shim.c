@@ -129,6 +129,60 @@ PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
 /* PyArg_ParseTuple (minimal S0 formats)                               */
 /* ------------------------------------------------------------------ */
 
+/* R45 THE FACE — CPython getargs.c fmt semantics: the fmt string is
+   SPECIFIERS + optional markers + a ':'/';' FUNCTION-NAME SUFFIX. The old
+   shim counted strlen(fmt) as the arity, so numpy's
+   PyArg_ParseTuple(args, "O:set_typeDict", &d) — ONE specifier, name
+   suffix inflating the string to 14 chars — manufactured
+   `TypeError: function takes exactly 14 arguments (1 given)` at the
+   first numerictypes-tail module_fn call (the R45 named stop).
+   Ground truth (BUILT cc extension on live 3.14.7, the f6b48d67
+   discipline): PyArg_ParseTuple("O:probe_parse") accepts 0/2/3 args; the
+   name suffix never participates in the arity check. apx_spec_count
+   walks the fmt with CPython's scan semantics: '|' marks the required/
+   optional boundary (positions after it still count as specifiers),
+   ':' ';' '$' terminate the fmt (name markers / keyword-only marker),
+   O!/O& consume their trailing char, and group punctuation is skipped. */
+static Py_ssize_t apx_spec_count(const char *fmt) {
+    Py_ssize_t n = 0;
+    const char *p = fmt;
+    if (!p) return 0;
+    while (*p) {
+        if (*p == ':' || *p == ';' || *p == '$') {
+            return n; /* the fn-name suffix starts here (or kwonly marker) */
+        }
+        switch (*p) {
+        case '|':
+        case '(':
+        case ')':
+        case '!':
+        case '&':
+        case ',':
+        case ' ':
+            /* markers and specifier punctuation: not positions */
+            break;
+        case 'O':
+            ++n;
+            if (p[1] == '!' || p[1] == '&') ++p; /* O! / O& two-char units */
+            break;
+        case 'w': case 's': case 'S': case 'U': case 't': case 'z':
+        case 'y': case 'Y': case 'i': case 'b': case 'c': case 'C':
+        case 'h': case 'l': case 'n': case 'L': case 'k': case 'K':
+        case 'I': case 'H': case 'f': case 'd': case 'D': case 'e':
+        case 'E':
+            ++n;
+            break;
+        default:
+            /* Unknown char: count it (defensive; the S0 surface never
+               emits exotic formats). */
+            ++n;
+            break;
+        }
+        ++p;
+    }
+    return n;
+}
+
 int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -139,7 +193,7 @@ int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
         return 0;
     }
 
-    Py_ssize_t want = (Py_ssize_t)strlen(fmt);
+    Py_ssize_t want = apx_spec_count(fmt);
     if (n != want) {
         /* CPython-matching arity error text (PyArg_ParseTuple). The fn
            name isn't plumbed to the shim on S0; CPython uses "function"
@@ -687,7 +741,9 @@ static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
 static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
     Py_ssize_t n = PyTuple_Size(args);
     if (n < 0) return 0;
-    Py_ssize_t want = (Py_ssize_t)strlen(fmt);
+    /* R45: specifier-count semantics (see apx_spec_count above) — the
+       ':'-suffixed fn name never counts toward the arity. */
+    Py_ssize_t want = apx_spec_count(fmt);
     if (n != want) {
         char msg[160];
         snprintf(msg, sizeof(msg),
@@ -696,9 +752,24 @@ static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
         PyErr_SetString(PyExc_TypeError, msg);
         return 0;
     }
-    for (Py_ssize_t i = 0; i < want; i++) {
+    for (Py_ssize_t i = 0; i < n; i++) {
         char c = fmt[i];
-        if (c == '|') break; /* optional-marker: remaining may be absent */
+        if (c == '|' || c == '(' || c == ')' || c == '!' || c == '&' ||
+            c == ',' || c == ' ') {
+            /* marker/punctuation: not a va position; the position index
+               still advances (specifiers count 1:1 with args). */
+            n++; want++; /* keep the loop over the raw fmt positions */
+            continue;
+        }
+        if (c == ':' || c == ';' || c == '$') break;
+        if (c == 'O' && (fmt[i+1] == '!' || fmt[i+1] == '&')) {
+            /* O!/O& unit: parse the ONE item, consume both fmt chars. */
+            PyObject *item = PyTuple_GetItem(args, i);
+            if (!item) return 0;
+            if (!apx_parse_one('O', item, &ap)) return 0;
+            i++; /* skip the trailing !/& */
+            continue;
+        }
         PyObject *item = PyTuple_GetItem(args, i);
         if (!item) return 0;
         /* apx_parse_one consumes from the va_list via pointer. */

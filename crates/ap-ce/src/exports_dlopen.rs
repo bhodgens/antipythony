@@ -177,6 +177,24 @@ unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
         }
         let mn = CStr::from_ptr((*md).ml_name).to_string_lossy().into_owned();
         if let Some(meth) = (*md).ml_meth {
+            // T5-R45: def-row ABI dump under trace (the diagnostic that
+            // proved set_typeDict's own parse manufactured the 14-arg text
+            // — flags 0x1 METH_VARARGS with meth=Some(...) per row).
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                let flags = (*md).ml_flags;
+                let special = flags & !1i32 != 0 || flags & 1i32 == 0;
+                if special
+                    || mn == "set_typeDict"
+                    || mn == "array"
+                    || mn == "copyto"
+                    || mn == "frombuffer"
+                {
+                    eprintln!(
+                        "[r45] def {mn}: flags={flags:#x} meth={:?}",
+                        (*md).ml_meth.map(|f| f as usize)
+                    );
+                }
+            }
             crate::api::module_add_function(h, &mn, (*md).ml_flags, meth);
         }
         md = md.add(1);
