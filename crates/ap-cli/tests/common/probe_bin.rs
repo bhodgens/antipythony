@@ -5,7 +5,7 @@
 //! crates, so this cannot be a plain path-dep crate (same constraint as
 //! `tests/common/mod.rs`). It lives in `tests/common/` so every ap-cli suite
 //! that spawns the probe resolves it ONE way instead of keeping a private
-//! copy of the `CARGO_TARGET_DIR` / `target-0304c` ladder. Include it with
+//! copy of the `CARGO_TARGET_DIR` / config-redirect ladder. Include it with
 //!
 //! ```ignore
 //! #[path = "common/probe_bin.rs"]
@@ -14,7 +14,7 @@
 //!
 //! The ladder is the one `crates/ap-run/tests/common/mod.rs::ap_run_probe_bin`
 //! already documents (CARGO_BIN_EXE_ap-run-probe, then CARGO_TARGET_DIR, then
-//! the workspace's `.cargo/config.toml` redirect `target-0304c`), extended
+//! the workspace's `.cargo/config.toml` redirect via [`target_root`]), extended
 //! with the release-profile preference this fence needs:
 //!
 //!   1. `<root>/release/ap-run-probe` — strict deadline (release is the
@@ -82,8 +82,9 @@ impl ProbeProfile {
 /// Target dir the probe was (or would have been) built into.
 ///
 /// `CARGO_TARGET_DIR` first (shared-target builds), else the workspace's
-/// `.cargo/config.toml` redirect `target-0304c` — cargo does NOT export that
-/// redirect to test processes, so the fallback must name it (the old
+/// `.cargo/config.toml` `target-dir` redirect, read from disk (cargo does NOT
+/// export that redirect to test processes, so the fallback must read it — the
+/// old hardcoded-name
 /// `target/` default ENOENT'd on CI, 2026-11-25 fix_pass gate).
 pub fn target_root() -> PathBuf {
     if let Ok(d) = std::env::var("CARGO_TARGET_DIR") {

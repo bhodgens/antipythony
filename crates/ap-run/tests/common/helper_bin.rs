@@ -231,14 +231,38 @@ pub fn absolutise(p: &Path, cwd: &Path) -> PathBuf {
 }
 
 /// Target root: absolute `CARGO_TARGET_DIR`, else the workspace's
-/// `.cargo/config.toml` redirect `target-0304c` (cargo does NOT export that
-/// redirect to test processes, so the fallback must name it — the old
-/// `target/` default ENOENT'd on CI, 2026-11-25 fix_pass gate).
+/// `.cargo/config.toml` `target-dir` redirect, read from disk (cargo does NOT
+/// export that redirect to test processes — the old hardcoded-name default
+/// ENOENT'd wherever the committed config carried a different lane value,
+/// 2026-11-25 fix_pass gate and the 2026-12 CI target-0304c sweep). Same
+/// config-read discipline as ap-cli's `tests/common/probe_bin.rs::target_root`.
 pub fn target_root_from(raw: Option<&Path>, cwd: &Path, workspace_root: &Path) -> PathBuf {
-    match raw {
-        Some(p) => absolutise(p, cwd),
-        None => workspace_root.join("target-0304c"),
+    if let Some(p) = raw {
+        return absolutise(p, cwd);
     }
+    let cfg = workspace_root.join(".cargo").join("config.toml");
+    if let Ok(text) = std::fs::read_to_string(&cfg) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("target-dir") {
+                let rest = rest.trim_start();
+                if let Some(v) = rest.strip_prefix('=') {
+                    let v = v.trim().trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() {
+                        return workspace_root.join(v);
+                    }
+                }
+            }
+        }
+    }
+    // Historical fallbacks, then the bare cargo default.
+    for name in ["target-0304c", "target-r20"] {
+        let p = workspace_root.join(name);
+        if p.join("release").exists() || p.join("debug").exists() {
+            return p;
+        }
+    }
+    workspace_root.join("target")
 }
 
 /// `<crate dir>` -> `<workspace root>` (two levels up: `crates/<crate>`).

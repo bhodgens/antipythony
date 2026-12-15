@@ -47,14 +47,19 @@ fn case_path(tag: &str) -> std::path::PathBuf {
 }
 
 fn ap_run_eval() -> String {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-probe"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("workspace root")
-            .join("target-0304c/debug/ap-run-probe"),
-    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    common::helper_bin::target_root_from(
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+        &std::env::current_dir().unwrap_or_else(|_| root.clone()),
+        &root,
+    )
+    .join("debug/ap-run-probe")
     .to_string_lossy()
     .into_owned()
 }
