@@ -530,33 +530,146 @@ int apx_cstr_plausible(const void *addr) {
 
 #else /* !__APPLE__ (gh #89) */
 
-/* Conservative non-Apple stubs: same names/contracts, always "unreadable"
- * (0). No mach symbols referenced here, so the shim compiles on Linux.
- * Correctness holds by the callers' contract — 0 routes module_create and
- * the foreign-object checks to their safe fallback path. A future
- * process_vm_readv(2)-based probe can replace these bodies without
- * touching any caller. */
+/* ------------------------------------------------------------------ */
+/* gh #394: Linux faces for the fault-free foreign-object probe band.  */
+/* The gh #89 stubs below always answered 0 ("unreadable"), which made */
+/* apx_foreign_cpython_type classify EVERY candidate — including torch */
+/* THPDtypeType-shape foreign static type images — as NOT foreign on   */
+/* Linux. PyModule_AddType then skipped foreign_type_ready_and_add     */
+/* entirely: tp_dict (+0x108) stayed 0 and                            */
+/* addtype_foreign_static_populates_tp_dict failed deterministically   */
+/* on the ubuntu x86_64 runner (left: 0, right: 0; zero macOS repro).  */
+/* The Linux equivalent of vm_read_overwrite is process_vm_readv(2) —  */
+/* same process (vm self-read), EFAULT/ESRCH on unmapped ranges        */
+/* instead of a fault. build.rs defines _GNU_SOURCE so glibc's         */
+/* <sys/uio.h> declares it (clang >= 16 hard-errors on the implicit    */
+/* declaration under -std=c11 otherwise; the define is a no-op on      */
+/* Apple per the existing build.rs lineage audit).                     */
+/* ------------------------------------------------------------------ */
+#include <sys/uio.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+/* apx_cstr_plausible is defined later in this band (same layout as the
+   Apple band's forward declaration before apx_foreign_cpython_type). */
+int apx_cstr_plausible(const void *addr);
+
+/* 1 = the whole [addr, addr+len) range is readable (fault-free),
+ * 0 = any part is unmapped/unreadable. Same contract shape as the
+ * Apple band's vm_read_overwrite usage. */
+static int apx_linux_range_readable(const void *addr, size_t len) {
+    if ((uintptr_t)addr < 4096) {
+        return 0;
+    }
+    /* Remote-I/O form with riov = NULL: EFAULT on any unmapped byte
+     * of the range — exactly the vm_read_overwrite KERN_INVALID_ADDRESS
+     * contract. Covers the whole span with one remote iovec. */
+    struct iovec liov;
+    struct iovec riov;
+    liov.iov_base = (void *)(uintptr_t)addr;
+    liov.iov_len = len;
+    riov.iov_base = (void *)(uintptr_t)addr;
+    riov.iov_len = len;
+    ssize_t n = process_vm_readv(getpid(), &liov, 1, &riov, 1, 0);
+    return n == (ssize_t)len ? 1 : 0;
+}
+
+/* gh #89 contract (byte-identical verdicts to the Apple face): reads
+ * two words through the fault-free probe — a minted handle's ob_type
+ * is a tiny CeKind byte; a foreign static PyTypeObject's ob_type points
+ * at PyType_Type (a real address). */
 int apx_foreign_cpython_object(const void *obj) {
-    (void)obj;
+    if ((uintptr_t)obj < 4096) {
+        return 0;
+    }
+    unsigned char buf[32];
+    if (apx_linux_range_readable(obj, sizeof(buf)) != 1) {
+        return 0;
+    }
+    __builtin_memcpy(buf, obj, sizeof(buf));
+    unsigned long refcnt, ob_type;
+    __builtin_memcpy(&refcnt, buf, 8);
+    __builtin_memcpy(&ob_type, buf + 8, 8);
+    if (ob_type <= 0x11) {
+        return 0;
+    }
+    if (ob_type < 4096) {
+        return 0;
+    }
+    extern int apx_cell_word_is_ours(unsigned long);
+    if (apx_cell_word_is_ours(ob_type) == 1) {
+        return 0;
+    }
+    if (refcnt == 1 || refcnt == 0xffffffffUL || (refcnt >> 56) != 0) {
+        return 1;
+    }
     return 0;
 }
 
+/* The TYPE-shaped foreign probe: foreign TYPE iff (the object probe
+ * fires) OR (tp_name (+0x18) resolves to a plausible printable C
+ * string through the fault-free cstr probe). */
 int apx_foreign_cpython_type(const void *obj) {
-    (void)obj;
+    if ((uintptr_t)obj < 4096) {
+        return 0;
+    }
+    if (apx_foreign_cpython_object(obj) == 1) {
+        return 1;
+    }
+    unsigned char buf[296];
+    if (apx_linux_range_readable(obj, sizeof(buf)) != 1) {
+        return 0;
+    }
+    unsigned long tp_name;
+    __builtin_memcpy(&tp_name, (const unsigned char *)obj + 0x18, 8);
+    if (tp_name < 4096) {
+        return 0;
+    }
+    if (apx_cstr_plausible((const void *)(uintptr_t)tp_name) == 1) {
+        return 1;
+    }
     return 0;
 }
 
 int apx_cstr_plausible(const void *addr) {
-    (void)addr;
+    if ((uintptr_t)addr < 4096) {
+        return 0;
+    }
+    unsigned char buf[256];
+    if (apx_linux_range_readable(addr, sizeof(buf)) != 1) {
+        return 0;
+    }
+    __builtin_memcpy(buf, addr, sizeof(buf));
+    unsigned char first = buf[0];
+    if (first < 0x20 || first > 0x7E) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(buf) && i < 255; i++) {
+        unsigned char b = buf[i];
+        if (b == 0) {
+            return 1;
+        }
+        if (b < 0x20 || b > 0x7E) {
+            return 0;
+        }
+    }
     return 0;
 }
 
 void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
-    (void)addr;
-    (void)out;
-    if (ok) {
-        *ok = 0;
+    *ok = 0;
+    if (addr < 4096) {
+        return;
     }
+    unsigned char b = 0;
+    if (apx_linux_range_readable((const void *)(uintptr_t)addr, 1) != 1) {
+        return;
+    }
+    b = *(const unsigned char *)(uintptr_t)addr;
+    if (out) {
+        *out = b;
+    }
+    *ok = 1;
 }
 
 #endif /* __APPLE__ */
