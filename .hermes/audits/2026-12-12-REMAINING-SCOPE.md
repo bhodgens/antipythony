@@ -143,6 +143,20 @@ cf179b0b 4a1df66d 29dbbdae (+fleet commits). Post-handoff priced:
 PC stage 2 (inlined probe), gh222 entry_points leaf, gh #381 CT pass
 for the last two tips.
 
+## POST-CLOSE-OUT ADDENDUM (2026-12-15 late)
+
+- gh #402 root-caused + landed 1041d106 (slots.rs FromSpec empty-base rooting in the
+  object TypeRef) on top of the fleet's fused-loop leaf 10 (27a36cd3). t5_docstr 10/10
+  locally; ubuntu CI run 49677537884 is the final gate.
+- STASH INCIDENT (owner call pending): the fix-402 leaf's A/B stash-pop applied a
+  foreign 'WIP on fix-402' stash (base 4efc3988; exports_pyfunc/slots/format/
+  mbc_tables). Reset out; applied diff preserved at
+  /Volumes/tmp/apwt/fix-402/.foreign-wip-recovered-402.patch (+ .STASH-RECOVERY-402.md).
+  Looks like T5 R-round lineage - recoverable from the patch or git fsck unreachable
+  commits. Other stash entries untouched.
+- Worktree/branch/scratch disposal complete: 13+13 worktrees, 8+ merged remote
+  branches, ~28 target caches; register branch scope-register-2026-12-12 @ 82a6b02b.
+
 ## FINAL CLOSE-OUT (2026-12-15)
 
 CI GREEN on main @ 4efc3988/6c87bad1/9fd01b15 lineage (the iterate-until-green loop):
