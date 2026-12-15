@@ -46,7 +46,7 @@ from pathlib import Path
 PY = "/opt/homebrew/bin/python3.14"
 BIN = Path(os.environ.get(
     "AP_FUSED_BIN",
-    "/Volumes/tmp/aptarget/osr-l14/release/antipythony"))
+    "/Volumes/tmp/aptarget/widen-fix/release/antipythony"))
 
 WIDEN = """\
 def bench_widen(n):

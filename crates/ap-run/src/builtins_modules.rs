@@ -28926,21 +28926,35 @@ fn io_open_with_opener(opener: Value, args: &[Value], kwargs: &[(String, Value)]
         Some(v) => str_arg(v, "open")?,
         None => "r".to_string(),
     };
-    // CPython open flags for the mode string (io.open's _open_flags):
-    // base O_RDONLY/O_WRONLY/O_RDWR from r/w/a/x, plus O_CREAT|O_TRUNC for
-    // w, O_APPEND for a, O_EXCL for x, and O_NOFOLLOW where present.
-    let mut flags = match mode.as_str() {
-        m if m.contains('w') => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-        m if m.contains('a') => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-        m if m.contains('x') => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        m if m.contains('+') || m.contains('b') => libc::O_RDWR,
-        _ => libc::O_RDONLY,
+    // CPython open flags for the mode string (io.open's calciodflags):
+    // base O_RDONLY/O_WRONLY/O_RDWR from the FIRST of r/w/a/x/+ in the mode
+    // string, then O_CREAT|O_TRUNC for w, O_APPEND for a, O_EXCL for x —
+    // EXACTLY one access-mode bit (gh #232: the old first-match table OR'd
+    // O_WRONLY in for 'w' before the '+' upgrade, producing
+    // O_WRONLY|O_RDWR|... = 0x1000603 for "w+"; CPython's own calciodflags
+    // yields 0x1000e02 = O_RDWR|O_CREAT|O_TRUNC|O_EXCL|O_CLOEXEC. The opener
+    // callee (tempfile._mkstemp_inner -> os.open) validates the access band
+    // strictly and raised EINVAL on the illegal 2-bit band).
+    let plus = mode.contains('+');
+    let mut flags = if plus {
+        libc::O_RDWR
+    } else if mode.contains('w') {
+        libc::O_WRONLY
+    } else if mode.contains('a') {
+        libc::O_WRONLY
+    } else if mode.contains('x') {
+        libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
     };
-    if mode.contains('+') {
-        flags |= libc::O_RDWR;
+    if mode.contains('w') {
+        flags |= libc::O_CREAT | libc::O_TRUNC;
     }
-    if mode.contains('b') && mode.contains('+') {
-        flags |= libc::O_RDWR;
+    if mode.contains('a') {
+        flags |= libc::O_CREAT | libc::O_APPEND;
+    }
+    if mode.contains('x') {
+        flags |= libc::O_CREAT | libc::O_EXCL;
     }
     // CPython adds O_CLOEXEC on posix; harmless for the opener contract.
     flags |= libc::O_CLOEXEC;
@@ -29499,11 +29513,27 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 stream_set_pos(v, pos + consumed);
                 Ok(Value::List(ap_obj::value::PyList::from_vec(lines)))
             }
-            // gh #332 (ElementTree._get_writer): TextIOWrapper.detach —
-            // contextlib.ExitStack's close callback detaches the wrapper
-            // from the wrapped stream. v0: a no-op (the wrapper is a plain
-            // object; nothing to disown).
-            "detach" => Ok(Value::None),
+            // gh #332 (ElementTree._get_writer) + gh #232
+            // (SpooledTemporaryFile.rollover): detach removes and returns the
+            // underlying buffer. The old v0 no-op (Ok(None)) starved
+            // rollover()'s newfile.buffer.write(file.detach().getvalue()) —
+            // None has no getvalue(). This is the FIRST of the two "detach"
+            // arms in this match (the gh #232 arm further down was dead code
+            // behind it); both contracts are served by the real
+            // implementation: hand back the buffer as a BytesIO stream and
+            // zero the source like CPython.
+            "detach" => {
+                let v = required(args, "detach")?;
+                let (data, _, _) = stream_parts(&v)?;
+                if let Value::Obj(o) = &v {
+                    let _ = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<buf>"), Value::Bytes(Gc::new(Vec::new())));
+                }
+                Ok(make_stream("BytesIO", data, None))
+            }
             "read_legacy" => {
                 let v = required(args, "read")?;
                 let (data, pos, _) = stream_parts(v)?;
@@ -29670,10 +29700,15 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // close() wholesale write would truncate 'rb+' appends).
                     let path_v = attrs.get(&s("<path>"));
                     let has_fd = attrs.get(&s("<fd>")).is_some();
-                    let cur_pos = attrs
-                        .get(&s("<pos>"))
-                        .map(|v| as_int_i64(&v).unwrap_or(0))
-                        .unwrap_or(0);
+                    // gh #232: the fd write must land at the stream position
+                    // BEFORE this write (cur_pos from line ~29604) — the
+                    // re-read below sees the POST-fast-path <pos> (already
+                    // advanced to end), so an fd-backed "w+" write landed at
+                    // pos+n and prefixed the file with n NULs
+                    // (gh232_named_temp_file_cycle_differential red on
+                    // bd648170). Shadow the re-read back to the pre-write
+                    // position.
+                    let cur_pos = cur_pos;
                     drop(attrs);
                     if let Some(inner_v) = textio_inner {
                         if let Value::Obj(io_obj) = &inner_v {
@@ -29838,24 +29873,10 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 let (data, _, _) = stream_parts(required(args, "getbuffer")?)?;
                 Ok(Value::Bytes(Gc::new(data)))
             }
-            // gh #232: BytesIO.detach() for SpooledTemporaryFile.rollover().
-            // CPython contract: remove and return the underlying buffer.
-            // rollover() does newfile.buffer.write(file.detach().getvalue())
-            // when the rolled file exposes .buffer (our face does) — so the
-            // detached handle MUST carry the ORIGINAL content (getvalue()
-            // serves it to the write). Zero the source buffer like CPython.
-            "detach" => {
-                let v = required(args, "detach")?;
-                let (data, _, _) = stream_parts(&v)?;
-                if let Value::Obj(o) = &v {
-                    let _ = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .set(s("<buf>"), Value::Bytes(Gc::new(Vec::new())));
-                }
-                Ok(make_stream("BytesIO", data, None))
-            }
+            // gh #232: BytesIO.detach() for SpooledTemporaryFile.rollover() —
+            // DEAD ARM: the v0 no-op "detach" arm earlier in this match
+            // shadowed it (first match wins). Its implementation moved up
+            // there (see the gh #332+#232 comment).
             // T2 (pytest FDCapture): fileno() must return the stream's REAL
             // fd (capture dup2()s it onto stdout/stderr). In-memory streams
             // without an fd raise UnsupportedOperation like CPython's IOBase.

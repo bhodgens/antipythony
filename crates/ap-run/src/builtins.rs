@@ -8983,6 +8983,19 @@ pub fn call_builtin(
                 return r;
             }
         }
+        // gh #232 (tempfile NamedTemporaryFile/TemporaryFile): the io.open
+        // face marker (`__ap_cfn__.io.open`) must forward `opener=` —
+        // vendored tempfile.py's NamedTemporaryFile calls _io.open(dir, mode,
+        // opener=op) with the temp DIR as path, and the kwargs-dropping
+        // call_native_marker_impl route made io.open open the DIRECTORY
+        // itself (IsADirectoryError, local run on bd648170: gh232 2/15 red).
+        // Route io.open ahead of the dispatcher; call_io("open") already has
+        // the opener= arm (fd = opener(path, flags), path never opened by us).
+        if name == "__ap_cfn__.io.open" || name == "__ap_cfn__._io.open" || name == "_io.open" {
+            if let Some(r) = crate::builtins_modules::call_io("open", args, kwargs) {
+                return r;
+            }
+        }
         {
             let marker_obj = args.first().and_then(|v| match v {
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::BuiltinFn && o.name == name => {
