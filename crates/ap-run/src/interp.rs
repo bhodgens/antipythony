@@ -7039,6 +7039,21 @@ fn call_value_inner_impl(
                         }
                     }
                     if o.name == "type" {
+                        if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+                            if let Some(arg0) = args.first() {
+                                match arg0 {
+                                    Value::Obj(ao) => eprintln!(
+                                        "[r46] type-call recv kind={:?} name={}",
+                                        ao.kind,
+                                        ao.name
+                                    ),
+                                    other => eprintln!(
+                                        "[r46] type-call recv {:?}",
+                                        other.type_name()
+                                    ),
+                                }
+                            }
+                        }
                         if let Some(Value::Obj(mo)) = args.first() {
                             // gh #249 (S2 restore): type(mv) is <class
                             // 'memoryview'> — the interned type.
@@ -7227,6 +7242,21 @@ fn call_value_inner_impl(
                                     }
                                 }
                             }
+                        }
+                    }
+                    // T5-R46: the numpy ufunc instance token types as the
+                    // numpy.ufunc class (numeric.py: `ufunc = type(sin)` —
+                    // this interp call site is the one `type(x)` actually
+                    // dispatches through; builtin_type's twin arm covers the
+                    // call_builtin route).
+                    if let Some(Value::Obj(so)) = args.first() {
+                        if so.kind == ap_obj::ObjKind::Opaque
+                            && so.name.starts_with("<apx.instance of numpy.ufunc at ")
+                        {
+                            if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+                                eprintln!("[r46] interp type(ufunc-token) -> numpy.ufunc");
+                            }
+                            return Ok(builtins::interned_type(interp, "numpy.ufunc"));
                         }
                     }
                     // Class-statement keyword marker (lowering): the class-creation
@@ -15686,6 +15716,18 @@ fn class_protocol_builtin(
                     }
                     // 02.07: threading objects report their <class> attr
                     // (type(me).__name__ == "_MainThread" — T108).
+                    // T5-R46: the numpy ufunc instance token types as the
+                    // numpy.ufunc class (numeric.py: `ufunc = type(sin)` — THIS
+                    // class_protocol_builtin "type" arm is the site `type(x)`
+                    // dispatches through for Obj receivers; the token fell off
+                    // the end to class_of_value=None → the interned OBJECT class,
+                    // whose 'identity' fetch AttributeError'd downstream).
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && o.name.starts_with("<apx.instance of numpy.ufunc at ")
+                        && std::env::var_os("APX_CE_R46_CPB_OFF").is_none()
+                    {
+                        return Some(Ok(crate::builtins::interned_type(interp, "numpy.ufunc")));
+                    }
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
                         if let Value::Obj(so) = vv {
                             eprintln!("[TDEBUG] cpb type arm: kind={:?} name={}", so.kind, so.name);
@@ -20135,6 +20177,55 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 }
                 Ok(None)
             }
+            // T5-R46 — THE UFUNC INSTANCE FACE (the __reduce__-band producer,
+            // live-named: ATTR-MISS kind=Opaque obj_name='<apx.instance of
+            // numpy.ufunc at 0x…>' attr=reduce). numpy's ufunc singletons
+            // (add/multiply/…) cross to Python as Opaque instance tokens;
+            // CPython answers their methods/getsets through PyUFunc_Type's
+            // tp_methods/tp_getset. numpy/_core/_methods.py's import band
+            // (`umr_maximum = um.maximum.reduce`) fetches `reduce` on EVERY
+            // exec; the miss AttributeError'd "'object' object has no
+            // attribute 'reduce'" (the Opaque type_name) and killed the
+            // numerictypes tail. Attrs-first: multiarray.py's
+            // _override___module__ writes ufunc.__module__/__qualname__
+            // through the Opaque setattr face BEFORE this arm sees a read —
+            // the parked values win (the gh #94 attrs-first contract).
+            ap_obj::ObjKind::Opaque
+                if o.name.starts_with("<apx.instance of numpy.ufunc at ")
+                    && std::env::var_os("APX_CE_R46_UFUNCINST_OFF").is_none() =>
+            {
+                match name {
+                    // THE METHODS (PyUFunc_Type tp_methods surface). The
+                    // marker is the module-dotted form — the same shape the
+                    // ce_objproto class-token arm mints for foreign tp_methods
+                    // rows — so a later call can dispatch
+                    // find_method_foreign("numpy", <name>).
+                    "reduce" | "accumulate" | "reduceat" | "outer" | "at"
+                    | "resolve_dtypes" | "_resolve_dtypes_and_context"
+                    | "_get_strided_loop" =>
+                    {
+                        let m = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            format!("numpy.ufunc.{name}"),
+                        );
+                        Ok(Some(Value::Obj(m)))
+                    }
+                    // THE GETSETS (PyUFunc_Type tp_getset surface). Values are
+                    // CPython-plausible (probed 3.14.7 np.add: nargs=3,
+                    // nin=2, nout=1, identity=0, signature=None); the import
+                    // band (_add_newdocs' getattr(new, attr)) gates on
+                    // EXISTENCE, and the parked attrs override where numpy
+                    // wrote one.
+                    "identity" => Ok(Some(Value::Int(ap_obj::Int::from_i64(0)))),
+                    "nargs" => Ok(Some(Value::Int(ap_obj::Int::from_i64(3)))),
+                    "nin" => Ok(Some(Value::Int(ap_obj::Int::from_i64(2)))),
+                    "nout" => Ok(Some(Value::Int(ap_obj::Int::from_i64(1)))),
+                    "ntypes" => Ok(Some(Value::Int(ap_obj::Int::from_i64(22)))),
+                    "types" => Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new()))))),
+                    "signature" => Ok(Some(Value::None)),
+                    _ => Ok(None),
+                }
+            }
             ap_obj::ObjKind::Opaque if o.name == "NoneType" || o.name == "none" => {
                 // None.__new__ (enum._find_new_ compares it in a set).
                 Ok(Some(Value::Obj(ap_obj::PyObject::new(
@@ -21881,6 +21972,31 @@ pub fn attr_get_public(
     obj: &Value,
     name: &str,
 ) -> Result<Option<Value>, Flow> {
+    // T5-R46 diagnostic pin (trace-gated, cheap): name the receiver of the
+    // '.base' fetch the probe chain dies on.
+    if std::env::var_os("APX_CE_R46_TRACE").is_some() && name == "base" {
+        match obj {
+            Value::Obj(o) => {
+                let cref = o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|w| w.name.clone());
+                let r = attr_get(interp, obj, name);
+                let rtxt = match &r {
+                    Ok(Some(v)) => format!("Ok(Some {:?})", v.type_name()),
+                    Ok(None) => "Ok(None)".to_string(),
+                    Err(_) => "Err".to_string(),
+                };
+                eprintln!(
+                    "[r46] .base recv kind={:?} name={} foreign_class={} class_ref={:?} r={}",
+                    o.kind, o.name, ap_ce::state::is_foreign_type_class_value(o), cref, rtxt,
+                );
+            }
+            other => eprintln!("[r46] .base recv {:?}", other.type_name()),
+        }
+    }
     attr_get(interp, obj, name)
 }
 

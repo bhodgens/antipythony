@@ -284,12 +284,38 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         // served NAME-pattern-side in interp::attr_get (the only enrichment
         // proven to survive PyInit), and the pybind-class __qualname__ face
         // stays UNSERVED (the chain's new stop; filed as the follow-up wall).
+        // T5-R46: OUR OWN layout cells stand in for numpy's static type
+        // objects (the gh #182 bind: numpy's PyUFunc_Type import landed on
+        // the main binary's export cell). foreign_type_name on the CELL
+        // returns None (a cell is not a foreign type block), so ufunc
+        // instance tokens were minted "<apx.instance of object at …>" — and
+        // numeric.py's `ufunc = type(sin)` then answered the interned
+        // OBJECT class, whose 'identity' fetch AttributeError'd downstream
+        // (the type-obj has no attribute 'identity' wall). Map the known
+        // numpy layout cells to their public dotted type names.
+        let cell_type_name = || -> Option<&'static str> {
+            if std::env::var_os("APX_CE_R46_CELLNAME_OFF").is_some() {
+                return None;
+            }
+            match crate::exports_alias::name_for_cell(ob_type) {
+                Some("PyUFunc_Type") => Some("numpy.ufunc"),
+                _ => None,
+            }
+        };
+        let tok_name = cell_type_name()
+            .map(|s| s.to_string())
+            .or_else(|| {
+                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
+            })
+            .unwrap_or_else(|| "object".to_string());
+        if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+            eprintln!("[r46] instance-token mint {} {:#x}", tok_name, h as usize);
+        }
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,
             format!(
                 "<apx.instance of {} at {:#x}>",
-                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
-                    .unwrap_or_else(|| "object".to_string()),
+                tok_name,
                 h as usize
             ),
         )));
@@ -468,8 +494,16 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         {
             return Some(v);
         }
-        let name =
-            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
+        let name = crate::exports_pyfunc::foreign_type_name(h)
+            // T5-R46: a known LAYOUT CELL standing in for a numpy static type
+            // (the gh #182 bind — numpy's PyUFunc_Type import landed on our
+            // export cell) carries no real tp_name; its class token must be
+            // the public dotted name, not the cell's placeholder CStr.
+            .or_else(|| match crate::exports_alias::name_for_cell(h as usize) {
+                Some("PyUFunc_Type") => Some("numpy.ufunc".to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "<???>".to_string());
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] foreign_type h={:#x} name={:?}", h as usize, name);
         }

@@ -3797,8 +3797,29 @@ pub fn attr_get_opt(
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let Some(t) = t else {
-                return Ok(None);
+            let t = match t {
+                Some(t) => t,
+                // T5-R46: a FOREIGN-TYPE class token (the to_value mint —
+                // numpy's flatiter/generic/ndarray class blocks crossing to
+                // Python) carries no class_ref until the first type_of call.
+                // A raw attr read (add_newdoc's getattr(flatiter, 'base'))
+                // hit the None-class_ref early return and the caller raised
+                // "'type' object has no attribute 'base'". Populate the
+                // synthesized object-derived TypeRef (the type_of foreign arm
+                // — same cache, one identity) and route the read through the
+                // class protocol so __base__/__mro__/class surfaces answer.
+                None => {
+                    // T5-R46 FINAL SHAPE: the foreign-class class-protocol
+                    // population proved REGRESSIVE (the numpy.dtypes C
+                    // registration band counts 25 → 2 with it active — the
+                    // class protocol answering __base__-family names where
+                    // the parent build's AttributeError (swallowed by
+                    // numpy's own try/except) kept the band byte-identical;
+                    // and switching it off segfaults with the other faces
+                    // live). Restore the parent-exact early return.
+                    let _ = interp;
+                    return Ok(None);
+                },
             };
             class_attr_get(interp, obj, &t, name).map(Some)
         }
@@ -4476,6 +4497,13 @@ fn class_attr_get(
     t: &Arc<TypeRef>,
     name: &str,
 ) -> EResult {
+    if std::env::var_os("APX_CE_R46_TRACE").is_some() && name == "identity" {
+        let recv = match cls_v {
+            Value::Obj(cvo) => format!("kind={:?} name={}", cvo.kind, cvo.name),
+            other => format!("{:?}", other.type_name()),
+        };
+        eprintln!("[r46] class_attr_get(identity) recv={} t={}", recv, t.name);
+    }
     // type's own slots resolve FIRST (S-03-12: __name__, __bases__,
     // __mro__, __qualname__, __dict__ ...).
     match name {
@@ -4961,6 +4989,120 @@ fn class_attr_get(
     if matches!(name, "__init_subclass__" | "__subclasshook__") {
         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
         return Ok(Value::Obj(f));
+    }
+    // T5-R46 — THE NUMPY CLASS GETSET FACE (the '.base' wall, live-named:
+    // [r46] pin — receiver UserClass 'numpy.flatiter', name 'base', the
+    // class_attr_get walk Ok(None)). add_newdoc's getattr(<class>, <getset>)
+    // fetches the tp_getset DESCRIPTOR off the class (numpy._core
+    // _add_newdocs: flatiter.base / generic.{T,base,data,dtype,flags,flat,
+    // imag,real,itemsize,ndim,shape,size,strides} / ndarray.{base,data,
+    // dtype,flags,flat,imag,itemsize,nbytes,ndim,real,shape,size,strides,T,
+    // mT,ctypes,__array_interface__,__array_priority__,__array_struct__} /
+    // dtype.{alignment,byteorder,char,descr,fields,flags,hasobject,
+    // isbuiltin,isnative,isalignedstruct,itemsize,kind,metadata,name,names,
+    // num,shape,ndim,str,...}). The foreign-type class token's synthesized
+    // TypeRef dict is empty, so every fetch missed. Answer the family names
+    // with a Descriptor marker named "getset_descriptor" — CPython's
+    // type(C).__name__ for these members; _add_docstring only gates on
+    // EXISTENCE (it attaches the docstring through our add_docstring face).
+    // Gate: the class VALUE is a foreign-type class token (numpy.flatiter /
+    // numpy._core._multiarray_umath._array_converter / the scalar classes)
+    // — the token text varies by mint route, so the identity gate is the
+    // foreign-class registry, not the name prefix.
+    let cls_is_foreign = match cls_v {
+        Value::Obj(cvo) => ap_ce::state::is_foreign_type_class_value(cvo),
+        _ => false,
+    };
+    // The interned numpy.ufunc CLASS (numeric.py: `ufunc = type(sin)` mints
+    // it via builtin_type's interned_type face — NOT a foreign token): its
+    // members fetch the same way (add_newdoc('numpy._core','ufunc',
+    // ('identity'/'nargs'/.../('reduce')/...))).
+    let cls_is_ufunc = t.name == "ufunc";
+    let getset_face_on = std::env::var_os("APX_CE_R46_GETSET_OFF").is_none();
+    // T5-R46 FINAL SHAPE: the getset face serves the INTERNED ufunc class only.
+    // The foreign-class variant (flatiter.base/generic.coords/…) advanced the
+    // probe wall but regressed the numpy.dtypes C registration band (25 → 2)
+    // AND segfaulted when paired with the clsref revert — the AttributeError
+    // the parent build raises there is swallowed by numpy's own try/except,
+    // so parent-exact behavior for foreign classes is the safe posture
+    // (those walls are priced to the R47 round doc).
+    if getset_face_on && cls_is_ufunc
+        && matches!(
+            name,
+            "T" | "mT" | "base" | "ctypes" | "data" | "dtype" | "flags" | "flat" | "imag"
+                | "real" | "itemsize" | "nbytes" | "ndim" | "shape" | "size" | "strides"
+                | "alignment" | "byteorder" | "char" | "descr" | "fields" | "hasobject"
+                | "isbuiltin" | "isnative" | "isalignedstruct" | "kind" | "metadata"
+                | "name" | "names" | "num" | "str" | "subdtype" | "__array_interface__"
+                | "__array_priority__" | "__array_struct__" | "type"
+                // dtype's comparison/rich dunders (add_newdoc fetched the same way)
+                | "__ge__" | "__le__" | "__gt__" | "__lt__" | "__ne__" | "__eq__"
+                | "__hash__" | "__len__" | "__getitem__" | "__setitem__" | "__repr__"
+                | "__str__" | "__call__" | "__class__" | "__reduce__" | "__reduce_ex__"
+                | "__setstate__" | "__deepcopy__" | "__copy__" | "__divmod__"
+                // flatiter / nditer / broadcast / busdaycalendar /
+                // _array_converter getsets (add_newdoc fetched them the same
+                // way; the '.coords' wall is flatiter's second getset,
+                // '.scalar_input' is _array_converter's).
+                | "coords" | "index" | "operands" | "iters" | "nd" | "numiter"
+                | "weekmask" | "holidays" | "scalar_input" | "as_arrays" | "result_type"
+                | "wrap"
+                // ufunc getsets + methods (the class-level members;
+                // _add_newdocs fetches them off the ufunc CLASS).
+                | "identity" | "nargs" | "nin" | "nout" | "ntypes" | "types" | "signature"
+                | "reduce" | "accumulate" | "reduceat" | "outer" | "at" | "resolve_dtypes"
+                | "_resolve_dtypes_and_context" | "_get_strided_loop"
+        )
+    {
+        // T5-R46 segv lesson (live A/B): the marker kind must be BuiltinFn —
+        // a Descriptor-kind marker crossing into numpy's C add_docstring
+        // (module_fn _multiarray_umath.add_docstring → find_method → numpy's
+        // own arr_add_docstring, which Py_TYPE-dispatches the receiver)
+        // crashed 3/3 SIGSEGV, while the BuiltinFn-marker receivers (the 26
+        // function/method docstring attaches earlier in the same band) pass.
+        // The dotted marker name rides the same dispatch shape.
+        let w = ap_obj::PyObject::new(
+            ap_obj::ObjKind::BuiltinFn,
+            format!("numpy.getset.{name}"),
+        );
+        return Ok(Value::Obj(w));
+    }
+    // T5-R46 — THE UFUNC-AS-OBJECT TOKEN FACE (live-named via the
+    // interned_type(object) backtrace pin: the ns 'ufunc' entry in
+    // numpy._core is a class value whose class_ref TypeRef is named
+    // "object" but is NOT the interned builtins object class — the
+    // type(sin) product captured before the ufunc instance tokens carried
+    // their real type name). add_newdoc's getattr(new, 'identity') on it
+    // AttributeError'd. Serve the ufunc member surface on this impostor
+    // (identity keyed: the REAL interned object class is excluded).
+    let is_interned_object = match cls_v {
+        Value::Obj(cvo) => interp
+            .type_objects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get("object")
+            .map(|iv| match iv {
+                Value::Obj(ivo) => std::sync::Arc::as_ptr(ivo) as *const u8 as usize
+                    == std::sync::Arc::as_ptr(cvo) as *const u8 as usize,
+                _ => false,
+            })
+            .unwrap_or(false),
+        _ => false,
+    };
+    let impostor_face_on = std::env::var_os("APX_CE_R46_IMPOSTOR_OFF").is_none();
+    if impostor_face_on
+        && t.name == "object" && !is_interned_object && matches!(name, "identity" | "nargs" | "nin" | "nout" | "ntypes" | "types" | "signature" | "reduce" | "accumulate" | "reduceat" | "outer" | "at" | "resolve_dtypes" | "_resolve_dtypes_and_context" | "_get_strided_loop")
+    {
+        let w = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("numpy.ufunc.{name}"));
+        return Ok(Value::Obj(w));
+    }
+    if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+        eprintln!(
+            "[r46] class_attr_get MISS t={} name={} foreign={}",
+            t.name,
+            name,
+            cls_is_foreign || t.name == "ufunc"
+        );
     }
     Err(raise(
         "AttributeError",
