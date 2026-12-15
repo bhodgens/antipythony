@@ -229,6 +229,40 @@ pub fn plan_function(
     }
 }
 
+/// fused-loop leaf 10: the guard plan for an EXTENDED (boxed-call) OSR
+/// region. Same machinery as plan_function's per-region loop, minus the
+/// dict snapshot probes (no snapshot input on the OSR route) and with the
+/// residency analysis left ENABLED: a loop counter the body augops rides
+/// its register home (the D5 contract — its stores carry unboxable SmiBin
+/// temps), while slots stored FROM boxed temps (the call result) fail the
+/// residency admission (their store-src temps are Unknown) and keep the
+/// boxed slot traffic the leaf-10 body arms emit.
+pub fn plan_osr_extended_guards(
+    func: &Func,
+    region: &TypedRegion,
+    info: &InferInfo,
+) -> EntryGuards {
+    let smi = guarded_slots(func, region, info);
+    let dict = crate::region::dict_guard_slots(func, region);
+    let smi: Vec<u32> = smi.into_iter().filter(|s| !dict.contains(s)).collect();
+    let constants = region_constants(func, region, info);
+    // D5 residency is DISABLED on the extended route: the body's StoreLocal
+    // arms ride h_store_local (boxed slot traffic), so a resident register
+    // home would desynchronize from its slot (the residency soundness
+    // contract — "every helper the region body calls writes only TEMP
+    // slots" — is violated by the boxed LOCAL-store arms). Every local
+    // read/write goes through its ctx slot; the entry chain still guards
+    // the raw header loads.
+    let entry_guards = EntryGuards {
+        guarded_slots: smi,
+        dict_slots: dict,
+        constants,
+        resident_slots: Vec::new(),
+        entry_undefined_slots: Vec::new(),
+    };
+    entry_guards
+}
+
 /// The boxed-prefix admission rule for one region (SUPERSEDES the
 /// entry==0 demotion):
 /// 1. entry == 0: admissible with an EMPTY prefix (the historical shape).

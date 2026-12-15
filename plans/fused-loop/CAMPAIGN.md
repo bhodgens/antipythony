@@ -585,3 +585,80 @@ fix scope in VERDICT.md.
 Gates on this branch: ap-codegen-native 228/228 (36 suites), ap-run lib
 36/36, stdlib_modules 60/60, facenames_tiny 15/15, gc 10/10, osr_gate 2/2,
 leaf13 differential 10/10, values corpus 53/53. Never pushed.
+
+
+## 10. Leaf 10 verdict (2026-12-15, branch perf/osr-leaf10, release binary,
+cold single-call discipline, APX_SYNC_TIERUP unset, host load 7-8 — paired
+interleaved A/B legs, medians post-cold)
+
+LEAF 10 — call-inside-loop admission with BOXED calls + typed loop control:
+**LANDED, sound, byte-exact; the lift is small and honestly priced.** The
+lldb constraint from the leaves-6/9/10 salvage (no per-back-edge C-frame
+re-entry) holds by construction: the typed body's header poll stays the
+NO-OP arm and the loop cycles member blocks — zero host re-entry.
+
+Mechanism (region.rs `find_boxed_call_region` + optimizing.rs
+`plan_osr_extended_guards` + clif.rs extended arms in
+`emit_typed_osr_body`): when no typed region contains the OSR header, the
+extended route admits a contiguous forward stretch from the header whose
+body blocks are all boxed-slot-helper-white-listed (LoadLocal/StoreLocal/
+Const(Int)/LoadGlobal/Call/typed-op-set BinOp/AugOp, Goto-only terminators,
+no Return/exception machinery/subscript surfaces). The HEADER rides the
+typed register machinery (native icmp + brif — zero helper calls per
+iteration of loop control); every BODY inst rides the EXISTING boxed faces
+(h_load_local / h_const_int / h_load_global / h_stage_arg + h_call /
+h_binop / h_augop / h_store_local) — exact boxed semantics by construction,
+with the twin's site ids (the SlotPlan walk) and name ids so the feedback
+cells stay aligned. D5 residency is DISABLED on the extended route (the
+boxed local-store arms violate the residency writer contract). A
+boxed-helper failure (exception) flushes nothing, parks nothing, and
+returns status 1 — the OSR frame boundary propagates the parked exception;
+NO restart edge exists after a call executed (the header LoadLocal smi
+guards' failure edge is provably dead for the admitted shape: header-loaded
+region-written slots are only ever written by h_store_smi, and a transfer
+can never carry a non-Int counter — the poll fires only after the previous
+iteration's augop succeeded).
+
+Kill switch: `APX_OSR_BOXED_CALL=0` restores the pre-leaf refusal verbatim
+(pinned). The leaf-12 `leaf12_call_body_still_refuses_fail_closed` pin and
+the slice-1 `typed_osr_refuses_non_int_body_fail_closed` pin are
+SUPERSEDED (documented in-file): their shapes now admit through the
+extended route.
+
+Byte-exactness: probes/leaf10_callloop{,_wide,_exc,_deep}.py are
+CPython == typed == boxed-fallback byte-identical (stdout + stderr + rc)
+on every config; the wide-const-arg shape (arg >= 2^59) crosses the smi
+band through h_const_int exactly; the exception probe propagates the
+raise through the OSR frame with the identical traceback as the boxed
+route. The committed-shape controls (intsum, twoloop, aug) unchanged.
+
+Measured (def-wrapped while-callloop, 60k iterations, f = 6-op int body,
+paired interleaved legs, post-cold medians):
+
+| shape | typed (leaf-10) | boxed fallback | ratio | CPython |
+| --- | --- | --- | --- | --- |
+| callloop (60k) | 0.1011 | 0.1063 | 0.951 | 0.0318 |
+| callloop_wide (60k) | 0.1465 | 0.1515 | 0.967 | 0.0401 |
+| smi_calls (committed shape) | 0.122 | 0.1218 | 1.00 — NO LIFT, blocker named | 0.0292 |
+| intsum control | 0.0192 | 0.019 | 1.01 (unchanged parent behavior) | 0.1083 |
+
+THE HONEST BLOCKER ON THE COMMITTED ROWS: the bench smi_calls/widened_calls
+shapes carry the loop at MODULE level (`for k in range(60000):` under
+module code, only `f` is a def) — module frames never promote (the PA-lite
+rule), so those loops never OSR at all and the leaf-10 admission is never
+consulted; typed == boxed == tier0 on them by construction. The named
+successor lever for those rows is a def-wrapped harness shape (or a
+module-frame promotion decision — an owner call per the gh #268 posture),
+NOT further OSR admission work. On the def-wrapped shape the loop-control
+typing alone buys ~3-5% (the per-iteration h_compare + h_truthy helper
+pair saved); the per-call boxed seam (h_call + stage + the callee's own
+execution) dominates the row and stays — exactly what A-4 priced. The
+4.8x-behind committed rows will NOT close on this leaf; the mechanism
+lands for the follow-on slices that can act on it (inlined callees, or a
+future boxed-call-cost lever).
+
+Gates on this branch: ap-codegen-native 234/234 (38 suites incl. the 4 new
+osr_leaf10_pins), stdlib_modules 60/60, facenames_tiny 15/15,
+gc_differential 10/10, osr_gate 2/2, values corpus 53/53
+(AP_VALUES_BIN=this release). Kill-switch A/B byte-identical on every
+probe. Never pushed.

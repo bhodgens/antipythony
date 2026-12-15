@@ -263,17 +263,24 @@ fn typed_osr_refuses_non_int_body_fail_closed() {
     let cfg = lower_fn(&f).expect("lower");
     let headers = ap_codegen_native::osr::loop_headers(&cfg);
     if let Some(header) = headers.first() {
-        let r = compile_osr_entry_typed(&cfg, *header, 77);
-        // EITHER the route refuses (no region — the Call poisons it) or
-        // it compiles a body whose region contains no Call — the
-        // fail-closed pin is: it never silently compiles a Call into the
-        // typed body. With no snapshots the region cannot include the
-        // Call block, so the header-containment gate must refuse.
-        if r.is_ok() {
-            // Only acceptable if the header is NOT in the region — i.e.
-            // the compile didn't type the loop body. The admission gate
-            // makes this impossible; assert the refusal.
-            panic!("typed OSR must refuse a Call-bearing body (fail-closed admission)");
-        }
+        // fused-loop leaf 10 SUPERSESSION: the slice-1 contract ("a
+        // Call-bearing body must refuse") was the pre-leaf-10 posture.
+        // The leaf-10 extended route now admits Call-bearing bodies with
+        // the calls left BOXED through the helper seams (no raw-register
+        // specialization of call results — the fail-closed property this
+        // pin protected is preserved: a call RESULT never rides a typed
+        // smi register; the never-specializes-without-feedback contract
+        // now lives in the leaf-10 arms' boxed-only lowering). The
+        // refusal contract under the kill switch is pinned in
+        // tests/osr_leaf10_pins.rs (leaf10_kill_switch_refuses). The
+        // route must COMPILE here and the emitted body must be the
+        // boxed-call extended shape.
+        let r = match compile_osr_entry_typed(&cfg, *header, 77) {
+            Ok(_) => true,
+            Err(e) => panic!(
+                "leaf-10: the Call-bearing body admits through the extended boxed-call route: {e:?}"
+            ),
+        };
+        assert!(r);
     }
 }

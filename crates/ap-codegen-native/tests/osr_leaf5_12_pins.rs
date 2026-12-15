@@ -501,9 +501,16 @@ fn leaf12_call_body_still_refuses_fail_closed() {
         osr_plan_resolved(&cfg, header).is_some(),
         "OSR eligibility is live-set-based (unchanged) — eligible"
     );
-    let refused = compile_osr_entry_typed(&cfg, header, 95);
+    // fused-loop leaf 10 SUPERSESSION: the leaf-10 extended route (boxed
+    // calls + typed loop control) now ADMITS this shape — the compile
+    // succeeds with the calls left boxed through the helper seams. The
+    // old fail-closed contract survives ONLY under the leaf-10 kill
+    // switch (APX_OSR_BOXED_CALL=0), pinned in tests/osr_leaf10_pins.rs
+    // (leaf10_kill_switch_refuses). The leaf-12 note above ("adds NO new
+    // admission") stays true OF LEAF 12 itself.
+    let compiled = compile_osr_entry_typed(&cfg, header, 95);
     assert!(
-        refused.is_err(),
-        "Call-bearing body must refuse the typed route (fail-closed boxed fallback)"
+        compiled.is_ok(),
+        "leaf-10: the Call-bearing body admits through the extended route"
     );
 }

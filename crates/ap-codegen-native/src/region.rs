@@ -360,6 +360,193 @@ pub fn typed_binop(code: i64) -> bool {
     )
 }
 
+// ===========================================================================
+// fused-loop leaf 10: call-in-loop admission with BOXED calls + typed loop
+// control.
+//
+// The lldb-proven constraint from the leaves-6/9/10 salvage: NO per-back-edge
+// C-frame re-entry inside the typed body (the poll-re-entry design stack-
+// overflowed at n>=4k). The sound design priced here keeps the calls BOXED
+// through the existing helper seams and types ONLY the loop control:
+//
+//   * the HEADER block (Compare + Branch + the no-op OsrPoll) rides the
+//     typed register machinery (native icmp + brif — zero helper calls per
+//     iteration of loop control);
+//   * every BODY block inst rides the BOXED slot helpers (h_load_local /
+//     h_const_int / h_load_global / h_stage_arg + h_call / h_binop /
+//     h_augop / h_store_local) — the exact boxed semantics the baseline
+//     twin runs, byte-identical by construction;
+//   * a boxed-helper failure (exception) flushes nothing (no residency on
+//     boxed-store slots), parks NOTHING, and returns status 1 — the OSR
+//     frame boundary propagates the parked exception exactly, and there is
+//     NO restart edge after a call executed (the deopt-to-baseline edges
+//     exist only in the ENTRY guard chain, which runs BEFORE any body inst).
+//
+// Soundness of the header's per-load smi guards (h_slot_smi_v) under this
+// design: the guard failure edge parks twin_start = header, and the
+// baseline continuation re-runs the body — which would RE-EXECUTE the
+// call. That edge is provably unreachable for the admitted shape: the only
+// slots the header loads raw are (a) never-region-written slots (params —
+// proven Int by the ENTRY chain, no in-region writer) and (b) region-
+// written loop locals whose every in-region writer is h_store_smi (raw
+// Int in) — and a transfer can never carry a non-Int value for them
+// (arrival at the header poll requires the previous iteration's augop on
+// the counter to have succeeded, which raises on non-Int). The header's
+// own LoadLocal guard is therefore belt-and-suspenders; its failure edge
+// is dead for the admitted shape. Pinned by tests/osr_leaf10_pins.rs.
+// ===========================================================================
+
+/// The env kill switch for the leaf-10 boxed-call OSR route (default ON;
+/// `APX_OSR_BOXED_CALL=0` restores the Call-refusing admission verbatim).
+pub fn boxed_call_osr_enabled() -> bool {
+    std::env::var("APX_OSR_BOXED_CALL")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true)
+}
+
+/// Leaf-10 extended body-block eligibility: the block's insts are ALL in
+/// the boxed-slot-helper whitelist (the set the leaf-10 emitter arms
+/// lower exactly through the existing boxed faces). No exception
+/// machinery, no subscript/attr surfaces, no Return terminator (the
+/// boxed value of the returned temp has no raw register to ride —
+/// fail-closed).
+pub fn block_eligible_boxed_call(block: &crate::cfg::Block) -> bool {
+    use crate::cfg::{ConstValue, Inst, Terminator};
+    for inst in &block.insts {
+        match inst {
+            Inst::LoadLocal(..)
+            | Inst::StoreLocal(..)
+            | Inst::LoadGlobal(..)
+            | Inst::Call(..)
+            | Inst::OsrPoll => {}
+            Inst::Const(ConstValue::Int(_), _) => {}
+            Inst::BinOp(op, ..) | Inst::AugOp(op, ..) => {
+                if !typed_binop(op_code(*op)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    match &block.term {
+        // Goto ONLY: a body Branch would need a condition temp defined by
+        // a Compare/Truthy — both refused by the whitelist above (their
+        // boxed slot value has no raw register to brif), so a Branch body
+        // block is structurally unlowerable here. Fail-closed.
+        Some(Terminator::Goto(_)) => {}
+        _ => return false,
+    }
+    true
+}
+
+/// Leaf-10 header-block eligibility: the loop header the typed body
+/// enters at. The header keeps the TYPED arms (raw-register compare +
+/// branch), so its insts must be exactly the control shape.
+pub fn block_eligible_boxed_call_header(func: &Func, bi: usize) -> bool {
+    use crate::cfg::{ConstValue, Inst, Terminator};
+    let block = &func.blocks[bi];
+    for inst in &block.insts {
+        match inst {
+            Inst::LoadLocal(..) | Inst::OsrPoll => {}
+            Inst::Const(ConstValue::Int(v), _) if crate::infer::is_smi(*v) => {}
+            Inst::Compare(op, a, b, _) => {
+                if !crate::infer::relational(*op) {
+                    return false;
+                }
+                // Operands must be slot loads (raw-register reads with the
+                // documented guard invariant). Const smi operands ride the
+                // typed iconst arm.
+                let ok = |t: &crate::cfg::TempId, func: &Func| {
+                    func.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| {
+                            matches!(i, Inst::LoadLocal(_, d) if d.0 == t.0)
+                                || matches!(i, Inst::Const(ConstValue::Int(_), d) if d.0 == t.0)
+                        })
+                    })
+                };
+                if !ok(a, func) || !ok(b, func) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    matches!(&block.term, Some(Terminator::Branch(..)))
+}
+
+/// The leaf-10 extended region containing `header`: the maximal contiguous
+/// stretch of extended-eligible blocks (the header itself rides the header
+/// predicate) that survives the same single-entry shrink as find_regions.
+/// None → the shape stays on the boxed OSR entry (fail-closed).
+pub fn find_boxed_call_region(func: &Func, header: u32) -> Option<TypedRegion> {
+    let n = func.blocks.len();
+    if header as usize >= n {
+        return None;
+    }
+    if !block_eligible_boxed_call_header(func, header as usize) {
+        return None;
+    }
+    let eligible: Vec<bool> = (0..n)
+        .map(|bi| {
+            if bi == header as usize {
+                true
+            } else {
+                block_eligible_boxed_call(&func.blocks[bi])
+            }
+        })
+        .collect();
+    // Grow the stretch FORWARD from the header only (the find_regions
+    // maximal-stretch rule anchored at the loop head; backward growth
+    // would pull pre-loop init blocks into the region — unreachable
+    // dead members when entry == header, and a wasted member emission).
+    let lo = header as usize;
+    let mut hi = header as usize;
+    while hi + 1 < n && eligible[hi + 1] {
+        hi += 1;
+    }
+    // Single-entry: every predecessor of an interior member must itself be
+    // a member (or the header's own back-edge tolerance).
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut add = |t: u32| {
+            if !preds[t as usize].contains(&(bi as u32)) {
+                preds[t as usize].push(bi as u32);
+            }
+        };
+        match &b.term {
+            Some(Terminator::Goto(t)) => add(t.0),
+            Some(Terminator::Branch(_, t, f)) => {
+                add(t.0);
+                add(f.0);
+            }
+            _ => {}
+        }
+    }
+    let back_edge_to_head = preds[header as usize]
+        .iter()
+        .any(|&p| (p as usize) > header as usize && (p as usize) <= hi);
+    while hi > lo {
+        let interior_ok = ((lo + 1)..=hi).all(|m| {
+            preds[m].iter().all(|&p| {
+                let p = p as usize;
+                (p >= lo && p <= hi) || (back_edge_to_head && p == header as usize)
+            })
+        });
+        if interior_ok {
+            break;
+        }
+        hi -= 1;
+    }
+    if hi < header as usize {
+        return None;
+    }
+    let members: Vec<u32> = (lo..=hi).map(|m| m as u32).collect();
+    Some(TypedRegion {
+        entry: crate::cfg::BlockId(header),
+        blocks: members,
+    })
+}
+
 /// P09 tier-1 Stage B: the deterministic (block, inst) index a Subscript/
 /// StoreSubscript site occupies in the shared `specializable` walk —
 /// exactly the feedback-slot id the final lowering embeds as the site's

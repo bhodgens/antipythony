@@ -3847,24 +3847,53 @@ pub fn compile_osr_entry_typed(
     // own in-module boxed baseline below; a separate twin JitFunc would be
     // a second code blob for nothing).
     let _twin_disposable = compile_baseline(func)?;
+    let info2 = info.clone();
     let plan = plan_function(func, info, _twin_disposable, true);
     // fused-loop leaf 12 (per-header region selection): pick the region
     // CONTAINING the OSR request's header — a multi-loop function gets one
     // typed entry PER LOOP HEADER (the tierup keyspace is (fn_key, header)),
     // not just the first. The guard plan is index-aligned with regions.
-    let region_idx = plan
-        .regions
-        .iter()
-        .position(|r| r.contains(header.0))
-        .ok_or(CodegenError::Unsupported(
-            "typed OSR: no typed region contains the OSR header (boxed fallback)",
-        ))?;
-    let region = &plan.regions[region_idx];
-    let guards = plan
-        .fast_path
-        .guards
-        .get(region_idx)
-        .ok_or(CodegenError::Unsupported("typed OSR: no guard plan"))?;
+    let region_idx = plan.regions.iter().position(|r| r.contains(header.0));
+    let ext_region_scratch: Option<crate::region::TypedRegion>;
+    let ext_guards_scratch: Option<crate::optimizing::EntryGuards>;
+    let (region, guards, extended_mode) = match region_idx {
+        Some(idx) => {
+            ext_region_scratch = None;
+            ext_guards_scratch = None;
+            (
+                &plan.regions[idx],
+                plan.fast_path
+                    .guards
+                    .get(idx)
+                    .ok_or(CodegenError::Unsupported("typed OSR: no guard plan"))?,
+                false,
+            )
+        }
+        None if crate::region::boxed_call_osr_enabled() => {
+            // fused-loop leaf 10: the call-in-loop EXTENDED route (calls
+            // stay boxed through the helper seams, loop control rides
+            // typed registers). Fail-closed: any refusal here falls back
+            // to the boxed OSR entry verbatim.
+            let ext = crate::region::find_boxed_call_region(func, header.0).ok_or(
+                CodegenError::Unsupported(
+                    "typed OSR: no typed region contains the OSR header (boxed fallback)",
+                ),
+            )?;
+            let g = crate::optimizing::plan_osr_extended_guards(func, &ext, &info2);
+            ext_region_scratch = Some(ext);
+            ext_guards_scratch = Some(g);
+            (
+                ext_region_scratch.as_ref().expect("just set"),
+                ext_guards_scratch.as_ref().expect("just set"),
+                true,
+            )
+        }
+        None => {
+            return Err(CodegenError::Unsupported(
+                "typed OSR: no typed region contains the OSR header (boxed fallback)",
+            ));
+        }
+    };
     // The region must CONTAIN the OSR header. Entry shapes:
     //   * entry == 0 (the slice-1 prefix-empty while shape) — the guard
     //     chain parks block 0 on failure (boxed run from the top
@@ -4031,6 +4060,7 @@ pub fn compile_osr_entry_typed(
             &helper_refs,
             fn_key,
             &baseline_blocks,
+            extended_mode,
         )?;
 
         let osr_name_table: Vec<String> = twin_name_table(func);
@@ -4074,6 +4104,26 @@ pub fn compile_osr_entry_typed(
     })
 }
 
+/// fused-loop leaf 10: the SlotPlan site id of one inst — the count of
+/// `specializable` insts preceding it in the full-function walk (the SAME
+/// deterministic order SlotPlan::assign and the baseline's EmitState walk
+/// use), so the typed body's boxed helper calls key the SAME feedback
+/// cells the in-module baseline's arms will record/consume.
+fn site_id_of(func: &Func, block: u32, inst: &Inst) -> usize {
+    let mut idx = 0usize;
+    'outer: for (bi, b) in func.blocks.iter().enumerate() {
+        for i in &b.insts {
+            if bi as u32 == block && std::ptr::eq(i, inst) {
+                break 'outer;
+            }
+            if specializable(i).is_some() {
+                idx += 1;
+            }
+        }
+    }
+    idx
+}
+
 /// The typed OSR body: guard chain + region members + the shared deopt
 /// tail that jumps the in-module baseline dispatcher. This is the
 /// emit_fastpath_body structure narrowed to the OSR shape: no prefix
@@ -4097,6 +4147,7 @@ fn emit_typed_osr_body(
     helpers: &HashMap<&'static str, FuncRef>,
     fn_key: u64,
     baseline_blocks: &[Block],
+    extended_mode: bool,
 ) -> Result<(), CodegenError> {
     let i32_t = types::I32;
     // D5 resident homes (identical to the tier-1 fast path).
@@ -4209,10 +4260,127 @@ fn emit_typed_osr_body(
     fb.ins().jump(member[&region.entry.0], &[]);
 
     // ---- member blocks ----
+    // fused-loop leaf 10: the extended (boxed-call) per-block mode. The
+    // HEADER block keeps the typed arms (raw-register compare + branch);
+    // every OTHER member block routes ALL its insts through the boxed
+    // slot-helper arms below (exact boxed semantics, no raw registers, no
+    // restart edges). Body blocks are Goto-only by admission, so the
+    // Branch arm never runs in a boxed block — the SSA condition map stays
+    // valid for every Branch emitted (header-typed defs only).
     for &b in &region.blocks {
         let blk = &func.blocks[b as usize];
         fb.switch_to_block(member[&b]);
+        let ext_boxed = extended_mode && b != header.0;
         for inst in &blk.insts {
+            // fused-loop leaf 10: the extended BODY arms. Every helper
+            // here is an EXISTING boxed face the baseline twin runs —
+            // byte-identical semantics by construction. Failure edges
+            // return status 1 (the OSR frame boundary propagates the
+            // parked exception; the leaf-5 head-split EXC arm shape) —
+            // NO restart edge exists after a call executed.
+            if ext_boxed {
+                match inst {
+                    Inst::OsrPoll => {
+                        // The region IS the optimized code; the poll
+                        // no-ops (the lldb-proven constraint: no
+                        // per-back-edge re-entry).
+                    }
+                    Inst::LoadLocal(src, dst) => {
+                        // Slot convention (the baseline arms / Risk-5):
+                        // a LOCAL slot is LocalId.0 raw; a TEMP slot is
+                        // num_locals + TempId.0. src is the LOCAL, dst
+                        // the TEMP.
+                        let f = helpers["apjit_h_load_local"];
+                        let a1 = fb.ins().iconst(types::I64, src.0 as i64);
+                        let a2 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + dst.0) as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        check_status(fb, r, None);
+                    }
+                    Inst::StoreLocal(src, dst) => {
+                        let f = helpers["apjit_h_store_local"];
+                        let a1 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + src.0) as i64);
+                        let a2 = fb.ins().iconst(types::I64, dst.0 as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        let _ = r; // infallible
+                    }
+                    Inst::Const(ConstValue::Int(v), dst) => {
+                        let f = helpers["apjit_h_const_int"];
+                        let a1 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + dst.0) as i64);
+                        let a2 = fb.ins().iconst(types::I64, *v);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        let _ = r; // infallible
+                    }
+                    Inst::LoadGlobal(name, dst) => {
+                        let site_id = site_id_of(func, b, inst);
+                        let f = helpers["apjit_h_load_global"];
+                        let name_idx = twin_name_table(func)
+                            .iter()
+                            .position(|n| n == name)
+                            .ok_or_else(|| {
+                                CodegenError::Verify(format!(
+                                    "leaf-10 LoadGlobal {name:?} missing from the name table — emit bug"
+                                ))
+                            })? as i64;
+                        let a0 = fb.ins().iconst(types::I64, site_id as i64);
+                        let a1 = fb.ins().iconst(types::I64, name_idx);
+                        let a2 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + dst.0) as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
+                        check_status(fb, r, None);
+                    }
+                    Inst::Call(callee, args, dst) => {
+                        let site_id = site_id_of(func, b, inst);
+                        let stage = helpers["apjit_h_stage_arg"];
+                        let arg_start = ARG_AREA_BASE + arg_area_reserve();
+                        for (k, a) in args.iter().enumerate() {
+                            let a1 = fb.ins().iconst(types::I64, (arg_start as usize + k) as i64);
+                            let a2 = fb.ins().iconst(types::I64, (func.num_locals + a.0) as i64);
+                            fb.ins().call(stage, &[ctx_ptr, a1, a2]);
+                        }
+                        let f = helpers["apjit_h_call"];
+                        let a0 = fb.ins().iconst(types::I64, site_id as i64);
+                        let a1 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + callee.0) as i64);
+                        let a2 = fb.ins().iconst(types::I64, arg_start);
+                        let a3 = fb.ins().iconst(types::I64, args.len() as i64);
+                        let a4 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + dst.0) as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
+                        check_status(fb, r, None);
+                    }
+                    Inst::BinOp(op, a, b2, dst) | Inst::AugOp(op, a, b2, dst) => {
+                        let (site, f) = if matches!(inst, Inst::BinOp(..)) {
+                            (site_id_of(func, b, inst), helpers["apjit_h_binop"])
+                        } else {
+                            (site_id_of(func, b, inst), helpers["apjit_h_augop"])
+                        };
+                        let a0 = fb.ins().iconst(types::I64, site as i64);
+                        let a1 = fb.ins().iconst(types::I64, op_code(*op));
+                        let a2 = fb.ins().iconst(types::I64, (func.num_locals + a.0) as i64);
+                        let a3 = fb.ins().iconst(types::I64, (func.num_locals + b2.0) as i64);
+                        let a4 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + dst.0) as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
+                        check_status(fb, r, None);
+                    }
+                    other => {
+                        return Err(CodegenError::Verify(format!(
+                            "leaf-10 extended body contains non-admitted inst {other:?} — finder bug"
+                        )));
+                    }
+                }
+                continue;
+            }
             match inst {
                 Inst::OsrPoll => {
                     // The region IS the optimized code; the poll no-ops
