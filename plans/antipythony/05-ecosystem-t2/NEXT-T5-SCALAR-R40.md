@@ -83,3 +83,54 @@ NEW band one stop deeper, cleanly, 3/3 rc=1 at the named stop).
 3. install_logical_ufunc_promoter's PyTuple_New(3)/PyCapsule_New band
    (the promoter registration) — the faces it will hit after the
    identity compare passes.
+
+## R41 EXECUTED (same leaf, verification pass) — THE WALL CORRECTED AND
+## RE-PRICED (speculative faces REVERTED, none landed)
+
+The R40 doc's "ob_type heap copy" premise was REFUTED by live tracing
+(APX_CE_R41_TRACE instruments, reverted uncommitted): the THREE
+install_logical_ufunc_promoter calls receive ufunc blocks whose ob_type
+word IS numpy's own &_PyUFunc_Type static (GC_New _type == ob_type word
+== slid static, same run) — those compares PASS.
+
+THE ACTUAL RAISER (lldb bt, PyErr_SetString frame):
+PyUFunc_AddLoopFromSpec_int+348 <- add_loops<...> <- init_string_ufuncs
+(initumath band). Disassembly ground truth: AddLoopFromSpec_int+0x28
+reads [ufunc+8], compares DIRECT to &_PyUFunc_Type, else
+PyType_IsSubtype(ob_type, &_PyUFunc_Type), else PyErr_SetString
+"ufunc object passed is not a ufunc!". The FAILING ufunc (fetched by
+init_ufunc's PyObject_GetAttrString(module, "not_equal") — the FIRST
+init_string_ufuncs call, name string at .so 0x2afd08) is NOT the parked
+original block: its ob_type is a NON-STATIC heap address whose
+tp_name@+0x18 reads "object", minted=false — a re-minted plain-object
+block. IDENTITY LOST at the module-attr VALUE round-trip: the ns holds
+the synthetic conversion (to_value of an unminted foreign block), and
+GetAttrString re-mints from it — Py_TYPE no longer carries numpy's
+static and the compare fails.
+
+R41 RE-PRICED (the priced fix shape, NOT landed — no clean advance):
+1. THE FOREIGN-BLOCK IDENTITY-TOKEN BRIDGE (band-legal, the R18
+   walk-shell economy): to_value of an unminted foreign block answers an
+   identity-stable Opaque token Value ("foreign.block.{:#x}") cached in
+   block_class_values; from_value's reverse arm answers the ORIGINAL
+   block. Prototype built + reverted this session: the token face fired
+   (traced) but the wall did NOT move — the failing block's ob_type was
+   still a heap "object" (the re-mint happens on ANOTHER path than
+   GetAttrString — priced: trace new_handle(Opaque) mints' producers at
+   the init_string_ufuncs seam).
+2. The 128 GC_New ufunc blocks with a NON-static tp_name="numpy.ufunc"
+   _type word (delta +0x78000 from the slid static, traced) — WHO passes
+   that type: identify the init_ufunc/init_string_ufuncs allocation site
+   (lldb breakpoint on _PyObject_GC_New filtered on tp_name).
+3. PyObject_GetAttrString module-ns identity route (the PyModule_AddObject
+   / PyDict_SetItem park keys must match the getattr lookup keys).
+
+## VERIFICATION (this leaf, fresh mtime-verified binaries, clean tree
+## @ d6db34e3)
+
+- probe release 3/3 rc=0 clean (NUMPY-PAST-CAPSULE, deterministic)
+- probe debug 3/3 rc=0 clean (NUMPY-PAST-CAPSULE, deterministic)
+- numpyexec 11/0, strdtype 11/0, addtype 10/0 (release, fresh binaries)
+- numpy189 10/1 (the documented pre-existing baseline row
+  numpy189_family_differential_byte_exact_vs_cpython — unchanged)
+- numpy .so sha256 700142ac stock verified before AND after all runs.
