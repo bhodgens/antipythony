@@ -796,13 +796,35 @@ pub fn wire_dtypemeta_static_tail(block: usize) {
     // an untagged scalar fails this (live-crash ground truth 2026-12-07:
     // wire face str'd through 0x72616c616373241a = ASCII garbage when a
     // non-dtypemeta block recorded under a DType-shaped name).
+    // t5-scalar R44: a meta with a plausible SINGLETON but an UNWIRED
+    // dt_slots word (numpy.dtypes.Complex64DType on this image: tail
+    // 0x...5d8 in the descr band, +0x3c8 = 0) must STILL get the
+    // ob_type/self-singleton stores — the bare return here left the c64
+    // descr's ob_type unwired, the attr-face plausibility probe declined
+    // it, and `dtype(np.complex64).kind` died 'numpy.dtype' object has
+    // no attribute 'kind' (the R43 stop's producer). Fall through to the
+    // harmless-stores arm instead.
     if singleton < 0x10000
-        || dt_slots < 0x10000
         || (singleton & 0x7) != 0
-        || (dt_slots & 0x7) != 0
         || (singleton & 0xffff000000000000) != 0
-        || (dt_slots & 0xffff000000000000) != 0
     {
+        return;
+    }
+    let dt_slots = unsafe { std::ptr::read_unaligned((block + 0x3c8) as *const usize) };
+    let dt_slots_plausible = dt_slots >= 0x10000
+        && (dt_slots & 0x7) == 0
+        && (dt_slots & 0xffff000000000000) == 0;
+    if !dt_slots_plausible {
+        // The harmless stores (self-singleton + ob_type), then out.
+        unsafe {
+            std::ptr::write_unaligned((singleton + 0x3a8) as *mut u64, singleton as u64);
+            std::ptr::write_unaligned((singleton + 0x8) as *mut u64, block as u64);
+        }
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[descr-wire] meta={block:#x} static={singleton:#x} dt_slots={dt_slots:#x} UNWIRED -> ob_type/self-singleton stores only"
+            );
+        }
         return;
     }
     // t5-scalar R13: the MINTED-BLOCK dt_slots face. A recorded meta's
@@ -2027,6 +2049,229 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
     // the singleton offset is the probed PyArray_DTypeMeta tail.
     let s = unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
     (s > 0x1000).then_some(s)
+}
+
+/// t5-scalar R44 — THE SINGLETON VALIDATOR. The registry can carry BOTH
+/// numpy's real dtypemeta class block AND a wrap-posture alias block for
+/// the same family spelling (value_conv's cc-keyed note arms write
+/// numpy.dtypes.<X>DType / numpy.<X>DType / numpy.<X> from the SCALAR
+/// wrap); HashMap iteration order is nondeterministic, so a naive sweep
+/// can resolve complex64 to a WRAP block whose +0x3A8 tail is NOT the
+/// wired descr singleton (R44 trace: the c64 park landed on 0x...5d8 —
+/// outside the descr-instance token cluster; its ob_type word 0xa2eee0800
+/// probes unreadable, while the c128 park 0x...650 IS the cluster's
+/// singleton and answers kind='c'). The validator: (a) pointer shape —
+/// 8-aligned, mapped-range; (b) the descr head's ob_type word must
+/// resolve a readable tp_name through the shim's FAULT-FREE
+/// vm_read_overwrite probe (the load-bearing plausibility gate — a
+/// mis-hit tail word (0x665a, name-tail ASCII) declines here, never a
+/// fault). Returns true when the tail IS a walkable descr singleton.
+///
+/// # Safety
+/// `singleton` is only ever a candidate VALUE READ from a registry block's
+/// tail; the ob_type fetch itself must be fault-free, so gate on the
+/// pointer-shape checks BEFORE any dereference (an ASCII word is never
+/// 8-aligned plausible — the probe declines pre-deref).
+pub fn descr_singleton_plausible(singleton: usize) -> bool {
+    if singleton <= 0x1000 || singleton & 0x7 != 0 || singleton >= 0x1000000000000 {
+        return false;
+    }
+    // SAFETY: singleton passed the pointer-shape gate (8-aligned, in the
+    // mapped-range band). The +0x8 word read is read_unaligned on a
+    // plausible pointer — the same posture every descr walk in this
+    // campaign uses. foreign_type_name is the vm_read_overwrite-backed
+    // fault-free probe (the R18 face): an unreadable ob_type declines
+    // without faulting.
+    let ob_type = unsafe { std::ptr::read_unaligned((singleton + 0x8) as *const usize) };
+    if ob_type <= 0x10000 {
+        return false;
+    }
+    if crate::exports_pyfunc::foreign_type_name(ob_type as CeHandle).is_some() {
+        return true;
+    }
+    // R44 second face: the legacy-wrap HEAP COPY. numpy's
+    // dtypemeta_wrap_legacy_descriptor memcpy's the prototype into a heap
+    // block; the descr's ob_type is that copy. Trace ground truth (V11):
+    // Complex64's descr ob_type w0 = base+0xd1038 (THE DISCOVER FN — the
+    // repaired prototype's word0, R14), w1 = image-internal — a
+    // dt_slots-shaped block, NOT a type, so foreign_type_name declines it
+    // while the descr itself is a perfectly walkable band descr. Accept
+    // when w0 is a plausible CODE pointer (the R13 slots0 gate inverted:
+    // image-band, aligned, not a tag) — the walk-copy posture.
+    let w0 = unsafe { std::ptr::read_unaligned(ob_type as *const usize) };
+    let code_class = w0 > 0x10000
+        && w0 < 0x1000000000000
+        && (w0 & 0x3) == 0
+        && (w0 >> 56) != 0x5;
+    if code_class {
+        return true;
+    }
+    // Refcnt-class posture (a real heap dtypemeta): word0 = a small
+    // refcount or the immortal tag; word1 = its metatype pointer.
+    let immortal_band = (w0 >> 56) == 0x5;
+    let refcnt_class = w0 == 1 || (w0 > 0 && w0 < 0x100) || immortal_band;
+    if !refcnt_class {
+        return false;
+    }
+    let w1 = unsafe { std::ptr::read_unaligned((ob_type + 0x8) as *const usize) };
+    w1 > 0x10000 && w1 & 0x7 == 0 && w1 < 0x1000000000000
+}
+
+/// R44 — DTYPEMETA-SHAPE GATE. The dtypemeta registry carries wrap-alias
+/// over-registrations: value_conv's cc arm writes a numpy.<Camel>DType
+/// key for EVERY numpy.<Name> class crossing (Broadcast, Busdaycalendar,
+/// Flagsobj, Flatiter...), whose blocks are NOT PyArray_DTypeMeta — their
+/// +0x3A8 "singleton tail" is past the allocation (an OOB read shaped
+/// exactly like the R44 trace SEGV: the instrument dump of Broadcast's
+/// tail faulted under APX_CE_R44_TRACE). Gate every +0x3A8 tail read on
+/// this shape check (is_dtypemeta_block: ob_type == the
+/// numpy._DTypeMeta metatype static + basicsize/base probe).
+pub fn registry_block_is_dtypemeta(block: usize) -> bool {
+    if block <= 0x10000 {
+        return false;
+    }
+    crate::exports_pyfunc::is_dtypemeta_block(block as CeHandle)
+}
+
+/// R44: validated singletons from the registered DTYPEMETA blocks whose
+/// tp_name family matches the spelling — iterated SORTED, every entry
+/// shape-gated (registry_block_is_dtypemeta) BEFORE its +0x3A8 tail is
+/// read, and the tail itself descr_singleton_plausible-validated.
+/// Wrap-alias over-registrations (Broadcast etc.) decline at the shape
+/// gate without an OOB read.
+
+/// R44: deterministic VALIDATED sweep — iterate the registry keys SORTED
+/// (HashMap iter order is nondeterministic; the c64/c128 A/B had one win
+/// and one lose the race), return the first family match whose singleton
+/// passes descr_singleton_plausible. Mirrors the interp lazy arm's
+/// matching (case-insensitive last-segment + the Str/String family
+/// spellings) so both call sites resolve identically.
+pub fn validated_singleton_for_spelling(last: &str) -> Option<usize> {
+    let m = dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut keys: Vec<&String> = m.keys().collect();
+    keys.sort();
+    if std::env::var_os("APX_CE_R44_TRACE").is_some() {
+        for k in &keys {
+            let &b = m.get(*k).expect("key from iter");
+            if !registry_block_is_dtypemeta(b) {
+                eprintln!("[r44] registry key={} block={:#x} NOT-DTYPEMETA (skip)", k, b);
+                continue;
+            }
+            let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
+            let mut detail = String::new();
+            if !descr_singleton_plausible(s) && s > 0x1000 && s & 0x7 == 0 {
+                let ot = unsafe { std::ptr::read_unaligned((s + 0x8) as *const usize) };
+                let w0 = if ot > 0x10000 {
+                    unsafe { std::ptr::read_unaligned(ot as *const usize) }
+                } else {
+                    0
+                };
+                let w1 = if ot > 0x10000 {
+                    unsafe { std::ptr::read_unaligned((ot + 0x8) as *const usize) }
+                } else {
+                    0
+                };
+                let tp = if ot > 0x10000 {
+                    crate::exports_pyfunc::foreign_type_name(ot as CeHandle)
+                } else {
+                    None
+                };
+                detail = format!(" ob_type={ot:#x} w0={w0:#x} w1={w1:#x} tp={tp:?}");
+            }
+            eprintln!(
+                "[r44] registry key={} block={:#x} tail={:#x} plausible={}{}",
+                k,
+                b,
+                s,
+                descr_singleton_plausible(s),
+                detail
+            );
+        }
+    }
+    for k in keys {
+        let &b = m.get(k).expect("key from iter");
+        // R44 shape gate: never tail-read a non-dtypemeta over-registration
+        // (the +0x3A8 read would run past its allocation).
+        if !registry_block_is_dtypemeta(b) {
+            continue;
+        }
+        let kseg = k.rsplit('.').next().unwrap_or(k);
+        let base_k = kseg.strip_suffix("DType").unwrap_or(kseg);
+        let hit = base_k.eq_ignore_ascii_case(last)
+            || (base_k.eq_ignore_ascii_case("String") && last.eq_ignore_ascii_case("Str"))
+            || (base_k.eq_ignore_ascii_case("Str") && last.eq_ignore_ascii_case("String"));
+        if hit {
+            let &b = m.get(k).expect("key from iter");
+            // SAFETY: registry block is numpy-mapped; +0x3A8 is the probed
+            // PyArray_DTypeMeta singleton tail.
+            let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
+            if descr_singleton_plausible(s) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// R44 — THE DESCR-INSTANCE CLUSTER FACE. numpy's real DType classes can
+/// never have crossed to_value (Complex64DType is not in the dtypemeta
+/// registry on this image) while their exec-band descr singletons DID
+/// cross (the R43 descr-instance token cluster: BoolDType..ULongLongDType,
+/// each block's ob_type IS a registered dtypemeta block). The registry's
+/// wrap-alias keys, meanwhile, can point at pre-wrap metas whose +0x3A8
+/// tails are NOT the wired descr (the c64 park landed there — the stop).
+/// This face resolves a scalar spelling through the CLUSTER instead: for
+/// every cached descr-instance token (block_class_values entries whose
+/// name carries the descr-instance prefix), read the descr's ob_type ->
+/// the dtypemeta's tp_name (fault-free) -> family-match the spelling ->
+/// answer THAT descr address (wired by construction — its kind/typeobj
+/// fields are what numpy registered).
+pub fn validated_singleton_from_descr_cluster(last: &str) -> Option<usize> {
+    let tokens: Vec<String> = block_class_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .filter_map(|v| match v {
+            ap_obj::value::Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && o.name.starts_with(DESCR_INSTANCE_TOKEN_PREFIX) =>
+            {
+                Some(o.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut names: Vec<&String> = tokens.iter().collect();
+    names.sort();
+    for name in names {
+        let Some(block) = descr_instance_block_for_token(name) else {
+            continue;
+        };
+        if block <= 0x1000 {
+            continue;
+        }
+        // The descr's ob_type IS the owning dtypemeta block (the R43
+        // discriminator shape). SAFETY: block is a descr-instance token
+        // address recorded at to_value classify; +0x8 is the ob_type word.
+        let ob_type = unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
+        if ob_type <= 0x10000 {
+            continue;
+        }
+        let Some(tp_name) = crate::exports_pyfunc::foreign_type_name(ob_type as CeHandle) else {
+            continue;
+        };
+        let seg = tp_name.rsplit('.').next().unwrap_or(&tp_name);
+        let base = seg.strip_suffix("DType").unwrap_or(seg);
+        let hit = base.eq_ignore_ascii_case(last)
+            || (base.eq_ignore_ascii_case("String") && last.eq_ignore_ascii_case("Str"))
+            || (base.eq_ignore_ascii_case("Str") && last.eq_ignore_ascii_case("String"));
+        if hit && descr_singleton_plausible(block) {
+            return Some(block);
+        }
+    }
+    None
 }
 
 /// t5-scalar R43 — THE DESCR-INSTANCE IDENTITY FACE (the _dtype.py

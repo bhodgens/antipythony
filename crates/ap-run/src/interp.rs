@@ -18498,6 +18498,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // kind/itemsize/type on `dtype(<scalar class>)` products
     // (_type_aliases: `dtype(longdouble_type).itemsize`;
     // numerictypes._scalar_type_key: `dtype(typ).kind`).
+    let r44_trace = std::env::var_os("APX_CE_R44_TRACE").is_some();
     let r43_descr_from: Option<(usize, bool)> = match obj {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque => {
             let is_shell = o.name.starts_with("numpy.walk_descr_");
@@ -18512,6 +18513,21 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }).map(|b| (b, is_shell))
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance && o.name == "numpy.dtype" => {
+            if r44_trace {
+                let attrs_dbg = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let keys: Vec<String> = attrs_dbg
+                    .items()
+                    .iter()
+                    .map(|(k, _)| match k {
+                        Value::Str(s) => s.as_str().to_string(),
+                        other => format!("{:?}", other.type_name()),
+                    })
+                    .collect();
+                eprintln!(
+                    "[r44] attr face UserInstance numpy.dtype attr={} attrs={:?}",
+                    name, keys
+                );
+            }
             let resolve_from_value = |attrs: &ap_obj::dict::PyDict| -> Option<usize> {
                 let val = attrs.get_str("__value__");
                 if let Some(Value::Obj(vo)) = val {
@@ -18522,42 +18538,30 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     if last.ends_with('_') {
                         last.truncate(last.len() - 1);
                     }
-                    let last = last.as_str();
-                    let m = ap_ce::state::dtypemeta_class_blocks()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    for (k, &b) in m.iter() {
-                        let kseg = k.rsplit('.').next().unwrap_or(k);
-                        let base_k = kseg.strip_suffix("DType").unwrap_or(kseg);
-                        let hit = base_k.eq_ignore_ascii_case(last)
-                            // Str family: numpy's C getset answers .kind 'U'
-                            // from the block; the KEY spellings differ
-                            // (StrDType / StringDType both name the same
-                            // metaclass on this image).
-                            || (base_k.eq_ignore_ascii_case("String")
-                                && last.eq_ignore_ascii_case("Str"))
-                            || (base_k.eq_ignore_ascii_case("Str")
-                                && last.eq_ignore_ascii_case("String"));
-                        if hit {
-                            // SAFETY: registry block is numpy-mapped.
-                            let s =
-                                unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
-                            // Plausibility gate (the walk-band hazard): the
-                            // singleton must be an 8-aligned mapped pointer —
-                            // a mis-hit key hands back name-tail ASCII ("r
-                            // scalar...") or the immortal tag, and the attr
-                            // face's C-field walks fault on it.
-                            if s > 0x1000 && s & 0x7 == 0 && s < 0x1000000000000 {
-                                return Some(s);
-                            }
-                        }
-                    }
+                    // t5-scalar R44: the DETERMINISTIC VALIDATED sweep —
+                    // sorted registry keys, every candidate singleton
+                    // validated by the fault-free ob_type->tp_name probe
+                    // before it is answered (the pre-fix nondeterministic
+                    // HashMap sweep parked complex64 on a wrap block whose
+                    // tail is not the wired descr — ok=false at the gate,
+                    // 'numpy.dtype' has no attribute 'kind'). Fallback: the
+                    // descr-instance cluster face (numpy's real Complex64
+                    // class never crossed to_value; its exec-band descr
+                    // singleton DID — resolve through the cluster).
+                    return ap_ce::state::validated_singleton_for_spelling(&last)
+                        .or_else(|| {
+                            ap_ce::state::validated_singleton_from_descr_cluster(&last)
+                        });
                 }
                 None
             };
             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
             let hit = attrs.get_str("__ap_descr_block__");
-            match hit {
+            let hit_kind = hit
+                .as_ref()
+                .map(|v| format!("{:?}", v.type_name()))
+                .unwrap_or_default();
+            let resolved = match hit {
                 Some(Value::Int(n)) => n
                     .to_i64()
                     .map(|v| if v > 0x1000 { (v as usize, false) } else { (0, false) }),
@@ -18568,7 +18572,24 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // case-insensitive family sweep NOW (the registry is
                 // populated by the time the getset reads happen).
                 _ => resolve_from_value(&attrs).map(|b| (b, false)),
+            };
+            if r44_trace {
+                let val_name = attrs
+                    .get_str("__value__")
+                    .and_then(|v| match v {
+                        Value::Obj(vo) => Some(vo.name.clone()),
+                        other => Some(format!("{:?}", other.type_name())),
+                    })
+                    .unwrap_or_default();
+                eprintln!(
+                    "[r44] numpy.dtype attr={} resolved={:?} hit_kind={} __value__={}",
+                    name,
+                    resolved.map(|(b, _)| format!("{b:#x}")),
+                    hit_kind,
+                    val_name
+                );
             }
+            resolved
         }
         _ => None,
     };
@@ -18582,20 +18603,51 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         // probe — a mis-hit "singleton" (name-tail ASCII, unmapped heap)
         // fails this and the face declines (CPython-exact AttributeError
         // falls through), never a fault.
+        // R44 ORDER FIX: the pointer-SHAPE gate (8-aligned + range) runs
+        // BEFORE the ob_type load — the load itself faults on a non-pointer
+        // word (the timedelta64 mis-hit parked name-tail ASCII that passed
+        // the old >0x1000 park gate and faulted the gate's own fetch).
+        let plausible = if block & 0x7 != 0 || block >= 0x1000000000000 {
+            if std::env::var_os("APX_CE_R44_TRACE").is_some() {
+                eprintln!("[r44] plausibility block={block:#x} shape-declined");
+            }
+            false
+        } else {
         let block_ob_type =
             unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
-        let plausible = if r43_descr_shell {
+        let inner = if r43_descr_shell {
             // The walk-shell descr: its ob_type IS the walk_meta shell whose
             // +0x18 tp_name word is 0 BY DESIGN (the R17 ground truth) — the
             // typeobj probe would wrongly decline. These shells were built
             // for C walks; the C-field reads stay in bounds.
             true
         } else {
-            block_ob_type > 0x10000
-                && ap_ce::exports_pyfunc::foreign_type_name(
-                    block_ob_type as ap_ce::state::CeHandle,
-                )
-                .is_some()
+            // t5-scalar R44: the shared validator — the tp_name probe PLUS
+            // the wrap-copy postures (word0 code-pointer/refcnt-class).
+            // The R43-era tp_name-only probe declined Complex64's descr
+            // (its ob_type is the legacy-wrap heap COPY whose word0 is the
+            // discover fn — a dt_slots-shaped block, not a type).
+            let ok = block_ob_type > 0x10000
+                && ap_ce::state::descr_singleton_plausible(block);
+            if std::env::var_os("APX_CE_R44_TRACE").is_some() {
+                let w0 = if block_ob_type > 0x10000 {
+                    unsafe { std::ptr::read_unaligned(block_ob_type as *const usize) }
+                } else {
+                    0
+                };
+                let w1 = if block_ob_type > 0x10000 {
+                    unsafe { std::ptr::read_unaligned((block_ob_type + 0x8) as *const usize) }
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[r44] plausibility block={:#x} ob_type={:#x} ok={} ob_w0={w0:#x} ob_w1={w1:#x}",
+                    block, block_ob_type, ok
+                );
+            }
+            ok
+        };
+        inner
         };
         if plausible {
         {

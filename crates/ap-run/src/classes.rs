@@ -6034,22 +6034,20 @@ pub fn instantiate(
                     // either answers the same scalar family).
                     if singleton == 0 && !arg_name.is_empty() {
                         let last = arg_name.rsplit('.').next().unwrap_or(&arg_name);
-                        let m = ap_ce::state::dtypemeta_class_blocks()
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        for (k, &b) in m.iter() {
-                            let kseg = k.rsplit('.').next().unwrap_or(k);
-                            let base_k = kseg.strip_suffix("DType").unwrap_or(kseg);
-                            if base_k.eq_ignore_ascii_case(last) {
-                                // SAFETY: registry block is numpy-mapped.
-                                let s = unsafe {
-                                    std::ptr::read_unaligned((b + 0x3A8) as *const usize)
-                                };
-                                if s > 0x1000 {
-                                    singleton = s;
-                                    break;
-                                }
-                            }
+                        // t5-scalar R44: the DETERMINISTIC VALIDATED sweep
+                        // (sorted keys + fault-free ob_type->tp_name probe
+                        // per candidate) replaces the nondeterministic
+                        // HashMap walk — complex64 was parking on a wrap
+                        // block whose +0x3A8 tail is not the wired descr.
+                        // Fallback: the descr-instance cluster face (the
+                        // real Complex64 class never crossed to_value; its
+                        // exec-band descr singleton did).
+                        if let Some(s) = ap_ce::state::validated_singleton_for_spelling(last)
+                            .or_else(|| {
+                                ap_ce::state::validated_singleton_from_descr_cluster(last)
+                            })
+                        {
+                            singleton = s;
                         }
                     }
                 }
@@ -6063,7 +6061,9 @@ pub fn instantiate(
                         "[r43] dtype-ctor arm: singleton={singleton:#x} arg={dbg_name}"
                     );
                 }
-                if singleton > 0x1000 {
+                if singleton > 0x1000
+                    && ap_ce::state::descr_singleton_plausible(singleton)
+                {
                     let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                         Value::Str(PyString::new("__ap_descr_block__")),
                         Value::Int(ap_obj::Int::from_i64(singleton as i64)),
@@ -6470,7 +6470,23 @@ pub fn instantiate(
                     // probed PyArray_DTypeMeta singleton tail.
                     let singleton =
                         unsafe { std::ptr::read_unaligned((meta + 0x3A8) as *const usize) };
-                    if singleton > 0x1000 {
+                    // t5-scalar R44: park only VALIDATED singletons (the
+                    // fault-free ob_type->tp_name probe — a wrap block's
+                    // unwired tail or a mis-hit name-tail word declines
+                    // here and never poisons the attr face's C walk).
+                    if singleton > 0x1000 && ap_ce::state::descr_singleton_plausible(singleton) {
+                        if let Value::Obj(io) = &obj {
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__ap_descr_block__")),
+                                Value::Int(ap_obj::Int::from_i64(singleton as i64)),
+                            );
+                        }
+                    }
+                } else {
+                    // Exact key missed: the deterministic validated sweep
+                    // (sorted keys, per-candidate plausibility probe).
+                    let last = arg_name.rsplit('.').next().unwrap_or(&arg_name);
+                    if let Some(singleton) = ap_ce::state::validated_singleton_for_spelling(last) {
                         if let Value::Obj(io) = &obj {
                             let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                                 Value::Str(PyString::new("__ap_descr_block__")),
