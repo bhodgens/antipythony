@@ -75,6 +75,29 @@ pub fn spec_table() -> &'static Mutex<Vec<SpecRecord>> {
     &T
 }
 
+/// The process-global object ROOT for FromSpec types (gh #402). ap-run's
+/// exec_class_def roots empty-base user classes in its per-interpreter
+/// interned object class; ap-ce has no interpreter seam, so the spec face
+/// caches its own object-root TypeRef here (created exactly once). Name
+/// keyed ("object"): every mro/isinstance object-membership gate in ap-run
+/// matches on the NAME, so this root satisfies the inheritance gates
+/// without forking the visible class identity (type.__name__ "object").
+fn object_root_ref() -> Arc<TypeRef> {
+    static ROOT: std::sync::OnceLock<Arc<TypeRef>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        TypeObject::create(
+            "object".to_string(),
+            "object".to_string(),
+            Vec::new(),
+            PyDict::new(),
+            TypeFlags::default(),
+            None,
+        )
+        .expect("object root mro")
+    })
+    .clone()
+}
+
 /// Register a spec and build the heap type. Returns the spec index.
 /// `tp_new`/`tp_init`/`tp_dealloc` arrive as raw C fns; methods/getsets as
 /// normalized triples. `bases` are class Values (None => object).
@@ -89,8 +112,24 @@ pub fn from_spec(
     basicsize: usize,
     tp_doc: Option<&'static str>,
 ) -> Result<usize, String> {
-    // 1. Resolve bases to TypeRef payloads (empty => object-rooted).
-    let base_refs: Vec<Arc<TypeRef>> = bases
+    // 1. Resolve bases to TypeRef payloads. CPython's PyType_FromSpec
+    // contract (typeobject.c): a spec with NO Py_tp_base inherits EXACTLY
+    // the object type — the created heap type's tp_base IS object and its
+    // tp_mro is (spec-type, object). gh #402: an empty base_refs produced
+    // MRO (self) only, so the class missed every object-inherited face —
+    // concretely `Thing.__doc__` AttributeError'd (the object-virtual
+    // __doc__ arm is MRO-gated on "object"), which left docstr.c's
+    // add_docstring pre-write PyObject_GetAttrString miss with a STALE
+    // error indicator; PyInit then returned with the indicator set and the
+    // G7 import seam raised "SystemError: initialization of docstr raised
+    // unreported exception" (the ubuntu ml_doc-face red; byte-exact
+    // CPython serves the same read as None and the indicator stays clean).
+    // Root empty-base specs in the cached object root so the CPython
+    // inheritance face holds. The root is name-keyed ("object") — every
+    // mro/isinstance gate in ap-run that checks object membership is
+    // name-based (type_matches / mro .name == "object"), so the
+    // per-runtime interned object identity is preserved semantically.
+    let mut base_refs: Vec<Arc<TypeRef>> = bases
         .iter()
         .filter_map(|b| {
             if let Value::Obj(o) = b {
@@ -105,6 +144,9 @@ pub fn from_spec(
             None
         })
         .collect();
+    if base_refs.is_empty() {
+        base_refs.push(object_root_ref());
+    }
 
     // 2. Build the TypeObject payload. The bare name (post-dot) is what
     // type(x).__name__ reports (CPython: spec name "spike.Point" ->
