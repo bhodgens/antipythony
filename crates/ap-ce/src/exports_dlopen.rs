@@ -165,9 +165,13 @@ unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
         return;
     }
     let mut md = methods;
-    // Bounded walk: a corrupt table cannot spin forever (64 rows cap —
-    // generous for any real module's method table).
-    for _ in 0..64 {
+    // Bounded walk: a corrupt table cannot spin forever (4096-row cap —
+    // T5-R42: the old 64-row cap TRUNCATED numpy's _multiarray_umath
+    // method table at frompyfunc (idx 63 of 76), leaving _make_extobj
+    // through _unique_hash (incl. _get_madvise_hugepage — the import
+    // numpy/_core/multiarray.py:20 fails on) unregistered; 64 rows is
+    // NOT generous for real CPython extension tables).
+    for _ in 0..4096 {
         if (*md).ml_name.is_null() {
             break;
         }

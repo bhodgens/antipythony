@@ -268,6 +268,16 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             ),
         )));
     }
+    // T5-R42: the CPython-LAYOUT PyCapsuleObject BLOCK face. The block
+    // address IS the capsule numpy's macro ob_type compares validated;
+    // answer its co-allocated payload CeObject (the runtime capsule
+    // Opaque) so the seam getters/setters read the same fields.
+    if crate::exports_capsule::is_pycapsule_block(h) {
+        // SAFETY: h passed is_pycapsule_block (a live minted block); the
+        // CeObject rides at the pinned tail offset in the mint's allocation.
+        let ce = unsafe { crate::exports_capsule::pycapsule_block_ce_object(h) };
+        return to_value(ce);
+    }
     if crate::state::is_funcrec_block(h) {
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,

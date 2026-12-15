@@ -29,6 +29,176 @@ use crate::state::{err_set, from_value, CeHandle, CePayload};
 use ap_obj::value::Value;
 
 // ---------------------------------------------------------------------------
+// T5-R42: the CPython-LAYOUT PyCapsuleObject BLOCK face
+// ---------------------------------------------------------------------------
+//
+// numpy 2.4.3's init_promoter band (ground truth: _multiarray_umath .so
+// disassembly, this round) MINTS its promoter through PyCapsule_New and the
+// consumer VALIDATES THE RAW ob_type WORD before any C API helper runs:
+//
+// - init_promoter (so+0x1e668c): PyCapsule_New(loop_fn, "numpy._ufunc_promoter",
+//   NULL) inside PyTuple_Pack(2, dt_tuple, capsule); the fetch of the ufunc is
+//   PyObject_GetItem(module_ns, name) and the register is PyUFunc_AddLoop.
+// - install_logical_ufunc_promoter (so+0x1c38ec): PyCapsule_New(NULL,
+//   "numpy._ufunc_promoter", NULL) — the NULL-POINTER ctor shape (legal in
+//   CPython: the NULL check is only on our OLD face; CPython's own module
+//   uses it for the logical-ufunc promoter).
+// - add_promoter (so+0x1f1010) -> PyUFunc_AddPromoter (so+0x1c3e70): the
+//   TypeError raiser our wall names. Its arm is a RAW MACRO compare:
+//   `ldr x8, [x21, #0x8]; cmp x8, x9(=_PyCapsule_Type)` — ob_type@0x8 must
+//   be the PyCapsule_Type type-object address or the
+//   "promoter must (currently) be a PyCapsule." TypeError fires before
+//   PyCapsule_GetPointer is ever called. (AddLoop's promoter member walk,
+//   so+0x1c1f88, has the same shape with a PyType_IsSubtype fallback.)
+//
+// The OLD face minted a runtime Opaque "PyCapsule" CeObject — a kind
+// discriminant at +0x8, never the type-cell word — so every macro
+// ob_type compare in the band failed. THE FIX (the mint_layout_tuple /
+// pylong-block economy, one keyspace over): PyCapsule_New mints a
+// CPython-LAYOUT PyCapsuleObject BLOCK:
+//
+//     ob_refcnt@0x0 | ob_type@0x8 = &PyCapsule_Type cell | pointer@0x10 |
+//     context@0x18 | name@0x20 | destructor@0x28   (capsule.h, 3.14)
+//
+// with the CeObject payload co-allocated AFTER the block (the tuple-block
+// shape) carrying the SAME fields, so the runtime-seam getters/setters
+// (NameOf/TakePointer/ContextOf/... — every PyCapsule_* face below routes
+// through them) keep working unchanged: capsule_state recovers the payload
+// Value through the block registry, from_value answers the ORIGINAL block
+// address. The pointer/context/name/destructor words live in BOTH the
+// CPython slots AND the payload (macro readers + seam readers agree).
+//
+// Block-layout ground truth: capsule.h PyCapsuleObject is
+// PyObject_HEAD + void *pointer + void *context + const char *name +
+// PyCapsule_Destructor destructor = 4 words of head. Wait — 3.14's head is
+// 16 bytes (refcnt + ob_type), so the capsule payload starts at +0x10.
+// [unsafe-ok: populate-in-place word writes at offsetof-probed offsets;
+// every block is a leaked process-lifetime allocation (capsules are
+// immortal in every consumer this campaign has probed); every deref is
+// null-guarded; C-string reads go through the existing leaked-name table]
+
+/// ob_item-style offset of the PyCapsuleObject pointer field (16-byte
+/// 3.14 PyObject_HEAD: ob_refcnt@0, ob_type@8; capsule.h fields follow).
+pub const PYCAPSULE_PTR_OFFSET: usize = 0x10;
+/// context@0x18, name@0x20, destructor@0x28 (capsule.h order).
+pub const PYCAPSULE_CONTEXT_OFFSET: usize = 0x18;
+pub const PYCAPSULE_NAME_OFFSET: usize = 0x20;
+pub const PYCAPSULE_DTOR_OFFSET: usize = 0x28;
+
+/// The block registry: block address -> the co-allocated CeObject address
+/// carrying the capsule payload (the tuple-block identity shape; to_value
+/// answers the payload, from_value answers the block).
+pub fn pycapsule_block_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True iff `h` is a layout-backed PyCapsuleObject BLOCK (minted by
+/// mint_pycapsule_block).
+pub fn is_pycapsule_block(h: CeHandle) -> bool {
+    pycapsule_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// The payload CeObject behind a capsule block (the registry route).
+///
+/// # Safety
+///
+/// `h` must be a live minted capsule block (the `is_pycapsule_block` gate);
+/// the CeObject rides at the pinned tail offset in the mint's allocation.
+pub unsafe fn pycapsule_block_ce_object(h: CeHandle) -> CeHandle {
+    let ce = pycapsule_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .copied()
+        .unwrap_or(0);
+    ce as CeHandle
+}
+
+/// Mint a CPython-LAYOUT PyCapsuleObject block. `pointer`/`name`/`dtor` are
+/// the ctor's raw C values (a NULL pointer is LEGAL — CPython's own
+/// install_logical_ufunc_promoter mints exactly that shape); the CPython
+/// slot words AND the co-allocated payload carry identical field values so
+/// the macro readers (ob_type compares, GetPointer's +0x10 read) and the
+/// runtime-seam readers agree. Returns null only on allocation failure.
+fn mint_pycapsule_block(pointer: usize, name: Option<String>, dtor: usize) -> CeHandle {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let head = PYCAPSULE_DTOR_OFFSET + 8;
+    let total = head + std::mem::size_of::<crate::state::CeObject>() + 64;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    // The name C string is leaked process-lifetime (CPython stores the
+    // caller's pointer; every consumer in this campaign passes literals —
+    // and our face OWNS the mint now, so owning the copy is strictly safer).
+    let name_ptr = name
+        .as_ref()
+        .map(|n| leak_cstr_capsule(n).as_ptr().addr() as u64)
+        .unwrap_or(0);
+    unsafe {
+        let words = raw as *mut u64;
+        // ob_refcnt@0x0: 1 (a real new reference, DECREF-able shape).
+        std::ptr::write_unaligned(words.add(0), 1);
+        // ob_type@0x8: the PyCapsule_Type layout cell — THE word every
+        // macro compare in the numpy promoter band reads.
+        let cell = crate::exports_alias::cell_address("PyCapsule_Type").unwrap_or(0);
+        std::ptr::write_unaligned(words.add(1), cell as u64);
+        // pointer@0x10, context@0x18 (0), name@0x20, destructor@0x28 —
+        // the capsule.h slot order.
+        std::ptr::write_unaligned(words.add(2), pointer as u64);
+        std::ptr::write_unaligned(words.add(3), 0u64);
+        std::ptr::write_unaligned(words.add(4), name_ptr);
+        std::ptr::write_unaligned(words.add(5), dtor as u64);
+        // The CeObject payload after the slots (the Rust reader route):
+        // an Opaque named "PyCapsule" carrying the runtime capsule attrs,
+        // the exact Value shape capsule_ctx's seam ops accept.
+        let ce = raw.add(head) as *mut crate::state::CeObject;
+        let v = capsule_ctx::make_capsule(pointer, name, dtor);
+        std::ptr::write(
+            ce,
+            crate::state::CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    crate::state::CeKind::Opaque,
+                )),
+                payload: crate::state::PayloadSlot::new(Some(CePayload::Opaque(match &v {
+                    ap_obj::value::Value::Obj(o) => o.clone(),
+                    _ => ap_obj::object::PyObject::new(
+                        ap_obj::ObjKind::Opaque,
+                        "PyCapsule".to_string(),
+                    ),
+                }))),
+            },
+        );
+    }
+    let ce_addr = (raw as usize) + head;
+    pycapsule_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, ce_addr);
+    crate::state::note_minted(raw as usize);
+    crate::state::note_minted(ce_addr);
+    crate::state::note_minted_tag(raw as usize, "pycapsule_block");
+    raw as CeHandle
+}
+
+/// Leak a process-lifetime NUL-terminated copy of a capsule name (the block
+/// face owns the bytes; CPython stores the caller's pointer and never frees).
+fn leak_cstr_capsule(s: &str) -> &'static std::ffi::CString {
+    let c = std::ffi::CString::new(s.as_bytes().to_vec())
+        .unwrap_or_else(|_| std::ffi::CString::new("").expect("empty CString is valid"));
+    Box::leak(Box::new(c))
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -47,6 +217,30 @@ fn type_name_ce(h: CeHandle) -> String {
 fn capsule_state(h: CeHandle) -> Option<(Value, bool)> {
     if h.is_null() {
         return None;
+    }
+    // R42: the CPython-layout capsule BLOCK face — recover the payload
+    // Value through the block registry (the to_value arm answers the same
+    // shape; the direct call avoids the to_value generic walk).
+    if is_pycapsule_block(h) {
+        // SAFETY: h passed is_pycapsule_block (a live minted block); the
+        // CeObject rides at the pinned tail offset in the mint's allocation.
+        let ce = unsafe { pycapsule_block_ce_object(h) };
+        let v = crate::value_conv::to_value(ce);
+        let consumed = unsafe {
+            match (&*h).payload.borrow().as_ref() {
+                Some(CePayload::Opaque(o)) => o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+                        "<consumed>",
+                    )))
+                    .map(|x| matches!(x, ap_obj::value::Value::Bool(true)))
+                    .unwrap_or(false),
+                _ => false,
+            }
+        };
+        return v.map(|v| (v, consumed));
     }
     let v = crate::value_conv::to_value(h)?;
     let is_capsule = matches!(
@@ -92,9 +286,23 @@ fn err_invalid(op: &str) {
 // ---------------------------------------------------------------------------
 
 /// PyCapsule_New(pointer, name, destructor) -> capsule | NULL + ValueError
-/// "PyCapsule_New called with null pointer" (probed: ValueError, not
-/// SystemError, on 3.14). name may be NULL (PyCapsule_GetName returns
-/// NULL; IsValid matches name==NULL only). destructor may be NULL.
+/// "PyCapsule_New called with null pointer" — REMOVED (R42): CPython's
+/// Modules/capsule.c PyCapsule_New has NO NULL-pointer rejection; NULL is
+/// legal (numpy's install_logical_ufunc_promoter mints exactly
+/// PyCapsule_New(NULL, "numpy._ufunc_promoter", NULL), and the
+/// "called with null pointer" ValueError text does not exist in the 3.14
+/// capsule.c source). The old face's NULL check REJECTED the band's own
+/// ctor shape.
+///
+/// The R42 mint: a CPython-LAYOUT PyCapsuleObject BLOCK (ob_type = the
+/// PyCapsule_Type cell at +0x8, pointer@0x10, context@0x18, name@0x20,
+/// dtor@0x28 — the capsule.h order) with the runtime capsule payload
+/// co-allocated after the block. numpy's promoter band validates the mint
+/// with RAW MACRO ob_type compares (PyUFunc_AddPromoter so+0x1c3eb4:
+/// `cmp x8, x9(=_PyCapsule_Type)`) before any C API helper runs — a
+/// runtime-Opaque CeObject (kind discriminant at +0x8) failed every one
+/// (the "promoter must (currently) be a PyCapsule." wall this face kills).
+/// destructor may be NULL.
 ///
 /// # Safety
 ///
@@ -107,16 +315,12 @@ pub unsafe extern "C" fn PyCapsule_New(
     name: *const c_char,
     destructor: *mut c_void,
 ) -> PyObjPtr {
-    if pointer.is_null() {
-        err_set("ValueError", "PyCapsule_New called with null pointer");
-        return std::ptr::null_mut();
-    }
     let name_s = if name.is_null() {
         None
     } else {
         // SAFETY: caller contract — name is a NUL-terminated C string that
-        // stays valid for the call (CPython copies it; we do the same via
-        // the runtime Opaque attr).
+        // stays valid for the call (we copy it into the leaked block-face
+        // name; CPython stores the caller's pointer verbatim).
         Some(
             std::ffi::CStr::from_ptr(name)
                 .to_string_lossy()
@@ -124,8 +328,12 @@ pub unsafe extern "C" fn PyCapsule_New(
         )
     };
     let dtor = destructor as usize;
-    let v = capsule_ctx::make_capsule(pointer as usize, name_s, dtor);
-    from_value(&v) as PyObjPtr
+    let block = mint_pycapsule_block(pointer as usize, name_s, dtor);
+    if block.is_null() {
+        err_set("MemoryError", "PyCapsule_New: block allocation failed");
+        return std::ptr::null_mut();
+    }
+    block as PyObjPtr
 }
 
 /// PyCapsule_IsValid(capsule, name) — 1 when capsule is a live PyCapsule

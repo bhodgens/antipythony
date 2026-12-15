@@ -145,7 +145,7 @@ const fn w(off: usize) -> usize {
     off / 8
 }
 
-pub const LAYOUT_NAMES: [&str; 33] = [
+pub const LAYOUT_NAMES: [&str; 34] = [
     "PyTuple_Type",
     "PyType_Type",
     "PyBaseObject_Type",
@@ -171,6 +171,10 @@ pub const LAYOUT_NAMES: [&str; 33] = [
     "PyProperty_Type",
     "PySlice_Type",
     "PyCapsule_Type",
+    // T5-R42: the public capsule bind (the numpy promoter band's literal-pool
+    // _PyCapsule_Type). A distinct alias name — "PyCapsule_Type" itself is
+    // R8's slot; the macro row ordering must match LAYOUT_NAMES exactly.
+    "PyCapsule_Type_Public",
     "PyMethod_Type",
     "PyFunction_Type",
     "PyClassMethod_Type",
@@ -218,6 +222,7 @@ fn basicsize(name: &str) -> u64 {
         "PyProperty_Type" => 64,
         "PySlice_Type" => 40,
         "PyCapsule_Type" => 64,
+        "PyCapsule_Type_Public" => 64,
         "PyMethod_Type" => 48,
         "PyFunction_Type" => 152,
         "PyClassMethod_Type" => 32,
@@ -260,6 +265,7 @@ fn python_name(name: &str) -> &'static str {
         "PyProperty_Type" => "property",
         "PySlice_Type" => "slice",
         "PyCapsule_Type" => "PyCapsule",
+        "PyCapsule_Type_Public" => "PyCapsule",
         "PyMethod_Type" => "method",
         "PyFunction_Type" => "function",
         "PyClassMethod_Type" => "classmethod",

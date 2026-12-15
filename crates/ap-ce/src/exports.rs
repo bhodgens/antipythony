@@ -800,6 +800,31 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
         if crate::exports_pyfunc::is_pymodule_block(h) || !crate::state::is_minted(h) {
             crate::exports_containers::foreign_module_attr_note(h as usize, &key, v as usize);
         }
+        // T5-R42 (the ndarray face): a TYPE-shaped foreign block parked into
+        // a module ns (numpy: PyDict_SetItemString(ns, "ndarray",
+        // &PyArray_Type) — NOT AddType) must register its tp_methods image
+        // rows, or every later `ndarray.<method>` / GetAttrString on the
+        // class misses (the __array_finalize__ AttributeError wall this
+        // round's probe stopped at). The same walk foreign_type_ready_and_add
+        // runs for the AddType route.
+        if !v.is_null() && !crate::state::is_minted(v as CeHandle) {
+            let vh = v as CeHandle;
+            if crate::exports_pyfunc::apx_foreign_type_probe(vh) {
+                // SAFETY: vh passed apx_foreign_type_probe (fault-free
+                // mapped foreign memory); the +0xe8 read is the tp_methods
+                // ABI offset (the t5-detach ground truth).
+                let tpm = unsafe { std::ptr::read_unaligned((vh as usize + 0xe8) as *const u64) };
+                if tpm >= 0x1000 {
+                    // SAFETY: both words are probed-mapped image addresses.
+                    unsafe {
+                        crate::exports_t5r4::register_foreign_tp_methods_pub(
+                            vh as usize,
+                            tpm as usize,
+                        )
+                    };
+                }
+            }
+        }
         // t5-scalar R41: ALSO park under the OWNING module handle when the
         // receiver is a module ns (the store keyed on the ns dict handle
         // only reaches the GetItem face; numpy's final PyObject_GetAttr(
