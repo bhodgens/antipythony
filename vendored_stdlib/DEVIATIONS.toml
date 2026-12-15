@@ -1796,11 +1796,11 @@ note = ""
 
 [[file]]
 path = "ctypes/macholib/dyld.py"
-upstream_path = "ctypes/macholib/dyld.py"
-status = "pristine"
-upstream_sha256 = "7696e1c44b22518e3fed1140feca7a3d9416da5f7a94372c85ded24fe8d5eb8c"
-deviated_sha256 = "7696e1c44b22518e3fed1140feca7a3d9416da5f7a94372c85ded24fe8d5eb8c"
-note = ""
+upstream_path = ""
+status = "deviated"
+upstream_sha256 = ""
+deviated_sha256 = "eb8e7b17f1533bc3e86e23e8695f7a5e4b7a99ef1b1575d10af54f389161b655"
+note = "Vendor snapshot of CPython 3.14.7 Lib/ctypes/macholib/dyld.py at the v3.14.7 tag (bytes byte-identical to upstream; declared deviated with no live-upstream counterpart because INTERPRETER INSTALLS DIFFER FROM THE TAG: Homebrew patches DEFAULT_FRAMEWORK_FALLBACK / DEFAULT_LIBRARY_FALLBACK to /opt/homebrew paths at install time, so a pristine-vs-Homebrew comparison is platform-dependent by construction and reds this gate on the ubuntu runner while green on macOS (gh #393). The previously-recorded pristine entry (7696e1c4...) had recorded Homebrew's patched bytes as upstream. A live-upstream counterpart would be needed again only if this file ever intentionally diverges from the tag snapshot; then pin the TAG bytes as deviated and set upstream_path to the CPython Lib path). Vendored copy is used under the hosting interpreter's sys.path, never for host dyld resolution, so the /opt/homebrew fallback deltas have no runtime effect here."
 
 
 [[file]]
