@@ -385,3 +385,80 @@ Leaf verdicts: leaf 6 NOT ATTEMPTED (no WIP code), leaf 9 NOT ATTEMPTED (no
 WIP code; aug lift is real but is the slice-1 mechanism, not the hotness
 wiring), leaf 10 REJECTED (admission without emitter = dead code; poll
 re-entry = unsound). The branch now carries leaf 03-b instead. Never pushed.
+
+## 7. Leaves 7 + 8 verdict (2026-12-14, branch perf/osr-leafs-7-8)
+
+LEAF 7 — no-GIL OSR registry: **HONEST N/A — SKIPPED, mechanism boundary
+documented, no code change.** The registry (jit_hook.rs OSR_ENTRIES /
+OSR_REQUESTED) is indeed thread-local RefCell, but under the current
+dispatch it is UNREACHABLE from non-main threads, so there is no
+multi-threaded OSR traffic to make lock-free: (a) TIER_MODE is a
+thread-local set once by init_tier on the interpreter thread — a worker
+thread resolves Tree and every call dispatches to the tree-walker
+(effective_tier → tier_mode, jit_hook.rs), so jit_call_body / the OSR
+poll path never run on workers; (b) the runtime's own thread pools
+(scheduler workers, worker_bootstrap) install only the interp/GC
+thread-locals, never the tier mode. Probes confirm the boundary:
+worker-thread hot loops (def hotloop(n) called only inside
+threading.Thread targets) produce ZERO OSRPOLL lines and execs stay
+stdlib-only ([TIER-STATS] execs unchanged, transfers=0), byte-exact
+throughout. The one sanctioned mixed-tier seam (fp-rollout 03's
+APX_TIER_SEAM_OVERRIDE, a process-global OnceLock) DOES let worker
+threads reach the JIT: with `--tier bytecode --tier-seam
+adaptive:hotloop`, worker-thread loops OSR fully — typed entries compile,
+transfers fire on the worker thread (worker_seam.py 2 threads: transfers
+21-24, 0.03 s vs 1.40 s boxed vs 0.09 s CPython, byte-exact vs CPython on
+every config; 8-thread x mixed-n stress byte-exact 5/5). One real
+multi-thread finding from that probe: OSR_REQUESTED is per-thread, so two
+threads racing the same cold (fn_key, header) each enqueue the compile —
+the driver compiles the entry twice and each thread installs its own
+handle (two [OSR-TYPED] lines for one key, observed). Sound (entries are
+independent blobs, pin-until-retire; both pointers valid; byte-exact) but
+wasteful — filed as the leaf-13+ follow-up note below. Verdict: leaf 7's
+lock-free-registry work is gated on workers reaching the JIT at all (the
+TIER_MODE thread-local flip, a dispatch-model change outside this
+leaf's scope); documented, not attempted. The duplicate-compile note is
+the deliverable.
+
+LEAF 8 — OSR_MAX_LIVE cap: **RAISED 16 → 64, measured, byte-exact.**
+The audit found the fixed cost is the repr(C) OsrTransferBuffer Explicit
+stack slot in every poll-bearing tier-0 frame: 8 + 16*N bytes = 264 B at
+16, 1032 B at 64 (layout assert untouched). The leaf-brief dict-get loop
+shape (24 live slots at the header) was refused under the old cap —
+verified live: `[OSR] INELIGIBLE live_count=24` on the 18c66440 build.
+At 64 the shape becomes eligible, transfers (10 transfers on the warm
+probe; all 24 slots round-trip through OSRFILL/OSRLOAD under APX_OSRDBG),
+and stays byte-exact (CPython == tier0 == typed == boxed == perf). An
+adaptive/LRU design was considered and rejected: the buffer is per-FRAME
+stack, not a heap cache — eviction has nothing to evict; the cap is a
+compile-time constant and stays one.
+
+RSS evidence (120 distinct loop fns, each 11 warmups + one 100k-iter
+call, all OSR-eligible, transfers=120 on both builds, fence-run peak
+RSS, release, median of 3):
+
+| build | peak RSS |
+| --- | --- |
+| cap 16 (origin/main 18c66440) | 28.7 / 32.1 / 32.1 MB |
+| cap 64 (this branch) | 32.0 / 31.7 / 32.0 MB |
+| tier-0 floor (same probe, no OSR) | 12.9 MB |
+
+Identical within noise — registry/entry memory dominates; the extra 768
+B per polled frame is invisible at this scale.
+
+Gates on 488f4950: ap-codegen-native 227/227 (buffer_layout_is_fixed
+re-pinned to 64), ap-cli osr_gate 2/2 (the ineligible probe widened to 72
+locals so the refusal arm stays exercised over the new cap),
+stdlib_modules 60/60, facenames_tiny 15/15, values corpus 53/53, gc
+pinned gc001-010 10/10 (gc014 + stdlib s016/s020/s025/s036/s047/tb001
+fail sets verified FAIL-IDENTICAL on a fresh origin/main build —
+pre-existing), ast_getattr fence 20/20. Byte-exact A/B on 7 probes
+(intsum, cold_intsum, dictget_warm, many_loops, wide70, 2-thread
+worker-warm, 8-thread worker stress): CPython == tier0 == typed ==
+boxed == perf on every one. wide70 (74 live slots) stays INELIGIBLE and
+reported — the gate arm is alive. Never pushed.
+
+Leaf-13+ follow-up note (from the leaf-7 probe): OSR_REQUESTED should
+move into the driver (process-global, already Mutex'd) when workers
+reach the JIT, so a cold (fn_key, header) compiles exactly once across
+racing threads.
