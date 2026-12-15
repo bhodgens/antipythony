@@ -13278,7 +13278,15 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "lchmod",
         "chown",
         "lchown",
+        // gh #397: chflags/lchflags are darwin-only names — CPython 3.14 on
+        // linux has NO os.chflags/os.lchflags (the C module is built without
+        // them; no chflags(2) syscall). The gh #381 ENOSYS stub kept the
+        // NAME present, so vendored shutil.copystat's getattr(os, "chflags")
+        // found it, called it, and re-raised ENOSYS. Absent-name posture:
+        // copystat's lookup() falls back to _nop, exactly CPython-linux.
+        #[cfg(target_os = "macos")]
         "chflags",
+        #[cfg(target_os = "macos")]
         "lchflags",
         "chroot",
         "statvfs",
@@ -13342,6 +13350,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("statvfs"),
             s("chown"),
             s("chmod"),
+            // gh #397: darwin-only (CPython linux posix.supports_* carry no
+            // chflags rows — no chflags(2) on linux).
+            #[cfg(target_os = "macos")]
             s("chflags"),
             s("rename"),
             s("replace"),
@@ -13355,6 +13366,7 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("truncate"),
             s("utime"),
             s("chdir"),
+            #[cfg(target_os = "macos")]
             s("lchflags"),
             s("lchmod"),
             s("chroot"),
@@ -13370,9 +13382,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         let _ = ns.set(
             s("supports_dir_fd"),
             mk_frozen(&[
-                "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace", "remove",
+                "stat", "statvfs", "chown", "chmod", "rename", "replace", "remove",
                 "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link", "truncate", "utime",
-                "chdir", "lchflags", "lchmod", "chroot",
+                "chdir", "lchmod", "chroot",
             ]),
         );
         let _ = ns.set(s("supports_fd"), mk_frozen(&["open", "listdir", "scandir"]));
@@ -16336,6 +16348,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 unsafe { libc::abort() };
                 Ok(Value::None)
             }
+            // gh #397: darwin-only dispatch. CPython 3.14 linux has NO
+            // os.chflags at all (no chflags(2)), so on linux the name is
+            // absent from the face (build_os gate above) and never reaches
+            // this arm — the F1 fallthrough below raises the CPython-exact
+            // AttributeError. (Replaces the gh #381 ENOSYS stub, whose
+            // present-name face made vendored shutil.copystat call it and
+            // re-raise ENOSYS on linux.)
+            #[cfg(target_os = "macos")]
             "chflags" => {
                 let p_b = path_bytes_arg(required(args, name)?, name)?;
                 let p = String::from_utf8_lossy(&p_b).to_string();
@@ -16345,7 +16365,6 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     })?)? as u32;
                 let c = std::ffi::CString::new(p.clone())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
-                #[cfg(target_os = "macos")]
                 {
                     // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
                     let rc = unsafe { libc::chflags(c.as_ptr(), flags) };
@@ -16353,16 +16372,6 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                         return Err(io_flow_path(std::io::Error::last_os_error(), &p));
                     }
                     Ok(Value::None)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    // gh #381: linux has no chflags(2) (file attribute flags are
-                    // an ioctl FS_IOC_SETFLAGS surface CPython's linux os module
-                    // does not expose either) — report ENOSYS like a system
-                    // without the syscall, byte-plausible with the reference.
-                    let _ = c;
-                    let _ = flags;
-                    Err(raise("OSError", "[Errno 38] Function not implemented"))
                 }
             }
             _ => {
@@ -16450,7 +16459,13 @@ fn stat_result_value(st: &libc::stat) -> Value {
         ("st_blksize", i(st.st_blksize as i64)),
         ("st_blocks", i(st.st_blocks)),
         ("st_rdev", i(st.st_rdev as i64)),
+        // gh #397: st_flags/st_birthtime exist only where the C struct does
+        // (HAVE_STRUCT_STAT_ST_FLAGS / HAVE_STRUCT_STAT_ST_BIRTHTIME —
+        // darwin yes, glibc linux no). Linux stat_result must NOT answer
+        // hasattr(st, "st_flags") — CPython-linux's doesn't.
+        #[cfg(target_os = "macos")]
         ("st_flags", i(0)),
+        #[cfg(target_os = "macos")]
         ("st_birthtime", Value::Float(atime)),
     ];
     {
@@ -17541,7 +17556,15 @@ fn build_stat(_i: &crate::frame::Interpreter) -> Value {
         ("UF_TRACKED", 0x00000040),
         ("UF_DATAVAULT", 0x00000080),
         ("UF_HIDDEN", 0x00008000),
+        // gh #397: SF_SETTABLE is platform-split — _stat.c takes it from the
+        // build host's sys/stat.h: darwin 0x3fff0000, linux glibc lacks the
+        // macro so the #ifndef fallback 0xffff0000 applies. SF_SUPPORTED/
+        // SF_SYNTHETIC are darwin-only (the #ifdef SF_SUPPORTED guard in
+        // _stat.c; glibc never defines them).
+        #[cfg(target_os = "macos")]
         ("SF_SETTABLE", 0x3fff0000),
+        #[cfg(not(target_os = "macos"))]
+        ("SF_SETTABLE", 0xffff0000),
         ("SF_ARCHIVED", 0x00010000),
         ("SF_IMMUTABLE", 0x00020000),
         ("SF_APPEND", 0x00040000),
@@ -17549,7 +17572,9 @@ fn build_stat(_i: &crate::frame::Interpreter) -> Value {
         ("SF_SNAPSHOT", 0x00200000),
         ("SF_FIRMLINK", 0x00800000),
         ("SF_DATALESS", 0x40000000),
+        #[cfg(target_os = "macos")]
         ("SF_SUPPORTED", 0x009f0000),
+        #[cfg(target_os = "macos")]
         ("SF_SYNTHETIC", 0xc0000000),
     ] {
         ns_const(&ns, k, i(v));
