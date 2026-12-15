@@ -13382,9 +13382,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         let _ = ns.set(
             s("supports_dir_fd"),
             mk_frozen(&[
-                "stat", "statvfs", "chown", "chmod", "rename", "replace", "remove",
-                "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link", "truncate", "utime",
-                "chdir", "lchmod", "chroot",
+                "stat", "statvfs", "chown", "chmod", "rename", "replace", "remove", "unlink",
+                "mkdir", "mkfifo", "mknod", "symlink", "link", "truncate", "utime", "chdir",
+                "lchmod", "chroot",
             ]),
         );
         let _ = ns.set(s("supports_fd"), mk_frozen(&["open", "listdir", "scandir"]));
