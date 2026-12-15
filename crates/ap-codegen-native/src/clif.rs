@@ -2402,7 +2402,49 @@ fn emit_fastpath_body(
         // is the historical twin-from-top (zero observable progress);
         // for the prefix shapes it re-runs the (boxed-EXACT) region
         // entry block in the twin.
-        guard_or_cont(fb, bad, tail, ctx_ptr, helpers, region.entry.0, &flush_ctx);
+        //
+        // gh #404 (the warm-widen Class-S break): this chain's fail edge
+        // MUST NOT flush the resident homes (`flush_ctx`), unlike every
+        // mid-region guard. At chain-fail time the homes are
+        // UNINITIALIZED — a resident slot's register is established only
+        // AFTER its own guard passes (the park below runs on the cont
+        // path) — so the full flush writes CLIF STACK GARBAGE into the
+        // ctx slots and then hands the twin a mid-function start
+        // (twin_start = region.entry, the prefix's blocks [0, E) already
+        // executed). The warm-widen repro: slot n guards clean, slot
+        // acc's strict smi guard sentinels on the boxed BIG (2^59 is
+        // outside the band BY DESIGN — the caller's live value), the
+        // fail edge flushed garbage over acc/j, and the twin resumed at
+        // the loop head with j = -1 and a wrapped acc — the
+        // `bench_widen(3000000)` → `3000000` wrong result. Soundness at
+        // BOTH arrivals with an EMPTY flush: at function entry the slots
+        // hold the caller's frame state verbatim (the twin may re-run
+        // from the top or continue at E — either reads live slots); at a
+        // prefix shape the prefix just re-wrote blocks [0, E)'s slot
+        // effects boxed-exact, so continuing at E is exactly the twin's
+        // own control flow. The registers are never live before the
+        // chain completes, so flushing nothing is always exact. This is
+        // the same contract emit_typed_osr_body fixed for the OSR route
+        // (its entry_flush_ctx: "a spurious flush would corrupt the
+        // slots with stack garbage"); the tier-1 route gained resident
+        // slots (D5) + prefix shapes without gaining the empty-flush
+        // entry chain — the strict smi gate on a banded-out entry value
+        // is simply the first shape that reaches the corner. Perf mode
+        // is unreachable-by-construction here (its widened i64 entry
+        // load admits the BIG), so one shared empty flush keeps both
+        // modes on one code path.
+        guard_or_cont(
+            fb,
+            bad,
+            tail,
+            ctx_ptr,
+            helpers,
+            region.entry.0,
+            &FlushCtx {
+                slots: &[],
+                homes: &resident_homes,
+            },
+        );
         // D5 (unboxed-slot region body): the guard's raw smi doubles as
         // the resident register's establishing value — park it in the
         // slot's CLIF stack home. (Non-resident slots: the value is

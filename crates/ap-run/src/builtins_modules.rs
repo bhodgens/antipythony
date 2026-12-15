@@ -35,9 +35,15 @@ mod gh214_names;
 mod gh214_tables;
 
 // gh #220: the _signal face (alarm/setitimer/pthread_sigmask/strsignal/
-// valid_signals + the darwin SIG band + ItimerError). Real libc calls.
+// valid_signals + the platform SIG bands + ItimerError). Real libc calls.
 #[path = "signal_mod.rs"]
 pub(crate) mod signal_mod;
+
+// gh #396: the per-platform SIG constant bands + NSIG + valid-signal set
+// (darwin arm byte-identical to the gh #220 landing; linux arm carries the
+// glibc values, three-way verified — see the module's header comment).
+#[path = "signal_platform_bands.rs"]
+pub(crate) mod signal_bands;
 
 use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
@@ -13181,42 +13187,28 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         ns_const(&ns, k, i(v));
     }
     ns_const(&ns, "TMP_MAX", i(10000));
-    // A-1 item 5: signal constants for os.kill (darwin values; the
-    // posix common set - RustPython exposes these from libc consts).
+    // A-1 item 5: signal constants for os.kill (platform values — gh #396:
+    // the posix common set, resolved per band so linux kill/raise use the
+    // glibc numbers; the band lives in signal_bands.rs).
     // gh #212 dir(os) byte-exactness: CPython 3.14's dir(os) carries NO
     // SIG*/NSIG names (signals live on the signal module) and no
     // O_NOINHERIT/O_TEMPORARY/PRIO_TTY/pipe2 (windows/linux-only). The
     // names stay callable (os.kill's face + posix_spawn dispatch read
     // them) but builtin_dir's os-module filter keeps them out of dir().
-    for (k, v) in [
-        ("SIGABRT", 6),
-        ("SIGALRM", 14),
-        ("SIGBUS", 10),
-        ("SIGCHLD", 20),
-        ("SIGCONT", 19),
-        ("SIGFPE", 8),
-        ("SIGHUP", 1),
-        ("SIGILL", 4),
-        ("SIGINT", 2),
-        ("SIGKILL", 9),
-        ("SIGPIPE", 13),
-        ("SIGQUIT", 3),
-        ("SIGSEGV", 11),
-        ("SIGSTOP", 17),
-        ("SIGSYS", 12),
-        ("SIGTERM", 15),
-        ("SIGTRAP", 5),
-        ("SIGTSTP", 18),
-        ("SIGTTIN", 21),
-        ("SIGTTOU", 22),
-        ("SIGURG", 16),
-        ("SIGUSR1", 30),
-        ("SIGUSR2", 31),
-        ("SIGXCPU", 24),
-        ("SIGXFSZ", 25),
-        ("NSIG", 32),
-    ] {
-        ns_const(&ns, k, i(v));
+    {
+        let band: &[(&str, i64)] =
+            &[("NSIG", crate::builtins_modules::signal_bands::nsig() as i64)]
+                .into_iter()
+                .chain(
+                    crate::builtins_modules::signal_bands::sig_table()
+                        .iter()
+                        .filter(|(n, _)| *n != "SIGRTMIN" && *n != "SIGRTMAX")
+                        .map(|(n, v)| (*n, *v as i64)),
+                )
+                .collect::<Vec<_>>();
+        for (k, v) in band {
+            ns_const(&ns, k, i(*v));
+        }
     }
     // environ: a plain dict (environb shares the class → isinstance holds).
     let env = PyDict::new();
@@ -13286,7 +13278,15 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "lchmod",
         "chown",
         "lchown",
+        // gh #397: chflags/lchflags are darwin-only names — CPython 3.14 on
+        // linux has NO os.chflags/os.lchflags (the C module is built without
+        // them; no chflags(2) syscall). The gh #381 ENOSYS stub kept the
+        // NAME present, so vendored shutil.copystat's getattr(os, "chflags")
+        // found it, called it, and re-raised ENOSYS. Absent-name posture:
+        // copystat's lookup() falls back to _nop, exactly CPython-linux.
+        #[cfg(target_os = "macos")]
         "chflags",
+        #[cfg(target_os = "macos")]
         "lchflags",
         "chroot",
         "statvfs",
@@ -13350,6 +13350,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("statvfs"),
             s("chown"),
             s("chmod"),
+            // gh #397: darwin-only (CPython linux posix.supports_* carry no
+            // chflags rows — no chflags(2) on linux).
+            #[cfg(target_os = "macos")]
             s("chflags"),
             s("rename"),
             s("replace"),
@@ -13363,6 +13366,7 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("truncate"),
             s("utime"),
             s("chdir"),
+            #[cfg(target_os = "macos")]
             s("lchflags"),
             s("lchmod"),
             s("chroot"),
@@ -13378,9 +13382,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         let _ = ns.set(
             s("supports_dir_fd"),
             mk_frozen(&[
-                "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace", "remove",
+                "stat", "statvfs", "chown", "chmod", "rename", "replace", "remove",
                 "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link", "truncate", "utime",
-                "chdir", "lchflags", "lchmod", "chroot",
+                "chdir", "lchmod", "chroot",
             ]),
         );
         let _ = ns.set(s("supports_fd"), mk_frozen(&["open", "listdir", "scandir"]));
@@ -16344,6 +16348,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 unsafe { libc::abort() };
                 Ok(Value::None)
             }
+            // gh #397: darwin-only dispatch. CPython 3.14 linux has NO
+            // os.chflags at all (no chflags(2)), so on linux the name is
+            // absent from the face (build_os gate above) and never reaches
+            // this arm — the F1 fallthrough below raises the CPython-exact
+            // AttributeError. (Replaces the gh #381 ENOSYS stub, whose
+            // present-name face made vendored shutil.copystat call it and
+            // re-raise ENOSYS on linux.)
+            #[cfg(target_os = "macos")]
             "chflags" => {
                 let p_b = path_bytes_arg(required(args, name)?, name)?;
                 let p = String::from_utf8_lossy(&p_b).to_string();
@@ -16353,7 +16365,6 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     })?)? as u32;
                 let c = std::ffi::CString::new(p.clone())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
-                #[cfg(target_os = "macos")]
                 {
                     // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
                     let rc = unsafe { libc::chflags(c.as_ptr(), flags) };
@@ -16361,16 +16372,6 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                         return Err(io_flow_path(std::io::Error::last_os_error(), &p));
                     }
                     Ok(Value::None)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    // gh #381: linux has no chflags(2) (file attribute flags are
-                    // an ioctl FS_IOC_SETFLAGS surface CPython's linux os module
-                    // does not expose either) — report ENOSYS like a system
-                    // without the syscall, byte-plausible with the reference.
-                    let _ = c;
-                    let _ = flags;
-                    Err(raise("OSError", "[Errno 38] Function not implemented"))
                 }
             }
             _ => {
@@ -16458,7 +16459,13 @@ fn stat_result_value(st: &libc::stat) -> Value {
         ("st_blksize", i(st.st_blksize as i64)),
         ("st_blocks", i(st.st_blocks)),
         ("st_rdev", i(st.st_rdev as i64)),
+        // gh #397: st_flags/st_birthtime exist only where the C struct does
+        // (HAVE_STRUCT_STAT_ST_FLAGS / HAVE_STRUCT_STAT_ST_BIRTHTIME —
+        // darwin yes, glibc linux no). Linux stat_result must NOT answer
+        // hasattr(st, "st_flags") — CPython-linux's doesn't.
+        #[cfg(target_os = "macos")]
         ("st_flags", i(0)),
+        #[cfg(target_os = "macos")]
         ("st_birthtime", Value::Float(atime)),
     ];
     {
@@ -17549,7 +17556,15 @@ fn build_stat(_i: &crate::frame::Interpreter) -> Value {
         ("UF_TRACKED", 0x00000040),
         ("UF_DATAVAULT", 0x00000080),
         ("UF_HIDDEN", 0x00008000),
+        // gh #397: SF_SETTABLE is platform-split — _stat.c takes it from the
+        // build host's sys/stat.h: darwin 0x3fff0000, linux glibc lacks the
+        // macro so the #ifndef fallback 0xffff0000 applies. SF_SUPPORTED/
+        // SF_SYNTHETIC are darwin-only (the #ifdef SF_SUPPORTED guard in
+        // _stat.c; glibc never defines them).
+        #[cfg(target_os = "macos")]
         ("SF_SETTABLE", 0x3fff0000),
+        #[cfg(not(target_os = "macos"))]
+        ("SF_SETTABLE", 0xffff0000),
         ("SF_ARCHIVED", 0x00010000),
         ("SF_IMMUTABLE", 0x00020000),
         ("SF_APPEND", 0x00040000),
@@ -17557,7 +17572,9 @@ fn build_stat(_i: &crate::frame::Interpreter) -> Value {
         ("SF_SNAPSHOT", 0x00200000),
         ("SF_FIRMLINK", 0x00800000),
         ("SF_DATALESS", 0x40000000),
+        #[cfg(target_os = "macos")]
         ("SF_SUPPORTED", 0x009f0000),
+        #[cfg(target_os = "macos")]
         ("SF_SYNTHETIC", 0xc0000000),
     ] {
         ns_const(&ns, k, i(v));
@@ -28934,21 +28951,35 @@ fn io_open_with_opener(opener: Value, args: &[Value], kwargs: &[(String, Value)]
         Some(v) => str_arg(v, "open")?,
         None => "r".to_string(),
     };
-    // CPython open flags for the mode string (io.open's _open_flags):
-    // base O_RDONLY/O_WRONLY/O_RDWR from r/w/a/x, plus O_CREAT|O_TRUNC for
-    // w, O_APPEND for a, O_EXCL for x, and O_NOFOLLOW where present.
-    let mut flags = match mode.as_str() {
-        m if m.contains('w') => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-        m if m.contains('a') => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-        m if m.contains('x') => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        m if m.contains('+') || m.contains('b') => libc::O_RDWR,
-        _ => libc::O_RDONLY,
+    // CPython open flags for the mode string (io.open's calciodflags):
+    // base O_RDONLY/O_WRONLY/O_RDWR from the FIRST of r/w/a/x/+ in the mode
+    // string, then O_CREAT|O_TRUNC for w, O_APPEND for a, O_EXCL for x —
+    // EXACTLY one access-mode bit (gh #232: the old first-match table OR'd
+    // O_WRONLY in for 'w' before the '+' upgrade, producing
+    // O_WRONLY|O_RDWR|... = 0x1000603 for "w+"; CPython's own calciodflags
+    // yields 0x1000e02 = O_RDWR|O_CREAT|O_TRUNC|O_EXCL|O_CLOEXEC. The opener
+    // callee (tempfile._mkstemp_inner -> os.open) validates the access band
+    // strictly and raised EINVAL on the illegal 2-bit band).
+    let plus = mode.contains('+');
+    let mut flags = if plus {
+        libc::O_RDWR
+    } else if mode.contains('w') {
+        libc::O_WRONLY
+    } else if mode.contains('a') {
+        libc::O_WRONLY
+    } else if mode.contains('x') {
+        libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
     };
-    if mode.contains('+') {
-        flags |= libc::O_RDWR;
+    if mode.contains('w') {
+        flags |= libc::O_CREAT | libc::O_TRUNC;
     }
-    if mode.contains('b') && mode.contains('+') {
-        flags |= libc::O_RDWR;
+    if mode.contains('a') {
+        flags |= libc::O_CREAT | libc::O_APPEND;
+    }
+    if mode.contains('x') {
+        flags |= libc::O_CREAT | libc::O_EXCL;
     }
     // CPython adds O_CLOEXEC on posix; harmless for the opener contract.
     flags |= libc::O_CLOEXEC;
@@ -29507,11 +29538,27 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 stream_set_pos(v, pos + consumed);
                 Ok(Value::List(ap_obj::value::PyList::from_vec(lines)))
             }
-            // gh #332 (ElementTree._get_writer): TextIOWrapper.detach —
-            // contextlib.ExitStack's close callback detaches the wrapper
-            // from the wrapped stream. v0: a no-op (the wrapper is a plain
-            // object; nothing to disown).
-            "detach" => Ok(Value::None),
+            // gh #332 (ElementTree._get_writer) + gh #232
+            // (SpooledTemporaryFile.rollover): detach removes and returns the
+            // underlying buffer. The old v0 no-op (Ok(None)) starved
+            // rollover()'s newfile.buffer.write(file.detach().getvalue()) —
+            // None has no getvalue(). This is the FIRST of the two "detach"
+            // arms in this match (the gh #232 arm further down was dead code
+            // behind it); both contracts are served by the real
+            // implementation: hand back the buffer as a BytesIO stream and
+            // zero the source like CPython.
+            "detach" => {
+                let v = required(args, "detach")?;
+                let (data, _, _) = stream_parts(&v)?;
+                if let Value::Obj(o) = &v {
+                    let _ = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<buf>"), Value::Bytes(Gc::new(Vec::new())));
+                }
+                Ok(make_stream("BytesIO", data, None))
+            }
             "read_legacy" => {
                 let v = required(args, "read")?;
                 let (data, pos, _) = stream_parts(v)?;
@@ -29678,10 +29725,15 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // close() wholesale write would truncate 'rb+' appends).
                     let path_v = attrs.get(&s("<path>"));
                     let has_fd = attrs.get(&s("<fd>")).is_some();
-                    let cur_pos = attrs
-                        .get(&s("<pos>"))
-                        .map(|v| as_int_i64(&v).unwrap_or(0))
-                        .unwrap_or(0);
+                    // gh #232: the fd write must land at the stream position
+                    // BEFORE this write (cur_pos from line ~29604) — the
+                    // re-read below sees the POST-fast-path <pos> (already
+                    // advanced to end), so an fd-backed "w+" write landed at
+                    // pos+n and prefixed the file with n NULs
+                    // (gh232_named_temp_file_cycle_differential red on
+                    // bd648170). Shadow the re-read back to the pre-write
+                    // position.
+                    let cur_pos = cur_pos;
                     drop(attrs);
                     if let Some(inner_v) = textio_inner {
                         if let Value::Obj(io_obj) = &inner_v {
@@ -29846,24 +29898,10 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 let (data, _, _) = stream_parts(required(args, "getbuffer")?)?;
                 Ok(Value::Bytes(Gc::new(data)))
             }
-            // gh #232: BytesIO.detach() for SpooledTemporaryFile.rollover().
-            // CPython contract: remove and return the underlying buffer.
-            // rollover() does newfile.buffer.write(file.detach().getvalue())
-            // when the rolled file exposes .buffer (our face does) — so the
-            // detached handle MUST carry the ORIGINAL content (getvalue()
-            // serves it to the write). Zero the source buffer like CPython.
-            "detach" => {
-                let v = required(args, "detach")?;
-                let (data, _, _) = stream_parts(&v)?;
-                if let Value::Obj(o) = &v {
-                    let _ = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .set(s("<buf>"), Value::Bytes(Gc::new(Vec::new())));
-                }
-                Ok(make_stream("BytesIO", data, None))
-            }
+            // gh #232: BytesIO.detach() for SpooledTemporaryFile.rollover() —
+            // DEAD ARM: the v0 no-op "detach" arm earlier in this match
+            // shadowed it (first match wins). Its implementation moved up
+            // there (see the gh #332+#232 comment).
             // T2 (pytest FDCapture): fileno() must return the stream's REAL
             // fd (capture dup2()s it onto stdout/stderr). In-memory streams
             // without an fd raise UnsupportedOperation like CPython's IOBase.
