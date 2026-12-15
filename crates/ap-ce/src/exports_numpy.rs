@@ -1762,7 +1762,15 @@ pub unsafe extern "C" fn PyModule_GetDict(m: PyObjPtr) -> PyObjPtr {
     // Module block face first (the T5 layout posture).
     if crate::exports_pyfunc::is_pymodule_block(h) {
         if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
-            return new_handle(CeKind::Dict, CePayload::Dict(ns)) as PyObjPtr;
+            // t5-scalar R41: alias the ns dict handle to the MODULE under
+            // every parked (module, name) key — numpy's
+            // PyModule_GetDict(module) + PyDict_GetItemString(ns, name)
+            // pattern then answers the parked ORIGINAL block through the
+            // ns handle too (the parked key uses the module addr; a fresh
+            // per-call ns handle must resolve it).
+            let dict_h = new_handle(CeKind::Dict, CePayload::Dict(ns)) as PyObjPtr;
+            crate::exports_containers::foreign_module_attr_alias(h as usize, dict_h as usize);
+            return dict_h;
         }
         return std::ptr::null_mut();
     }

@@ -7,6 +7,13 @@
 use std::ffi::{c_char, c_int, c_long, c_void};
 
 use crate::ffi_types::PyObjPtr;
+
+// t5-scalar R41: the fault-free foreign-block discriminator (the shim's
+// vm_read_overwrite probe; the same extern the containers/dict faces use).
+unsafe extern "C" {
+    fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
+}
+
 use crate::state::{
     ce_newref, ce_xdecref, err_set, from_value, new_handle, py_false, py_none, py_true, CeHandle,
     CeKind, CePayload,
@@ -784,7 +791,30 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
             key.clone(),
         )))
         .unwrap_or_default();
-        crate::exports_containers::foreign_dict_values_note(d_addr, key_repr, v as usize);
+        // t5-scalar R41: also park under (dict handle addr, name) — the
+        // module-ns GetItem face's keyspace (the 'equal'/'not_equal'
+        // fetch answer). The d_addr==0 arm keeps the module HANDLE key.
+        if d_addr != 0 {
+            crate::exports_containers::foreign_dict_values_note(d_addr, key_repr, v as usize);
+        }
+        if crate::exports_pyfunc::is_pymodule_block(h) || !crate::state::is_minted(h) {
+            crate::exports_containers::foreign_module_attr_note(h as usize, &key, v as usize);
+        }
+        // t5-scalar R41: ALSO park under the OWNING module handle when the
+        // receiver is a module ns (the store keyed on the ns dict handle
+        // only reaches the GetItem face; numpy's final PyObject_GetAttr(
+        // module, "equal") keys on the MODULE handle).
+        if let Some(modh) = crate::exports_containers::foreign_module_for_ns(h as usize) {
+            if modh != h as usize {
+                crate::exports_containers::foreign_module_attr_note(modh, &key, v as usize);
+            }
+        }
+        if std::env::var_os("APX_CE_R41_TRACE").is_some() && v.is_null() {
+            eprintln!(
+                "[r41] SETITEMSTR NULL-value dict={:#x} name={}",
+                h as usize, key
+            );
+        }
     }
     let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
     // t5-scalar R10: the DICT-BLOCK face (the PyDict_New mint) — route the
@@ -902,9 +932,18 @@ pub unsafe extern "C" fn PyModule_AddObject(
     if crate::exports_pyfunc::is_pymodule_block(h) {
         if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
             let _ = ns.set(
-                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key.clone())),
                 crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
             );
+            // t5-scalar R41: park the ORIGINAL foreign block under
+            // (module, name) — the GetAttr/GetItem faces answer it (the
+            // 'not_equal' ufunc identity wall; see exports_containers).
+            if !v.is_null()
+                && unsafe { apx_foreign_cpython_object(v) } == 1
+                && !crate::state::is_minted(v as CeHandle)
+            {
+                crate::exports_containers::foreign_module_attr_note(h as usize, &key, v as usize);
+            }
             return 0;
         }
         return -1;
@@ -912,6 +951,14 @@ pub unsafe extern "C" fn PyModule_AddObject(
     // G5: hoist the value conversion out of the write guard (same-handle
     // self-add would re-enter the payload lock's read side).
     let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
+    // t5-scalar R41: park before the conversion (same contract as the
+    // block face above).
+    if !v.is_null()
+        && unsafe { apx_foreign_cpython_object(v) } == 1
+        && !crate::state::is_minted(v as CeHandle)
+    {
+        crate::exports_containers::foreign_module_attr_note(h as usize, &key, v as usize);
+    }
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).

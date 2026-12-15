@@ -486,6 +486,57 @@ pub unsafe extern "C" fn PySet_Contains(set: PyObjPtr, key: PyObjPtr) -> c_int {
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GetItem(o: PyObjPtr, key: PyObjPtr) -> PyObjPtr {
+    // t5-scalar R41 — the add_loops fetch route: numpy fetches the string
+    // comparison ufuncs with PyObject_GetItem(module_ns, PyUnicode name)
+    // (disasm ground truth: _PyUnicode_FromString + _PyObject_GetItem at
+    // add_loops<...>::operator(), 13 sites). A foreign block PARKED on
+    // the module ns under this name answers the ORIGINAL address (the
+    // &_PyUFunc_Type compare at PyUFunc_AddLoopFromSpec_int+0x28 needs
+    // numpy's static ob_type — a fresh mint fails it).
+    if !o.is_null() && !key.is_null() {
+        if let Some(Value::Str(name)) = value_of(key) {
+            let parked =
+                crate::exports_containers::foreign_module_attr_lookup(o as usize, name.as_str())
+                    .or_else(|| {
+                        // The ns dict is a FRESH per-call handle (PyModule_GetDict
+                        // mints one per call): resolve its module alias first.
+                        crate::exports_containers::foreign_module_alias_of(o as usize).and_then(
+                            |m| {
+                                crate::exports_containers::foreign_module_attr_lookup(
+                                    m,
+                                    name.as_str(),
+                                )
+                            },
+                        )
+                    })
+                    .or_else(|| {
+                        // The SetItemString STORE parks under the ns dict's
+                        // payload Arc addr (the foreign_dict_values keyspace —
+                        // R40's face); answer it too (the same block address
+                        // both routes parked).
+                        let d_addr = crate::exports_containers::dict_payload_addr_of(o as CeHandle);
+                        if d_addr == 0 {
+                            return None;
+                        }
+                        crate::exports_containers::foreign_dict_value_lookup(d_addr, name.as_str())
+                    });
+            if std::env::var_os("APX_CE_R41_TRACE").is_some() {
+                eprintln!(
+                    "[r41] GETITEM o={:#x} name={} parked={:?}",
+                    o as usize,
+                    name.as_str(),
+                    parked
+                );
+            }
+            if let Some(orig) = parked {
+                if orig != o as usize && orig > 0x10000 {
+                    let h = orig as CeHandle;
+                    ce_newref(h);
+                    return h as PyObjPtr;
+                }
+            }
+        }
+    }
     let (Some(t), Some(obj), Some(k)) = (mv(), value_of(o), value_of(key)) else {
         err_set("SystemError", "PyObject_GetItem: NULL or no runtime");
         return std::ptr::null_mut();
@@ -2025,8 +2076,8 @@ pub unsafe extern "C" fn PyTraceBack_Print(_tb: PyObjPtr, _f: PyObjPtr) -> c_int
 #[no_mangle]
 pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
     let h = o as CeHandle;
-    let foreign_shaped = !h.is_null()
-        && (crate::state::is_heaptype_instance(h) || !crate::state::is_minted(h));
+    let foreign_shaped =
+        !h.is_null() && (crate::state::is_heaptype_instance(h) || !crate::state::is_minted(h));
     if foreign_shaped {
         // CPython-exact macro: Py_TYPE(op)->tp_call != NULL. SCOPE: only the
         // numpy UFUNC instance shape (SetNumericOps' SetItem'd ufunc handles)
@@ -2035,8 +2086,7 @@ pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
         // InitOperators checks — measured this round).
         // SAFETY: h is a plausible handle (minted-blocks excluded above);
         // +0x8 lies inside the mapped block head.
-        let ob_type =
-            unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+        let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
         if ob_type > 0x10000 {
             // Our OWN layout cell for PyUFunc_Type: numpy's PyUFunc_Type
             // import binds to it (the two-level bind lands on the main
@@ -2050,11 +2100,12 @@ pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
             // SAFETY: ob_type is a mapped foreign type block; tp_name@+0x18
             // is the C-string pointer word (numpy statics fill it).
             let tp_name = unsafe { std::ptr::read_unaligned((ob_type + 0x18) as *const usize) };
-            let is_ufunc = tp_name > 0x10000 && unsafe {
-                std::ffi::CStr::from_ptr(tp_name as *const std::ffi::c_char)
-                    .to_bytes()
-                    .ends_with(b"ufunc")
-            };
+            let is_ufunc = tp_name > 0x10000
+                && unsafe {
+                    std::ffi::CStr::from_ptr(tp_name as *const std::ffi::c_char)
+                        .to_bytes()
+                        .ends_with(b"ufunc")
+                };
             if is_ufunc {
                 // SAFETY: ob_type is a mapped foreign type block; +0x30 is
                 // the tp_call slot word.

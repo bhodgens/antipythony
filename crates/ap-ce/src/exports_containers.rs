@@ -393,6 +393,138 @@ fn foreign_dict_values(
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+// ---------------------------------------------------------------------------
+// t5-scalar R41 — THE MODULE-ATTR IDENTITY REGISTRY (the 'not_equal' wall).
+//
+// GROUND TRUTH (numpy 2.4.3 .so 700142ac, disassembly this round):
+// init_string_ufuncs -> add_loops<...>::operator() (0x1eb078 arm) fetches
+// the comparison ufuncs with PyUnicode_FromString("not_equal") +
+// PyObject_GetItem(module_ns, name) — 13 GetItem sites, NOT GetAttrString
+// (the R40 doc's premise inverted again: the caller is add_loops, reached
+// from PyUFunc_AddLoopFromSpec_int+348's TypeError arm "ufunc object
+// passed is not a ufunc!"). The fetch then checks [result+8] ==
+// &_PyUFunc_Type (0x307330 static) else PyType_IsSubtype — both must see
+// numpy's static ob_type.
+//
+// THE RE-MINT PRODUCER (named, this round): the module-attr VALUE
+// round-trip. numpy stores the ufunc into the ns through SetAttr →
+// attr_set_protocol (to_value of the foreign block synthesizes the
+// '<foreign object>' Str — identity lost at the STORE), and add_loops
+// fetches through PyObject_GetItem → mapping_get_item → subscript_get →
+// from_value, whose plain-Opaque arm MINTS A FRESH CeObject per call
+// (ob_type = the kind cell, tp_name 'object', minted=true) — identity
+// lost AGAIN at the LOAD. Two round-trips, two identity losses; the
+// TypeError fires on the first add_loops call.
+//
+// THE FACE (the R16 walk-shell economy, registry-exact): park the
+// ORIGINAL foreign block address under (module handle, attr name) at
+// every C-visible module-attr STORE (PyModule_AddObject, SetAttr,
+// SetAttrString), and answer the ORIGINAL address from the module-attr
+// LOADS (GetAttr, GetAttrString, PyObject_GetItem on a module ns)
+// BEFORE the conversion. CPython's module ns guarantees this by
+// construction — a stored object IS the fetched object.
+// ---------------------------------------------------------------------------
+/// (module handle addr, attr name) -> the original foreign block address.
+pub fn foreign_module_attr_values(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String), usize>> {
+    static T: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, String), usize>>,
+    > = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// R41: park (module, name) -> original block. Called from the module-attr
+/// STORE faces when the stored value is an unminted foreign block (the
+/// shim's apx_foreign_cpython_object discriminator — real CPython-layout
+/// memory, never a runtime mint).
+pub fn foreign_module_attr_note(module: usize, name: &str, block: usize) {
+    if std::env::var_os("APX_CE_R41_TRACE").is_some() {
+        eprintln!(
+            "[r41] NOTE module={:#x} name={} block={:#x}",
+            module, name, block
+        );
+    }
+    foreign_module_attr_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((module, name.to_string()), block);
+}
+
+/// R41: answer the parked ORIGINAL block for (module, name) — None when
+/// the attr was never parked (the caller keeps its runtime conversion).
+pub fn foreign_module_attr_lookup(module: usize, name: &str) -> Option<usize> {
+    foreign_module_attr_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(module, name.to_string()))
+        .copied()
+}
+
+/// R41: the (dict payload addr, STRING key) route into the R23/R40
+/// foreign_dict_values registry — the same keyspace PyDict_SetItemString
+/// parks under. NOTE the key format: SetItemString parks under the key's
+/// repr (Python repr quotes: `'equal'`, WITH the apostrophes), so the
+/// lookup here quotes the same way (str_repr of the bare name).
+pub fn foreign_dict_value_lookup(d_addr: usize, key: &str) -> Option<usize> {
+    let key_repr = ap_obj::str_repr::str_repr(key.as_bytes());
+    foreign_dict_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(d_addr, key_repr))
+        .copied()
+}
+
+/// R41: module -> ns-dict-handle alias set. PyModule_GetDict mints a FRESH
+/// dict handle per call; the (ns-handle, name) lookup key must resolve to
+/// the (module, name) parked entries. Both lookups consult this map.
+pub fn foreign_module_attr_alias(module: usize, dict_handle: usize) {
+    foreign_module_aliases()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(dict_handle, module);
+}
+
+pub fn foreign_module_alias_of(dict_handle: usize) -> Option<usize> {
+    foreign_module_aliases()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&dict_handle)
+        .copied()
+}
+
+/// R41: the OWNING module handle for a dict receiver — walks the module
+/// registry comparing ns Arc addresses (the PyModule_GetDict mint and the
+/// exec-slot module handle share the SAME ns Arc). Answered by the store
+/// face so a SetItemString on the ns dict also parks under the MODULE
+/// handle key (numpy's later PyObject_GetAttr on the module itself).
+pub fn foreign_module_for_ns(dict_handle: usize) -> Option<usize> {
+    let d_addr = dict_payload_addr_of(dict_handle as crate::state::CeHandle);
+    if d_addr == 0 {
+        return None;
+    }
+    // The MODULE-BLOCK face first: the module handle is a layout block whose
+    // payload carries the ns Arc directly (dict_of on a module handle answers
+    // None — only Dict payloads route there). Compare ns Arc addresses via
+    // module_payload_any.
+    let found = crate::api::module_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|m| {
+            crate::exports_pyfunc::module_payload_any(m.handle as crate::state::CeHandle)
+                .map(|(_, ns)| std::sync::Arc::as_ptr(&ns) as usize)
+                == Some(d_addr)
+        })
+        .map(|m| m.handle as usize);
+    found
+}
+
+fn foreign_module_aliases() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 unsafe extern "C" {
     // The shim's fault-free discriminator (same signature the pydantic
     // IsSubtype face uses): 1 = real CPython-layout object memory.
