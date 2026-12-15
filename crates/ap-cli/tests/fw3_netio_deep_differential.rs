@@ -60,6 +60,9 @@ fn assert_differential(src: &str) {
 // ----------------------------------------------------------------- gh #338 --
 
 #[test]
+// gh #338 darwin socket-band content - the linux reference CPython diverges by
+// construction (see the fw2 gh338_socket_face cfg note); macOS-only.
+#[cfg(target_os = "macos")]
 fn gh338_getaddrinfo_band_differential() {
     common::interpreter_gate();
     assert_differential(
@@ -119,6 +122,9 @@ except ConnectionRefusedError as e:
 }
 
 #[test]
+// gh #338 darwin socket-band content - the linux reference CPython diverges by
+// construction (see the fw2 gh338_socket_face cfg note); macOS-only.
+#[cfg(target_os = "macos")]
 fn gh338_socket_type_face_differential() {
     common::interpreter_gate();
     assert_differential(
@@ -186,6 +192,9 @@ print(socket.socketpair().__class__ is socket.socket if hasattr(socket, "socketp
 }
 
 #[test]
+// gh #338 darwin socket-band content - the linux reference CPython diverges by
+// construction (see the fw2 gh338_socket_face cfg note); macOS-only.
+#[cfg(target_os = "macos")]
 fn gh338_ssl_deep_differential() {
     common::interpreter_gate();
     assert_differential(
