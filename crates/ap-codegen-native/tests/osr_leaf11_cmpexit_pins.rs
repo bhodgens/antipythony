@@ -219,8 +219,9 @@ fn leaf11_compare_bool_exit_shapes_byte_exact() {
 
         let boxed = compile_osr_entry(&s.cfg, s.header)
             .unwrap_or_else(|e| panic!("{name}: boxed OSR must compile, got {e:?}"));
-        let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_0B)
-            .unwrap_or_else(|e| panic!("{name}: typed OSR must compile (compare-exit shape), got {e:?}"));
+        let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_0B).unwrap_or_else(|e| {
+            panic!("{name}: typed OSR must compile (compare-exit shape), got {e:?}")
+        });
 
         let buf = transfer_buf(&s.plan, s.header, |l| fill(l, 57));
         let boxed_ret = run_osr_transfer(boxed.ptr, &buf, s.num_slots);

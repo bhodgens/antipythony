@@ -139,7 +139,10 @@ fn assert_all_configs(tag: &str, src: &str) {
     common::interpreter_gate();
 
     let path = probe_file(tag, src);
-    let expected = Command::new(py).arg(&path).output().expect("spawn python3.14");
+    let expected = Command::new(py)
+        .arg(&path)
+        .output()
+        .expect("spawn python3.14");
     let ref_block = (
         expected.status.code(),
         expected.stdout.clone(),
