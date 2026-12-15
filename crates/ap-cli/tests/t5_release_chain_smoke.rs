@@ -47,6 +47,9 @@
 
 mod common;
 
+#[path = "common/probe_bin.rs"]
+mod probe_bin;
+
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 
@@ -69,12 +72,12 @@ fn release_bin() -> String {
     match std::env::var("CARGO_TARGET_DIR") {
         Ok(d) => format!("{d}/release/ap-run-eval"),
         // gh #117: cargo does NOT export the .cargo/config.toml redirect to
-        // the committed target-dir (target-0304c), so the old
-        // `target/release/...` fallback never existed in CI and the pin
-        // always skipped. Mirror the sibling t5 suites' path math
-        // (t5_descfunc_differential.rs antipythony()).
-        Err(_) => Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/release/ap-run-eval")
+        // test processes, so the old `target/release/...` fallback never
+        // existed in CI and the pin always skipped. Same config-redirect
+        // ladder as the sibling t5 suites (probe_bin.rs::target_root).
+        Err(_) => probe_bin::target_root()
+            .join("release")
+            .join("ap-run-eval")
             .to_string_lossy()
             .into_owned(),
     }

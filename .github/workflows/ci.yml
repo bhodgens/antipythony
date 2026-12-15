@@ -140,7 +140,7 @@ jobs:
         run: cargo build --release -p ap-run --bin ap-run-probe
       - name: cargo build --release -p ap-cli --bin antipythony (ic_invalidation spawns the RELEASE bin by design for IC warm-up timing and resolves it via CARGO_TARGET_DIR path math; without this step every inval_* gate dies with 'spawn antipythony NotFound' — CI 46110210382, latent since fe7cc86)
         run: cargo build --release -p ap-cli --bin antipythony
-      - name: cargo build --release -p ap-cli --bin ap-run-eval (gh #117: t5_release_chain_smoke resolves release/ap-run-eval via CARGO_TARGET_DIR / target-0304c path math; this step never built it, so the release-chain pin skipped silently on every CI run — a gate with zero CI coverage)
+      - name: cargo build --release -p ap-cli --bin ap-run-eval (gh #117: t5_release_chain_smoke resolves release/ap-run-eval via CARGO_TARGET_DIR / config target-dir path math; this step never built it, so the release-chain pin skipped silently on every CI run — a gate with zero CI coverage)
         run: cargo build --release -p ap-cli --bin ap-run-eval
       - name: install uv (packaging_differential native-wheel gate shells out to uv; its absence fails the C-10 diagnostic test)
         uses: astral-sh/setup-uv@v5
@@ -266,10 +266,14 @@ jobs:
         # Relative paths are safe: suites run subprocesses with
         # cwd=REPO_ROOT and pytest itself runs from the checkout root.
         env:
-          # .cargo/config.toml redirects ALL builds to target-0304c; cargo
-          # does not export the redirect, so the seam env vars must name it
-          # (target/debug here ENOENT'd on the first-ever pytest CI leg —
-          # 163 ENOENT-derived failures, run 45812388868, 2026-11-26).
+          # .cargo/config.toml redirects ALL builds to a lane-named target dir
+          # (currently target-r20; historically target-0304c); cargo does not
+          # export the redirect, so the seam env vars must name the CURRENT
+          # value (target/debug here ENOENT'd on the first-ever pytest CI leg —
+          # 163 ENOENT-derived failures, run 45812388868, 2026-11-26; the
+          # target-0304c hardcode red'd the same way on run 49593967022 when
+          # main's committed config moved to target-r20 — resolve via the
+          # config, never a hardcoded name).
           # ABSOLUTE paths: several suites spawn these with cwd=scratch dirs
           # (t14 _run_cli cwd=home/proj), so a relative seam path ENOENTs
           # (CI 45895467048: t14 new/build ENOENT with cwd-relative path).
@@ -283,11 +287,11 @@ jobs:
           # on run 46064375840). The suite-local PATH/target fallbacks all
           # use `antipythony run`, so the seam mirrors that binary for
           # cross-checking on fresh machines.
-          APX_IMPL: "${{ github.workspace }}/target-0304c/debug/ap-run-eval"
+          APX_IMPL: "${{ github.workspace }}/target-r20/debug/ap-run-eval"
           # APX_CLI carries NO run verb (t09/t14/t15/t16 append their own
           # verbs — `antipythony run new myapp` was the run 45898948109
           # new_scaffolds failure).
-          APX_CLI: "${{ github.workspace }}/target-0304c/debug/antipythony"
+          APX_CLI: "${{ github.workspace }}/target-r20/debug/antipythony"
         run: |
           set -o pipefail
           python -m pytest tests/ -q --no-header -rX \

@@ -60,13 +60,41 @@ fn bin() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("AP_GH404_BIN") {
         return Some(p.into());
     }
-    // The .cargo/config.toml target dir (target-0304c-class), then the
-    // bare default — same resolver discipline as probe_bin.rs.
-    for rel in [
-        "../../target-0304c/release/antipythony",
-        "../../target/release/antipythony",
-    ] {
-        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+    // Same config-read resolver discipline as probe_bin.rs::target_root /
+    // helper_bin.rs::target_root_from: CARGO_TARGET_DIR first, else the
+    // workspace .cargo/config.toml target-dir redirect, then historical
+    // names, then the bare cargo default.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let mut candidates = vec![];
+    if let Ok(d) = std::env::var("CARGO_TARGET_DIR") {
+        candidates.push(std::path::PathBuf::from(&d));
+    } else {
+        let cfg = root.join(".cargo").join("config.toml");
+        if let Ok(text) = std::fs::read_to_string(&cfg) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("target-dir") {
+                    let rest = rest.trim_start();
+                    if let Some(v) = rest.strip_prefix('=') {
+                        let v = v.trim().trim_matches('"').trim_matches('\'');
+                        if !v.is_empty() {
+                            candidates.push(root.join(v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Historical lane names, then the bare cargo default.
+    for name in ["target-0304c", "target-r20", "target"] {
+        candidates.push(root.join(name));
+    }
+    for dir in candidates {
+        let p = dir.join("release").join("antipythony");
         if p.exists() {
             return Some(p);
         }
