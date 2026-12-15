@@ -201,6 +201,20 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "_sysconfigdata__linux_aarch64-linux-gnu",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendored_stdlib/_sysconfigdata__darwin_darwin.py"
+        )),
+    ),
+    (
+        "_sysconfigdata__linux_x86_64-linux-gnu",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendored_stdlib/_sysconfigdata__darwin_darwin.py"
+        )),
+    ),
+    (
         "_threading_local",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3962,4 +3976,4 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
 ];
 
 /// Store stats (mirrored in docs/aot-stdlib-embed.md).
-pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 564;
+pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 566;

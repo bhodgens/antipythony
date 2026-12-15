@@ -4866,7 +4866,14 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         ("base_exec_prefix", "/usr/local"),
         ("prefix", "/usr/local"),
         ("exec_prefix", "/usr/local"),
+        // gh #401: sys.platform must name the HOST platform (CPython-exact).
+        // It was darwin-pinned, so on linux the vendored ctypes shim's
+        // legacy-darwin branch fired (uname release 6.x < 8) and served
+        // DEFAULT_MODE = RTLD_GLOBAL (256) instead of RTLD_LOCAL (0).
+        #[cfg(target_os = "macos")]
         ("platform", "darwin"),
+        #[cfg(not(target_os = "macos"))]
+        ("platform", "linux"),
         // T1-d (packaging.tags sys_tags): CPython's macOS builds carry an
         // empty abiflags (the "m"/"d" suffixes are gone in 3.8+).
         ("abiflags", ""),
@@ -4949,9 +4956,16 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("float_repr_style")),
         Value::Str(PyString::new("short")),
     );
+    // gh #401: second sys.platform pin (same platform-split as the sys.path
+    // config surface above) — this overwrite ran AFTER any earlier setting
+    // and re-pinned "darwin" on every platform.
     let _ = ns.set(
         Value::Str(PyString::new("platform")),
-        Value::Str(PyString::new("darwin")),
+        Value::Str(PyString::new(if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        })),
     );
     let _ = ns.set(
         Value::Str(PyString::new("version")),
@@ -5208,10 +5222,19 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             Value::Str(PyString::new("cpython-314")),
         );
         // T1-d (sysconfig._get_sysconfigdata_name): multiarch suffix so the
-        // vendored _sysconfigdata__darwin_darwin module resolves.
+        // vendored _sysconfigdata__<platform>_<multiarch> module resolves.
+        // gh #401: platform-split alongside sys.platform — CPython linux
+        // carries the gnu triple (x86_64-linux-gnu / aarch64-linux-gnu).
+        let multiarch = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_arch = "aarch64") {
+            "aarch64-linux-gnu"
+        } else {
+            "x86_64-linux-gnu"
+        };
         let _ = attrs.set(
             Value::Str(PyString::new("_multiarch")),
-            Value::Str(PyString::new("darwin")),
+            Value::Str(PyString::new(multiarch)),
         );
         let _ = attrs.set(
             Value::Str(PyString::new("version")),

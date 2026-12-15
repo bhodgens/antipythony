@@ -52,6 +52,21 @@ for key, rel, size in rows:
         by_key[key] = (key, rel, size)
 rows = list(by_key.values())
 
+# gh #401: sysconfigdata platform aliases. sysconfig._get_sysconfigdata_name()
+# composes the module name from sys.platform + sys.implementation._multiarch;
+# on linux that is _sysconfigdata__linux_<triple> while the vendored tree only
+# carries the darwin module. Alias the linux names to the darwin face (values
+# remain the disclosed build-host divergence; the lookup must merely resolve).
+ALIAS_SRC = "_sysconfigdata__darwin_darwin.py"
+ALIASES = [
+    "_sysconfigdata__linux_x86_64-linux-gnu",
+    "_sysconfigdata__linux_aarch64-linux-gnu",
+]
+have = {r[0] for r in rows}
+for alias in ALIASES:
+    if alias not in have and ALIAS_SRC in {r[1] for r in rows}:
+        rows.append((alias, ALIAS_SRC, os.path.getsize(os.path.join(SRC, ALIAS_SRC))))
+
 # Rust str Ord == byte order: sort by the KEY's UTF-8 bytes.
 rows.sort(key=lambda r: r[0].encode())
 
