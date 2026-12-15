@@ -1081,10 +1081,38 @@ pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
     if crate::state::is_minted(t as CeHandle) {
         // fall through to the in-process type-name route below.
     } else if unsafe { apx_foreign_cpython_type(t) } == 1 {
-        // SAFETY: t passed the apx_foreign_cpython_type probe (vm_read_overwrite —
-        // the image is mapped); the private helper only word-reads/writes fields at
-        // documented CPython PyTypeObject ABI offsets. m is the live module handle.
-        return unsafe { foreign_type_ready_and_add(m, t) };
+        // SAFETY: t passed the apx_foreign_cpython_type probe (the fault-free
+        // band — vm_read_overwrite on Apple, process_vm_readv+/proc/self/mem
+        // on Linux, same verdict contract — the image is mapped); the private
+        // helper only word-reads/writes fields at documented CPython
+        // PyTypeObject ABI offsets. m is the live module handle.
+        let rc = unsafe { foreign_type_ready_and_add(m, t) };
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            // gh #394 ubuntu-runner diagnostics: prints WHICH arm classified
+            // the image and whether the tp_dict populate stuck (same facts
+            // the :2991 pin asserts, at the populate site).
+            let dict_after =
+                // SAFETY: t passed the foreign probe above (mapped memory);
+                // +0x108 is the in-image tp_dict slot; unaligned word read.
+                unsafe { std::ptr::read_unaligned((t as usize + FOREIGN_TP_DICT) as *const u64) };
+            eprintln!(
+                "[gh394] AddType foreign arm rc={rc} type={:#x} tp_dict_after={:#x}",
+                t as usize, dict_after
+            );
+        }
+        return rc;
+    } else if std::env::var_os("APX_CE_TRACE").is_some() {
+        // gh #394: reached only when the probe did NOT classify the image
+        // as foreign (Linux: an unreadable image through the probe band).
+        // SAFETY: same +0x108 word read posture as the foreign-arm trace
+        // above (the image was mapped enough for the probe to walk it; the
+        // trace must never itself fault on a diagnostic path).
+        let dict_after =
+            unsafe { std::ptr::read_unaligned((t as usize + FOREIGN_TP_DICT) as *const u64) };
+        eprintln!(
+            "[gh394] AddType in-process arm type={:#x} tp_dict_after={:#x}",
+            t as usize, dict_after
+        );
     }
     // The type handle's name: the token payload (Type spec record) or the
     // opaque object name — mirror CPython's PyType_GetName.
@@ -1108,6 +1136,21 @@ pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
 /// PyTypeObject word offsets, CPython 3.14 arm64 (tp_dict probed live:
 /// a heap type's +0x108 word IS its __dict__; tp_base +0x100 verified
 /// against id(object)).
+///
+/// gh #394 platform-independence note: these are CPython 3.x ABI offsets
+/// in the PyTypeObject struct layout, which is IDENTICAL on every
+/// supported target (x86_64-unknown-linux-gnu, aarch64-apple-darwin,
+/// x86_64-apple-darwin): all fields are pointer/ssize_t words, so every
+/// offset here is a multiple of 8 and the field ORDER is fixed by the
+/// public CPython headers (Include/object.h + cpython/typeobject.c) —
+/// no target reorders or pads them differently. The populate path below
+/// is therefore platform-independent by construction; the platform-only
+/// code lives in the C shim's probe band, where the fault-free read
+/// helper is per-OS by necessity (vm_read_overwrite vs
+/// process_vm_readv+/proc/self/mem) but answers the SAME contract on
+/// both (a mapped candidate classifies identically). Any future target
+/// where CPython's PyTypeObject layout diverges must gate these
+/// constants explicitly rather than silently reuse them.
 const FOREIGN_TP_BASE: usize = 0x100;
 const FOREIGN_TP_DICT: usize = 0x108;
 const FOREIGN_TP_NAME: usize = 0x18;
@@ -1200,6 +1243,29 @@ unsafe fn foreign_type_ready_and_add(m: PyObjPtr, t: PyObjPtr) -> c_int {
         // SAFETY: same mapped writable __DATA word; h is a freshly minted live
         // dict handle whose address we store (never freed).
         unsafe { *((base + FOREIGN_TP_DICT) as *mut u64) = h as u64 };
+        // gh #394 platform-independent populate: verify the word STUCK before
+        // returning success — a vanished store (an unwritable/aliased page,
+        // a wrong offset) can no longer present as a green rc here and red
+        // at the caller's tp_dict assert instead. The offset family above is
+        // target-invariant CPython 3.x ABI (see the FOREIGN_TP_* doc
+        // comment), so this check holds identically on linux-x86_64,
+        // macos-aarch64, and macos-x86_64.
+        // SAFETY: same mapped writable __DATA word just written above;
+        // unaligned word read at the in-image tp_dict slot.
+        let stuck = unsafe { std::ptr::read_unaligned((base + FOREIGN_TP_DICT) as *const u64) };
+        if stuck != h as u64 {
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!(
+                    "[gh394] tp_dict populate DID NOT STICK type={:#x} wrote={:#x} read={:#x}",
+                    base, h as u64, stuck
+                );
+            }
+            err_set(
+                "SystemError",
+                "PyModule_AddType: foreign tp_dict populate failed (store did not stick)",
+            );
+            return -1;
+        }
         h as usize
     } else {
         dict_word as usize
@@ -2956,6 +3022,17 @@ mod addtype_tests {
     /// THE PIN: after AddType on a hand-rolled foreign static type image,
     /// the +0x108 word must hold a REAL dict handle — PyDict_SetItemString
     /// with it must succeed and the module ns must carry the type name.
+    ///
+    /// gh #394: this pin is PLATFORM-INDEPENDENT, not Apple-favored. The
+    /// populate path (foreign_type_ready_and_add) is reached on every
+    /// target because the shim's foreign probe band answers the same
+    /// verdict contract per-OS (vm_read_overwrite on Apple;
+    /// process_vm_readv + /proc/self/mem-pread on Linux — the /proc face
+    /// is required because process_vm_readv alone EFAULTs on private
+    /// rodata, where this image's tp_name Box::leak literal can land).
+    /// The +0x108/+0x100/+0x18 offsets are target-invariant CPython 3.x
+    /// ABI (see the FOREIGN_TP_* doc comment). Set APX_CE_TRACE=1 to get
+    /// the [gh394] arm/populate diagnostics on any runner.
     #[test]
     fn addtype_foreign_static_populates_tp_dict() {
         // Hand-rolled CPython-layout static PyTypeObject image (torch's
@@ -2989,6 +3066,15 @@ mod addtype_tests {
         // AddType; reading the tp_dict slot at +0x108 is in-bounds.
         let dict_word = unsafe { *(img.as_ptr().add(0x108 / 8)) };
         assert_ne!(dict_word, 0, "tp_dict must be populated by AddType");
+        if dict_word == 0 && std::env::var_os("APX_CE_TRACE").is_some() {
+            // gh #394 diagnostics dead branch (kept for the CI post-mortem
+            // recipe): eprintln above in the populate/dispatch sites fires
+            // under APX_CE_TRACE on the red runner; this block documents
+            // where to look. The populate path now VERIFY-STICKS the store
+            // and returns -1 (so rc above would fail FIRST with the
+            // [gh394] tp_dict populate DID NOT STICK line in the log).
+            eprintln!("[gh394] tp_dict 0 at :2991 — see the [gh394] lines above");
+        }
         // SAFETY: dict_word is the minted dict handle AddType wrote at tp_dict
         // (asserted non-null), the key is a static NUL-terminated literal, and the
         // value is freshly minted + newref'd in the argument block.
@@ -3024,5 +3110,53 @@ mod addtype_tests {
                 .is_some_and(|v| !matches!(v, ap_obj::value::Value::None))
         };
         assert!(has_dtype, "module ns must carry the type under 'dtype'");
+    }
+
+    /// gh #394 offset-pin: the FOREIGN_TP_* constants foreign_type_ready_and_add
+    /// writes through must stay inside the 64-word (512-byte) hand-rolled test
+    /// image AND be 8-aligned. Any target where CPython's PyTypeObject layout
+    /// grew past the image would silently move tp_dict OUT of bounds (the
+    /// populate arm would write past `img` — UB — or the caller's read at
+    /// 0x108/8 would see a stale zero). Compile-time, platform-independent:
+    /// runs (and passes) identically on linux-x86_64, macos-aarch64,
+    /// macos-x86_64; if a future target's CPython layout diverges, this pin
+    /// forces the divergence to be gated explicitly instead of silently
+    /// reusing the arm64-probed constants.
+    #[test]
+    fn foreign_tp_offsets_are_in_image_bounds_and_aligned() {
+        assert_eq!(
+            FOREIGN_TP_NAME % 8,
+            0,
+            "tp_name offset must be word-aligned"
+        );
+        assert_eq!(
+            FOREIGN_TP_BASE % 8,
+            0,
+            "tp_base offset must be word-aligned"
+        );
+        assert_eq!(
+            FOREIGN_TP_DICT % 8,
+            0,
+            "tp_dict offset must be word-aligned"
+        );
+        let img_words = 64usize;
+        assert!(
+            FOREIGN_TP_DICT / 8 < img_words,
+            "tp_dict +{FOREIGN_TP_DICT:#x} must land inside the {}-word test image",
+            img_words
+        );
+        assert!(
+            FOREIGN_TP_BASE / 8 < img_words,
+            "tp_base +{FOREIGN_TP_BASE:#x} must land inside the {}-word test image",
+            img_words
+        );
+        // The slot-seed family shares the same image: every offset the
+        // populate arm word-writes must be in-bounds too.
+        for off in [0x128usize, 0x130, 0x140, 48, 0x150, 0x158, 0xe8] {
+            assert!(
+                off / 8 < img_words && off % 8 == 0,
+                "populate-arm offset {off:#x} must be in-image and word-aligned"
+            );
+        }
     }
 }
