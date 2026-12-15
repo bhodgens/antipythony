@@ -18480,6 +18480,197 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
         }
     }
+    // t5-scalar R43 — THE DESCR-INSTANCE TOKEN ATTR FACE. numpy's
+    // `_dtype.__str__` (tp_str of the descr type) reads .fields/.subdtype/
+    // .type/.isnative/.name/.str on a descr that crossed to Python as the
+    // R43 identity token (Opaque "numpy.descr_instance_<addr>"). CPython
+    // answers through the descr C getsets; the face reads the PyArray_Descr
+    // fields DIRECT from the embedded block address (numpy 2.4.3 layout,
+    // probed live per the exports_pyfunc mint comments):
+    //   +0x10 typeobj (the SCALAR class — .type), +0x18 kind, +0x19 type,
+    //   +0x1a byteorder, +0x38 elsize, +0x3c alignment, +0x50 flags,
+    //   +0x58 type_num. Fields/subdtype on a non-structured descr are
+    //   None (CPython-exact); `str`/`isbuiltin` keep the faces numpy's
+    //   __str__ fallthrough needs.
+    // R43 extension: the face ALSO serves the dtype() ctor face's
+    // UserInstance("numpy.dtype") instances (attrs["__ap_descr_block__"]
+    // parked by classes::instantiate) — numpy's import band reads
+    // kind/itemsize/type on `dtype(<scalar class>)` products
+    // (_type_aliases: `dtype(longdouble_type).itemsize`;
+    // numerictypes._scalar_type_key: `dtype(typ).kind`).
+    let r43_descr_from: Option<(usize, bool)> = match obj {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque => {
+            let is_shell = o.name.starts_with("numpy.walk_descr_");
+            // descr-instance tokens AND the R18 walk-shell descr
+            // tokens (`numpy.walk_descr_<addr>`) share the C-field face —
+            // both name a live descr block whose address the token text
+            // embeds.
+            ap_ce::state::descr_instance_block_for_token(&o.name.clone()).or_else(|| {
+                o.name
+                    .strip_prefix("numpy.walk_descr_")
+                    .and_then(|rest| usize::from_str_radix(rest.trim_start_matches("0x"), 16).ok())
+            }).map(|b| (b, is_shell))
+        }
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance && o.name == "numpy.dtype" => {
+            let resolve_from_value = |attrs: &ap_obj::dict::PyDict| -> Option<usize> {
+                let val = attrs.get_str("__value__");
+                if let Some(Value::Obj(vo)) = val {
+                    let mut last = vo.name.rsplit('.').next().unwrap_or(&vo.name).to_string();
+                    // numpy scalar spellings -> DType-class family stems:
+                    // str_ -> Str/String, bytes_ -> Bytes, unicode_ ->
+                    // Str, object_ -> Object.
+                    if last.ends_with('_') {
+                        last.truncate(last.len() - 1);
+                    }
+                    let last = last.as_str();
+                    let m = ap_ce::state::dtypemeta_class_blocks()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for (k, &b) in m.iter() {
+                        let kseg = k.rsplit('.').next().unwrap_or(k);
+                        let base_k = kseg.strip_suffix("DType").unwrap_or(kseg);
+                        let hit = base_k.eq_ignore_ascii_case(last)
+                            // Str family: numpy's C getset answers .kind 'U'
+                            // from the block; the KEY spellings differ
+                            // (StrDType / StringDType both name the same
+                            // metaclass on this image).
+                            || (base_k.eq_ignore_ascii_case("String")
+                                && last.eq_ignore_ascii_case("Str"))
+                            || (base_k.eq_ignore_ascii_case("Str")
+                                && last.eq_ignore_ascii_case("String"));
+                        if hit {
+                            // SAFETY: registry block is numpy-mapped.
+                            let s =
+                                unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
+                            // Plausibility gate (the walk-band hazard): the
+                            // singleton must be an 8-aligned mapped pointer —
+                            // a mis-hit key hands back name-tail ASCII ("r
+                            // scalar...") or the immortal tag, and the attr
+                            // face's C-field walks fault on it.
+                            if s > 0x1000 && s & 0x7 == 0 && s < 0x1000000000000 {
+                                return Some(s);
+                            }
+                        }
+                    }
+                }
+                None
+            };
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let hit = attrs.get_str("__ap_descr_block__");
+            match hit {
+                Some(Value::Int(n)) => n
+                    .to_i64()
+                    .map(|v| if v > 0x1000 { (v as usize, false) } else { (0, false) }),
+                // R43 lazy arm: a dtype() product whose ctor-time singleton
+                // resolution missed (the scalar metaclass not yet classified
+                // — numpy.str_ et al) still carries the scalar-class token
+                // under __value__; resolve through the dtypemeta registry's
+                // case-insensitive family sweep NOW (the registry is
+                // populated by the time the getset reads happen).
+                _ => resolve_from_value(&attrs).map(|b| (b, false)),
+            }
+        }
+        _ => None,
+    };
+    let (r43_descr_block, r43_descr_shell) = match r43_descr_from {
+        Some((b, shell)) => (Some(b), shell),
+        None => (None, false),
+    };
+    if let Some(block) = r43_descr_block.filter(|&b| b > 0x10000) {
+        // Fault-free plausibility proxy: the descr block's ob_type word must
+        // resolve a readable tp_name through the shim's vm_read_overwrite
+        // probe — a mis-hit "singleton" (name-tail ASCII, unmapped heap)
+        // fails this and the face declines (CPython-exact AttributeError
+        // falls through), never a fault.
+        let block_ob_type =
+            unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
+        let plausible = if r43_descr_shell {
+            // The walk-shell descr: its ob_type IS the walk_meta shell whose
+            // +0x18 tp_name word is 0 BY DESIGN (the R17 ground truth) — the
+            // typeobj probe would wrongly decline. These shells were built
+            // for C walks; the C-field reads stay in bounds.
+            true
+        } else {
+            block_ob_type > 0x10000
+                && ap_ce::exports_pyfunc::foreign_type_name(
+                    block_ob_type as ap_ce::state::CeHandle,
+                )
+                .is_some()
+        };
+        if plausible {
+        {
+            let r: Result<Option<Value>, Flow> = (|| {
+                let block = block;
+                let rd = |off: usize| -> u64 {
+                    // SAFETY: descr head words (+0x10..+0x60) are
+                    // mapped static/heap bytes of the singleton.
+                    unsafe { std::ptr::read_unaligned((block + off) as *const u64) }
+                };
+                        match name {
+                            "fields" | "subdtype" => return Ok(Some(Value::None)),
+                            "names" => return Ok(Some(Value::None)),
+                            "type" => {
+                                // .type -> the SCALAR class (typeobj word).
+                                let typeobj = rd(0x10) as usize;
+                                if typeobj > 0x10000 {
+                                    if let Some(v) = ap_ce::value_conv::to_value(
+                                        typeobj as ap_ce::state::CeHandle,
+                                    ) {
+                                        return Ok(Some(v));
+                                    }
+                                }
+                                return Ok(Some(Value::None));
+                            }
+                            "kind" => {
+                                let k = (rd(0x18) & 0xff) as u8;
+                                return Ok(Some(Value::Str(PyString::new(
+                                    (k as char).to_string(),
+                                ))));
+                            }
+                            "byteorder" => {
+                                let b = (rd(0x1a) & 0xff) as u8;
+                                return Ok(Some(Value::Str(PyString::new(
+                                    (b as char).to_string(),
+                                ))));
+                            }
+                            "itemsize" => {
+                                return Ok(Some(Value::Int(
+                                    ap_obj::Int::from_i64(rd(0x38) as i64),
+                                )));
+                            }
+                            "alignment" => {
+                                return Ok(Some(Value::Int(
+                                    ap_obj::Int::from_i64(rd(0x3c) as i64),
+                                )));
+                            }
+                            "isnative" => {
+                                // NPY_NATIVE: flags bit 0x0a? — the C
+                                // byteorder char '=' means native; numpy's
+                                // NPY_ISNATIVE walks the byteorder char.
+                                let b = (rd(0x1a) & 0xff) as u8 as char;
+                                return Ok(Some(Value::Bool(b == '=' || b == '|')));
+                            }
+                            "isbuiltin" => {
+                                return Ok(Some(Value::Int(ap_obj::Int::from_i64(1))));
+                            }
+                            "shape" => {
+                                return Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new())))));
+                            }
+                            "ndim" => {
+                                return Ok(Some(Value::Int(ap_obj::Int::from_i64(0))));
+                            }
+                            _ => {}
+                        }
+                        Ok(None)
+                    })();
+                    match r {
+                        Ok(Some(v)) => return Ok(Some(v)),
+                        Ok(None) => {}
+                        Err(f) => return Err(f),
+                    }
+        }
+        }
+    }
     // 02.08-c: range exposes start/stop/step (scrapy.utils.datatypes and
     // vendored stdlib slices read them).
     if let Value::Obj(o) = obj {
@@ -18492,11 +18683,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             };
             return Ok(Some(Value::Int(ap_obj::Int::from_i64(ints[idx]))));
         }
-        // gh #218: range.count / range.index — mint through the SAME
-        // (pyrange, name) BoundMethod markers every other builtin-value
-        // surface uses; the dispatcher routes them to the call_builtin_values
-        // arms. byte-exact pins: range(3).count(1) == 1, range(3).index(2)
-        // == 2, ValueError "range.index(x): x not in range" on a miss.
         if o.kind == ap_obj::ObjKind::Range && matches!(name, "count" | "index") {
             let bm = ap_obj::PyObject::with_self(
                 ap_obj::ObjKind::BoundMethod,

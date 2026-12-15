@@ -2029,6 +2029,28 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
     (s > 0x1000).then_some(s)
 }
 
+/// t5-scalar R43 — THE DESCR-INSTANCE IDENTITY FACE (the _dtype.py
+/// `__str__` wall). The descr singletons numpy creates INSIDE the exec band
+/// (BoolDType..ULongLongDType; trace ground truth: an unminted-cluster of
+/// blocks whose ob_type IS the dtypemeta static — e.g. h=0x...ced0
+/// ob_type=0xc08dae400 tp_name="numpy.dtypes.BoolDType") cross to_value
+/// through the UNMINTED arm and synthesize a FRESH '<foreign object at X>'
+/// Str PER CALL. numpy/_core/_dtype.py `__str__` then reads `.fields` /
+/// `.type` / `.name` on a str — "AttributeError: 'str' object has no
+/// attribute 'type'" — the R42-named stop.
+///
+/// THE FACE (the block_class_values identity pattern, one keyspace over):
+///   to_value (value_conv): an unminted block whose ob_type IS a recorded
+///     dtypemeta block answers ONE identity-cached Opaque token
+///     `numpy.descr_instance_{:#x}` per descr address;
+///   from_value (below): that token answers the ORIGINAL descr block —
+///     CPython's economy: the descr object numpy holds and the token the
+///     runtime holds are the same PyObject.
+/// `is_descr_instance_block` is the discriminator (ob_type membership in
+/// the dtypemeta registry); `descr_instance_block_for_token` is the reverse
+/// bridge (parse the address out of the token text — the gh #95
+/// pattern-side rule: never enrich the token, key the face on its name).
+///
 /// t5-scalar: the most recently classified numpy DTypeMeta block (the
 /// metaclass-route alloc face has no name to resolve — the descr instance
 /// it mints belongs to whichever DType class the runtime touched last).
@@ -2037,6 +2059,39 @@ pub fn set_last_dtypemeta_block(block: usize) {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     *cell = Some(block);
+}
+
+/// R43 discriminator: is `h` a descr INSTANCE block — an unminted block
+/// whose ob_type word IS one of the recorded dtypemeta class blocks? The
+/// exec-band singletons carry numpy's real static as ob_type (the trace:
+/// h=0x...ced0 ob_type=0xc08dae400 tp_name="numpy.dtypes.BoolDType").
+/// SAFETY: `h` passed is_plausible_handle (a mapped +0x8 word); reads are
+/// read_unaligned through the same posture as the classifier.
+pub fn is_descr_instance_block(h: usize) -> bool {
+    if h < 0x1000 {
+        return false;
+    }
+    let ob_type = unsafe { std::ptr::read_unaligned((h + 0x8) as *const usize) };
+    if ob_type < 0x1000 {
+        return false;
+    }
+    dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .any(|&b| b == ob_type)
+}
+
+/// R43 token-text prefix (shared by to_value's mint and from_value's parse).
+pub const DESCR_INSTANCE_TOKEN_PREFIX: &str = "numpy.descr_instance_";
+
+/// R43 reverse bridge: the descr-instance token name -> the ORIGINAL descr
+/// block address. The token name embeds the address (`{prefix}{:#x}`) —
+/// pattern-side identity (the gh #95 lesson: never enrich the token at mint
+/// time; key the face on its text).
+pub fn descr_instance_block_for_token(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix(DESCR_INSTANCE_TOKEN_PREFIX)?;
+    usize::from_str_radix(rest.trim_start_matches("0x"), 16).ok()
 }
 
 pub fn last_dtypemeta_block() -> Option<usize> {
@@ -2402,8 +2457,8 @@ pub fn from_value(v: &Value) -> CeHandle {
         }
         Value::Dict(d) => new_handle(CeKind::Dict, CePayload::Dict(d.clone())),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "numpy.walk_shell_meta" => {
-            // t5-scalar R18 (the "A cast was already added" face): the
-            // walk_meta shell's token round-trips to the SHELL BLOCK
+            // t5-scalar R18 (the "A cast was already added" face): a
+            // descr token round-trips to the SHELL BLOCK
             // itself (the identity economy — the __common cache dedupe
             // in AddCastingImplementation must see the same PyObject*
             // every crossing, or PyDict_Contains misses and numpy
@@ -2415,6 +2470,27 @@ pub fn from_value(v: &Value) -> CeHandle {
             }
             if meta > 0x10000 {
                 return meta as CeHandle;
+            }
+            new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
+        }
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Opaque
+                && o.name.starts_with(crate::state::DESCR_INSTANCE_TOKEN_PREFIX) =>
+        {
+            // t5-scalar R43 — THE DESCR-INSTANCE IDENTITY BRIDGE (the
+            // _dtype.py `__str__` wall): the token to_value minted for an
+            // exec-band descr singleton answers the ORIGINAL block (the
+            // CPython economy — the descr object numpy registered and the
+            // token the runtime holds are the same PyObject; a re-minted
+            // CeObject fails every macro ob_type compare numpy makes).
+            let block = crate::state::descr_instance_block_for_token(&o.name.clone());
+            if let Some(b) = block {
+                if b > 0x10000 {
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!("[r43] from_value descr-instance token -> block {:#x}", b);
+                    }
+                    return b as CeHandle;
+                }
             }
             new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
         }

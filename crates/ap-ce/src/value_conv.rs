@@ -160,6 +160,32 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 }
             }
         }
+        // t5-scalar R43 — THE DESCR-INSTANCE IDENTITY TOKEN (the _dtype.py
+        // `__str__` wall): an exec-band descr singleton (unminted block
+        // whose ob_type IS a recorded dtypemeta class block — the trace:
+        // BoolDType..ULongLongDType cluster) previously synthesized a FRESH
+        // '<foreign object at X>' Str PER CALL; numpy's `__str__` then read
+        // `.fields`/`.type` on a str. Cache ONE identity-stable token per
+        // descr address (the walk_descr face, one keyspace over);
+        // from_value's R43 arm answers the ORIGINAL block for the token.
+        if crate::state::is_descr_instance_block(h as usize) {
+            let v = ap_obj::Value::Obj(ap_obj::PyObject::new(
+                ap_obj::ObjKind::Opaque,
+                format!(
+                    "{}{:#x}",
+                    crate::state::DESCR_INSTANCE_TOKEN_PREFIX,
+                    h as usize
+                ),
+            ));
+            crate::state::block_class_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(h as usize, v.clone());
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!("[r43] to_value descr-instance h={:#x} -> token", h as usize);
+            }
+            return Some(v);
+        }
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
             // T5 docstr (gh #185): identify the receiver — ob_type word, its

@@ -5951,6 +5951,126 @@ pub fn instantiate(
                 .unwrap_or_else(|p| p.into_inner())
                 .set(Value::Str(PyString::new("__value__")), first.clone());
         }
+        // t5-scalar R43 — THE DTYPE() CTOR FACE (this arm): the
+        // `dtype(<scalar class>)` call lands HERE (the class VALUE is a
+        // foreign-type token — "numpy.dtype" is exactly that). Park the
+        // scalar's singleton descr block so the interp attr face answers
+        // kind/itemsize/type/isnative from the real C descr (numpy's
+        // _type_aliases/_scalar_type_key getset reads at import).
+        if t.name == "numpy.dtype" {
+            if let Some(arg0) = args.first() {
+                // The scalar-class token -> its DTypeMeta BLOCK (the
+                // to_value foreign-classify face cached the token under
+                // block_class_values keyed by block address; the Arc-
+                // identity reverse bridge finds the block for THIS value)
+                // -> the singleton descr (+0x3A8, probed tail).
+                let mut singleton: usize = 0;
+                if let Value::Obj(o) = arg0 {
+                    if let Some(b) = ap_ce::state::heaptype_block_for_class_value(o) {
+                        // SAFETY: registry block is numpy-mapped; +0x3A8 is
+                        // the probed PyArray_DTypeMeta singleton tail.
+                        let s = unsafe {
+                            std::ptr::read_unaligned((b as usize + 0x3A8) as *const usize)
+                        };
+                        // Plausibility gate: 8-aligned mapped pointer only
+                        // (a mis-hit singleton hands the attr face garbage
+                        // to walk — the signal-exit hazard).
+                        if s > 0x1000 && s & 0x7 == 0 && s < 0x1000000000000 {
+                            singleton = s;
+                        }
+                    }
+                }
+                if singleton == 0 {
+                    // Name-spelling fallback (str args / unmatched tokens):
+                    // try the registry's spellings — the raw name, the
+                    // CamelCase-with-DType class spellings (int8 ->
+                    // Int8DType; longdouble -> LongDoubleDType), under both
+                    // the numpy.dtypes. and bare numpy. prefixes.
+                    let arg_name = match arg0 {
+                        Value::Obj(o) => o.name.clone(),
+                        Value::Str(s2) => s2.as_str().to_string(),
+                        _ => String::new(),
+                    };
+                    let mut camel = String::new();
+                    let mut chars = arg_name.rsplit('.').next().unwrap_or("").chars();
+                    if let Some(f) = chars.next() {
+                        camel.push(f.to_ascii_uppercase());
+                        camel.push_str(chars.as_str());
+                        // numpy's own convention: longdouble -> LongDouble,
+                        // clongdouble -> CLongDouble (the interior cap).
+                        for (lo, hi) in [("longdouble", "LongDouble"), ("clongdouble", "CLongDouble")] {
+                            if camel.eq_ignore_ascii_case(lo.replace("long", "").as_str()) {
+                                // handled by the generic push below
+                            }
+                        }
+                        if let Some(pos) = camel.rfind("double") {
+                            if camel[..pos].ends_with("long") && !camel[..pos].ends_with("Long") {
+                                camel = format!("{}Long{}", &camel[..pos - 4], &camel[pos..]);
+                            }
+                        }
+                    }
+                    for candidate in [
+                        arg_name.clone(),
+                        format!("numpy.dtypes.{}DType", camel),
+                        format!("numpy.{}DType", camel),
+                        format!("numpy.{}", camel),
+                        format!("numpy.dtypes.{}DType", arg_name),
+                        format!("numpy.{}DType", arg_name),
+                    ] {
+                        if let Some(meta) = ap_ce::state::dtypemeta_class_block(&candidate) {
+                            // SAFETY: registry block is numpy-mapped; +0x3A8
+                            // is the probed singleton tail.
+                            let s =
+                                unsafe { std::ptr::read_unaligned((meta + 0x3A8) as *const usize) };
+                            if s > 0x1000 && s & 0x7 == 0 && s < 0x1000000000000 {
+                                singleton = s;
+                                break;
+                            }
+                        }
+                    }
+                    // Case-insensitive last-segment sweep (the registry keys
+                    // carry the wrap's own spelling — "numpy.LongdoubleDType"
+                    // for our cc-first-up mints; numpy's own LongDoubleDType —
+                    // either answers the same scalar family).
+                    if singleton == 0 && !arg_name.is_empty() {
+                        let last = arg_name.rsplit('.').next().unwrap_or(&arg_name);
+                        let m = ap_ce::state::dtypemeta_class_blocks()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        for (k, &b) in m.iter() {
+                            let kseg = k.rsplit('.').next().unwrap_or(k);
+                            let base_k = kseg.strip_suffix("DType").unwrap_or(kseg);
+                            if base_k.eq_ignore_ascii_case(last) {
+                                // SAFETY: registry block is numpy-mapped.
+                                let s = unsafe {
+                                    std::ptr::read_unaligned((b + 0x3A8) as *const usize)
+                                };
+                                if s > 0x1000 {
+                                    singleton = s;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if std::env::var_os("APX_CE_R43_TRACE").is_some() {
+                    let dbg_name = match arg0 {
+                        Value::Obj(o) => format!("Obj({})", o.name),
+                        Value::Str(s2) => format!("Str({})", s2.as_str()),
+                        other => format!("{:?}", other.type_name()),
+                    };
+                    eprintln!(
+                        "[r43] dtype-ctor arm: singleton={singleton:#x} arg={dbg_name}"
+                    );
+                }
+                if singleton > 0x1000 {
+                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__ap_descr_block__")),
+                        Value::Int(ap_obj::Int::from_i64(singleton as i64)),
+                    );
+                }
+            }
+        }
         return Ok(Value::Obj(io));
     }
     if is_module_type && new_f.is_none() && init_f.is_none() {
@@ -6321,6 +6441,47 @@ pub fn instantiate(
         return Ok(obj);
     }
     let mut obj = alloc_instance(t);
+    // t5-scalar R43 — THE DTYPE() CTOR FACE (the _dtype.py `__str__`
+    // successor wall): numpy's import band calls `dtype(<class token>)`
+    // dozens of times (_type_aliases: `dtype(longdouble_type).itemsize`,
+    // `sctype_list.sort(key=lambda x: dtype(x).itemsize)`;
+    // numerictypes._scalar_type_key: `dtype(typ).kind/.itemsize`). The
+    // generic alloc made a bare UserInstance with NO descr backing, and
+    // the first getset read died "AttributeError: 'numpy.dtype' object
+    // has no attribute 'itemsize'". CPython's legacy_dtype_default_new
+    // answers the SCALAR TYPE's singleton descr; park its block address
+    // on the instance (attrs["__ap_descr_block__"]) so the R43 attr face
+    // (interp::attr_get) serves kind/itemsize/type/isnative/... from the
+    // real C descr.
+    if t.name == "numpy.dtype" && matches!(cls, Value::Obj(_)) {
+        if let Some(arg0) = args.first() {
+            // The scalar class token -> its singleton descr block. The
+            // token names the class ("int8"/"numpy.int8"/DType-class
+            // spellings); the dtypemeta registry's suffix match resolves
+            // both (the dtypemeta_class_block matcher).
+            let arg_name = match arg0 {
+                Value::Obj(o) => o.name.clone(),
+                Value::Str(s2) => s2.as_str().to_string(),
+                _ => String::new(),
+            };
+            if !arg_name.is_empty() {
+                if let Some(meta) = ap_ce::state::dtypemeta_class_block(&arg_name) {
+                    // SAFETY: registry block is numpy-mapped; +0x3A8 is the
+                    // probed PyArray_DTypeMeta singleton tail.
+                    let singleton =
+                        unsafe { std::ptr::read_unaligned((meta + 0x3A8) as *const usize) };
+                    if singleton > 0x1000 {
+                        if let Value::Obj(io) = &obj {
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__ap_descr_block__")),
+                                Value::Int(ap_obj::Int::from_i64(singleton as i64)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     // T2 (wave-39, pytest CaptureIO(TextIOWrapper)): a stream-base
     // subclass instance must BE a stream so native stream method
     // dispatch works on it (native_attr keys on ObjKind::Opaque +
@@ -6423,6 +6584,15 @@ fn check_init_return(r: &Value, f: &Value) -> Result<(), Flow> {
 /// dict via PyObject's default).
 pub fn alloc_instance(t: &Arc<TypeRef>) -> Value {
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
+    if std::env::var_os("APX_CE_R43_TRACE").is_some() && t.name == "numpy.dtype" {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt
+            .lines()
+            .filter(|l| l.contains("ap_run::") || l.contains("ap_ce::"))
+            .take(12)
+            .collect();
+        eprintln!("[r43] alloc_instance numpy.dtype bt={}", frames.join(" | "));
+    }
     *(o.type_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(Arc::downgrade(t));
     // 02.03b: dict-subclass instances carry a REAL backing dict in
     // attrs["__ap_dict__"] (EnumDict and friends): item traffic routes
