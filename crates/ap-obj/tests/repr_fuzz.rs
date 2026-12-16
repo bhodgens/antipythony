@@ -113,8 +113,14 @@ fn check_pair(label: &str, impl_bytes: &str, ref_bytes: &str) -> Option<String> 
 // both candidates round-trip to the same f64 (that round-trip check is part
 // of the signature — it cannot swallow a wrong-digit bug).
 //
-// Routing matches the EXACT structural signature of the two classes above,
-// never "close". Any other mismatch hard-fails.
+// Routing matches the EXACT structural signature of the tie-break class
+// above, never "close". Any other mismatch hard-fails.
+//
+// gh #407 note: the F0402-2 signature is checked parity-INDEPENDENTLY
+// (odd/even in either order) because Rust's {v:?} tie-break direction is
+// toolchain-dependent (half-up pre-1.87, half-to-even on >=1.87) while
+// CPython is always half-to-even — see is_tie_signature below. The strict
+// lane (AP_FUZZ_STRICT=1) routes nothing and reds every tie on any host.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Finding {
     F0402_2,
@@ -127,9 +133,24 @@ fn strict_mode() -> bool {
     }
 }
 
-/// F0402-2 signature: equal length, equal prefix, final digit odd (impl) vs
-/// even (reference), delta 1, and BOTH byte strings round-trip to v's bits —
-/// the midpoint tie-break, provably not a wrong-digit-count bug.
+/// F0402-2 signature: equal length, equal prefix, final digit differs by 1
+/// with ODD (impl) vs EVEN (reference) parity in either order, and BOTH byte
+/// strings round-trip to v's bits — the decimal midpoint tie-break, provably
+/// not a wrong-digit-count bug.
+///
+/// Why BOTH parities (platform-independent recognition, gh #407): the impl
+/// formats via Rust `{v:?}`, whose digit selection is TOOLCHAIN-dependent at
+/// an exact decimal midpoint — Rust core formatting switched to a
+/// half-to-even (round-half-even) Dragon4 backend in 1.87 (rust-lang/rust
+/// #135298, deprecating the Grisu3/fallback pair). Older toolchains break
+/// ties half-UP (odd last digit), so the impl prints the odd candidate on
+/// pre-1.87 hosts and the even candidate on >=1.87 hosts. CPython (David
+/// Gay / mode-0 shortest) is half-to-even everywhere. The tie-break bug is
+/// therefore visible only where impl and reference parities differ — a
+/// platform/toolchain property, not a code property. Recognizing either
+/// order keeps the signature EXACT (both sides round-trip to v's bits, so a
+/// wrong-digit-count bug still cannot match it) while the gate stays
+/// meaningful on every host. Under AP_FUZZ_STRICT=1 no tie is ever routed.
 fn is_tie_signature(impl_s: &str, ref_s: &str, v: f64) -> bool {
     let ib = impl_s.as_bytes();
     let rb = ref_s.as_bytes();
@@ -139,8 +160,7 @@ fn is_tie_signature(impl_s: &str, ref_s: &str, v: f64) -> bool {
     let (li, lr) = (ib[ib.len() - 1], rb[rb.len() - 1]);
     li.is_ascii_digit()
         && lr.is_ascii_digit()
-        && li % 2 == 1
-        && lr % 2 == 0
+        && (li % 2 == 1) != (lr % 2 == 1)
         && (li as i32 - lr as i32).abs() == 1
         && impl_s
             .parse::<f64>()
@@ -557,6 +577,15 @@ fn int_boundary_table_matches_reference() {
 /// synthetic one-byte divergence and produces a finding-shaped message with
 /// both byte strings. If this ever passes the wrong way, the gate is
 /// decorative, not real.
+///
+/// PLATFORM NOTE (gh #407): the synthetic F0402-2 pairs below are round-trip
+/// pairs whose bytes differ only at the final digit. Which SIDE carries the
+/// odd digit is host-dependent (Rust {v:?} tie-break: half-up pre-1.87,
+/// half-to-even on >=1.87; CPython always half-to-even), so the router is
+/// asserted against the tie shape in BOTH parity orders — exactly the
+/// recognition contract `is_tie_signature` implements. The comparator's
+/// rejection of a NON-tie divergence (1e+15 vs 1e+16: different exponent
+/// layout) is platform-independent and must stay red everywhere.
 #[test]
 fn comparator_rejects_synthetic_mismatch() {
     let ok = check_pair("probe", "1e+16", "1e+16");
@@ -575,18 +604,24 @@ fn comparator_rejects_synthetic_mismatch() {
         None,
         "F0402-1 layout bug recurred and would be silently routed"
     );
-    // the router DOES recognize the remaining routed shape (default lane;
-    // strict-lane disabling is env-gated and proven by the one-off
-    // AP_FUZZ_STRICT=1 gate run documented in PROGRESS — mutating env here
-    // would race the parallel proptest threads):
+    // The router must recognize the F0402-2 tie shape in BOTH parity orders
+    // (odd-impl/even-ref and even-impl/odd-ref): which side is odd depends on
+    // the host's Rust toolchain (see is_tie_signature / gh #407). Both pairs
+    // round-trip to the same bits, so each is a genuine midpoint tie.
+    let v = -15_614_122_725_348.313_f64;
+    let odd_bytes = "-15614122725348.313";
+    let even_bytes = "-15614122725348.312";
+    assert_eq!(odd_bytes.parse::<f64>().unwrap().to_bits(), v.to_bits());
+    assert_eq!(even_bytes.parse::<f64>().unwrap().to_bits(), v.to_bits());
     assert_eq!(
-        route_known_divergence(
-            -15_614_122_725_348.313,
-            "-15614122725348.313",
-            "-15614122725348.312"
-        ),
+        route_known_divergence(v, odd_bytes, even_bytes),
         Some(Finding::F0402_2),
-        "router lost F0402-2 recognition"
+        "router lost F0402-2 recognition (odd impl side)"
+    );
+    assert_eq!(
+        route_known_divergence(v, even_bytes, odd_bytes),
+        Some(Finding::F0402_2),
+        "router lost F0402-2 recognition (even impl side, >=1.87 toolchain)"
     );
 }
 
@@ -619,14 +654,38 @@ fn routed_findings_pins_currently_reproduce() {
         "F0402-1 regressed: impl {got1:?} vs reference {:?}",
         lines[0]
     );
-    // Impl still diverges on the tie-break (F0402-2, unfixed - Gay's
-    // half-to-even vs Rust half-up):
-    let got2 = py_float_repr(-15_614_122_725_348.313);
-    assert_eq!(
-        route_known_divergence(-15_614_122_725_348.313, &got2, &lines[2]),
-        Some(Finding::F0402_2),
-        "impl no longer produces F0402-2 bytes: {got2:?} vs {:?} \u{2014} Plan 02 fixed \
-         it: delete the router + this pin + the PROGRESS entry",
-        lines[2]
+    // Impl still diverges on the tie-break (F0402-2, unfixed): the impl's
+    // bytes come from Rust `{v:?}`, whose midpoint tie-break is
+    // TOOLCHAIN-dependent — half-up (odd last digit) pre-1.87, half-to-even
+    // (even last digit, == the reference bytes) on >=1.87 (rust-lang/rust
+    // #135298). On a >=1.87 host the impl bytes MATCH the reference and
+    // there is nothing to route; on an older host they differ by the final
+    // digit and the router must recognize the tie in EITHER parity order
+    // (gh #407: the CI red was this pin asserting the odd side on an
+    // ubuntu/toolchain combination where the impl prints the even side).
+    let probe_v = -15_614_122_725_348.313_f64;
+    let got2 = py_float_repr(probe_v);
+    assert!(
+        got2.parse::<f64>()
+            .is_ok_and(|p| p.to_bits() == probe_v.to_bits()),
+        "impl bytes for the F0402-2 probe no longer round-trip: {got2:?}"
     );
+    let routed2 = route_known_divergence(probe_v, &got2, &lines[2]);
+    if got2 == lines[2] {
+        // >=1.87 toolchain: impl digits == reference digits (both
+        // half-to-even). Nothing to route today, but the value must stay
+        // watched: Plan 02's fix must keep matching the reference here.
+        assert_eq!(
+            routed2, None,
+            "impl bytes match the reference yet something was routed: {got2:?}"
+        );
+    } else {
+        assert_eq!(
+            routed2,
+            Some(Finding::F0402_2),
+            "impl produced UNRECOGNIZED bytes: {got2:?} vs {:?} \u{2014} if Plan 02 \
+             fixed the tie-break, delete the router + this pin + the PROGRESS entry",
+            lines[2]
+        );
+    }
 }
