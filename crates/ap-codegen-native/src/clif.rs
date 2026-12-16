@@ -4566,6 +4566,42 @@ fn emit_typed_osr_body(
                     let zero_v = fb.ins().iconst(types::I64, 0);
                     store_ssa_temp(st_t.0, zero_v);
                     store_ssa_temp(val_t.0, r);
+                    // gh #415 (fix/415-reosr-dict) — THE TRANSFER-POINT STORE
+                    // LOSS, fixed byte-exact: on the EXTENDED route the
+                    // header's Branch (emitted below, into fast_b) can target
+                    // a NON-member block — the in-module BASELINE copy (the
+                    // leaf-10 whitelist does not admit the loop body's
+                    // StoreSubscript, so the build-shape region is
+                    // header-only and member_target routes the body edge to
+                    // baseline_blocks[body]). The baseline body re-loads the
+                    // loop variable from its CTX SLOT — but the raw seam's
+                    // contract drops the boxed val/st slot writes (the raw
+                    // smi lives in SSA only), so the slot holds the PREVIOUS
+                    // element. The baseline body then stored d[ks[i-1]] = ks[i-1]
+                    // (a silent no-op overwrite) while element i was consumed
+                    // and never stored: exactly ONE key lost per OSR'd loop,
+                    // at the transfer point (the gh #415 '3000 2999' repro).
+                    // Fix: on the extended route, write the produced value
+                    // AND st through h_store_smi (the boxed write-through the
+                    // non-raw h_iter_next face always performs) so ANY
+                    // baseline continuation sees the exact slot state. The
+                    // pure-typed route (all-member region) reads SSA and
+                    // ignores the slots, so the extra stores are dead there —
+                    // gated on extended_mode to keep the leaf-5/12 shapes'
+                    // hot path free of the two boxed stores. h_store_smi is
+                    // exact for every raw value the fast edge can carry
+                    // (bits 0..60 smi — the canonical from_i64 mint).
+                    if extended_mode {
+                        let fs = helpers["apjit_h_store_smi"];
+                        let sv = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + val_t.0) as i64);
+                        fb.ins().call(fs, &[ctx_ptr, sv, r]);
+                        let ss = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + st_t.0) as i64);
+                        fb.ins().call(fs, &[ctx_ptr, ss, zero_v]);
+                    }
                     if osr_head_rest.is_some() {
                         return Err(CodegenError::Verify(
                             "typed OSR region contains TWO IterNext head splits — finder bug"

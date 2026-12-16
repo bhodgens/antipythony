@@ -1015,6 +1015,33 @@ type HostOsrPoll = fn(fn_key: u64, header: u32) -> *const u8;
 
 static OSR_POLL_FN: std::sync::RwLock<Option<HostOsrPoll>> = std::sync::RwLock::new(None);
 
+/// gh #415 (fix/415-reosr-dict): the host-installed transfer recorder. The
+/// poll helper (below) calls it on every non-NULL poll answer (a transfer
+/// about to fire); ap-run records the (fn_key, header) pair in its
+/// OSR_TRANSFERRED set, which osr_registry_lookup consults to refuse a
+/// SECOND transfer of the same loop (the leaf-19 re-OSR Class-S break).
+/// Unwired (unit tests): a no-op — the gate simply never fires there.
+pub type HostOsrTransferred = fn(fn_key: u64, header: u32);
+
+static OSR_TRANSFERRED_FN: std::sync::RwLock<Option<HostOsrTransferred>> =
+    std::sync::RwLock::new(None);
+
+/// Install the host transfer recorder (ap-run calls once at JIT init).
+pub fn set_host_osr_transferred(f: Option<HostOsrTransferred>) {
+    if let Ok(mut g) = OSR_TRANSFERRED_FN.write() {
+        *g = f;
+    }
+}
+
+/// Record one about-to-fire transfer (called from h_osr_poll on a hit).
+pub fn note_osr_transferred(fn_key: u64, header: u32) {
+    if let Ok(g) = OSR_TRANSFERRED_FN.read() {
+        if let Some(f) = *g {
+            f(fn_key, header);
+        }
+    }
+}
+
 /// Install the host OSR-registry reader (ap-run calls once at JIT init).
 pub fn set_host_osr_poll(f: HostOsrPoll) {
     if let Ok(mut g) = OSR_POLL_FN.write() {
@@ -1055,6 +1082,17 @@ pub extern "C" fn h_osr_poll(_ctx: &mut ExecCtx, fn_key: i64, header: i64) -> i6
             "[OSRPOLL] fn_key={fn_key} header={header} hit={}",
             !entry.is_null()
         );
+    }
+    // gh #415 (fix/415-reosr-dict): a NON-NULL poll answer is a transfer
+    // about to happen. Record the (fn_key, header) pair so the registry's
+    // re-OSR gate (jit_hook::osr_registry_lookup) can refuse any SECOND
+    // transfer of the same loop — the leaf-19 re-OSR path loses one
+    // dict-store iteration per re-transfer (the '3000 2999' repro). The
+    // first transfer is untouched; the loop's later re-entries stay tier-0.
+    // The record rides the poll (not the registry) so the count reflects
+    // transfers that ACTUALLY fired, not entries merely installed.
+    if !entry.is_null() && std::env::var("APX_OSR_REENTRY").as_deref() != Ok("1") {
+        note_osr_transferred(fn_key.max(0) as u64, header.max(0) as u32);
     }
     usize_to_i64(entry)
 }

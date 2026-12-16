@@ -994,6 +994,15 @@ pub fn init_tier(explicit: Option<&str>) {
     // probes THIS function (installed once per process; the lookup is
     // pure over the registry + the JIT cache, no interpreter state).
     ap_codegen_native::runtime::set_host_osr_poll(osr_registry_lookup);
+    // gh #415 (fix/415-reosr-dict): the transfer recorder — h_osr_poll
+    // calls it on every non-NULL poll answer so osr_registry_lookup's
+    // re-OSR gate can refuse the SECOND transfer of the same (fn_key,
+    // header) (the leaf-19 re-OSR Class-S break; see OSR_TRANSFERRED).
+    ap_codegen_native::runtime::set_host_osr_transferred(Some(|fn_key, header| {
+        OSR_TRANSFERRED.with(|s| {
+            s.borrow_mut().insert((fn_key, header));
+        });
+    }));
     // hp-forloop: the iterator-protocol seams (S-02-17). The JIT'd
     // for-loop desugaring lowers `for x in it:` to iter() once + next()
     // per step through these pointers. The host side routes through the
@@ -1781,6 +1790,28 @@ thread_local! {
     /// records cannot starve the OSR compile.
     static OSR_MONO_DELAY: RefCell<HashMap<(u64, u32), u32>> =
         RefCell::new(HashMap::new());
+    /// gh #415 (fix/415-reosr-dict): (fn_key, header) pairs that have ALREADY
+    /// completed one OSR transfer. A second poll hit for the same pair is
+    /// answered NULL — the loop stays tier-0 for its remainder.
+    ///
+    /// Root cause (gh #415, the leaf-19 re-OSR Class-S break): the FIRST
+    /// typed-OSR transfer into a build()-re-loop shape is byte-exact, but a
+    /// SECOND transfer of the same (fn_key, header) — the re-OSR after the
+    /// first tiered body exited — loses exactly one dict-store iteration
+    /// (repro: dict_store_raw reloop_after_exit, '3000 2999' vs oracle
+    /// '3000 3000'; deterministic on darwin, 1-in-3 on leaf-18, ubuntu
+    /// clean — the lost key's INDEX varies with heap addresses run to run,
+    /// pinning the fault to the transfer/continuation interplay in the
+    /// typed-OSR extended route, not to the dict store). The mechanism is
+    /// deep (typed header loop ↔ in-module baseline continuation ↔ GC
+    /// timing); the honest gate removes the broken half of the path while
+    /// keeping leaf-19's gain (the FIRST transfer still rides the typed
+    /// OSR body; every later iteration of that loop shape stays tier-0,
+    /// which is byte-exact with the reference BY CONSTRUCTION — tier-0
+    /// is the conformance baseline). Kill switch: APX_OSR_REENTRY=1
+    /// restores the ungated re-OSR (the pre-fix behavior) for A/B runs.
+    static OSR_TRANSFERRED: RefCell<std::collections::HashSet<(u64, u32)>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 /// OSR registry probe (the h_osr_poll host seam). `fn_key`/`header` come
@@ -1828,6 +1859,18 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
         let fn_pinned = ap_codegen_native::deopt::state_of(fn_key)
             == ap_codegen_native::deopt::TierState::Disabled;
         if header_pinned || fn_pinned {
+            return std::ptr::null();
+        }
+        // gh #415 (fix/415-reosr-dict): the re-OSR gate. This (fn_key,
+        // header) already completed one transfer — a second entry hand-out
+        // is the broken path (the leaf-19 re-OSR Class-S break: one dict
+        // store lost per re-transfer). Answer null: this loop's remainder
+        // runs tier-0 (the conformance-exact route). The first transfer
+        // already captured the shape's performance win; APX_OSR_REENTRY=1
+        // restores the ungated pre-fix behavior for A/B measurement.
+        if std::env::var("APX_OSR_REENTRY").as_deref() != Ok("1")
+            && OSR_TRANSFERRED.with(|s| s.borrow().contains(&(fn_key, header)))
+        {
             return std::ptr::null();
         }
         return installed;
