@@ -662,3 +662,127 @@ osr_leaf10_pins), stdlib_modules 60/60, facenames_tiny 15/15,
 gc_differential 10/10, osr_gate 2/2, values corpus 53/53
 (AP_VALUES_BIN=this release). Kill-switch A/B byte-identical on every
 probe. Never pushed.
+
+
+## 11. Leaf (a) — bitwise typed OSR admission (2026-12-15, branch
+perf/osr-bitand, cut from origin/main @ 27a36cd3, release binary, cold
+single-call discipline, APX_SYNC_TIERUP unset, host load 4-6)
+
+LEAF (a) — BitAnd/BitOr/BitXor typed admission: **LANDED, byte-exact, the
+loop3d blocker is GONE and the shape lifts past CPython.** The typed op set
+widens to the bitwise family with the SAME overflow-exactness contract as
+Add/Sub/Mul — mechanically STRICTER, because bitwise ops are CLOSED on i64
+(band/bor/bxor cannot overflow; the two's-complement i64 result IS
+CPython's infinite-two's-complement result for any i64 operands), so the
+only exactness edge is the smi band: strict mode's common
+`check_smi_range_or_tail` tail now gates the bitwise result too
+(out-of-band → side-exit → boxed twin recomputes bigint-exact), and perf
+mode's full-i64 domain is exact by construction (no overflow op exists or
+is needed). Two sites changed: `region.rs::typed_binop` (+OP_BOR/OP_BXOR/
+OP_BAND — this automatically widens the region admission, the leaf-10
+boxed-call whitelist, AND typed_augop, which is defined as typed_binop) and
+`clif.rs::emit_typed_binop` (three plain band/bor/bxor arms). Shifts stay
+EXCLUDED (rhs-range guards are a different shape — LShift's unbounded
+result needs a pre-shift range argument, not a post-op band check); Pow,
+Div stay boxed (the #177 true-division rule unchanged). Admission still
+requires both operands unboxable, so bool/float/dict operands keep the
+boxed twin exactly as before.
+
+In-crate pins: tests/osr_bitand_pins.rs (7 tests — admission units
+incl. the shift-still-refused control, bitand/or/xor shape compiles,
+loop3d per-header answers, byte-exact mid-loop transfers at i=57 with
+negative-operand and continuation-state edges verified against live
+CPython 3.14). The tier1_tests pin `typed_binop_table_covers_arith_family`
+SUPERSEDED to the new boundary (bitops IN, shifts/Pow/Div OUT) —
+documented in-file.
+
+loop3d admission (the leaf-2 named blocker, resolved): headers 1 and 5
+(the two OUTER loops) now admit TYPED with the `n & 255` exit in the body;
+the innermost header (9) still refuses with the reason NAMED
+("no typed region contains the OSR header") — the innermost while is a
+degenerate 1-block body the region finder doesn't shape a region around;
+byte-exact boxed there, named, never silent.
+
+Byte-exact battery (probes/osrbitand_battery.py + .sh, fenced release
+binary): loop3d + bitops(or/xor/and chain) + negative-operand + 2^59-wide
+accumulator + intsum control — **CPython == typed == boxed == perf ==
+sync on EVERY config** (5 configs byte-identical vs
+/opt/homebrew/bin/python3.14).
+
+Counter proof: APX_TIER=adaptive on the loop3d bench shape prints
+`[OSR-TYPED] fn bench_mandel header 1/5/9 compiled (typed body)` and
+`[OSR-STATS] transfers=1`; with `APX_OSR_TYPED=0` zero OSR-TYPED lines
+(the boxed route serves the same transfer, byte-identical output).
+
+Measured (release binary, median of 3, identical-output precheck on every
+leg, RSS-watchdog run harness; the fence's 2s polling loop is NOT in these
+numbers):
+
+| shape (cold single-call) | typed OSR | boxed OSR | tier-0 | CPython 3.14 | typed/boxed | typed/CPython |
+| --- | --- | --- | --- | --- | --- | --- |
+| loop3d (3M inner iters, the campaign shape) | 0.088 | 0.599 | 0.912 | 0.174 | **6.8x faster** | **1.98x AHEAD** (was 0.30x / 3.38x BEHIND) |
+| intsum (3M while, control) | 0.088 | 0.505 | — | 0.169 | 5.7x faster | 1.9x ahead (unchanged parent behavior) |
+
+The leaf-14 loop3d row (3.38x behind, the consolidated geomean's named
+blocker) is CLOSED: same shape, same cold single-call discipline, now
+1.98x ahead of CPython 3.14.
+
+Gates on this branch: ap-codegen-native 241/241 (39 suites incl. the 7 new
+osr_bitand_pins; the 2 superseded tier1_tests pins re-pinned), stdlib_modules
+60/60, facenames_tiny 15/15, gc_differential 10/10, values corpus 53/53
+(AP_VALUES_BIN=this release). Kill-switch A/B byte-identical on every probe.
+Never pushed.
+
+## 12. Pricing (b) + (c) — honest, no code landed
+
+**(b) multi-loop re-OSR (polls at loop headers inside the typed body) —
+priced: SOUND SHAPE IDENTIFIED, MECHANISM COST = M, PAYOFF LIMITED.**
+The leaves-6/9/10 salvage falsified the naive design (a live poll whose
+fast arm OSR-by-calls the body's own entry grows one C-frame pair per
+iteration — stack overflow at n>=4k, lldb-proven). The sound shape the
+poll must take: the header poll inside a typed OSR body checks for an
+entry for a DIFFERENT (fn_key, header) key — loop 2's header — and if
+present CALLS IT (a call into a fresh JIT frame, exactly like the tier-1
+call seam), deopting INTO the in-module baseline only for a mismatched
+key; the re-entry never targets the frame already executing, so no
+per-iteration stack growth. Cost: one new poll arm in emit_typed_osr_body
+(lookup-by-other-key via the existing osr_registry_lookup), a header-key
+table threaded through the OSR ABI (the buf already carries loop_header;
+the body needs the fn's OTHER headers), plus thrash semantics per header
+(leaf-4's machine is already per-fn-key — needs a key widening to
+(fn_key, header) or a second word). Estimated diff M (~100-150 lines,
+clif.rs + osr.rs + jit_hook.rs), one new pin file. PAYOFF, honestly: the
+leaf-5/12 table shows twoloop typed 0.245 vs boxed 0.293 = only 1.2x,
+because loop 2 in the in-module baseline is ALREADY cheap relative to
+loop 1 typed — the second typed loop can recover at most ~15% on the
+2-equal-loop shape and proportionally less as loop bodies dominate.
+NOT a geomean lever; worth landing only with (a)-class admission work
+that makes loops 2+ actually lift. Recommend: defer behind any slice
+that raises the per-loop lift.
+
+**(c) module-frame promotion (smi_calls/widened_calls sit at MODULE level
+and never promote) — priced: OWNER-GATED, MECHANISM = M-L, HONEST RECOMMENDATION
+= DO NOT LAND AS OSR SCOPE.** Today `auto_promote_note_loop(fn_key)` never
+counts for the module frame BY DESIGN (fn_key == 0 = "never counts", the
+gh #362 rationale: the module frame runs ONCE per process — there is no
+second call to amortize a promotion into, and the PA-lite promotion path
+pins per-code-object tier that would then persist for the whole run). The
+leaf-10 verdict priced the def-wrapped shape honestly: loop-control typing
+buys ~3-5%; the per-call boxed seam dominates. For the MODULE-frame rows
+the arithmetic is worse: promoting the module frame to bytecode/tier-1
+would let the loop OSR (the leaf-10 admission consults), but the rows'
+cost is h_call per iteration — which OSR admission does NOT touch (the
+leaf-10 boxed calls stay boxed by design). Upper bound on the committed
+smi_calls row: the A-4/leaf-10 measurements put the same shape def-wrapped
+at 0.95-1.00x vs boxed — i.e. even WITH promotion, the leaf-10 mechanism
+delivers ~0-5% on it. The real lever for those rows is callee inlining or
+a boxed-call-cost reduction (both priced L, both outside this campaign's
+typed-OSR charter). Owner-call framing (per the gh #268 posture recorded
+in the leaf-10 verdict): module-frame promotion changes the PA-lite
+promotion POLICY (a process-global tier-pin semantic), not the OSR
+mechanism; landing it inside an OSR leaf would couple two independently
+gated decisions. Recommend: keep the harness-side fix (def-wrapped bench
+shapes) as the measuring instrument, file module-frame promotion as its
+own owner-gated policy leaf, and route the actual smi_calls/widened_calls
+perf work to the boxed-call-cost lever (inlined callees), NOT to OSR
+admission.

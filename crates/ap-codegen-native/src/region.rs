@@ -342,9 +342,9 @@ impl TypedRegion {
 }
 
 /// Whether one BinOp opcode has i64-native typed semantics (the +,-,*,
-/// floordiv/mod family; div-zero and range failures side-exit). Shifts and
-/// bitops are excluded from the v0 slice (rhs-range guards are subtler;
-/// they land behind a dedicated probe later).
+/// floordiv/mod family plus the bitwise &,|,^ family; div-zero and range
+/// failures side-exit). Shifts are excluded from the v0 slice (rhs-range
+/// guards are subtler; they land behind a dedicated probe later).
 ///
 /// Issue #177: `OP_DIV` (Python `/`) is EXCLUDED. CPython `/` is always
 /// true division (S-01-6): `7 / 2 == 3.5`, never the truncated integer
@@ -353,10 +353,31 @@ impl TypedRegion {
 /// OP_DIV => TrueDiv` → `true_div_int_int`) owns int/int `/` and is
 /// CPython-exact. Admitting Div here made the tier-1 fast path silently
 /// return an Int where CPython returns a Float.
+///
+/// fused-loop leaf (osr-bitand): the bitwise family joins the typed op
+/// set with the SAME exactness contract as Add/Sub/Mul. Bitwise ops are
+/// CLOSED on i64 (band/bor/bxor cannot overflow), and for i64 operands
+/// Rust's two's-complement result IS CPython's infinite-two's-complement
+/// result — so the only exactness edge is the smi BAND in strict mode,
+/// which the common `check_smi_range_or_tail` tail already owns
+/// (out-of-band result → side-exit → boxed twin recomputes bigint-exact;
+/// perf mode runs the full i64 domain where the result is exact by
+/// construction). Admission additionally requires both operands
+/// unboxable (region.rs `block_eligible`), so bool/float/dict operands
+/// keep the boxed twin exactly as today. Motivating shape: loop3d's
+/// `n & 255` accumulator exit (leaf-2 honest negative — BitAnd poisoned
+/// the inner-loop blocks and the typed OSR route refused admission).
 pub fn typed_binop(code: i64) -> bool {
     matches!(
         code,
-        rt::OP_ADD | rt::OP_SUB | rt::OP_MUL | rt::OP_FLOORDIV | rt::OP_MOD
+        rt::OP_ADD
+            | rt::OP_SUB
+            | rt::OP_MUL
+            | rt::OP_FLOORDIV
+            | rt::OP_MOD
+            | rt::OP_BOR
+            | rt::OP_BXOR
+            | rt::OP_BAND
     )
 }
 

@@ -214,9 +214,15 @@ fn typed_binop_table_covers_arith_family() {
     );
     assert!(typed_binop(rt::OP_FLOORDIV));
     assert!(typed_binop(rt::OP_MOD));
-    // Shifts/bitops excluded from the v0 slice.
+    // fused-loop leaf (osr-bitand): the bitwise family JOINS the typed set
+    // (closed on i64, smi-range gate owns strict-mode exactness — the
+    // loop3d `n & 255` admission blocker). Shifts stay EXCLUDED (rhs-range
+    // guards land behind a dedicated probe later); Pow stays boxed.
+    assert!(typed_binop(rt::OP_BAND));
+    assert!(typed_binop(rt::OP_BOR));
+    assert!(typed_binop(rt::OP_BXOR));
     assert!(!typed_binop(rt::OP_LSHIFT));
-    assert!(!typed_binop(rt::OP_BAND));
+    assert!(!typed_binop(rt::OP_RSHIFT));
     assert!(!typed_binop(rt::OP_POW));
 }
 

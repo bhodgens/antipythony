@@ -4980,6 +4980,26 @@ fn emit_typed_binop(
                 r
             }
         }
+        BinOp::BitOr => {
+            // fused-loop leaf (osr-bitand): bitwise ops are CLOSED on i64 —
+            // band/bor/bxor cannot overflow, and the two's-complement i64
+            // result equals CPython's infinite-two's-complement result for
+            // any i64 operands. Perf mode: plain band/bor/bxor, exact by
+            // construction (no overflow op exists or is needed).
+            // Strict mode: the common smi-range tail below catches any
+            // out-of-band result → boxed twin recomputes bigint-exact.
+            fb.ins().bor(va, vb)
+        }
+        BinOp::BitXor => {
+            // Same closed-on-i64 argument as BitOr (see above).
+            fb.ins().bxor(va, vb)
+        }
+        BinOp::BitAnd => {
+            // Same closed-on-i64 argument as BitOr (see above). The
+            // motivating shape: loop3d's `total += n & 255` accumulator
+            // exit (leaf-2 honest negative).
+            fb.ins().band(va, vb)
+        }
         BinOp::FloorDiv => {
             // Zero divisor raises in Python — the TWIN owns that path.
             // Guard BEFORE dividing (sdiv would trap the process).
