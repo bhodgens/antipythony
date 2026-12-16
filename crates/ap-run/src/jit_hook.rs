@@ -1892,7 +1892,25 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
     // The driver requires an Arc'd completion consumer; enqueue with a
     // fresh in-flight set seeded from our requested keys.
     let mut in_flight = OSR_REQUESTED.with(|s| s.borrow().clone());
-    let sent = driver.request_osr(fn_key, &je.cfg.name, header, je.cfg.clone(), &mut in_flight);
+    // fused-loop leaf 19 (the D4 snapshot-at-enqueue discipline): FREEZE
+    // the feedback cells on THIS (mutator/enqueueing) thread — the compiler
+    // thread never reads live cells, and compile_osr_entry_typed's typed
+    // admission probes (mono_dict_int_site / the infer DictGet typing arm)
+    // consume exactly this slice. The snapshot rides the same
+    // CompileRequest the tier-1 route uses (`snapshots`), zero new
+    // surfaces. Byte-exact: the entries the typed admission refuses
+    // (no hot dict site) compile identically to the pre-leaf boxed
+    // fallback.
+    let osr_snapshots: Vec<ap_codegen_native::feedback::CellSnapshot> =
+        je.jit.feedback_cells.iter().map(|c| c.snapshot()).collect();
+    let sent = driver.request_osr(
+        fn_key,
+        &je.cfg.name,
+        header,
+        je.cfg.clone(),
+        osr_snapshots,
+        &mut in_flight,
+    );
     OSR_REQUESTED.with(|s| *s.borrow_mut() = in_flight);
     let _ = sent;
     // fused-loop leaf 12 (FIRST-POLL INSTALL, cold shape): the A-4 harness's

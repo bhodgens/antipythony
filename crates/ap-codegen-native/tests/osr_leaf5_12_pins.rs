@@ -308,7 +308,7 @@ fn fill_range_transfer(
 #[test]
 fn leaf5_typed_osr_compiles_for_range_header() {
     let (cfg, header, _plan, _num_slots) = for_range_header();
-    let entry = compile_osr_entry_typed(&cfg, header, 91)
+    let entry = compile_osr_entry_typed(&cfg, header, 91, &[])
         .expect("leaf 5: the for-range head chain must ADMIT the typed OSR route");
     assert!(!entry.ptr.is_null());
     assert_eq!(entry.header, header);
@@ -351,7 +351,7 @@ fn leaf5_typed_osr_byte_exact_vs_boxed_and_baseline_mid_transfer() {
     // fresh cursor (5) — the comparison is byte-for-byte on identical
     // iterator state.
     let _stepper_t = install_range_stepper_mid(n, 5);
-    let typed = compile_osr_entry_typed(&cfg, header, 91).expect("typed OSR compiles");
+    let typed = compile_osr_entry_typed(&cfg, header, 91, &[]).expect("typed OSR compiles");
     let typed_ret = run_osr_transfer(typed.ptr, &buf, num_slots);
 
     let both_smi_45 = |v: &Value| matches!(v, Value::Int(ap_obj::Int::Smi(45)));
@@ -378,7 +378,7 @@ fn leaf5_typed_osr_exhaustion_routes_baseline_exit_edge() {
     let (cfg, header, plan, num_slots) = for_range_header();
     let n = 10i64;
     let _stepper = install_range_stepper(n);
-    let typed = compile_osr_entry_typed(&cfg, header, 92).expect("typed OSR compiles");
+    let typed = compile_osr_entry_typed(&cfg, header, 92, &[]).expect("typed OSR compiles");
     let mut buf = OsrTransferBuffer::zeroed();
     fill_range_transfer(&mut buf, &plan, n, 0);
     buf.loop_header = header.0;
@@ -402,7 +402,7 @@ fn leaf5_typed_osr_non_raw_step_falls_back_exact() {
     // value. Byte-exactness of the pair is the pin.
     let _seam = SEAM_LOCK.lock().unwrap();
     let (cfg, header, plan, num_slots) = for_range_header();
-    let typed = compile_osr_entry_typed(&cfg, header, 93).expect("typed OSR compiles");
+    let typed = compile_osr_entry_typed(&cfg, header, 93, &[]).expect("typed OSR compiles");
     let boxed = compile_osr_entry(&cfg, header).expect("boxed OSR compiles");
     let mut buf = OsrTransferBuffer::zeroed();
     fill_range_transfer(&mut buf, &plan, 10, 5);
@@ -451,7 +451,7 @@ fn leaf12_two_loop_headers_both_osr_eligible() {
     // point skips ALL pre-header state, so loop 2's entry no longer needs
     // to re-run loop 1's head — the prefix route is gone entirely).
     for h in &headers {
-        let entry = compile_osr_entry_typed(&cfg, *h, 94)
+        let entry = compile_osr_entry_typed(&cfg, *h, 94, &[])
             .unwrap_or_else(|e| panic!("typed OSR for header {h:?} must compile: {e:?}"));
         assert_eq!(entry.header, *h);
     }
@@ -508,7 +508,7 @@ fn leaf12_call_body_still_refuses_fail_closed() {
     // switch (APX_OSR_BOXED_CALL=0), pinned in tests/osr_leaf10_pins.rs
     // (leaf10_kill_switch_refuses). The leaf-12 note above ("adds NO new
     // admission") stays true OF LEAF 12 itself.
-    let compiled = compile_osr_entry_typed(&cfg, header, 95);
+    let compiled = compile_osr_entry_typed(&cfg, header, 95, &[]);
     assert!(
         compiled.is_ok(),
         "leaf-10: the Call-bearing body admits through the extended route"

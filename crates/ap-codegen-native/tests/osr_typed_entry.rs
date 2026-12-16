@@ -136,7 +136,7 @@ fn intsum_header_and_plan() -> (
 #[test]
 fn typed_osr_compiles_for_intsum_header() {
     let (cfg, header, _plan, _num_slots) = intsum_header_and_plan();
-    let entry = compile_osr_entry_typed(&cfg, header, 77).expect("typed OSR compiles");
+    let entry = compile_osr_entry_typed(&cfg, header, 77, &[]).expect("typed OSR compiles");
     assert!(!entry.ptr.is_null());
     assert_eq!(entry.header, header);
 }
@@ -160,7 +160,7 @@ fn typed_osr_byte_exact_vs_boxed_and_baseline_intsum() {
     let boxed = compile_osr_entry(&cfg, header).expect("boxed OSR compiles");
 
     // The route under test: the TYPED OSR entry.
-    let typed = compile_osr_entry_typed(&cfg, header, 77).expect("typed OSR compiles");
+    let typed = compile_osr_entry_typed(&cfg, header, 77, &[]).expect("typed OSR compiles");
 
     // Mid-loop transfer state: locals = [total=10, i=5] in LocalId order
     // (n lives at the param slot, transferred as a LOCAL by the plan —
@@ -275,7 +275,7 @@ fn typed_osr_refuses_non_int_body_fail_closed() {
         // tests/osr_leaf10_pins.rs (leaf10_kill_switch_refuses). The
         // route must COMPILE here and the emitted body must be the
         // boxed-call extended shape.
-        let r = match compile_osr_entry_typed(&cfg, *header, 77) {
+        let r = match compile_osr_entry_typed(&cfg, *header, 77, &[]) {
             Ok(_) => true,
             Err(e) => panic!(
                 "leaf-10: the Call-bearing body admits through the extended boxed-call route: {e:?}"

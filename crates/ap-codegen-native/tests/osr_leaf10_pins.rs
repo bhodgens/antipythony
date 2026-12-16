@@ -143,7 +143,7 @@ fn leaf10_admission_and_transfer_byte_exact() {
     // The OSR live set is transferable; the typed entry compiles.
     let plan = osr_plan_resolved(&func, header).expect("eligible");
     assert!(!plan.locals.is_empty());
-    let typed = compile_osr_entry_typed(&func, header, 4242).expect("typed compiles");
+    let typed = compile_osr_entry_typed(&func, header, 4242, &[]).expect("typed compiles");
     drop(_g);
 
     // Mid-loop transfer: locals in LocalId order — n(1)=20, acc(2)=0,
@@ -181,7 +181,7 @@ fn leaf10_kill_switch_refuses() {
     std::env::set_var("APX_OSR_BOXED_CALL", "0");
     let func = lowered("bench_calls", CALLLOOP);
     let header = loop_headers(&func)[0];
-    let err = match compile_osr_entry_typed(&func, header, 7) {
+    let err = match compile_osr_entry_typed(&func, header, 7, &[]) {
         Err(e) => e,
         Ok(_) => panic!("kill switch must refuse the extended route"),
     };
@@ -203,7 +203,7 @@ fn leaf10_wide_const_arg_exact() {
     let ext = region::find_boxed_call_region(&func, header.0).expect("wide-arg shape must admit");
     assert!(ext.contains(header.0));
     assert_eq!(ext.entry.0, header.0);
-    let typed = compile_osr_entry_typed(&func, header, 99).expect("typed compiles");
+    let typed = compile_osr_entry_typed(&func, header, 99, &[]).expect("typed compiles");
     drop(_g);
     let plan = osr_plan_resolved(&func, header).expect("eligible");
     let mut ctx = ctx_with_slots(&func, &[(1, 3), (2, 0), (3, 0)]);
@@ -242,7 +242,7 @@ fn leaf10_deep_n_stays_no_re_entry() {
     let func = lowered("bench_calls", CALLLOOP);
     let header = loop_headers(&func)[0];
     let _g = ENV_LOCK.lock().unwrap();
-    let _typed = compile_osr_entry_typed(&func, header, 555).expect("typed compiles");
+    let _typed = compile_osr_entry_typed(&func, header, 555, &[]).expect("typed compiles");
     drop(_g);
     let plan = osr_plan_resolved(&func, header).expect("transferable");
     assert!(!plan.locals.is_empty());
