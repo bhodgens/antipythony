@@ -18473,17 +18473,28 @@ fn build_time(_i: &crate::frame::Interpreter) -> Value {
         }
     }
     ns_const(&ns, "timezone", i(0));
-    ns_const(&ns, "CLOCK_MONOTONIC", i(6));
-    ns_const(&ns, "CLOCK_REALTIME", i(0));
-    // gh #210: CLOCK_* ids are the darwin clock services the runtime reads
-    // (matches CPython-darwin timemodule.c values). tz faces seed from the
-    // live libc band so import-time tzname matches the reference process.
-    ns_const(&ns, "CLOCK_MONOTONIC_RAW", i(4));
-    ns_const(&ns, "CLOCK_MONOTONIC_RAW_APPROX", i(5));
-    ns_const(&ns, "CLOCK_PROCESS_CPUTIME_ID", i(12));
-    ns_const(&ns, "CLOCK_THREAD_CPUTIME_ID", i(16));
-    ns_const(&ns, "CLOCK_UPTIME_RAW", i(8));
-    ns_const(&ns, "CLOCK_UPTIME_RAW_APPROX", i(9));
+    // gh #210: CLOCK_* ids are platform bands (gh #396 pattern). Darwin:
+    // timemodule.c darwin clock services (6/0/4/5/12/16/8/9). Linux glibc:
+    // REALTIME=0 MONOTONIC=1 PROCESS_CPUTIME=2 THREAD_CPUTIME=3 MONOTONIC_RAW=4
+    // BOOTTIME=7 - and the *_APPROX + UPTIME_RAW ids are darwin-only (getattr
+    // must AttributeError on linux; run 49725256387).
+    if cfg!(target_os = "macos") {
+        ns_const(&ns, "CLOCK_MONOTONIC", i(6));
+        ns_const(&ns, "CLOCK_REALTIME", i(0));
+        ns_const(&ns, "CLOCK_MONOTONIC_RAW", i(4));
+        ns_const(&ns, "CLOCK_MONOTONIC_RAW_APPROX", i(5));
+        ns_const(&ns, "CLOCK_PROCESS_CPUTIME_ID", i(12));
+        ns_const(&ns, "CLOCK_THREAD_CPUTIME_ID", i(16));
+        ns_const(&ns, "CLOCK_UPTIME_RAW", i(8));
+        ns_const(&ns, "CLOCK_UPTIME_RAW_APPROX", i(9));
+    } else {
+        ns_const(&ns, "CLOCK_REALTIME", i(0));
+        ns_const(&ns, "CLOCK_MONOTONIC", i(1));
+        ns_const(&ns, "CLOCK_PROCESS_CPUTIME_ID", i(2));
+        ns_const(&ns, "CLOCK_THREAD_CPUTIME_ID", i(3));
+        ns_const(&ns, "CLOCK_MONOTONIC_RAW", i(4));
+        ns_const(&ns, "CLOCK_BOOTTIME", i(7));
+    }
     ns_const(&ns, "_STRUCT_TM_ITEMS", i(11));
     {
         let (names, dayl, altz, timez) = tz_band_values();
