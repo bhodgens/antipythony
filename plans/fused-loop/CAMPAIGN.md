@@ -1081,3 +1081,19 @@ new osr_leaf18_pins), ap-run lib 36/36, stdlib_modules_differential
 60/60, classes_differential 37/37, osr_gate 2/2, gc_differential 10/10,
 values corpus 53/53 (AP_VALUES_BIN at this target dir). Never pushed
 (parent lands).
+
+
+## 16. Slice 6 closure (2026-12-16, branch fused-loop-slice6 @ b8825bcf, landed main)
+
+HONEST-NEGATIVE confirmed with live pins (fl6_gen_route_differential 3/3): generator bodies never reach ANY
+compiled tier at this tip. Blockers verified by code reading AND pinned: (1) call_function early-returns
+start_generator BEFORE effective_tier (interp.rs ~13419 vs ~13648); (2) gen_fiber_body runs exec_block
+directly, never a JIT entry; (3) cfg lowerer has no Expr::Yield arm (Unsupported lower-reject live).
+Counter-proof: gen adaptive compiles=0 transfers=0 vs intsum control compiles=1 transfers=1 under identical
+env. Bench: gen 0.22s typed==boxed vs CPython 0.04s (5.5x behind); intsum control 44x/10x (parent intact).
+Byte-exact all 6 routes x for-range and while yield loops.
+
+Prerequisites (each leaf-sized, revisit conditions - not scheduled): (1) cfg Yield-lowering arm +
+transform_generator frame spill/reload pass; (2) fiber-body dispatch seam (gen_fiber_body ->
+jit_call_body-equivalent, GenInput/GenOutput round-trip at h_suspend); (3) then region admission
+(Suspend as region exit). Evidence: gh #365 comment 7784496051.
