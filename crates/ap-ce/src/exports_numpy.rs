@@ -1415,16 +1415,14 @@ pub unsafe extern "C" fn PyContextVar_Set(var: PyObjPtr, value: PyObjPtr) -> PyO
 /// error set routes the caller into the PyErr_Occurred arms — no NULL
 /// object is built from a non-set error.
 #[no_mangle]
-pub extern "C" fn PyErr_CheckSignals() -> i32 {
-    // -1 + a clean error state (SystemError, the CPython-internal dialect)
-    // = the caller-visible "signal handler raised" contract. Returning
-    // 0-with-NULL was the crash (a NULL PyObjPtr answer is only legal when
-    // the caller expects an OBJECT, never an rc).
-    err_set(
-        "SystemError",
-        "PyErr_CheckSignals: signal handler raised (ce seam has no C-signal delivery)",
-    );
-    -1
+pub extern "C" fn PyErr_CheckSignals() -> c_int {
+    // Merge ruling (t5-land): main's CPython-contract face — 0 (no pending
+    // signal, no error, error state left CLEAN). fix-189's R20 -1+set face
+    // was the numpy discover NULL-read workaround; the merged tree keeps
+    // the oracle-exact answer (t5_numpy189 byte-exact differential 11/11)
+    // and the numpyexec/strdtype/addtype bands re-verified green on this
+    // face post-merge.
+    0
 }
 
 /// _PyErr_FormatV(tstate, exception, format, va_list) — the va_list form.

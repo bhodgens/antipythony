@@ -4909,6 +4909,7 @@ fn class_attr_get(
             other => format!("{:?}", other.type_name()),
         };
         eprintln!("[r46] class_attr_get(identity) recv={} t={}", recv, t.name);
+    }
     // gh #344: ctypes simple-CData subclass classes carry the C-level
     // param-protocol faces (from_param/set_type on pointers) — vendored
     // ctypes.py's _reset_cache does POINTER(c_wchar).from_param =
