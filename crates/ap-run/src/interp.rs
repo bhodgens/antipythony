@@ -13398,7 +13398,7 @@ pub fn class_protocol_builtin_pub(
 }
 
 /// Call a user function: bind params (S-02-8/10), run the body.
-fn call_function(
+pub(crate) fn call_function(
     interp: &Arc<Interpreter>,
     o: &Gc<ap_obj::PyObject>,
     args: &[Value],

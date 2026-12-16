@@ -24757,6 +24757,12 @@ fn gzip_payload(data: &[u8]) -> Option<&[u8]> {
 //     is excluded (needs-redesign per the leaf brief) — kept as a name that
 //     raises OSError so selectors._can_use('kqueue') falls through to poll,
 //     which mirrors the previous shim's HAS_KQUEUE=False contract.
+//     LINUX DISPOSITION (gh #410): CPython-linux ships NO kqueue face at all
+//     (select.kqueue raises AttributeError; selectors.DefaultSelector is
+//     EpollSelector — container-oracle-probed) and this module matches by
+//     construction: the kqueue/kevent types are minted only under
+//     cfg(target_os = "macos") and none of the KQ_* constants exist on the
+//     linux band, so attribute access fails exactly like the reference.
 // Adapted from RustPython vm/stdlib/select.rs error-taxonomy approach (MIT);
 // the poll table itself is a direct libc::poll implementation.
 // ===========================================================================
@@ -24819,13 +24825,30 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     // kqueue constants: darwin only (selectors.py probes the names at import;
     // linux CPython's select module ships none of these). Values are the
     // stable Darwin ABI (sys/event.h), byte-verified vs CPython 3.14.7.
-    // POLL* extended names + PIPE_BUF exist on BOTH darwin and linux CPython.
+    // gh #410: the POLL* band below is PLATFORM-SPLIT (same class as the
+    // gh #396 signal bands). POLLRDNORM/POLLRDBAND share their values
+    // (64/128) on darwin and linux; POLLWRNORM/POLLWRBAND/PIPE_BUF do NOT
+    // (darwin sys/poll.h: 4/256/512 — POLLWRNORM mirrors POLLOUT; linux
+    // asm-generic posix_poll.h + limits.h: 256/512/4096) and linux adds
+    // POLLMSG 1024 / POLLRDHUP 8192. The shared band previously served the
+    // darwin values everywhere (ubuntu run 49732564652: PIPE_BUF 512 vs the
+    // reference 4096, POLLWRNORM 4 vs 256, POLLWRBAND 256 vs 512, and the
+    // linux-only rows missing). Linux band verified live vs CPython 3.14 in
+    // the python:3.14-slim container (dir(select) band byte-identical).
+    for (k, v) in [("POLLRDNORM", 64), ("POLLRDBAND", 128)] {
+        ns_const(&ns, k, i(v));
+    }
+    #[cfg(target_os = "macos")]
+    for (k, v) in [("POLLWRNORM", 4), ("POLLWRBAND", 256), ("PIPE_BUF", 512)] {
+        ns_const(&ns, k, i(v));
+    }
+    #[cfg(not(target_os = "macos"))]
     for (k, v) in [
-        ("POLLRDNORM", 64),
-        ("POLLRDBAND", 128),
-        ("POLLWRNORM", 4),
-        ("POLLWRBAND", 256),
-        ("PIPE_BUF", 512),
+        ("POLLWRNORM", 256),
+        ("POLLWRBAND", 512),
+        ("POLLMSG", 1024),
+        ("POLLRDHUP", 8192),
+        ("PIPE_BUF", 4096),
     ] {
         ns_const(&ns, k, i(v));
     }

@@ -41,6 +41,15 @@ pub enum TypeTag {
     /// `for k in d: n += 1` bench shape). Nothing else writes this tag,
     /// so the (IntI64, IterVal) Mono pair is unambiguous.
     IterVal = 7,
+    /// fused-loop leaf 18 marker tag (never produced by `TypeTag::of`,
+    /// the IterVal precedent): the FIRST tag a Call site records when the
+    /// callee slot held a plain def-shaped function object (ObjKind::
+    /// Function / BuiltinFn-with-fn_id). Only h_call writes this tag, so
+    /// the (Func, Other) Mono pair unambiguously means "a call site whose
+    /// warmup traffic was all def-shaped callees" — the mono-call
+    /// admission signal. The emitter's mono lane still re-checks the
+    /// callee KIND per call (the tag is admission evidence, not a guard).
+    Func = 8,
 }
 
 impl TypeTag {
@@ -79,6 +88,7 @@ impl TypeTag {
             5 => TypeTag::Str,
             6 => TypeTag::Dict,
             7 => TypeTag::IterVal,
+            8 => TypeTag::Func,
             _ => TypeTag::Other,
         }
     }

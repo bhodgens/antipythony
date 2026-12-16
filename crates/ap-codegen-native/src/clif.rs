@@ -681,6 +681,10 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // identical and the bug hid).
         "apjit_h_compare" => &[0, 0, 0, 0], // op, a, b, dst
         "apjit_h_call" => &[0, 0, 0, 0, 0],
+        // fused-loop leaf 18: the mono-call fast lane — IDENTICAL operand
+        // shape to h_call (slot, callee, arg_start, argc, dst) so the
+        // emitter arm is a pure face swap.
+        "apjit_h_call_mono" => &[0, 0, 0, 0, 0],
         "apjit_h_unaryop" => &[0, 0, 0],
         "apjit_h_truthy" | "apjit_h_load_local" | "apjit_h_store_local" => &[0, 0],
         "apjit_h_load_global" => &[0, 0, 0],
@@ -800,6 +804,9 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_load_attr", h_load_attr as *const u8),
         ("apjit_h_store_attr", h_store_attr as *const u8),
         ("apjit_h_call", h_call as *const u8),
+        // fused-loop leaf 18: the mono-call fast lane (same operand shape
+        // as h_call; ap-run owns the implementation + its bail arm).
+        ("apjit_h_call_mono", h_call_mono as *const u8),
         ("apjit_h_print", h_print as *const u8),
         ("apjit_h_push_exc", h_push_exc as *const u8),
         ("apjit_h_pop_exc", h_pop_exc as *const u8),
@@ -4359,7 +4366,30 @@ fn emit_typed_osr_body(
                             let a2 = fb.ins().iconst(types::I64, (func.num_locals + a.0) as i64);
                             fb.ins().call(stage, &[ctx_ptr, a1, a2]);
                         }
-                        let f = helpers["apjit_h_call"];
+                        // fused-loop leaf 18: the MONO-CALL arm. When the
+                        // site's feedback snapshot admits (Mono(Func, _) —
+                        // region::mono_call_site; the kill switch
+                        // APX_OSR_MONO_CALL=0 refuses inside that probe),
+                        // emit apjit_h_call_mono instead of the plain
+                        // boxed face. The helper re-checks the callee's
+                        // kind per call and bails to the EXACT h_call
+                        // route on any edge the plain route would serve
+                        // (non-def callee, kwargs-bearing shapes never
+                        // lower here, exceptions) — so the arm is sound
+                        // under post-compile polymorphism and the boxed
+                        // face stays the twin. Same slot ids, same
+                        // staging discipline: the arg area and the site
+                        // id are IDENTICAL to the h_call emission (the
+                        // feedback cells stay aligned either way).
+                        let mono = crate::region::mono_call_site(func, inst);
+                        if std::env::var("APX_MONO_CALLDBG").is_ok() {
+                            eprintln!("[MONO-CALL] site {} mono={}", site_id, mono);
+                        }
+                        let f = if mono {
+                            helpers["apjit_h_call_mono"]
+                        } else {
+                            helpers["apjit_h_call"]
+                        };
                         let a0 = fb.ins().iconst(types::I64, site_id as i64);
                         let a1 = fb
                             .ins()
