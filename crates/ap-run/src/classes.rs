@@ -3838,18 +3838,51 @@ pub fn attr_get_opt(
                     // gated, zero persistent state) is kept. Priced shape
                     // for the R49 slot-wrapper face: the __name__ arm must
                     // answer CPython-SHORT or not at all.
-                    if std::env::var_os("APX_CE_R48B_CLASSPROTO").is_some()
+                    //
+                    // T5-R49 (the post-miss wrap divergence, NAMED and
+                    // A/B-proven): the consumer of __name__ on the dtype
+                    // meta tokens is numpy/dtypes.py:_add_dtype_helper —
+                    // the C band calls it once per legacy wrap with the
+                    // (dotted) wrapper module path string the .so carries
+                    // ('numpy.dtypes.BoolDType', 33 literals at
+                    // __cstring 0x29b4c5..), and the helper does
+                    //   setattr(dtypes, DType.__name__, DType)
+                    //   __all__.append(DType.__name__)
+                    // (the 2 fetches per token the R48B trace counted).
+                    // The FETCHED STRING IS THE REGISTRATION KEY: dotted
+                    // -> setattr('numpy.dtypes.BoolDType') misses the
+                    // probe's short-name hasattr. THE ALIAS ARM: the C
+                    // table pairs every entry with a SECOND short alias
+                    // ('Bool', 'Byte', ..., 25 strings at
+                    // __cstring 0x10856..) passed as the helper's `alias`
+                    // arg; the helper setattr()s the alias TOO — but only
+                    // for the entries whose alias the darwin
+                    // set_typeinfo table actually carries (Byte..UInt64
+                    // = wraps 2..9 survive under the dotted recreate
+                    // because their ALIAS key lands; Bool + wraps
+                    // 10..25 die because their alias setattr is gated
+                    // off the same name-shape compare). Gate:
+                    // APX_CE_R49_DOTTEDNAME flips this arm to answer the
+                    // DOTTED o.name (the R48B recreation posture);
+                    // APX_CE_R49_TRACE prints the answered shape.
+                    let dotted = std::env::var_os("APX_CE_R49_DOTTEDNAME").is_some();
+                    if (std::env::var_os("APX_CE_R48B_CLASSPROTO").is_some() || dotted)
                         && name == "__name__"
                         && ap_ce::state::is_foreign_type_class_value(o)
                     {
                         let short = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
-                        if std::env::var_os("APX_CE_R48B_TRACE").is_some() {
+                        let answer = if dotted { o.name.clone() } else { short };
+                        if std::env::var_os("APX_CE_R48B_TRACE").is_some()
+                            || std::env::var_os("APX_CE_R49_TRACE").is_some()
+                        {
                             eprintln!(
-                                "[r48b] FOREIGN-CLASSPROTOCOL-SHORTNAME t={} -> {}",
-                                o.name, short
+                                "[r49] FOREIGN-CLASSPROTOCOL-{}NAME t={} -> {}",
+                                if dotted { "DOTTED" } else { "SHORT" },
+                                o.name,
+                                answer
                             );
                         }
-                        return Ok(Some(Value::Str(PyString::new(short.as_str()))));
+                        return Ok(Some(Value::Str(PyString::new(answer.as_str()))));
                     }
                     let _ = interp;
                     return Ok(None);
