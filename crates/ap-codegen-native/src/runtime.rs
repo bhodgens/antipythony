@@ -589,6 +589,63 @@ pub extern "C" fn h_call(
     }
 }
 
+// ---------------------------------------------------------------------------
+// fused-loop leaf 18: the MONO-CALL fast lane.
+//
+// The host seam type ap-run installs at JIT init (the AUGOP_FN precedent:
+// codegen cannot depend on ap-run, so the lane rides a fn-pointer seam).
+// The lane receives the SAME operands h_call's host body (jit_call) gets,
+// PLUS the feedback slot so it can read/record the CallIC cell. Contract:
+//   * the lane serves ONLY def-shaped callees it can dispatch through its
+//     cached per-fn_id plan; ANY other callee value (or an unwired plan
+//     edge) must be served by the lane's own bail arm, which routes the
+//     EXACT jit_call body — byte-identical to the plain h_call face;
+//   * exceptions park through the same pending_exc discipline h_call uses.
+// The UNWIRED default (unit tests, AOT pre-init) delegates to h_call
+// verbatim — byte-identical to the pre-leaf-18 behavior by construction.
+// ---------------------------------------------------------------------------
+/// Host mono-call lane (ap-run's jit_call_mono route).
+pub type HostCallMono = fn(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    callee_slot: u32,
+    arg_start: u32,
+    argc: u32,
+    dst_slot: u32,
+) -> Result<(), ap_obj::PyException>;
+
+static CALL_MONO_FN: std::sync::RwLock<Option<HostCallMono>> = std::sync::RwLock::new(None);
+
+/// Install the host mono-call lane (ap-run calls once at JIT init).
+pub fn set_host_call_mono(f: Option<HostCallMono>) {
+    if let Ok(mut g) = CALL_MONO_FN.write() {
+        *g = f;
+    }
+}
+
+/// The extended-route mono-call face. Same operand shape as `h_call`
+/// (the emitter arm is a pure face swap). Unwired → the exact `h_call`
+/// body (byte-identical twin).
+#[export_name = "apjit_h_call_mono"]
+pub extern "C" fn h_call_mono(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    callee: u32,
+    arg_start: u32,
+    argc: u32,
+    dst: u32,
+) -> HelperStatus {
+    let lane = CALL_MONO_FN.read().ok().and_then(|g| *g);
+    match lane {
+        Some(f) => match f(ctx, slot, callee, arg_start, argc, dst) {
+            Ok(()) => 0,
+            Err(e) => park_exc(ctx, e),
+        },
+        // Unwired (unit tests / AOT pre-init): the exact h_call route.
+        None => h_call(ctx, slot, callee, arg_start, argc, dst),
+    }
+}
+
 /// print() fast path used by the hello-world parity probe: str() the value
 /// (ap_obj::ops::to_str — C-18 rendering through the ap-obj surface) and
 /// append to ctx.out; the host flushes.
