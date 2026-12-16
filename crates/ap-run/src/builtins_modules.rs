@@ -24812,13 +24812,30 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     // kqueue constants: darwin only (selectors.py probes the names at import;
     // linux CPython's select module ships none of these). Values are the
     // stable Darwin ABI (sys/event.h), byte-verified vs CPython 3.14.7.
-    // POLL* extended names + PIPE_BUF exist on BOTH darwin and linux CPython.
+    // POLL* extended names + PIPE_BUF exist on BOTH darwin and linux CPython,
+    // but the VALUES are the platform's poll.h ABI (CPython select.c reads
+    // them from the headers at build time):
+    //   - darwin: PIPE_BUF 512, POLLWRNORM 4 (== POLLOUT), POLLWRBAND 256;
+    //     no POLLMSG/POLLRDHUP (run/ec995ede pins, python3.14-darwin).
+    //   - linux: asm-generic values — PIPE_BUF 4096, POLLWRNORM 256,
+    //     POLLWRBAND 512, plus the linux-only POLLMSG 1024 / POLLRDHUP 8192
+    //     (run 49732564652 ubuntu differential: the unconditional darwin band
+    //     leaked PIPE_BUF 512/POLLWRNORM 4/POLLWRBAND 256 onto linux and
+    //     omitted the two linux-only names the reference dir() lists).
+    for (k, v) in [("POLLRDNORM", 64), ("POLLRDBAND", 128)] {
+        ns_const(&ns, k, i(v));
+    }
+    #[cfg(target_os = "macos")]
+    for (k, v) in [("POLLWRNORM", 4), ("POLLWRBAND", 256), ("PIPE_BUF", 512)] {
+        ns_const(&ns, k, i(v));
+    }
+    #[cfg(not(target_os = "macos"))]
     for (k, v) in [
-        ("POLLRDNORM", 64),
-        ("POLLRDBAND", 128),
-        ("POLLWRNORM", 4),
-        ("POLLWRBAND", 256),
-        ("PIPE_BUF", 512),
+        ("POLLWRNORM", 256),
+        ("POLLWRBAND", 512),
+        ("PIPE_BUF", 4096),
+        ("POLLMSG", 1024),
+        ("POLLRDHUP", 8192),
     ] {
         ns_const(&ns, k, i(v));
     }
