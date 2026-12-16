@@ -335,7 +335,7 @@ fn expect_smi(v: &ap_obj::value::Value, x: i64) {
 #[test]
 fn bitand_shape_compiles_typed_osr() {
     let s = shape_of(bitand_body(), &["n"]);
-    let entry = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_01)
+    let entry = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_01, &[])
         .unwrap_or_else(|e| panic!("bitand body must compile typed, got {e:?}"));
     assert_eq!(entry.header, s.header);
 }
@@ -343,7 +343,7 @@ fn bitand_shape_compiles_typed_osr() {
 #[test]
 fn bitorxor_shape_compiles_typed_osr() {
     let s = shape_of(bitorxor_body(), &["n"]);
-    let entry = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_02)
+    let entry = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_02, &[])
         .unwrap_or_else(|e| panic!("or/xor/and body must compile typed, got {e:?}"));
     assert_eq!(entry.header, s.header);
 }
@@ -354,7 +354,7 @@ fn loop3d_headers_answer_named() {
     let headers = ap_codegen_native::osr::loop_headers(&cfg);
     let mut any_typed = false;
     for h in &headers {
-        match compile_osr_entry_typed(&cfg, *h, 0xB1_7A_03) {
+        match compile_osr_entry_typed(&cfg, *h, 0xB1_7A_03, &[]) {
             Ok(entry) => {
                 any_typed = true;
                 println!("loop3d header {} -> TYPED ok", h.0);
@@ -382,7 +382,7 @@ fn bitand_byte_exact_typed_boxed_baseline() {
             (0..n).map(|i| i & 255).sum::<i64>()
         },
     );
-    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_04).expect("typed");
+    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_04, &[]).expect("typed");
     // Mid-loop transfer at i=57: total = sum(0..57 of k&255), i=57, n=100.
     let at_i = 57i64;
     let total_part: i64 = (0..at_i).map(|k| k & 255).sum();
@@ -424,7 +424,7 @@ fn bitorxor_negative_wide_byte_exact() {
     ctx.slots[1] = ap_obj::value::Value::Int(ap_obj::Int::Smi(n));
     unsafe { baseline.call(&mut ctx) }.expect("baseline run");
     let expected = ctx.ret.clone();
-    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_05).expect("typed");
+    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xB1_7A_05, &[]).expect("typed");
     let buf = transfer_buf(&s.cfg, s.header, |l| match l {
         0 => ap_obj::value::Value::None,                     // dead pre-bump
         1 => ap_obj::value::Value::Int(ap_obj::Int::Smi(n)), // n (param)

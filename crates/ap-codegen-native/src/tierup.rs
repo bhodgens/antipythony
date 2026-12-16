@@ -576,6 +576,7 @@ impl TierUpDriver {
         fn_name: &str,
         header: u32,
         func: crate::cfg::Func,
+        snapshots: Vec<crate::feedback::CellSnapshot>,
         in_flight: &mut std::collections::HashSet<(u64, u32)>,
     ) -> bool {
         let key = (fn_key, header);
@@ -586,7 +587,7 @@ impl TierUpDriver {
             fn_id: usize::MAX, // OSR requests do not occupy the tier states
             fn_name: fn_name.to_string(),
             func,
-            snapshots: Vec::new(),
+            snapshots,
             osr: Some(key),
         };
         match self.tx.lock().expect("tierup tx lock").as_ref() {
@@ -736,6 +737,7 @@ fn compiler_loop(
                     &func,
                     crate::cfg::BlockId(header),
                     fn_key,
+                    &snapshots,
                 ) {
                     Ok(entry) => {
                         // Leaf 4: arm the deopt machine for this fn_key. The

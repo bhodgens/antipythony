@@ -3836,19 +3836,34 @@ pub fn compile_osr_entry_typed(
     func: &Func,
     header: crate::cfg::BlockId,
     fn_key: u64,
+    snapshots: &[crate::feedback::CellSnapshot],
 ) -> Result<OsrEntryFunc, CodegenError> {
     use crate::optimizing::plan_function;
     // ---- typed planning (fail-closed admission) ----
-    // No feedback snapshots: Subscript/StoreSubscript sites stay Unknown →
-    // boxed (the finder rejects any block consuming their results) — the
-    // slice-1 admission is the pure int-arith while body.
-    let info = crate::infer::infer(func, &[]);
+    // fused-loop leaf 19: the feedback snapshot slice IS carried now (the
+    // mutator freezes it at request time — the same pon snapshot-at-enqueue
+    // discipline compile_tier1 uses; the compiler thread owns it alone).
+    // The infer walk reads the DictGet/Subscript snapshots so a mono
+    // dict-int site types its dst unboxable; the region finder's admission
+    // probes (mono_dict_int_site via the published slice) then admit the
+    // dict-op loop body. Sites without hot snapshots stay Unknown → boxed
+    // (the slice-1 pure-int-arith admission is the unchanged zero-snapshot
+    // degenerate case: `infer(func, &[])`).
+    let info = crate::infer::infer(func, snapshots);
     // The cold twin half of the plan is DISCARDED (the OSR body carries its
     // own in-module boxed baseline below; a separate twin JitFunc would be
     // a second code blob for nothing).
     let _twin_disposable = compile_baseline(func)?;
     let info2 = info.clone();
-    let plan = plan_function(func, info, _twin_disposable, true);
+    let plan = {
+        // fused-loop leaf 19: publish the snapshot slice to the region
+        // finder — the SAME carriage compile_tier1 uses (mono_dict_int_site
+        // / mono_dict_global_site read the thread-local; without this the
+        // dict-op body admission fails closed and the OSR header falls
+        // back to the boxed entry, the pre-leaf-19 behavior).
+        crate::region::set_region_snapshots(snapshots.to_vec());
+        plan_function(func, info, _twin_disposable, true)
+    };
     // fused-loop leaf 12 (per-header region selection): pick the region
     // CONTAINING the OSR request's header — a multi-loop function gets one
     // typed entry PER LOOP HEADER (the tierup keyspace is (fn_key, header)),
@@ -4371,6 +4386,40 @@ fn emit_typed_osr_body(
                             .ins()
                             .iconst(types::I64, (func.num_locals + dst.0) as i64);
                         let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
+                        check_status(fb, r, None);
+                    }
+                    // fused-loop leaf 19 (the dictget typed-dict-arm verdict):
+                    // the bare `d.get(k[, dv])` desugar rides the extended
+                    // body as the BOXED baseline seam h_dict_get — the EXACT
+                    // face the boxed OSR entry's body runs (same helper, same
+                    // slot ids via site_id_of, so the feedback cells record
+                    // identically). No typed dict value-lane here on purpose:
+                    // the EXTENDED route's contract is boxed body arms + typed
+                    // loop control (the leaf-10 design criterion), which keeps
+                    // get semantics (default/None miss answers) exact without
+                    // the sentinel-side-exit ladder the typed value seam
+                    // needs. The slot layout: h_dict_get(slot, obj, k, dv,
+                    // has_dv, dst); the 1-arg shape passes the dst slot as
+                    // the unused dv scratch (the same convention the baseline
+                    // arm uses).
+                    Inst::DictGet(o, k, dv, dst) => {
+                        let site = site_id_of(func, b, inst);
+                        let f = helpers["apjit_h_dict_get"];
+                        let a0 = fb.ins().iconst(types::I64, site as i64);
+                        let a1 = fb.ins().iconst(types::I64, (func.num_locals + o.0) as i64);
+                        let a2 = fb.ins().iconst(types::I64, (func.num_locals + k.0) as i64);
+                        let a3 = fb.ins().iconst(
+                            types::I64,
+                            match dv {
+                                Some(dv) => (func.num_locals + dv.0) as i64,
+                                None => (func.num_locals + dst.0) as i64,
+                            },
+                        );
+                        let a4 = fb.ins().iconst(types::I64, i64::from(dv.is_some()));
+                        let a5 = fb
+                            .ins()
+                            .iconst(types::I64, (func.num_locals + dst.0) as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4, a5]);
                         check_status(fb, r, None);
                     }
                     other => {

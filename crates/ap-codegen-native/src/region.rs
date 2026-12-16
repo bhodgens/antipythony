@@ -446,6 +446,16 @@ pub fn block_eligible_boxed_call(block: &crate::cfg::Block) -> bool {
                     return false;
                 }
             }
+            // fused-loop leaf 19: the dict-get seam family rides the
+            // extended (boxed-call) OSR body as a BOXED helper call —
+            // h_dict_get is an EXISTING baseline face with byte-identical
+            // semantics by construction (the leaf-10 design criterion:
+            // every body arm is a face the baseline twin runs). The
+            // admission stays fail-closed on everything else (the
+            // 1-2-positional-arg + Name-receiver shapes are the desugar's
+            // only Inst::DictGet producers; a composed route lowers to a
+            // real Call, not this inst).
+            Inst::DictGet(..) => {}
             _ => return false,
         }
     }
@@ -489,6 +499,16 @@ pub fn block_eligible_boxed_call_header(func: &Func, bi: usize) -> bool {
                     return false;
                 }
             }
+            // fused-loop leaf 19: the FOR-head shape's head block carries
+            // IterNext (the hp-forloop desugar places the poll + step at the
+            // head top; see osr.rs loop_headers). The leaf-10 WHILE-only
+            // admission refused it wholesale, which kept every for-loop —
+            // including the dictget bench shape — off the extended route.
+            // The header's typed arm already lowers IterNext (the typed
+            // seam h_iter_next_t with the classification split, the leaf-5
+            // OSR-head contract in the emit arm below), so admitting the
+            // head is exactly the covered shape.
+            Inst::IterNext(..) => {}
             _ => return false,
         }
     }
