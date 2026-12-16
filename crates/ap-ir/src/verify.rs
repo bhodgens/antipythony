@@ -2430,6 +2430,13 @@ fn big_to_f64(digits: &str) -> Option<f64> {
 /// non-exponent forms). Verified against CPython 3.14.7 across 25 cases.
 /// Public: the backend diagnostic renderer (and 01.04's differential tests)
 /// need the same rendering the runtime will use.
+///
+/// Digit selection: ryu `format_finite` (d2s) — half-even midpoint ties, the
+/// same rule as CPython's David Gay repr and ap-obj's float_repr (F0402-2,
+/// gh #405; Rust `{v:?}` breaks the same tie UP). ryu renders plain decimal
+/// far outside CPython's fixed window, so the exponent decision is computed
+/// from (digits, decpt) instead of read off the string shape — see
+/// ap-obj/src/float_repr.rs for the full derivation comment.
 pub fn py_float_repr(v: f64) -> String {
     if v.is_nan() {
         return "nan".to_string();
@@ -2440,35 +2447,81 @@ pub fn py_float_repr(v: f64) -> String {
     if v == 0.0 {
         return if v.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
     }
-    let rust = format!("{v:?}"); // shortest round-trip
+    let mut buf = ryu::Buffer::new();
+    let rust = buf.format_finite(v);
     let (mant, exp) = match rust.split_once('e') {
-        Some((m, e)) => (m.to_string(), Some(e.to_string())),
+        Some((m, e)) => (
+            m,
+            Some(e.parse::<i32>().expect("ryu exponent is a valid i32")),
+        ),
         None => (rust, None),
     };
-    let exp_norm = exp.map(|e| {
-        let (sign, digits) = match e.strip_prefix('-') {
-            Some(d) => ("-", d),
-            None => ("+", e.as_str()),
-        };
-        if digits.len() < 2 {
-            format!("{sign}0{digits}")
-        } else {
-            format!("{sign}{digits}")
+    let neg = mant.starts_with('-');
+    let body = if neg { &mant[1..] } else { mant };
+    let (digits, decpt) = match exp {
+        Some(e) => {
+            let d: String = body.chars().filter(|c| *c != '.').collect();
+            let pt = body.find('.').unwrap_or(body.len()) as i32;
+            (d, pt + e)
         }
-    });
-    let mant_norm = if exp_norm.is_some() {
-        match mant.strip_suffix(".0") {
-            Some(stripped) => stripped.to_string(),
-            None => mant,
+        None => {
+            let pt = body.find('.').unwrap_or(body.len()) as i32;
+            let d: String = body.chars().filter(|c| *c != '.').collect();
+            (d, pt)
         }
-    } else if mant.contains('.') {
-        mant
-    } else {
-        format!("{mant}.0")
     };
-    match exp_norm {
-        Some(e) => format!("{mant_norm}e{e}"),
-        None => mant_norm,
+    // Strip leading zeros from the digit string (ryu's plain form can open
+    // with "0."), then recompute n AFTER the strip so exp10 = decpt - 1 is
+    // the exponent of the first SIGNIFICANT digit (see
+    // ap-obj/src/float_repr.rs for the derivation).
+    let lead = digits.len() - digits.trim_start_matches('0').len();
+    let digits = digits[lead..].to_string();
+    let decpt = decpt - lead as i32;
+    let n = digits.len() as i32;
+    let exp10 = decpt - 1;
+    let sign = if neg { "-" } else { "" };
+    if !(-4..16).contains(&exp10) {
+        // exponent form: d[.ddd]e±NN (>= 2 exponent digits)
+        let mut out = String::with_capacity(sign.len() + n as usize + 6);
+        out.push_str(sign);
+        out.push_str(&digits[..1]);
+        if n > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        let mag = if exp10 < 0 { -exp10 } else { exp10 };
+        out.push(if exp10 < 0 { '-' } else { '+' });
+        if mag < 10 {
+            out.push('0');
+        }
+        out.push_str(&mag.to_string());
+        out
+    } else if decpt <= 0 {
+        let mut out = String::with_capacity(sign.len() + 2 + (-decpt).max(0) as usize + n as usize);
+        out.push_str(sign);
+        out.push_str("0.");
+        for _ in 0..(-decpt) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        out
+    } else if decpt >= n {
+        let mut out = String::with_capacity(sign.len() + decpt as usize + 2);
+        out.push_str(sign);
+        out.push_str(&digits);
+        for _ in 0..(decpt - n) {
+            out.push('0');
+        }
+        out.push_str(".0");
+        out
+    } else {
+        let mut out = String::with_capacity(sign.len() + n as usize + 1);
+        out.push_str(sign);
+        out.push_str(&digits[..decpt as usize]);
+        out.push('.');
+        out.push_str(&digits[decpt as usize..]);
+        out
     }
 }
 
