@@ -114,6 +114,13 @@ print(socket.CMSG_LEN(0) > 0, socket.CMSG_SPACE(0) > socket.CMSG_LEN(0))
 }
 
 #[test]
+// gh #410: darwin-content differential (kqueue/kevent types + the KQ_* band
+// do not exist on CPython-linux — AttributeError there) — runs on macOS only,
+// matching the gh338_socket_face sibling above. The linux band (PIPE_BUF 4096,
+// POLLWRNORM 256, POLLWRBAND 512, POLLMSG/POLLRDHUP) is covered by
+// gh410_select_linux_band_differential below, which is differential on BOTH
+// platforms.
+#[cfg(target_os = "macos")]
 fn gh338_select_face_differential() {
     common::interpreter_gate();
     assert_differential(
@@ -126,6 +133,51 @@ print(select.KQ_FILTER_READ, select.KQ_FILTER_WRITE, select.KQ_EV_ADD, select.KQ
 print(select.KQ_NOTE_DELETE, select.KQ_NOTE_FORK, select.KQ_NOTE_EXIT)
 print(select.error is OSError)
 print(hasattr(select, "epoll"), hasattr(select, "devpoll"))
+"#,
+    );
+}
+
+#[test]
+// gh #410: the platform-split POLL band, differential on BOTH platforms —
+// each side prints its own platform's real numbers (darwin: POLLRDNORM 64
+// POLLRDBAND 128 POLLWRNORM 4 POLLWRBAND 256 PIPE_BUF 512, no POLLMSG/
+// POLLRDHUP; linux: 64/128/256/512/4096 with POLLMSG 1024 POLLRDHUP 8192).
+// The band membership loop lets the two reference bands differ without
+// hardcoding either side, so this test runs on the ubuntu CI runner and the
+// macOS dev host with the same source.
+fn gh410_select_poll_band_differential() {
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import select
+band = sorted(n for n in dir(select) if n.startswith("POLL") or n == "PIPE_BUF")
+print(" ".join(f"{n}={getattr(select, n)}" for n in band))
+print("POLLMSG" in dir(select), "POLLRDHUP" in dir(select))
+"#,
+    );
+}
+
+#[test]
+// gh #410: the kqueue OBJECT disposition, differential on BOTH platforms —
+// darwin: the kqueue/kevent types exist and construct; linux: CPython raises
+// AttributeError for select.kqueue (no kqueue face at all; DefaultSelector is
+// EpollSelector) and our module matches by construction (the types are minted
+// only under cfg(target_os = "macos")). selectors.DefaultSelector is
+// KqueueSelector on darwin, EpollSelector on linux — both sides print their
+// own reference's answer.
+fn gh410_kqueue_object_disposition_differential() {
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import select, selectors
+print(hasattr(select, "kqueue"), hasattr(select, "kevent"))
+print("KQ_FILTER_READ" in dir(select))
+try:
+    select.kqueue
+    print("kqueue: present")
+except AttributeError as e:
+    print("kqueue:", e)
+print(selectors.DefaultSelector.__name__)
 "#,
     );
 }
