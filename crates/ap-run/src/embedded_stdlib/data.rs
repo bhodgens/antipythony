@@ -4,3975 +4,684 @@
 // (leaf tier1-linecache): a stdlib binary ships WITHOUT the build
 // machine's vendored_stdlib/ directory, so linecache/traceback/import
 // resolve vendored pure-Python sources from this static table.
+// gh #416: sources ship zlib-COMPRESSED (one blob + offset index) —
+// the runtime binary is its own sys.executable and libc_ver() scans it;
+// plaintext libc-marker strings in the store flipped the darwin face.
 // Regenerate with xtask/gen_embedded_stdlib.py (deterministic: the
-// same tree emits the same file; keys are byte-order sorted).
+// same tree emits the same blob; keys are byte-order sorted).
 //
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-/// (import path, bytes) pairs — byte-order sorted by path, generated.
-pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
-    (
-        "OpenSSL",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/OpenSSL/__init__.py"
-        )),
-    ),
-    (
-        "OpenSSL.SSL",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/OpenSSL/SSL.py"
-        )),
-    ),
-    (
-        "OpenSSL._util",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/OpenSSL/_util.py"
-        )),
-    ),
-    (
-        "OpenSSL.crypto",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/OpenSSL/crypto.py"
-        )),
-    ),
-    (
-        "OpenSSL.version",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/OpenSSL/version.py"
-        )),
-    ),
-    (
-        "__future__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/__future__.py"
-        )),
-    ),
-    (
-        "_aix_support",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_aix_support.py"
-        )),
-    ),
-    (
-        "_ast",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_ast.py"
-        )),
-    ),
-    (
-        "_ast_unparse",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_ast_unparse.py"
-        )),
-    ),
-    (
-        "_collections_abc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_collections_abc.py"
-        )),
-    ),
-    (
-        "_collections_abc_append",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_collections_abc_append.py"
-        )),
-    ),
-    (
-        "_collections_userdict_shim",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_collections_userdict_shim.py"
-        )),
-    ),
-    (
-        "_compat_pickle",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_compat_pickle.py"
-        )),
-    ),
-    (
-        "_contextvars",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_contextvars.py"
-        )),
-    ),
-    (
-        "_markupbase",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_markupbase.py"
-        )),
-    ),
-    (
-        "_multibytecodec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_multibytecodec.py"
-        )),
-    ),
-    (
-        "_opcode_metadata",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_opcode_metadata.py"
-        )),
-    ),
-    (
-        "_osx_support",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_osx_support.py"
-        )),
-    ),
-    (
-        "_posixsubprocess",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_posixsubprocess.py"
-        )),
-    ),
-    (
-        "_py_abc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_py_abc.py"
-        )),
-    ),
-    (
-        "_py_warnings",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_py_warnings.py"
-        )),
-    ),
-    (
-        "_pydatetime",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_pydatetime.py"
-        )),
-    ),
-    (
-        "_pydecimal",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_pydecimal.py"
-        )),
-    ),
-    (
-        "_scproxy",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_scproxy.py"
-        )),
-    ),
-    (
-        "_sitebuiltins",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_sitebuiltins.py"
-        )),
-    ),
-    (
-        "_string_errors",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_string_errors.py"
-        )),
-    ),
-    (
-        "_sysconfigdata__darwin_darwin",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_sysconfigdata__darwin_darwin.py"
-        )),
-    ),
+/// The zlib-compressed source blob (per-entry streams, level 9).
+pub static EMBEDDED_STDLIB_BLOB: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/embedded_stdlib/embedded_stdlib.z"
+));
+
+/// (import path, blob offset, compressed len, uncompressed len) —
+/// byte-order sorted by path, generated (binary_search ready).
+pub static EMBEDDED_STDLIB_INDEX: &[(&str, u32, u32, u32)] = &[
+    ("OpenSSL", 0, 147, 230),
+    ("OpenSSL.SSL", 147, 1261, 3172),
+    ("OpenSSL._util", 1408, 230, 420),
+    ("OpenSSL.crypto", 1638, 239, 385),
+    ("OpenSSL.version", 1877, 102, 128),
+    ("__future__", 1979, 1746, 5218),
+    ("_aix_support", 3725, 1801, 4021),
+    ("_ast", 5526, 5210, 23662),
+    ("_ast_unparse", 10736, 8316, 40652),
+    ("_collections_abc", 19052, 7926, 34944),
+    ("_collections_abc_append", 26978, 40, 32),
+    ("_collections_userdict_shim", 27018, 63, 58),
+    ("_compat_pickle", 27081, 2433, 8735),
+    ("_contextvars", 29514, 851, 2024),
+    ("_markupbase", 30365, 3582, 14695),
+    ("_multibytecodec", 33947, 256, 374),
+    ("_opcode_metadata", 34203, 2529, 10115),
+    ("_osx_support", 36732, 6744, 22023),
+    ("_posixsubprocess", 43476, 353, 609),
+    ("_py_abc", 43829, 1852, 6189),
+    ("_py_warnings", 45681, 8772, 31783),
+    ("_pydatetime", 54453, 22600, 95596),
+    ("_pydecimal", 77053, 48127, 228955),
+    ("_scproxy", 125180, 221, 334),
+    ("_sitebuiltins", 125401, 1037, 2699),
+    ("_string_errors", 126438, 361, 592),
+    ("_sysconfigdata__darwin_darwin", 126799, 10807, 54977),
     (
         "_sysconfigdata__linux_aarch64-linux-gnu",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_sysconfigdata__darwin_darwin.py"
-        )),
+        137606,
+        10807,
+        54977,
     ),
     (
         "_sysconfigdata__linux_x86_64-linux-gnu",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_sysconfigdata__darwin_darwin.py"
-        )),
-    ),
-    (
-        "_threading_local",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_threading_local.py"
-        )),
-    ),
-    (
-        "_weakrefset",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/_weakrefset.py"
-        )),
-    ),
-    (
-        "abc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/abc.py"
-        )),
-    ),
-    (
-        "aiohttp",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/aiohttp/__init__.py"
-        )),
-    ),
-    (
-        "aiohttp.web",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/aiohttp/web/__init__.py"
-        )),
-    ),
-    (
-        "annotationlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/annotationlib.py"
-        )),
-    ),
-    (
-        "antigravity",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/antigravity.py"
-        )),
-    ),
-    (
-        "argparse",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/argparse.py"
-        )),
-    ),
-    (
-        "ast",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ast.py"
-        )),
-    ),
-    (
-        "asyncio",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/__init__.py"
-        )),
-    ),
-    (
-        "asyncio.__main__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/__main__.py"
-        )),
-    ),
-    (
-        "asyncio.base_events",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/base_events.py"
-        )),
-    ),
-    (
-        "asyncio.base_futures",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/base_futures.py"
-        )),
-    ),
-    (
-        "asyncio.base_subprocess",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/base_subprocess.py"
-        )),
-    ),
-    (
-        "asyncio.base_tasks",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/base_tasks.py"
-        )),
-    ),
-    (
-        "asyncio.constants",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/constants.py"
-        )),
-    ),
-    (
-        "asyncio.coroutines",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/coroutines.py"
-        )),
-    ),
-    (
-        "asyncio.events",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/events.py"
-        )),
-    ),
-    (
-        "asyncio.exceptions",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/exceptions.py"
-        )),
-    ),
-    (
-        "asyncio.format_helpers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/format_helpers.py"
-        )),
-    ),
-    (
-        "asyncio.futures",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/futures.py"
-        )),
-    ),
-    (
-        "asyncio.graph",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/graph.py"
-        )),
-    ),
-    (
-        "asyncio.locks",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/locks.py"
-        )),
-    ),
-    (
-        "asyncio.log",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/log.py"
-        )),
-    ),
-    (
-        "asyncio.mixins",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/mixins.py"
-        )),
-    ),
-    (
-        "asyncio.proactor_events",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/proactor_events.py"
-        )),
-    ),
-    (
-        "asyncio.protocols",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/protocols.py"
-        )),
-    ),
-    (
-        "asyncio.queues",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/queues.py"
-        )),
-    ),
-    (
-        "asyncio.runners",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/runners.py"
-        )),
-    ),
-    (
-        "asyncio.selector_events",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/selector_events.py"
-        )),
-    ),
-    (
-        "asyncio.sslproto",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/sslproto.py"
-        )),
-    ),
-    (
-        "asyncio.staggered",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/staggered.py"
-        )),
-    ),
-    (
-        "asyncio.streams",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/streams.py"
-        )),
-    ),
-    (
-        "asyncio.subprocess",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/subprocess.py"
-        )),
-    ),
-    (
-        "asyncio.taskgroups",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/taskgroups.py"
-        )),
-    ),
-    (
-        "asyncio.tasks",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/tasks.py"
-        )),
-    ),
-    (
-        "asyncio.threads",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/threads.py"
-        )),
-    ),
-    (
-        "asyncio.timeouts",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/timeouts.py"
-        )),
-    ),
-    (
-        "asyncio.tools",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/tools.py"
-        )),
-    ),
-    (
-        "asyncio.transports",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/transports.py"
-        )),
-    ),
-    (
-        "asyncio.trsock",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/trsock.py"
-        )),
-    ),
-    (
-        "asyncio.unix_events",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/unix_events.py"
-        )),
-    ),
-    (
-        "asyncio.windows_events",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/windows_events.py"
-        )),
-    ),
-    (
-        "asyncio.windows_utils",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/asyncio/windows_utils.py"
-        )),
-    ),
-    (
-        "base64",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/base64.py"
-        )),
-    ),
-    (
-        "base64_cli_face",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/base64_cli_face.py"
-        )),
-    ),
-    (
-        "bdb",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/bdb.py"
-        )),
-    ),
-    (
-        "brotli",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/brotli.py"
-        )),
-    ),
-    (
-        "brotlicffi",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/brotlicffi.py"
-        )),
-    ),
-    (
-        "bz2",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/bz2.py"
-        )),
-    ),
-    (
-        "cProfile",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cProfile.py"
-        )),
-    ),
-    (
-        "calendar",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/calendar.py"
-        )),
-    ),
-    (
-        "charset_normalizer",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/__init__.py"
-        )),
-    ),
-    (
-        "charset_normalizer.__main__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/__main__.py"
-        )),
-    ),
-    (
-        "charset_normalizer.api",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/api.py"
-        )),
-    ),
-    (
-        "charset_normalizer.cd",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/cd.py"
-        )),
-    ),
-    (
-        "charset_normalizer.cli",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/cli/__init__.py"
-        )),
-    ),
-    (
-        "charset_normalizer.cli.__main__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/cli/__main__.py"
-        )),
-    ),
-    (
-        "charset_normalizer.constant",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/constant.py"
-        )),
-    ),
-    (
-        "charset_normalizer.legacy",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/legacy.py"
-        )),
-    ),
-    (
-        "charset_normalizer.md",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/md.py"
-        )),
-    ),
-    (
-        "charset_normalizer.models",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/models.py"
-        )),
-    ),
-    (
-        "charset_normalizer.utils",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/utils.py"
-        )),
-    ),
-    (
-        "charset_normalizer.version",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/charset_normalizer/version.py"
-        )),
-    ),
-    (
-        "cmd",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cmd.py"
-        )),
-    ),
-    (
-        "code",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/code.py"
-        )),
-    ),
-    (
-        "codecs",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/codecs.py"
-        )),
-    ),
-    (
-        "codeop",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/codeop.py"
-        )),
-    ),
-    (
-        "collections",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/collections.py"
-        )),
-    ),
-    (
-        "colorsys",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/colorsys.py"
-        )),
-    ),
-    (
-        "compression",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/__init__.py"
-        )),
-    ),
-    (
-        "compression._common",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/_common/__init__.py"
-        )),
-    ),
-    (
-        "compression._common._streams",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/_common/_streams.py"
-        )),
-    ),
-    (
-        "compression.bz2",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/bz2.py"
-        )),
-    ),
-    (
-        "compression.gzip",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/gzip.py"
-        )),
-    ),
-    (
-        "compression.lzma",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/lzma.py"
-        )),
-    ),
-    (
-        "compression.zlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/zlib.py"
-        )),
-    ),
-    (
-        "compression.zstd",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/compression/zstd/__init__.py"
-        )),
-    ),
-    (
-        "concurrent",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/__init__.py"
-        )),
-    ),
-    (
-        "concurrent.futures",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/futures/__init__.py"
-        )),
-    ),
-    (
-        "concurrent.futures._base",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/futures/_base.py"
-        )),
-    ),
-    (
-        "concurrent.futures.interpreter",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/futures/interpreter.py"
-        )),
-    ),
-    (
-        "concurrent.futures.process",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/futures/process.py"
-        )),
-    ),
-    (
-        "concurrent.futures.thread",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/futures/thread.py"
-        )),
-    ),
-    (
-        "concurrent.interpreters",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/interpreters/__init__.py"
-        )),
-    ),
-    (
-        "concurrent.interpreters._crossinterp",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/interpreters/_crossinterp.py"
-        )),
-    ),
-    (
-        "concurrent.interpreters._queues",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/concurrent/interpreters/_queues.py"
-        )),
-    ),
-    (
-        "configparser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/configparser.py"
-        )),
-    ),
-    (
-        "contextlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/contextlib.py"
-        )),
-    ),
-    (
-        "contextvars",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/contextvars.py"
-        )),
-    ),
-    (
-        "copy",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/copy.py"
-        )),
-    ),
-    (
-        "copyreg",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/copyreg.py"
-        )),
-    ),
-    (
-        "cryptography",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/__init__.py"
-        )),
-    ),
-    (
-        "cryptography.exceptions",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/exceptions.py"
-        )),
-    ),
-    (
-        "cryptography.hazmat",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/__init__.py"
-        )),
-    ),
-    (
-        "cryptography.hazmat.backends",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/backends/__init__.py"
-        )),
-    ),
-    (
-        "cryptography.hazmat.decrepit",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/decrepit/__init__.py"
-        )),
-    ),
-    (
-        "cryptography.hazmat.decrepit.ciphers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/decrepit/ciphers/__init__.py"
-        )),
-    ),
+        148413,
+        10807,
+        54977,
+    ),
+    ("_threading_local", 159220, 1513, 4363),
+    ("_weakrefset", 160733, 1021, 3962),
+    ("abc", 161754, 2012, 6538),
+    ("aiohttp", 163766, 729, 2016),
+    ("aiohttp.web", 164495, 444, 1172),
+    ("annotationlib", 164939, 4379, 14969),
+    ("antigravity", 169318, 332, 500),
+    ("argparse", 169650, 22681, 106825),
+    ("ast", 192331, 8846, 29200),
+    ("asyncio", 201177, 648, 2413),
+    ("asyncio.__main__", 201825, 2337, 7762),
+    ("asyncio.base_events", 204162, 18620, 81394),
+    ("asyncio.base_futures", 222782, 769, 1974),
+    ("asyncio.base_subprocess", 223551, 2597, 10352),
+    ("asyncio.base_tasks", 226148, 850, 2672),
+    ("asyncio.constants", 226998, 814, 1413),
+    ("asyncio.coroutines", 227812, 1603, 4472),
+    ("asyncio.events", 229415, 6790, 29555),
+    ("asyncio.exceptions", 236205, 691, 1752),
+    ("asyncio.format_helpers", 236896, 966, 2727),
+    ("asyncio.futures", 237862, 4625, 16856),
+    ("asyncio.graph", 242487, 2453, 8678),
+    ("asyncio.locks", 244940, 5222, 20578),
+    ("asyncio.log", 250162, 99, 124),
+    ("asyncio.mixins", 250261, 241, 481),
+    ("asyncio.proactor_events", 250502, 7101, 33384),
+    ("asyncio.protocols", 257603, 2203, 6957),
+    ("asyncio.queues", 259806, 2725, 10155),
+    ("asyncio.runners", 262531, 2288, 7510),
+    ("asyncio.selector_events", 264819, 8724, 48551),
+    ("asyncio.sslproto", 273543, 6596, 31869),
+    ("asyncio.staggered", 280139, 2443, 7352),
+    ("asyncio.streams", 282582, 7184, 28749),
+    ("asyncio.subprocess", 289766, 1776, 7737),
+    ("asyncio.taskgroups", 291542, 2689, 10070),
+    ("asyncio.tasks", 294231, 11360, 42772),
+    ("asyncio.threads", 305591, 425, 794),
+    ("asyncio.timeouts", 306016, 1772, 5985),
+    ("asyncio.tools", 307788, 3100, 9923),
+    ("asyncio.transports", 310888, 2768, 10808),
+    ("asyncio.trsock", 313656, 770, 2475),
+    ("asyncio.unix_events", 314426, 8524, 38172),
+    ("asyncio.windows_events", 322950, 7755, 32827),
+    ("asyncio.windows_utils", 330705, 1731, 5470),
+    ("base64", 332436, 6610, 22301),
+    ("base64_cli_face", 339046, 1410, 3334),
+    ("bdb", 340456, 10573, 44829),
+    ("brotli", 351029, 290, 489),
+    ("brotlicffi", 351319, 290, 489),
+    ("bz2", 351609, 662, 2025),
+    ("cProfile", 352271, 2331, 7122),
+    ("calendar", 354602, 6894, 30034),
+    ("charset_normalizer", 361496, 802, 1582),
+    ("charset_normalizer.__main__", 362298, 91, 109),
+    ("charset_normalizer.api", 362389, 8281, 35774),
+    ("charset_normalizer.cd", 370670, 4292, 15980),
+    ("charset_normalizer.cli", 374962, 103, 136),
+    ("charset_normalizer.cli.__main__", 375065, 3229, 11949),
+    ("charset_normalizer.constant", 378294, 15252, 60812),
+    ("charset_normalizer.legacy", 393546, 1162, 2651),
+    ("charset_normalizer.md", 394708, 6673, 35274),
+    ("charset_normalizer.models", 401381, 3777, 13530),
+    ("charset_normalizer.utils", 405158, 4227, 14122),
+    ("charset_normalizer.version", 409385, 103, 115),
+    ("cmd", 409488, 4618, 15411),
+    ("code", 414106, 4094, 13443),
+    ("codecs", 418200, 12829, 56927),
+    ("codeop", 431029, 1781, 5902),
+    ("collections", 432810, 12800, 56024),
+    ("colorsys", 445610, 1521, 4062),
+    ("compression", 447131, 105, 107),
+    ("compression._common", 447236, 8, 0),
+    ("compression._common._streams", 447244, 1761, 5670),
+    ("compression.bz2", 449005, 51, 60),
+    ("compression.gzip", 449056, 52, 64),
+    ("compression.lzma", 449108, 52, 64),
+    ("compression.zlib", 449160, 52, 64),
+    ("compression.zstd", 449212, 221, 501),
+    ("concurrent", 449433, 44, 38),
+    ("concurrent.futures", 449477, 616, 1863),
+    ("concurrent.futures._base", 450093, 5577, 24198),
+    ("concurrent.futures.interpreter", 455670, 1244, 4024),
+    ("concurrent.futures.process", 456914, 11615, 43901),
+    ("concurrent.futures.thread", 468529, 3136, 10326),
+    ("concurrent.interpreters", 471665, 2450, 7707),
+    ("concurrent.interpreters._crossinterp", 474115, 1076, 2907),
+    ("concurrent.interpreters._queues", 475191, 2450, 8688),
+    ("configparser", 477641, 12686, 55702),
+    ("contextlib", 490327, 5608, 27801),
+    ("contextvars", 495935, 130, 198),
+    ("copy", 496065, 2933, 9322),
+    ("copyreg", 498998, 2633, 7716),
+    ("cryptography", 501631, 3599, 14055),
+    ("cryptography.exceptions", 505230, 269, 410),
+    ("cryptography.hazmat", 505499, 194, 268),
+    ("cryptography.hazmat.backends", 505693, 119, 128),
+    ("cryptography.hazmat.decrepit", 505812, 111, 135),
+    ("cryptography.hazmat.decrepit.ciphers", 505923, 118, 154),
     (
         "cryptography.hazmat.decrepit.ciphers.algorithms",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/decrepit/ciphers/algorithms.py"
-        )),
+        506041,
+        242,
+        395,
     ),
-    (
-        "cryptography.hazmat.primitives",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/__init__.py"
-        )),
-    ),
+    ("cryptography.hazmat.primitives", 506283, 141, 206),
     (
         "cryptography.hazmat.primitives.asymmetric",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/__init__.py"
-        )),
+        506424,
+        193,
+        249,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.dh",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/dh.py"
-        )),
+        506617,
+        218,
+        571,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.dsa",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/dsa.py"
-        )),
+        506835,
+        232,
+        626,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.ec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/ec.py"
-        )),
+        507067,
+        440,
+        1373,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.ed25519",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/ed25519.py"
-        )),
+        507507,
+        147,
+        213,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.padding",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/padding.py"
-        )),
+        507654,
+        200,
+        318,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.rsa",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/rsa.py"
-        )),
+        507854,
+        269,
+        702,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.utils",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/utils.py"
-        )),
+        508123,
+        155,
+        247,
     ),
     (
         "cryptography.hazmat.primitives.asymmetric.x25519",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/asymmetric/x25519.py"
-        )),
+        508278,
+        147,
+        207,
     ),
-    (
-        "cryptography.hazmat.primitives.ciphers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/ciphers/__init__.py"
-        )),
-    ),
+    ("cryptography.hazmat.primitives.ciphers", 508425, 202, 346),
     (
         "cryptography.hazmat.primitives.ciphers.algorithms",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/ciphers/algorithms/__init__.py"
-        )),
+        508627,
+        250,
+        494,
     ),
     (
         "cryptography.hazmat.primitives.ciphers.algorithms._mod",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/ciphers/algorithms/_mod.py"
-        )),
+        508877,
+        268,
+        761,
     ),
     (
         "cryptography.hazmat.primitives.ciphers.modes",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/ciphers/modes/__init__.py"
-        )),
+        509145,
+        263,
+        514,
     ),
     (
         "cryptography.hazmat.primitives.ciphers.modes._mod",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/ciphers/modes/_mod.py"
-        )),
+        509408,
+        322,
+        1239,
     ),
-    (
-        "cryptography.hazmat.primitives.hashes",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/hashes/__init__.py"
-        )),
-    ),
+    ("cryptography.hazmat.primitives.hashes", 509730, 380, 772),
     (
         "cryptography.hazmat.primitives.hashes._mod",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/hashes/_mod.py"
-        )),
+        510110,
+        368,
+        1121,
     ),
     (
         "cryptography.hazmat.primitives.serialization",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/serialization/__init__.py"
-        )),
+        510478,
+        329,
+        906,
     ),
     (
         "cryptography.hazmat.primitives.serialization._mod",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/hazmat/primitives/serialization/_mod.py"
-        )),
-    ),
-    (
-        "cryptography.utils",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/cryptography/utils.py"
-        )),
-    ),
-    (
-        "csv",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/csv.py"
-        )),
-    ),
-    (
-        "ctypes",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ctypes/__init__.py"
-        )),
-    ),
-    (
-        "ctypes._endian",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ctypes/_endian.py"
-        )),
-    ),
-    (
-        "ctypes.macholib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ctypes/macholib/__init__.py"
-        )),
-    ),
-    (
-        "ctypes.macholib.dyld",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ctypes/macholib/dyld.py"
-        )),
-    ),
-    (
-        "ctypes.macholib.dylib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ctypes/macholib/dylib.py"
-        )),
-    ),
-    (
-        "ctypes.macholib.framework",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ctypes/macholib/framework.py"
-        )),
-    ),
-    (
-        "ctypes.util",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ctypes/util.py"
-        )),
-    ),
-    (
-        "curses",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/curses/__init__.py"
-        )),
-    ),
-    (
-        "curses.ascii",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/curses/ascii.py"
-        )),
-    ),
-    (
-        "curses.has_key",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/curses/has_key.py"
-        )),
-    ),
-    (
-        "curses.panel",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/curses/panel.py"
-        )),
-    ),
-    (
-        "curses.textpad",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/curses/textpad.py"
-        )),
-    ),
-    (
-        "dataclasses",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/dataclasses.py"
-        )),
-    ),
-    (
-        "datetime",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/datetime.py"
-        )),
-    ),
-    (
-        "dbm",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/dbm/__init__.py"
-        )),
-    ),
-    (
-        "dbm.dumb",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/dbm/dumb.py"
-        )),
-    ),
-    (
-        "decimal",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/decimal.py"
-        )),
-    ),
-    (
-        "defusedxml",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/__init__.py"
-        )),
-    ),
-    (
-        "defusedxml.ElementTree",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/ElementTree.py"
-        )),
-    ),
-    (
-        "defusedxml.cElementTree",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/cElementTree.py"
-        )),
-    ),
-    (
-        "defusedxml.common",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/common.py"
-        )),
-    ),
-    (
-        "defusedxml.expatbuilder",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/expatbuilder.py"
-        )),
-    ),
-    (
-        "defusedxml.expatreader",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/expatreader.py"
-        )),
-    ),
-    (
-        "defusedxml.lxml",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/lxml.py"
-        )),
-    ),
-    (
-        "defusedxml.minidom",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/minidom.py"
-        )),
-    ),
-    (
-        "defusedxml.pulldom",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/pulldom.py"
-        )),
-    ),
-    (
-        "defusedxml.sax",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/sax.py"
-        )),
-    ),
-    (
-        "defusedxml.xmlrpc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/defusedxml/xmlrpc.py"
-        )),
-    ),
-    (
-        "difflib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/difflib.py"
-        )),
-    ),
-    (
-        "dis",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/dis.py"
-        )),
-    ),
-    (
-        "doctest",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/doctest.py"
-        )),
-    ),
-    (
-        "email",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/__init__.py"
-        )),
-    ),
-    (
-        "email._encoded_words",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/_encoded_words.py"
-        )),
-    ),
-    (
-        "email._header_value_parser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/_header_value_parser.py"
-        )),
-    ),
-    (
-        "email._parseaddr",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/_parseaddr.py"
-        )),
-    ),
-    (
-        "email._policybase",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/_policybase.py"
-        )),
-    ),
-    (
-        "email.base64mime",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/base64mime.py"
-        )),
-    ),
-    (
-        "email.charset",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/charset.py"
-        )),
-    ),
-    (
-        "email.contentmanager",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/contentmanager.py"
-        )),
-    ),
-    (
-        "email.encoders",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/encoders.py"
-        )),
-    ),
-    (
-        "email.errors",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/errors.py"
-        )),
-    ),
-    (
-        "email.feedparser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/feedparser.py"
-        )),
-    ),
-    (
-        "email.generator",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/generator.py"
-        )),
-    ),
-    (
-        "email.header",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/header.py"
-        )),
-    ),
-    (
-        "email.headerregistry",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/headerregistry.py"
-        )),
-    ),
-    (
-        "email.iterators",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/iterators.py"
-        )),
-    ),
-    (
-        "email.message",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/message.py"
-        )),
-    ),
-    (
-        "email.mime",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/__init__.py"
-        )),
-    ),
-    (
-        "email.mime.application",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/application.py"
-        )),
-    ),
-    (
-        "email.mime.audio",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/audio.py"
-        )),
-    ),
-    (
-        "email.mime.base",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/base.py"
-        )),
-    ),
-    (
-        "email.mime.image",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/image.py"
-        )),
-    ),
-    (
-        "email.mime.message",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/message.py"
-        )),
-    ),
-    (
-        "email.mime.multipart",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/multipart.py"
-        )),
-    ),
-    (
-        "email.mime.nonmultipart",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/nonmultipart.py"
-        )),
-    ),
-    (
-        "email.mime.text",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/mime/text.py"
-        )),
-    ),
-    (
-        "email.parser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/parser.py"
-        )),
-    ),
-    (
-        "email.policy",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/policy.py"
-        )),
-    ),
-    (
-        "email.quoprimime",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/quoprimime.py"
-        )),
-    ),
-    (
-        "email.utils",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/email/utils.py"
-        )),
-    ),
-    (
-        "encodings",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/__init__.py"
-        )),
-    ),
-    (
-        "encodings._win_cp_codecs",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/_win_cp_codecs.py"
-        )),
-    ),
-    (
-        "encodings.aliases",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/aliases.py"
-        )),
-    ),
-    (
-        "encodings.ascii",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/ascii.py"
-        )),
-    ),
-    (
-        "encodings.base64_codec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/base64_codec.py"
-        )),
-    ),
-    (
-        "encodings.big5",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/big5.py"
-        )),
-    ),
-    (
-        "encodings.big5hkscs",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/big5hkscs.py"
-        )),
-    ),
-    (
-        "encodings.bz2_codec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/bz2_codec.py"
-        )),
-    ),
-    (
-        "encodings.charmap",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/charmap.py"
-        )),
-    ),
-    (
-        "encodings.cp037",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp037.py"
-        )),
-    ),
-    (
-        "encodings.cp1006",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1006.py"
-        )),
-    ),
-    (
-        "encodings.cp1026",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1026.py"
-        )),
-    ),
-    (
-        "encodings.cp1125",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1125.py"
-        )),
-    ),
-    (
-        "encodings.cp1140",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1140.py"
-        )),
-    ),
-    (
-        "encodings.cp1250",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1250.py"
-        )),
-    ),
-    (
-        "encodings.cp1251",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1251.py"
-        )),
-    ),
-    (
-        "encodings.cp1252",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1252.py"
-        )),
-    ),
-    (
-        "encodings.cp1253",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1253.py"
-        )),
-    ),
-    (
-        "encodings.cp1254",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1254.py"
-        )),
-    ),
-    (
-        "encodings.cp1255",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1255.py"
-        )),
-    ),
-    (
-        "encodings.cp1256",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1256.py"
-        )),
-    ),
-    (
-        "encodings.cp1257",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1257.py"
-        )),
-    ),
-    (
-        "encodings.cp1258",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp1258.py"
-        )),
-    ),
-    (
-        "encodings.cp273",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp273.py"
-        )),
-    ),
-    (
-        "encodings.cp424",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp424.py"
-        )),
-    ),
-    (
-        "encodings.cp437",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp437.py"
-        )),
-    ),
-    (
-        "encodings.cp500",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp500.py"
-        )),
-    ),
-    (
-        "encodings.cp720",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp720.py"
-        )),
-    ),
-    (
-        "encodings.cp737",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp737.py"
-        )),
-    ),
-    (
-        "encodings.cp775",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp775.py"
-        )),
-    ),
-    (
-        "encodings.cp850",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp850.py"
-        )),
-    ),
-    (
-        "encodings.cp852",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp852.py"
-        )),
-    ),
-    (
-        "encodings.cp855",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp855.py"
-        )),
-    ),
-    (
-        "encodings.cp856",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp856.py"
-        )),
-    ),
-    (
-        "encodings.cp857",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp857.py"
-        )),
-    ),
-    (
-        "encodings.cp858",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp858.py"
-        )),
-    ),
-    (
-        "encodings.cp860",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp860.py"
-        )),
-    ),
-    (
-        "encodings.cp861",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp861.py"
-        )),
-    ),
-    (
-        "encodings.cp862",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp862.py"
-        )),
-    ),
-    (
-        "encodings.cp863",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp863.py"
-        )),
-    ),
-    (
-        "encodings.cp864",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp864.py"
-        )),
-    ),
-    (
-        "encodings.cp865",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp865.py"
-        )),
-    ),
-    (
-        "encodings.cp866",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp866.py"
-        )),
-    ),
-    (
-        "encodings.cp869",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp869.py"
-        )),
-    ),
-    (
-        "encodings.cp874",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp874.py"
-        )),
-    ),
-    (
-        "encodings.cp875",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp875.py"
-        )),
-    ),
-    (
-        "encodings.cp932",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp932.py"
-        )),
-    ),
-    (
-        "encodings.cp949",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp949.py"
-        )),
-    ),
-    (
-        "encodings.cp950",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/cp950.py"
-        )),
-    ),
-    (
-        "encodings.euc_jis_2004",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/euc_jis_2004.py"
-        )),
-    ),
-    (
-        "encodings.euc_jisx0213",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/euc_jisx0213.py"
-        )),
-    ),
-    (
-        "encodings.euc_jp",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/euc_jp.py"
-        )),
-    ),
-    (
-        "encodings.euc_kr",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/euc_kr.py"
-        )),
-    ),
-    (
-        "encodings.gb18030",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/gb18030.py"
-        )),
-    ),
-    (
-        "encodings.gb2312",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/gb2312.py"
-        )),
-    ),
-    (
-        "encodings.gbk",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/gbk.py"
-        )),
-    ),
-    (
-        "encodings.hex_codec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/hex_codec.py"
-        )),
-    ),
-    (
-        "encodings.hp_roman8",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/hp_roman8.py"
-        )),
-    ),
-    (
-        "encodings.hz",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/hz.py"
-        )),
-    ),
-    (
-        "encodings.idna",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/idna.py"
-        )),
-    ),
-    (
-        "encodings.iso2022_jp",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso2022_jp.py"
-        )),
-    ),
-    (
-        "encodings.iso2022_jp_1",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso2022_jp_1.py"
-        )),
-    ),
-    (
-        "encodings.iso2022_jp_2",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso2022_jp_2.py"
-        )),
-    ),
-    (
-        "encodings.iso2022_jp_2004",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso2022_jp_2004.py"
-        )),
-    ),
-    (
-        "encodings.iso2022_jp_3",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso2022_jp_3.py"
-        )),
-    ),
-    (
-        "encodings.iso2022_jp_ext",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso2022_jp_ext.py"
-        )),
-    ),
-    (
-        "encodings.iso2022_kr",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso2022_kr.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_1",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_1.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_10",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_10.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_11",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_11.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_13",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_13.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_14",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_14.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_15",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_15.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_16",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_16.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_2",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_2.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_3",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_3.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_4",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_4.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_5",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_5.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_6",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_6.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_7",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_7.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_8",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_8.py"
-        )),
-    ),
-    (
-        "encodings.iso8859_9",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/iso8859_9.py"
-        )),
-    ),
-    (
-        "encodings.johab",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/johab.py"
-        )),
-    ),
-    (
-        "encodings.koi8_r",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/koi8_r.py"
-        )),
-    ),
-    (
-        "encodings.koi8_t",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/koi8_t.py"
-        )),
-    ),
-    (
-        "encodings.koi8_u",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/koi8_u.py"
-        )),
-    ),
-    (
-        "encodings.kz1048",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/kz1048.py"
-        )),
-    ),
-    (
-        "encodings.latin_1",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/latin_1.py"
-        )),
-    ),
-    (
-        "encodings.mac_arabic",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_arabic.py"
-        )),
-    ),
-    (
-        "encodings.mac_croatian",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_croatian.py"
-        )),
-    ),
-    (
-        "encodings.mac_cyrillic",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_cyrillic.py"
-        )),
-    ),
-    (
-        "encodings.mac_farsi",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_farsi.py"
-        )),
-    ),
-    (
-        "encodings.mac_greek",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_greek.py"
-        )),
-    ),
-    (
-        "encodings.mac_iceland",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_iceland.py"
-        )),
-    ),
-    (
-        "encodings.mac_latin2",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_latin2.py"
-        )),
-    ),
-    (
-        "encodings.mac_roman",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_roman.py"
-        )),
-    ),
-    (
-        "encodings.mac_romanian",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_romanian.py"
-        )),
-    ),
-    (
-        "encodings.mac_turkish",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mac_turkish.py"
-        )),
-    ),
-    (
-        "encodings.mbcs",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/mbcs.py"
-        )),
-    ),
-    (
-        "encodings.oem",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/oem.py"
-        )),
-    ),
-    (
-        "encodings.palmos",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/palmos.py"
-        )),
-    ),
-    (
-        "encodings.ptcp154",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/ptcp154.py"
-        )),
-    ),
-    (
-        "encodings.punycode",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/punycode.py"
-        )),
-    ),
-    (
-        "encodings.quopri_codec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/quopri_codec.py"
-        )),
-    ),
-    (
-        "encodings.raw_unicode_escape",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/raw_unicode_escape.py"
-        )),
-    ),
-    (
-        "encodings.rot_13",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/rot_13.py"
-        )),
-    ),
-    (
-        "encodings.shift_jis",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/shift_jis.py"
-        )),
-    ),
-    (
-        "encodings.shift_jis_2004",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/shift_jis_2004.py"
-        )),
-    ),
-    (
-        "encodings.shift_jisx0213",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/shift_jisx0213.py"
-        )),
-    ),
-    (
-        "encodings.tis_620",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/tis_620.py"
-        )),
-    ),
-    (
-        "encodings.undefined",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/undefined.py"
-        )),
-    ),
-    (
-        "encodings.unicode_escape",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/unicode_escape.py"
-        )),
-    ),
-    (
-        "encodings.utf_16",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_16.py"
-        )),
-    ),
-    (
-        "encodings.utf_16_be",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_16_be.py"
-        )),
-    ),
-    (
-        "encodings.utf_16_le",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_16_le.py"
-        )),
-    ),
-    (
-        "encodings.utf_32",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_32.py"
-        )),
-    ),
-    (
-        "encodings.utf_32_be",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_32_be.py"
-        )),
-    ),
-    (
-        "encodings.utf_32_le",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_32_le.py"
-        )),
-    ),
-    (
-        "encodings.utf_7",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_7.py"
-        )),
-    ),
-    (
-        "encodings.utf_8",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_8.py"
-        )),
-    ),
-    (
-        "encodings.utf_8_sig",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/utf_8_sig.py"
-        )),
-    ),
-    (
-        "encodings.uu_codec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/uu_codec.py"
-        )),
-    ),
-    (
-        "encodings.zlib_codec",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/encodings/zlib_codec.py"
-        )),
-    ),
-    (
-        "enum",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/enum.py"
-        )),
-    ),
-    (
-        "faulthandler",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/faulthandler.py"
-        )),
-    ),
-    (
-        "fcntl",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/fcntl.py"
-        )),
-    ),
-    (
-        "filecmp",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/filecmp.py"
-        )),
-    ),
-    (
-        "fileinput",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/fileinput.py"
-        )),
-    ),
-    (
-        "fnmatch",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/fnmatch.py"
-        )),
-    ),
-    (
-        "fractions",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/fractions.py"
-        )),
-    ),
-    (
-        "ftplib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ftplib.py"
-        )),
-    ),
-    (
-        "functools",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/functools.py"
-        )),
-    ),
-    (
-        "genericpath",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/genericpath.py"
-        )),
-    ),
-    (
-        "getopt",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/getopt.py"
-        )),
-    ),
-    (
-        "getpass",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/getpass.py"
-        )),
-    ),
-    (
-        "gettext",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/gettext.py"
-        )),
-    ),
-    (
-        "glob",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/glob.py"
-        )),
-    ),
-    (
-        "graphlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/graphlib.py"
-        )),
-    ),
-    (
-        "gzip",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/gzip.py"
-        )),
-    ),
-    (
-        "heapq",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/heapq.py"
-        )),
-    ),
-    (
-        "hmac",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/hmac.py"
-        )),
-    ),
-    (
-        "html",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/html/__init__.py"
-        )),
-    ),
-    (
-        "html.entities",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/html/entities.py"
-        )),
-    ),
-    (
-        "html.parser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/html/parser.py"
-        )),
-    ),
-    (
-        "http",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/http/__init__.py"
-        )),
-    ),
-    (
-        "http.client",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/http/client.py"
-        )),
-    ),
-    (
-        "http.cookiejar",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/http/cookiejar.py"
-        )),
-    ),
-    (
-        "http.cookies",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/http/cookies.py"
-        )),
-    ),
-    (
-        "http.server",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/http/server.py"
-        )),
-    ),
-    (
-        "imaplib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/imaplib.py"
-        )),
-    ),
-    (
-        "importlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/__init__.py"
-        )),
-    ),
-    (
-        "importlib._abc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/_abc.py"
-        )),
-    ),
-    (
-        "importlib._bootstrap",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/_bootstrap.py"
-        )),
-    ),
-    (
-        "importlib._bootstrap_external",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/_bootstrap_external.py"
-        )),
-    ),
-    (
-        "importlib.abc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/abc.py"
-        )),
-    ),
-    (
-        "importlib.machinery",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/machinery.py"
-        )),
-    ),
-    (
-        "importlib.metadata",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/__init__.py"
-        )),
-    ),
-    (
-        "importlib.metadata._adapters",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/_adapters.py"
-        )),
-    ),
-    (
-        "importlib.metadata._collections",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/_collections.py"
-        )),
-    ),
-    (
-        "importlib.metadata._functools",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/_functools.py"
-        )),
-    ),
-    (
-        "importlib.metadata._itertools",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/_itertools.py"
-        )),
-    ),
-    (
-        "importlib.metadata._meta",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/_meta.py"
-        )),
-    ),
-    (
-        "importlib.metadata._text",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/_text.py"
-        )),
-    ),
-    (
-        "importlib.metadata.diagnose",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/metadata/diagnose.py"
-        )),
-    ),
-    (
-        "importlib.readers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/readers.py"
-        )),
-    ),
-    (
-        "importlib.resources",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/__init__.py"
-        )),
-    ),
-    (
-        "importlib.resources._adapters",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/_adapters.py"
-        )),
-    ),
-    (
-        "importlib.resources._common",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/_common.py"
-        )),
-    ),
-    (
-        "importlib.resources._functional",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/_functional.py"
-        )),
-    ),
-    (
-        "importlib.resources._itertools",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/_itertools.py"
-        )),
-    ),
-    (
-        "importlib.resources.abc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/abc.py"
-        )),
-    ),
-    (
-        "importlib.resources.readers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/readers.py"
-        )),
-    ),
-    (
-        "importlib.resources.simple",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/resources/simple.py"
-        )),
-    ),
-    (
-        "importlib.simple",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/simple.py"
-        )),
-    ),
-    (
-        "importlib.util",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/importlib/util.py"
-        )),
-    ),
-    (
-        "inspect",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/inspect.py"
-        )),
-    ),
-    (
-        "ipaddress",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ipaddress.py"
-        )),
-    ),
-    (
-        "jmespath",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/jmespath/__init__.py"
-        )),
-    ),
-    (
-        "keyword",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/keyword.py"
-        )),
-    ),
-    (
-        "linecache",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/linecache.py"
-        )),
-    ),
-    (
-        "logging",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/logging/__init__.py"
-        )),
-    ),
-    (
-        "logging.config",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/logging/config.py"
-        )),
-    ),
-    (
-        "logging.handlers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/logging/handlers.py"
-        )),
-    ),
-    (
-        "lzma",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/lzma.py"
-        )),
-    ),
-    (
-        "mailbox",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/mailbox.py"
-        )),
-    ),
-    (
-        "mimetypes",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/mimetypes.py"
-        )),
-    ),
-    (
-        "modulefinder",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/modulefinder.py"
-        )),
-    ),
-    (
-        "ntpath",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ntpath.py"
-        )),
-    ),
-    (
-        "numbers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/numbers.py"
-        )),
-    ),
-    (
-        "opcode",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/opcode.py"
-        )),
-    ),
-    (
-        "optparse",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/optparse.py"
-        )),
-    ),
-    (
-        "os",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/os.py"
-        )),
-    ),
-    (
-        "parsel",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/parsel/__init__.py"
-        )),
-    ),
-    (
-        "parsel.csstranslator",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/parsel/csstranslator/__init__.py"
-        )),
-    ),
-    (
-        "parsel.selector",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/parsel/selector.py"
-        )),
-    ),
-    (
-        "pathlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pathlib/__init__.py"
-        )),
-    ),
-    (
-        "pathlib._local",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pathlib/_local.py"
-        )),
-    ),
-    (
-        "pathlib._os",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pathlib/_os.py"
-        )),
-    ),
-    (
-        "pathlib.types",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pathlib/types.py"
-        )),
-    ),
-    (
-        "pdb",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pdb.py"
-        )),
-    ),
-    (
-        "pickle",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pickle.py"
-        )),
-    ),
-    (
-        "pickletools",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pickletools.py"
-        )),
-    ),
-    (
-        "pkgutil",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pkgutil.py"
-        )),
-    ),
-    (
-        "platform",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/platform.py"
-        )),
-    ),
-    (
-        "poplib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/poplib.py"
-        )),
-    ),
-    (
-        "posixpath",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/posixpath.py"
-        )),
-    ),
-    (
-        "pprint",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pprint.py"
-        )),
-    ),
-    (
-        "profile",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/profile.py"
-        )),
-    ),
-    (
-        "pstats",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pstats.py"
-        )),
-    ),
-    (
-        "pty",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pty.py"
-        )),
-    ),
-    (
-        "pydoc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pydoc.py"
-        )),
-    ),
-    (
-        "pyexpat",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/pyexpat.py"
-        )),
-    ),
-    (
-        "quopri",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/quopri.py"
-        )),
-    ),
-    (
-        "random",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/random.py"
-        )),
-    ),
-    (
-        "re",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/re/__init__.py"
-        )),
-    ),
-    (
-        "re._casefix",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/re/_casefix.py"
-        )),
-    ),
-    (
-        "re._compiler",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/re/_compiler.py"
-        )),
-    ),
-    (
-        "re._constants",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/re/_constants.py"
-        )),
-    ),
-    (
-        "re._parser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/re/_parser.py"
-        )),
-    ),
-    (
-        "reprlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/reprlib.py"
-        )),
-    ),
-    (
-        "runpy",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/runpy.py"
-        )),
-    ),
-    (
-        "sched",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/sched.py"
-        )),
-    ),
-    (
-        "secrets",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/secrets.py"
-        )),
-    ),
-    (
-        "select",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/select.py"
-        )),
-    ),
-    (
-        "selectors",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/selectors.py"
-        )),
-    ),
-    (
-        "service_identity",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/service_identity/__init__.py"
-        )),
-    ),
-    (
-        "service_identity.exceptions",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/service_identity/exceptions.py"
-        )),
-    ),
-    (
-        "service_identity.hazmat",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/service_identity/hazmat/__init__.py"
-        )),
-    ),
-    (
-        "service_identity.pyopenssl",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/service_identity/pyopenssl/__init__.py"
-        )),
-    ),
-    (
-        "shelve",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/shelve.py"
-        )),
-    ),
-    (
-        "shlex",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/shlex.py"
-        )),
-    ),
-    (
-        "shutil",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/shutil.py"
-        )),
-    ),
-    (
-        "signal",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/signal.py"
-        )),
-    ),
-    (
-        "site",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/site.py"
-        )),
-    ),
-    (
-        "smtplib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/smtplib.py"
-        )),
-    ),
-    (
-        "socket",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/socket.py"
-        )),
-    ),
-    (
-        "socketserver",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/socketserver.py"
-        )),
-    ),
-    (
-        "sqlite3",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/sqlite3/__init__.py"
-        )),
-    ),
-    (
-        "ssl",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/ssl.py"
-        )),
-    ),
-    (
-        "stat",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/stat.py"
-        )),
-    ),
-    (
-        "statistics",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/statistics.py"
-        )),
-    ),
-    (
-        "string",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/string.py"
-        )),
-    ),
-    (
-        "subprocess",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/subprocess.py"
-        )),
-    ),
-    (
-        "symtable",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/symtable.py"
-        )),
-    ),
-    (
-        "sysconfig",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/sysconfig/__init__.py"
-        )),
-    ),
-    (
-        "sysconfig.__main__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/sysconfig/__main__.py"
-        )),
-    ),
-    (
-        "tabnanny",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/tabnanny.py"
-        )),
-    ),
-    (
-        "tarfile",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/tarfile.py"
-        )),
-    ),
-    (
-        "tempfile",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/tempfile.py"
-        )),
-    ),
-    (
-        "textwrap",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/textwrap.py"
-        )),
-    ),
-    (
-        "this",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/this.py"
-        )),
-    ),
-    (
-        "threading",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/threading.py"
-        )),
-    ),
-    (
-        "timeit",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/timeit.py"
-        )),
-    ),
-    (
-        "tldextract",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/tldextract.py"
-        )),
-    ),
-    (
-        "token",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/token.py"
-        )),
-    ),
-    (
-        "tokenize",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/tokenize.py"
-        )),
-    ),
-    (
-        "trace",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/trace.py"
-        )),
-    ),
-    (
-        "traceback",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/traceback.py"
-        )),
-    ),
-    (
-        "tracemalloc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/tracemalloc.py"
-        )),
-    ),
-    (
-        "tty",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/tty.py"
-        )),
-    ),
-    (
-        "turtle",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtle.py"
-        )),
-    ),
-    (
-        "turtledemo",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/__init__.py"
-        )),
-    ),
-    (
-        "turtledemo.__main__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/__main__.py"
-        )),
-    ),
-    (
-        "turtledemo.bytedesign",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/bytedesign.py"
-        )),
-    ),
-    (
-        "turtledemo.chaos",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/chaos.py"
-        )),
-    ),
-    (
-        "turtledemo.clock",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/clock.py"
-        )),
-    ),
-    (
-        "turtledemo.colormixer",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/colormixer.py"
-        )),
-    ),
-    (
-        "turtledemo.forest",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/forest.py"
-        )),
-    ),
-    (
-        "turtledemo.fractalcurves",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/fractalcurves.py"
-        )),
-    ),
-    (
-        "turtledemo.lindenmayer",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/lindenmayer.py"
-        )),
-    ),
-    (
-        "turtledemo.minimal_hanoi",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/minimal_hanoi.py"
-        )),
-    ),
-    (
-        "turtledemo.nim",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/nim.py"
-        )),
-    ),
-    (
-        "turtledemo.paint",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/paint.py"
-        )),
-    ),
-    (
-        "turtledemo.peace",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/peace.py"
-        )),
-    ),
-    (
-        "turtledemo.penrose",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/penrose.py"
-        )),
-    ),
-    (
-        "turtledemo.planet_and_moon",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/planet_and_moon.py"
-        )),
-    ),
-    (
-        "turtledemo.rosette",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/rosette.py"
-        )),
-    ),
-    (
-        "turtledemo.round_dance",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/round_dance.py"
-        )),
-    ),
-    (
-        "turtledemo.sorting_animate",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/sorting_animate.py"
-        )),
-    ),
-    (
-        "turtledemo.tree",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/tree.py"
-        )),
-    ),
-    (
-        "turtledemo.two_canvases",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/two_canvases.py"
-        )),
-    ),
-    (
-        "turtledemo.yinyang",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/turtledemo/yinyang.py"
-        )),
-    ),
-    (
-        "types",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/types.py"
-        )),
-    ),
-    (
-        "typing",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/typing.py"
-        )),
-    ),
-    (
-        "unittest",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/__init__.py"
-        )),
-    ),
-    (
-        "unittest.__main__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/__main__.py"
-        )),
-    ),
-    (
-        "unittest._log",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/_log.py"
-        )),
-    ),
-    (
-        "unittest.async_case",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/async_case.py"
-        )),
-    ),
-    (
-        "unittest.case",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/case.py"
-        )),
-    ),
-    (
-        "unittest.loader",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/loader.py"
-        )),
-    ),
-    (
-        "unittest.main",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/main.py"
-        )),
-    ),
-    (
-        "unittest.mock",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/mock.py"
-        )),
-    ),
-    (
-        "unittest.result",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/result.py"
-        )),
-    ),
-    (
-        "unittest.runner",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/runner.py"
-        )),
-    ),
-    (
-        "unittest.signals",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/signals.py"
-        )),
-    ),
-    (
-        "unittest.suite",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/suite.py"
-        )),
-    ),
-    (
-        "unittest.util",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/unittest/util.py"
-        )),
-    ),
-    (
-        "urllib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/urllib/__init__.py"
-        )),
-    ),
-    (
-        "urllib.error",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/urllib/error.py"
-        )),
-    ),
-    (
-        "urllib.parse",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/urllib/parse.py"
-        )),
-    ),
-    (
-        "urllib.request",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/urllib/request.py"
-        )),
-    ),
-    (
-        "urllib.response",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/urllib/response.py"
-        )),
-    ),
-    (
-        "urllib.robotparser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/urllib/robotparser.py"
-        )),
-    ),
-    (
-        "uuid",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/uuid.py"
-        )),
-    ),
-    (
-        "warnings",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/warnings.py"
-        )),
-    ),
-    (
-        "wave",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wave.py"
-        )),
-    ),
-    (
-        "weakref",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/weakref.py"
-        )),
-    ),
-    (
-        "webbrowser",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/webbrowser.py"
-        )),
-    ),
-    (
-        "wsgiref",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wsgiref/__init__.py"
-        )),
-    ),
-    (
-        "wsgiref.handlers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wsgiref/handlers.py"
-        )),
-    ),
-    (
-        "wsgiref.headers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wsgiref/headers.py"
-        )),
-    ),
-    (
-        "wsgiref.simple_server",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wsgiref/simple_server.py"
-        )),
-    ),
-    (
-        "wsgiref.types",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wsgiref/types.py"
-        )),
-    ),
-    (
-        "wsgiref.util",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wsgiref/util.py"
-        )),
-    ),
-    (
-        "wsgiref.validate",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/wsgiref/validate.py"
-        )),
-    ),
-    (
-        "xml",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/__init__.py"
-        )),
-    ),
-    (
-        "xml.dom",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/__init__.py"
-        )),
-    ),
-    (
-        "xml.dom.NodeFilter",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/NodeFilter.py"
-        )),
-    ),
-    (
-        "xml.dom.domreg",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/domreg.py"
-        )),
-    ),
-    (
-        "xml.dom.expatbuilder",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/expatbuilder.py"
-        )),
-    ),
-    (
-        "xml.dom.minicompat",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/minicompat.py"
-        )),
-    ),
-    (
-        "xml.dom.minidom",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/minidom.py"
-        )),
-    ),
-    (
-        "xml.dom.pulldom",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/pulldom.py"
-        )),
-    ),
-    (
-        "xml.dom.xmlbuilder",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/dom/xmlbuilder.py"
-        )),
-    ),
-    (
-        "xml.etree",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/etree/__init__.py"
-        )),
-    ),
-    (
-        "xml.etree.ElementInclude",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/etree/ElementInclude.py"
-        )),
-    ),
-    (
-        "xml.etree.ElementPath",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/etree/ElementPath.py"
-        )),
-    ),
-    (
-        "xml.etree.ElementTree",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/etree/ElementTree.py"
-        )),
-    ),
-    (
-        "xml.etree.cElementTree",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/etree/cElementTree.py"
-        )),
-    ),
-    (
-        "xml.parsers",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/parsers/__init__.py"
-        )),
-    ),
-    (
-        "xml.parsers.expat",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/parsers/expat.py"
-        )),
-    ),
-    (
-        "xml.sax",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/sax/__init__.py"
-        )),
-    ),
-    (
-        "xml.sax._exceptions",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/sax/_exceptions.py"
-        )),
-    ),
-    (
-        "xml.sax.expatreader",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/sax/expatreader.py"
-        )),
-    ),
-    (
-        "xml.sax.handler",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/sax/handler.py"
-        )),
-    ),
-    (
-        "xml.sax.saxutils",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/sax/saxutils.py"
-        )),
-    ),
-    (
-        "xml.sax.xmlreader",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xml/sax/xmlreader.py"
-        )),
-    ),
-    (
-        "xmlrpc",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xmlrpc/__init__.py"
-        )),
-    ),
-    (
-        "xmlrpc.client",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xmlrpc/client.py"
-        )),
-    ),
-    (
-        "xmlrpc.server",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/xmlrpc/server.py"
-        )),
-    ),
-    (
-        "zipapp",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zipapp.py"
-        )),
-    ),
-    (
-        "zipfile",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zipfile/__init__.py"
-        )),
-    ),
-    (
-        "zipfile.__main__",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zipfile/__main__.py"
-        )),
-    ),
-    (
-        "zipfile._path",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zipfile/_path/__init__.py"
-        )),
-    ),
-    (
-        "zipfile._path.glob",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zipfile/_path/glob.py"
-        )),
-    ),
-    (
-        "zipimport",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zipimport.py"
-        )),
-    ),
-    (
-        "zlib",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zlib.py"
-        )),
-    ),
-    (
-        "zoneinfo",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/__init__.py"
-        )),
-    ),
-    (
-        "zoneinfo._common",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/_common.py"
-        )),
-    ),
-    (
-        "zoneinfo._tzpath",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/_tzpath.py"
-        )),
-    ),
-    (
-        "zoneinfo._zoneinfo",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/_zoneinfo.py"
-        )),
-    ),
-    (
-        "zope",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zope/__init__.py"
-        )),
-    ),
-    (
-        "zope.interface",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zope/interface/__init__.py"
-        )),
-    ),
-    (
-        "zope.interface._shim",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zope/interface/_shim.py"
-        )),
-    ),
-    (
-        "zope.interface.adapter",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zope/interface/adapter.py"
-        )),
-    ),
-    (
-        "zope.interface.declarations",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zope/interface/declarations.py"
-        )),
-    ),
-    (
-        "zope.interface.interface",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zope/interface/interface.py"
-        )),
-    ),
+        510807,
+        547,
+        1706,
+    ),
+    ("cryptography.utils", 511354, 385, 707),
+    ("csv", 511739, 8825, 34798),
+    ("ctypes", 520564, 6083, 22131),
+    ("ctypes._endian", 526647, 829, 2557),
+    ("ctypes.macholib", 527476, 137, 154),
+    ("ctypes.macholib.dyld", 527613, 1406, 5024),
+    ("ctypes.macholib.dylib", 529019, 440, 960),
+    ("ctypes.macholib.framework", 529459, 468, 1105),
+    ("ctypes.util", 529927, 5034, 18469),
+    ("curses", 534961, 1467, 3383),
+    ("curses.ascii", 536428, 862, 2543),
+    ("curses.has_key", 537290, 1487, 5634),
+    ("curses.panel", 538777, 79, 87),
+    ("curses.textpad", 538856, 2671, 9337),
+    ("dataclasses", 541527, 19705, 73075),
+    ("datetime", 561232, 214, 331),
+    ("dbm", 561446, 2214, 6024),
+    ("dbm.dumb", 563660, 3535, 11711),
+    ("decimal", 567195, 1207, 3092),
+    ("defusedxml", 568402, 626, 1444),
+    ("defusedxml.ElementTree", 569028, 1490, 4640),
+    ("defusedxml.cElementTree", 570518, 572, 1449),
+    ("defusedxml.common", 571090, 1177, 4036),
+    ("defusedxml.expatbuilder", 572267, 1033, 3732),
+    ("defusedxml.expatreader", 573300, 757, 2196),
+    ("defusedxml.lxml", 574057, 1543, 4940),
+    ("defusedxml.minidom", 575600, 543, 1884),
+    ("defusedxml.pulldom", 576143, 419, 1170),
+    ("defusedxml.sax", 576562, 504, 1477),
+    ("defusedxml.xmlrpc", 577066, 1573, 5364),
+    ("difflib", 578639, 23218, 84077),
+    ("dis", 601857, 11072, 45533),
+    ("doctest", 612929, 28127, 109533),
+    ("email", 641056, 542, 1759),
+    ("email._encoded_words", 641598, 3186, 8541),
+    ("email._header_value_parser", 644784, 23812, 113183),
+    ("email._parseaddr", 668596, 5049, 18121),
+    ("email._policybase", 673645, 4773, 15960),
+    ("email.base64mime", 678418, 1575, 3546),
+    ("email.charset", 679993, 5022, 16993),
+    ("email.contentmanager", 685015, 3057, 10594),
+    ("email.encoders", 688072, 693, 1773),
+    ("email.errors", 688765, 1317, 3809),
+    ("email.feedparser", 690082, 6035, 22864),
+    ("email.generator", 696117, 6347, 21403),
+    ("email.header", 702464, 7229, 24459),
+    ("email.headerregistry", 709693, 5428, 21244),
+    ("email.iterators", 715121, 908, 2124),
+    ("email.message", 716029, 12019, 48437),
+    ("email.mime", 728048, 8, 0),
+    ("email.mime.application", 728056, 593, 1316),
+    ("email.mime.audio", 728649, 1312, 2999),
+    ("email.mime.base", 729961, 449, 909),
+    ("email.mime.image", 730410, 1444, 3721),
+    ("email.mime.message", 731854, 625, 1310),
+    ("email.mime.multipart", 732479, 697, 1614),
+    ("email.mime.nonmultipart", 733176, 379, 684),
+    ("email.mime.text", 733555, 649, 1389),
+    ("email.parser", 734204, 1254, 4970),
+    ("email.policy", 735458, 3530, 10695),
+    ("email.quoprimime", 738988, 3648, 9866),
+    ("email.utils", 742636, 5750, 16443),
+    ("encodings", 748386, 987, 2126),
+    ("encodings._win_cp_codecs", 749373, 345, 1229),
+    ("encodings.aliases", 749718, 3164, 16255),
+    ("encodings.ascii", 752882, 494, 1248),
+    ("encodings.base64_codec", 753376, 490, 1533),
+    ("encodings.big5", 753866, 361, 1019),
+    ("encodings.big5hkscs", 754227, 369, 1039),
+    ("encodings.bz2_codec", 754596, 696, 2249),
+    ("encodings.charmap", 755292, 663, 2084),
+    ("encodings.cp037", 755955, 3108, 13121),
+    ("encodings.cp1006", 759063, 2978, 13568),
+    ("encodings.cp1026", 762041, 3143, 13113),
+    ("encodings.cp1125", 765184, 6454, 34597),
+    ("encodings.cp1140", 771638, 3090, 13105),
+    ("encodings.cp1250", 774728, 3151, 13686),
+    ("encodings.cp1251", 777879, 3102, 13361),
+    ("encodings.cp1252", 780981, 3197, 13511),
+    ("encodings.cp1253", 784178, 3096, 13094),
+    ("encodings.cp1254", 787274, 3206, 13502),
+    ("encodings.cp1255", 790480, 3163, 12466),
+    ("encodings.cp1256", 793643, 3288, 12814),
+    ("encodings.cp1257", 796931, 3139, 13374),
+    ("encodings.cp1258", 800070, 3214, 13364),
+    ("encodings.cp273", 803284, 3538, 14132),
+    ("encodings.cp424", 806822, 3080, 12055),
+    ("encodings.cp437", 809902, 6785, 34564),
+    ("encodings.cp500", 816687, 3114, 13121),
+    ("encodings.cp720", 819801, 3009, 13686),
+    ("encodings.cp737", 822810, 6645, 34681),
+    ("encodings.cp775", 829455, 6746, 34476),
+    ("encodings.cp850", 836201, 6692, 34105),
+    ("encodings.cp852", 842893, 6621, 35002),
+    ("encodings.cp855", 849514, 6398, 33850),
+    ("encodings.cp856", 855912, 2969, 12423),
+    ("encodings.cp857", 858881, 6680, 33908),
+    ("encodings.cp858", 865561, 6652, 34015),
+    ("encodings.cp860", 872213, 6753, 34681),
+    ("encodings.cp861", 878966, 6776, 34633),
+    ("encodings.cp862", 885742, 6793, 33370),
+    ("encodings.cp863", 892535, 6795, 34252),
+    ("encodings.cp864", 899330, 6632, 33663),
+    ("encodings.cp865", 905962, 6796, 34618),
+    ("encodings.cp866", 912758, 6497, 34396),
+    ("encodings.cp869", 919255, 6558, 32965),
+    ("encodings.cp874", 925813, 2989, 12595),
+    ("encodings.cp875", 928802, 3036, 12854),
+    ("encodings.cp932", 931838, 363, 1023),
+    ("encodings.cp949", 932201, 362, 1023),
+    ("encodings.cp950", 932563, 363, 1023),
+    ("encodings.euc_jis_2004", 932926, 374, 1051),
+    ("encodings.euc_jisx0213", 933300, 376, 1051),
+    ("encodings.euc_jp", 933676, 363, 1027),
+    ("encodings.euc_kr", 934039, 362, 1027),
+    ("encodings.gb18030", 934401, 365, 1031),
+    ("encodings.gb2312", 934766, 364, 1027),
+    ("encodings.gbk", 935130, 359, 1015),
+    ("encodings.hex_codec", 935489, 497, 1508),
+    ("encodings.hp_roman8", 935986, 3233, 13475),
+    ("encodings.hz", 939219, 358, 1011),
+    ("encodings.idna", 939577, 3014, 13248),
+    ("encodings.iso2022_jp", 942591, 371, 1053),
+    ("encodings.iso2022_jp_1", 942962, 374, 1061),
+    ("encodings.iso2022_jp_2", 943336, 373, 1061),
+    ("encodings.iso2022_jp_2004", 943709, 376, 1073),
+    ("encodings.iso2022_jp_3", 944085, 375, 1061),
+    ("encodings.iso2022_jp_ext", 944460, 378, 1069),
+    ("encodings.iso2022_kr", 944838, 370, 1053),
+    ("encodings.iso8859_1", 945208, 3041, 13176),
+    ("encodings.iso8859_10", 948249, 2986, 13589),
+    ("encodings.iso8859_11", 951235, 2957, 12335),
+    ("encodings.iso8859_13", 954192, 3068, 13271),
+    ("encodings.iso8859_14", 957260, 2958, 13652),
+    ("encodings.iso8859_15", 960218, 3029, 13212),
+    ("encodings.iso8859_16", 963247, 3023, 13557),
+    ("encodings.iso8859_2", 966270, 2973, 13404),
+    ("encodings.iso8859_3", 969243, 2958, 13089),
+    ("encodings.iso8859_4", 972201, 2990, 13376),
+    ("encodings.iso8859_5", 975191, 2886, 13015),
+    ("encodings.iso8859_6", 978077, 2560, 10833),
+    ("encodings.iso8859_7", 980637, 3006, 12844),
+    ("encodings.iso8859_8", 983643, 2712, 11036),
+    ("encodings.iso8859_9", 986355, 3045, 13156),
+    ("encodings.johab", 989400, 362, 1023),
+    ("encodings.koi8_r", 989762, 3085, 13779),
+    ("encodings.koi8_t", 992847, 3070, 13193),
+    ("encodings.koi8_u", 995917, 3109, 13762),
+    ("encodings.kz1048", 999026, 3124, 13723),
+    ("encodings.latin_1", 1002150, 508, 1264),
+    ("encodings.mac_arabic", 1002658, 6383, 36467),
+    ("encodings.mac_croatian", 1009041, 3116, 13633),
+    ("encodings.mac_cyrillic", 1012157, 2904, 13454),
+    ("encodings.mac_farsi", 1015061, 3164, 15170),
+    ("encodings.mac_greek", 1018225, 3050, 13721),
+    ("encodings.mac_iceland", 1021275, 3103, 13498),
+    ("encodings.mac_latin2", 1024378, 3312, 14118),
+    ("encodings.mac_roman", 1027690, 3100, 13480),
+    ("encodings.mac_romanian", 1030790, 3142, 13661),
+    ("encodings.mac_turkish", 1033932, 3103, 13513),
+    ("encodings.mbcs", 1037035, 538, 1211),
+    ("encodings.oem", 1037573, 412, 1019),
+    ("encodings.palmos", 1037985, 3255, 13552),
+    ("encodings.ptcp154", 1041240, 3200, 14015),
+    ("encodings.punycode", 1044440, 2347, 7625),
+    ("encodings.quopri_codec", 1046787, 478, 1525),
+    ("encodings.raw_unicode_escape", 1047265, 522, 1332),
+    ("encodings.rot_13", 1047787, 843, 2448),
+    ("encodings.shift_jis", 1048630, 368, 1039),
+    ("encodings.shift_jis_2004", 1048998, 377, 1059),
+    ("encodings.shift_jisx0213", 1049375, 380, 1059),
+    ("encodings.tis_620", 1049755, 2939, 12300),
+    ("encodings.undefined", 1052694, 503, 1301),
+    ("encodings.unicode_escape", 1053197, 516, 1304),
+    ("encodings.utf_16", 1053713, 1193, 5280),
+    ("encodings.utf_16_be", 1054906, 430, 1037),
+    ("encodings.utf_16_le", 1055336, 429, 1037),
+    ("encodings.utf_32", 1055765, 1107, 5175),
+    ("encodings.utf_32_be", 1056872, 349, 930),
+    ("encodings.utf_32_le", 1057221, 349, 930),
+    ("encodings.utf_7", 1057570, 375, 946),
+    ("encodings.utf_8", 1057945, 418, 1005),
+    ("encodings.utf_8_sig", 1058363, 1046, 4133),
+    ("encodings.uu_codec", 1059409, 1050, 2851),
+    ("encodings.zlib_codec", 1060459, 608, 2204),
+    ("enum", 1061067, 21281, 91614),
+    ("faulthandler", 1082348, 545, 1308),
+    ("fcntl", 1082893, 498, 872),
+    ("filecmp", 1083391, 3269, 10652),
+    ("fileinput", 1086660, 4074, 15717),
+    ("fnmatch", 1090734, 2234, 6791),
+    ("fractions", 1092968, 11157, 41453),
+    ("ftplib", 1104125, 9843, 35240),
+    ("functools", 1113968, 12115, 45676),
+    ("genericpath", 1126083, 2107, 6247),
+    ("getopt", 1128190, 2557, 8091),
+    ("getpass", 1130747, 2725, 8321),
+    ("gettext", 1133472, 6526, 21726),
+    ("glob", 1139998, 5032, 20775),
+    ("graphlib", 1145030, 2992, 9773),
+    ("gzip", 1148022, 7222, 25247),
+    ("heapq", 1155244, 7470, 23440),
+    ("hmac", 1162714, 2651, 9589),
+    ("html", 1165365, 1852, 4775),
+    ("html.entities", 1167217, 17238, 75512),
+    ("html.parser", 1184455, 5667, 23058),
+    ("http", 1190122, 2947, 7204),
+    ("http.client", 1193069, 16418, 59576),
+    ("http.cookiejar", 1209487, 19662, 77516),
+    ("http.cookies", 1229149, 7088, 21297),
+    ("http.server", 1236237, 16062, 53318),
+    ("imaplib", 1252299, 18982, 72151),
+    ("importlib", 1271281, 1713, 5072),
+    ("importlib._abc", 1272994, 330, 578),
+    ("importlib._bootstrap", 1273324, 15190, 58284),
+    ("importlib._bootstrap_external", 1288514, 14935, 57685),
+    ("importlib.abc", 1303449, 2309, 7741),
+    ("importlib.machinery", 1305758, 617, 2166),
+    ("importlib.metadata", 1306375, 9374, 34091),
+    ("importlib.metadata._adapters", 1315749, 1000, 2407),
+    ("importlib.metadata._collections", 1316749, 390, 743),
+    ("importlib.metadata._functools", 1317139, 1135, 2895),
+    ("importlib.metadata._itertools", 1318274, 738, 2068),
+    ("importlib.metadata._meta", 1319012, 604, 1801),
+    ("importlib.metadata._text", 1319616, 775, 2166),
+    ("importlib.metadata.diagnose", 1320391, 224, 379),
+    ("importlib.readers", 1320615, 205, 327),
+    ("importlib.resources", 1320820, 336, 703),
+    ("importlib.resources._adapters", 1321156, 1134, 4482),
+    ("importlib.resources._common", 1322290, 2241, 6158),
+    ("importlib.resources._functional", 1324531, 885, 2651),
+    ("importlib.resources._itertools", 1325416, 562, 1277),
+    ("importlib.resources.abc", 1325978, 1628, 5203),
+    ("importlib.resources.readers", 1327606, 2015, 6243),
+    ("importlib.resources.simple", 1329621, 874, 2590),
+    ("importlib.simple", 1330495, 209, 354),
+    ("importlib.util", 1330704, 3557, 11414),
+    ("inspect", 1334261, 35413, 146070),
+    ("ipaddress", 1369674, 15712, 81162),
+    ("jmespath", 1385386, 721, 1573),
+    ("keyword", 1386107, 491, 1073),
+    ("linecache", 1386598, 2367, 8044),
+    ("logging", 1388965, 22154, 84541),
+    ("logging.config", 1411119, 10584, 43630),
+    ("logging.handlers", 1421703, 17138, 62944),
+    ("lzma", 1438841, 775, 2375),
+    ("mailbox", 1439616, 14411, 81531),
+    ("mimetypes", 1454027, 6342, 26747),
+    ("modulefinder", 1460369, 6057, 23792),
+    ("ntpath", 1466426, 8940, 30905),
+    ("numbers", 1475366, 3050, 11769),
+    ("opcode", 1478416, 1029, 3152),
+    ("optparse", 1479445, 15327, 60205),
+    ("os", 1494772, 3283, 9938),
+    ("parsel", 1498055, 281, 416),
+    ("parsel.csstranslator", 1498336, 220, 421),
+    ("parsel.selector", 1498556, 733, 1735),
+    ("pathlib", 1499289, 10992, 47628),
+    ("pathlib._local", 1510281, 172, 262),
+    ("pathlib._os", 1510453, 4227, 18161),
+    ("pathlib.types", 1514680, 3962, 14930),
+    ("pdb", 1518642, 1953, 5313),
+    ("pickle", 1520595, 16651, 70534),
+    ("pickletools", 1537246, 21967, 93365),
+    ("pkgutil", 1559213, 5326, 16055),
+    ("platform", 1564539, 14921, 49128),
+    ("poplib", 1579460, 4791, 14604),
+    ("posixpath", 1584251, 5819, 18813),
+    ("pprint", 1590070, 5227, 24598),
+    ("profile", 1595297, 7106, 23116),
+    ("pstats", 1602403, 7569, 29286),
+    ("pty", 1609972, 1815, 5212),
+    ("pydoc", 1611787, 27144, 111669),
+    ("pyexpat", 1638931, 1099, 2585),
+    ("quopri", 1640030, 2342, 7159),
+    ("random", 1642372, 11579, 37553),
+    ("re", 1653951, 5783, 18989),
+    ("re._casefix", 1659734, 1437, 5444),
+    ("re._compiler", 1661171, 6295, 26855),
+    ("re._constants", 1667466, 2112, 6036),
+    ("re._parser", 1669578, 8002, 40353),
+    ("reprlib", 1677580, 2360, 8064),
+    ("runpy", 1679940, 4075, 13276),
+    ("sched", 1684015, 2282, 6351),
+    ("secrets", 1686297, 847, 1984),
+    ("select", 1687144, 1158, 2307),
+    ("selectors", 1688302, 4396, 19457),
+    ("service_identity", 1692698, 186, 292),
+    ("service_identity.exceptions", 1692884, 387, 917),
+    ("service_identity.hazmat", 1693271, 216, 427),
+    ("service_identity.pyopenssl", 1693487, 220, 445),
+    ("shelve", 1693707, 2823, 8810),
+    ("shlex", 1696530, 3364, 13756),
+    ("shutil", 1699894, 16248, 60235),
+    ("signal", 1716142, 784, 2495),
+    ("site", 1716926, 7756, 25768),
+    ("smtplib", 1724682, 12260, 43893),
+    ("socket", 1736942, 9737, 34111),
+    ("socketserver", 1746679, 7584, 28065),
+    ("sqlite3", 1754263, 510, 1422),
+    ("ssl", 1754773, 7261, 24196),
+    ("stat", 1762034, 2203, 6308),
+    ("statistics", 1764237, 18631, 62504),
+    ("string", 1782868, 1816, 6021),
+    ("subprocess", 1784684, 21205, 90732),
+    ("symtable", 1805889, 3747, 15264),
+    ("sysconfig", 1809636, 8357, 29764),
+    ("sysconfig.__main__", 1817993, 3129, 9228),
+    ("tabnanny", 1821122, 3665, 11507),
+    ("tarfile", 1824787, 29034, 120634),
+    ("tempfile", 1853821, 8787, 33112),
+    ("textwrap", 1862608, 5972, 19382),
+    ("this", 1868580, 554, 1003),
+    ("threading", 1869134, 710, 1716),
+    ("timeit", 1869844, 4610, 13436),
+    ("tldextract", 1874454, 920, 2359),
+    ("token", 1875374, 1097, 2584),
+    ("tokenize", 1876471, 6995, 22120),
+    ("trace", 1883466, 8074, 29677),
+    ("traceback", 1891540, 17495, 72030),
+    ("tracemalloc", 1909035, 3714, 18047),
+    ("tty", 1912749, 793, 2035),
+    ("turtle", 1913542, 34963, 149833),
+    ("turtledemo", 1948505, 176, 314),
+    ("turtledemo.__main__", 1948681, 4713, 15340),
+    ("turtledemo.bytedesign", 1953394, 1041, 4193),
+    ("turtledemo.chaos", 1954435, 426, 911),
+    ("turtledemo.clock", 1954861, 1180, 3128),
+    ("turtledemo.colormixer", 1956041, 551, 1356),
+    ("turtledemo.forest", 1956592, 1059, 2846),
+    ("turtledemo.fractalcurves", 1957651, 1196, 3418),
+    ("turtledemo.lindenmayer", 1958847, 939, 2373),
+    ("turtledemo.minimal_hanoi", 1959786, 881, 1879),
+    ("turtledemo.nim", 1960667, 1865, 6477),
+    ("turtledemo.paint", 1962532, 549, 1152),
+    ("turtledemo.peace", 1963081, 462, 1004),
+    ("turtledemo.penrose", 1963543, 1175, 3316),
+    ("turtledemo.planet_and_moon", 1964718, 1052, 2769),
+    ("turtledemo.rosette", 1965770, 648, 1324),
+    ("turtledemo.round_dance", 1966418, 798, 1702),
+    ("turtledemo.sorting_animate", 1967216, 1546, 4914),
+    ("turtledemo.tree", 1968762, 680, 1341),
+    ("turtledemo.two_canvases", 1969442, 516, 1122),
+    ("turtledemo.yinyang", 1969958, 346, 761),
+    ("types", 1970304, 4554, 14107),
+    ("typing", 1974858, 35962, 139284),
+    ("unittest", 2010820, 1520, 3246),
+    ("unittest.__main__", 2012340, 280, 472),
+    ("unittest._log", 2012620, 836, 2746),
+    ("unittest.async_case", 2013456, 1953, 6007),
+    ("unittest.case", 2015409, 14283, 65916),
+    ("unittest.loader", 2029692, 5299, 21159),
+    ("unittest.main", 2034991, 3073, 11660),
+    ("unittest.mock", 2038064, 26815, 112356),
+    ("unittest.result", 2064879, 3048, 10075),
+    ("unittest.runner", 2067927, 2568, 11383),
+    ("unittest.signals", 2070495, 747, 2403),
+    ("unittest.suite", 2071242, 2822, 13512),
+    ("unittest.util", 2074064, 1600, 5215),
+    ("urllib", 2075664, 8, 0),
+    ("urllib.error", 2075672, 983, 2415),
+    ("urllib.parse", 2076655, 12802, 46991),
+    ("urllib.request", 2089457, 21396, 76966),
+    ("urllib.response", 2110853, 831, 2361),
+    ("urllib.robotparser", 2111684, 3578, 12565),
+    ("uuid", 2115262, 11105, 38374),
+    ("warnings", 2126367, 673, 1966),
+    ("wave", 2127040, 5191, 23254),
+    ("weakref", 2132231, 4191, 17771),
+    ("webbrowser", 2136422, 6995, 26637),
+    ("wsgiref", 2143417, 380, 657),
+    ("wsgiref.handlers", 2143797, 7176, 21809),
+    ("wsgiref.headers", 2150973, 2290, 7365),
+    ("wsgiref.simple_server", 2153263, 1956, 5052),
+    ("wsgiref.types", 2155219, 613, 1717),
+    ("wsgiref.util", 2155832, 2008, 5489),
+    ("wsgiref.validate", 2157840, 4650, 15036),
+    ("xml", 2162490, 337, 557),
+    ("xml.dom", 2162827, 1482, 4033),
+    ("xml.dom.NodeFilter", 2164309, 374, 936),
+    ("xml.dom.domreg", 2164683, 1288, 3451),
+    ("xml.dom.expatbuilder", 2165971, 8047, 35693),
+    ("xml.dom.minicompat", 2174018, 1118, 3367),
+    ("xml.dom.minidom", 2175136, 13644, 68456),
+    ("xml.dom.pulldom", 2188780, 2637, 11637),
+    ("xml.dom.xmlbuilder", 2191417, 3119, 12420),
+    ("xml.etree", 2194536, 858, 1605),
+    ("xml.etree.ElementInclude", 2195394, 2570, 6952),
+    ("xml.etree.ElementPath", 2197964, 3878, 14228),
+    ("xml.etree.ElementTree", 2201842, 17985, 75160),
+    ("xml.etree.cElementTree", 2219827, 69, 82),
+    ("xml.parsers", 2219896, 137, 167),
+    ("xml.parsers.expat", 2220033, 148, 248),
+    ("xml.sax", 2220181, 1288, 3532),
+    ("xml.sax._exceptions", 2221469, 1522, 4699),
+    ("xml.sax.expatreader", 2222991, 3652, 16034),
+    ("xml.sax.handler", 2226643, 4336, 15618),
+    ("xml.sax.saxutils", 2230979, 3131, 12255),
+    ("xml.sax.xmlreader", 2234110, 3414, 12624),
+    ("xmlrpc", 2237524, 44, 38),
+    ("xmlrpc.client", 2237568, 13233, 48569),
+    ("xmlrpc.server", 2250801, 9543, 36842),
+    ("zipapp", 2260344, 3070, 8713),
+    ("zipfile", 2263414, 22631, 94169),
+    ("zipfile.__main__", 2286045, 60, 58),
+    ("zipfile._path", 2286105, 3753, 11953),
+    ("zipfile._path.glob", 2289858, 1118, 3314),
+    ("zipimport", 2290976, 2230, 5414),
+    ("zlib", 2293206, 503, 935),
+    ("zoneinfo", 2293709, 417, 917),
+    ("zoneinfo._common", 2294126, 2148, 5758),
+    ("zoneinfo._tzpath", 2296274, 660, 1397),
+    ("zoneinfo._zoneinfo", 2296934, 7307, 25053),
+    ("zope", 2304241, 353, 522),
+    ("zope.interface", 2304594, 249, 418),
+    ("zope.interface._shim", 2304843, 2300, 7322),
+    ("zope.interface.adapter", 2307143, 486, 1386),
+    ("zope.interface.declarations", 2307629, 793, 2372),
+    ("zope.interface.interface", 2308422, 637, 2082),
 ];
 
 /// Store stats (mirrored in docs/aot-stdlib-embed.md).

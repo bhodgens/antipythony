@@ -1,34 +1,51 @@
 //! The embedded vendored_stdlib source store (leaf tier1-linecache).
 //!
-//! 02.06 follow-up / 02.08 audit remaining-work row 4: an AoT binary ships
-//! WITHOUT the build machine's vendored_stdlib/ directory, but its import
-//! chains (enum/warnings/inspect/traceback/contextlib/...) and the
-//! linecache/traceback source consumers still need the vendored pure-Python
-//! sources. This module is the READ side of a static table generated from
-//! the vendored tree at build time (xtask/gen_embedded_stdlib.sh →
-//! embedded_stdlib_data.rs); the native registry stays the FIRST resolution
-//! face — the embedded store only replaces the file finder when the
-//! vendored directory is ABSENT from the filesystem (the standalone-binary
-//! case). With the directory present (repo runs, `antipythony run`), every
-//! lookup behaves exactly as before: disk bytes win, zero divergence.
+//! The store lets a stdlib binary serve pure-Python imports even when the
+//! build machine's vendored_stdlib/ directory is ABSENT from the filesystem
+//! (standalone/AoT runs), while import machinery + linecache/traceback
+//! source consumers still need the vendored pure-Python sources. The tree
+//! is captured into the binary at build time (xtask/gen_embedded_stdlib.py →
+//! data.rs).
 //!
-//! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-
-use std::collections::HashMap;
-use std::sync::OnceLock;
+//! gh #416: sources ship zlib-compressed as ONE blob + an offset index.
+//! The runtime binary is its own sys.executable (CPython semantics) and
+//! vendored platform.libc_ver() scans that binary byte-wise; plaintext
+//! libc-marker strings in the store (platform.py's own regex literals and
+//! CDLL("libc.so")) were matched as false libc evidence and flipped the
+//! darwin face to ('libc','') where the CPython oracle answers ('','').
 
 mod data;
-pub use data::EMBEDDED_STDLIB_FILE_COUNT;
+
+use flate2::Decompress;
+use flate2::FlushDecompress;
 
 /// The vendored dir path RECORDED AT BUILD TIME (CARGO_MANIFEST_DIR of
-/// ap-run → the workspace root). At runtime the importer compares its
-/// discovered vendored dir against this: a DIFFERENT (or absent) tree means
-/// the binary is running standalone and the embedded store arms engage.
+/// ap-run + the repo-relative vendored_stdlib). The importer discovers
+/// vendored dir candidates against this: a DIFFERENT (or absent) tree means
+/// the embedded store is the live source of truth.
 pub fn build_time_vendored_dir() -> &'static str {
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib")
 }
 
-/// Map a module name to its vendored source bytes, or None for names the
+/// Map a module name to its (compressed) store row: (offset, clen, ulen).
+fn row_for(name: &str) -> Option<(usize, usize, usize)> {
+    // The flat index is tiny (~470 rows); binary search over the generated
+    // byte-order-sorted key table.
+    data::EMBEDDED_STDLIB_INDEX
+        .binary_search_by_key(&name, |&(k, _, _, _)| k)
+        .ok()
+        .map(|i| {
+            let (_, off, clen, ulen) = data::EMBEDDED_STDLIB_INDEX[i];
+            (off as usize, clen as usize, ulen as usize)
+        })
+}
+
+/// Does the store carry `name`? (Existence probes — no decompression.)
+pub fn has_source(name: &str) -> bool {
+    row_for(name).is_some()
+}
+
+/// Map a module name to its decoded source bytes, or None for names the
 /// generated store doesn't carry.
 ///
 /// Lookup conventions (the importer's file-finder shapes):
@@ -38,24 +55,38 @@ pub fn build_time_vendored_dir() -> &'static str {
 ///   synthesizes it from _collections_abc.py) — None, as on disk;
 /// - "package.__init__" style is not used: package keys are the bare
 ///   package name ("encodings" → encodings/__init__.py).
-pub fn source_for(name: &str) -> Option<&'static [u8]> {
-    // The flat index is tiny (~470 rows); linear scan from a binary edge is
-    // negligible next to the parse that always follows. No lazy HashMap.
-    data::EMBEDDED_STDLIB_SOURCES
-        .binary_search_by_key(&name, |&(k, _)| k)
-        .ok()
-        .map(|i| data::EMBEDDED_STDLIB_SOURCES[i].1)
+pub fn source_for(name: &str) -> Option<Vec<u8>> {
+    let (off, clen, ulen) = row_for(name)?;
+    let slice = data::EMBEDDED_STDLIB_BLOB.get(off..off.checked_add(clen)?)?;
+    // zlib one-shot inflate (the store writes level-9 zlib streams). The
+    // uncompressed length is recorded in the index — size the output slice
+    // up front (flate2::Decompress writes into the given slice).
+    let mut out = vec![0u8; ulen];
+    let mut d = Decompress::new(true);
+    let before = d.total_out();
+    if d.decompress(slice, &mut out, FlushDecompress::Finish)
+        .is_err()
+    {
+        // A corrupt stream would silently shadow a face — None is safer
+        // than serving truncated source.
+        return None;
+    }
+    let written = (d.total_out() - before) as usize;
+    if written != ulen {
+        return None;
+    }
+    Some(out)
 }
 
 /// All keys (import paths) — used by tests + the diagnostics surface.
 pub fn keys() -> impl Iterator<Item = &'static str> {
-    data::EMBEDDED_STDLIB_SOURCES.iter().map(|(k, _)| *k)
+    data::EMBEDDED_STDLIB_INDEX.iter().map(|&(k, _, _, _)| k)
 }
 
 /// A decoded source for `name` (lossy UTF-8 — the vendored tree is ASCII/
 /// UTF-8; a decode error would be a vendored-tree bug, not a runtime one).
 pub fn source_string_for(name: &str) -> Option<String> {
-    source_for(name).map(|b| String::from_utf8_lossy(b).into_owned())
+    source_for(name).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// Store sanity: sorted + non-empty (a broken regen would silently shadow
@@ -92,5 +123,23 @@ mod tests {
         // The importer synthesizes collections.abc from _collections_abc —
         // the store mirrors the DISK (no collections/abc.py), so None.
         assert!(source_for("collections.abc").is_none());
+    }
+
+    #[test]
+    fn decompressed_faces_are_lossless() {
+        // Round-trip spot checks: decompressed bytes must equal the disk file.
+        let pairs = [
+            ("enum", "enum.py"),
+            ("platform", "platform.py"),
+            ("encodings.aliases", "encodings/aliases.py"),
+        ];
+        for (k, rel) in pairs {
+            let got = source_for(k).expect("face present");
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../vendored_stdlib")
+                .join(rel);
+            let want = std::fs::read(&path).expect("disk file");
+            assert_eq!(got, want, "embedded blob diverged from disk: {k}");
+        }
     }
 }

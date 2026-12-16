@@ -2358,6 +2358,10 @@ pub(crate) struct MatchBox {
     pub pos: usize,
     pub endpos: usize,
     pub result: MatchResult,
+    /// gh #416: the subject was a bytes object — CPython surfaces group
+    /// text as bytes for bytes subjects (platform.libc_ver decodes the
+    /// groups; str groups crash it with AttributeError).
+    pub is_bytes: bool,
 }
 
 pub(crate) fn pattern_of(obj: &Value) -> Option<PatRc> {
@@ -2494,6 +2498,7 @@ pub(crate) fn pat_exec(
     text: &[u8],
     pos: usize,
     endpos: usize,
+    is_bytes: bool,
 ) -> Result<Option<Value>, crate::Flow> {
     let chars: Vec<u32> = code_points(text);
     let end = endpos.min(chars.len());
@@ -2535,6 +2540,7 @@ pub(crate) fn pat_exec(
             pos,
             endpos: end,
             result: res,
+            is_bytes,
         });
         return Ok(Some(match_object(mb)));
     }
@@ -2584,6 +2590,12 @@ pub(crate) fn group_value(mb: &MatchBox, key: &Value) -> Result<Value, crate::Fl
         return Ok(Value::None);
     }
     let chars: Vec<u32> = code_points(&mb.text);
+    if mb.is_bytes {
+        // gh #416: bytes-subject groups surface as bytes (latin-1 round
+        // trip — 1 code point == 1 byte by the re glue's decode contract).
+        let bytes: Vec<u8> = chars[s..e].iter().map(|&c| c as u8).collect();
+        return Ok(Value::Bytes(std::sync::Arc::new(bytes)));
+    }
     Ok(vs_cps(&chars[s..e]))
 }
 
@@ -2843,6 +2855,7 @@ pub(crate) fn pat_sub(
             pos: 0,
             endpos: chars.len(),
             result: res.clone(),
+            is_bytes: false,
         });
         if let Some(f) = repl_fn {
             let rv = crate::interp::call_value_pub3(f, &[match_object(mb.clone())])?;
@@ -2968,6 +2981,7 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &[u8]) -> Result<Vec<Value>, crate:
             pos: 0,
             endpos: chars.len(),
             result: res.clone(),
+            is_bytes: false,
         });
         if c.groups == 0 {
             out.push(vs_cps(&chars[res.start..res.end]));

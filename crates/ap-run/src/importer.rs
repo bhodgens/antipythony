@@ -486,7 +486,7 @@ fn find_embedded(name: &str) -> Option<Found> {
     }
     // No embedded face shadows an ON-DISK hit (the caller checks disk
     // first); this only runs in the standalone state.
-    crate::embedded_stdlib::source_for(name).map(|_| Found::Embedded {
+    crate::embedded_stdlib::has_source(name).then(|| Found::Embedded {
         name: name.to_string(),
         file: embedded_file_label(name),
     })
@@ -500,7 +500,7 @@ fn find_submodule_embedded(parent: &str, name: &str) -> Option<Found> {
     }
     let full = format!("{parent}.{name}");
     let file = embedded_file_label(&full);
-    crate::embedded_stdlib::source_for(&full).map(|_| Found::Embedded { name: full, file })
+    crate::embedded_stdlib::has_source(&full).then(|| Found::Embedded { name: full, file })
 }
 
 /// The CPython-shaped __file__ label for an embedded import path (the
@@ -2362,7 +2362,7 @@ fn exec_found_inner(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Res
             // dotted children descend through find_submodule's embedded arm;
             // a plain module face execs exactly like Found::Module.
             let is_package = crate::embedded_stdlib::source_for(emb_name)
-                .map(|b| looks_like_package_init(b))
+                .map(|b| looks_like_package_init(&b))
                 .unwrap_or(false);
             if is_package && *emb_name == name {
                 let dir = embedded_dir_label(emb_name);
