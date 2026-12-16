@@ -4291,7 +4291,60 @@ fn emit_typed_osr_body(
             fb.ins().store(flags, zero, addr, 0);
         }
     }
-    fb.ins().jump(member[&region.entry.0], &[]);
+    // gh #412 (the warm-widen SEED-LOCAL break): a transfer whose header is
+    // INSIDE the region but != its entry (the while shape: init block 0,
+    // header cond block 1) must NOT enter at block 0 — block 0 re-runs the
+    // loop-init stores (j = 0) and RESETS loop-carried state mid-loop while
+    // every accumulator the body ADDS onto keeps its transferred value (the
+    // observed wrong sums: full-loop re-run stacked on the boxed prefix).
+    // The old "value-identical re-derivation" entry-0 contract holds only
+    // when the inits OVERWRITE all loop-carried state (intsum's total = 0);
+    // it silently corrupts any shape whose loop accumulates onto state born
+    // BEFORE the loop (an argument-seeded `acc`). So: header != entry →
+    // enter at THE HEADER (the iteration boundary the buffer transferred
+    // for — the header re-derives its own branch condition from the locals)
+    // and establish every resident home from the ctx slots HERE: the
+    // h_osr_load prologue already wrote the exact transferred values into
+    // the slots, so the raw load is the truth; guarded slots were just
+    // loaded (their homes are parked by the chain above), the rest are
+    // region-written locals (j) whose loads must read the transferred
+    // value. Strict mode uses the smi-only loader: a banded-out mid-loop
+    // local deopts to the twin (which recomputes boxed from the same slot —
+    // exact); perf mode uses the widened i64 loader (P1 domain).
+    if header.0 != region.entry.0 {
+        let home_helper = if crate::perf_mode_flags::enabled() {
+            "apjit_h_slot_i64_v"
+        } else {
+            "apjit_h_slot_smi_v"
+        };
+        for &s in &guards.resident_slots {
+            if guards.entry_undefined_slots.contains(&s) {
+                continue; // zeros parked above — no slot data exists
+            }
+            if let Some(&home) = resident_homes.get(&s) {
+                let f = helpers[home_helper];
+                let a = fb.ins().iconst(types::I64, s as i64);
+                let call = fb.ins().call(f, &[ctx_ptr, a]);
+                let v = fb.inst_results(call)[0];
+                let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+                guard_or_cont(
+                    fb,
+                    bad,
+                    deopt_tail,
+                    ctx_ptr,
+                    helpers,
+                    header_cont_block(region, header),
+                    &entry_flush_ctx,
+                );
+                let addr = fb.ins().stack_addr(types::I64, home, 0);
+                let flags = cranelift::codegen::ir::MemFlagsData::new();
+                fb.ins().store(flags, v, addr, 0);
+            }
+        }
+        fb.ins().jump(member[&header.0], &[]);
+    } else {
+        fb.ins().jump(member[&region.entry.0], &[]);
+    }
 
     // ---- member blocks ----
     // fused-loop leaf 10: the extended (boxed-call) per-block mode. The
