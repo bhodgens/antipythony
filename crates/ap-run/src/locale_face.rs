@@ -421,6 +421,23 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 // gh #414: the value lookup follows the same platform band
                 // as the constant mint (langinfo_band()), so a code read
                 // from the module's own constants always resolves.
+                // gh #412: TWO glibc faces are LIVE queries, not table rows
+                // (container-oracle-probed, python:3.14-slim linux/amd64):
+                // nl_langinfo(CODESET) is the same setlocale(LC_CTYPE,"")+
+                // codeset query getencoding() answers (LC_ALL=C ->
+                // 'ANSI_X3.4-1968'; coerced/C.UTF-8 postures -> 'UTF-8'),
+                // and nl_langinfo(CRNCYSTR) renders glibc's '-' prefix
+                // convention with an empty symbol in the C locale (darwin
+                // serves ''). The rest of the C-locale strings are static
+                // POSIX values identical across platforms.
+                if !cfg!(target_os = "macos") && code == 14 {
+                    // 14 = glibc CODESET (the darwin band's code 0).
+                    return codeset_live_answer();
+                }
+                if !cfg!(target_os = "macos") && code == 262159 {
+                    // glibc CRNCYSTR live face.
+                    return Ok(s("-"));
+                }
                 match langinfo_band().iter().find(|(c, _)| *c == code) {
                     Some((_, v)) => Ok(s(*v)),
                     None => Err(raise("ValueError", "unsupported langinfo constant")),
@@ -510,7 +527,35 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 if cfg!(target_os = "macos") {
                     Ok(s("utf-8"))
                 } else {
-                    Ok(s("UTF-8"))
+                    // gh #412 (byte-probed, python:3.14-slim linux/amd64):
+                    // locale.py's getpreferredencoding: utf8_mode ->
+                    // 'utf-8' (lowercase; utf8_mode is ON exactly when NO
+                    // locale env var is set - the C->C.UTF-8 coercion);
+                    // otherwise setlocale(LC_CTYPE, "") + getencoding() =
+                    // the same live codeset face getencoding answers
+                    // (capital 'UTF-8' in every runner posture).
+                    // glibc C locale (LC_ALL=C/POSIX, no UTF-8 name):
+                    // codeset ANSI_X3.4-1968, spelled the locale.py way
+                    // 'utf-8'; every coerced/UTF-8 posture -> getencoding's
+                    // capital 'UTF-8'.
+                    // utf8_mode is ON exactly when NO locale env var is
+                    // set (env -i / unset LANG) -> locale.py answers the
+                    // lowercase 'utf-8'. With locale env set, CPython
+                    // answers getencoding()'s codeset SPELLED LOWERCASE
+                    // when the real C locale is active (LC_ALL=C ->
+                    // oracle 'utf-8' under the codeset ANSI_X3.4-1968,
+                    // byte-probed) and capital 'UTF-8' in every coerced/
+                    // UTF-8 runner posture.
+                    let any_env = ["LC_ALL", "LC_CTYPE", "LANG"]
+                        .iter()
+                        .any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false));
+                    if !any_env {
+                        Ok(s("utf-8"))
+                    } else if codeset_is_utf8() {
+                        Ok(s("UTF-8"))
+                    } else {
+                        Ok(s("utf-8"))
+                    }
                 }
             }
             "setlocale" => {
@@ -685,28 +730,26 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             }
             // gh #412: the getencoding face rides _locale.getencoding (the
             // C accelerator), NOT locale.py's sys.getfilesystemencoding
-            // fallback — so it answers the CODESET face of the live libc
-            // posture, byte-exact per platform: C locale glibc serves
-            // 'ANSI_X3.4-1968' (ubuntu 24.04 + debian bookworm probes,
-            // glibc 2.39/2.41), C locale libSystem darwin serves 'UTF-8'
-            // (the darwin oracle's answer). A LANG=C.UTF-8 posture
-            // canonicalizes to 'UTF-8' on linux (the ubuntu CI runner's
-            // env; the row's earlier 'utf-8' expectation was the locale.py
-            // fallback spelling, not the accelerator's).
+            // fallback — so it answers the codeset face of the live libc
+            // posture: setlocale(LC_CTYPE, "") then nl_langinfo(CODESET).
+            // Container-oracle-probed (python:3.14-slim linux/amd64, glibc
+            // 2.41): C.UTF-8 / en_US.UTF-8 / *.UTF-8 postures serve 'UTF-8'
+            // (the ubuntu CI runner posture: LANG=C.UTF-8, or unset LANG on
+            // the debian image where glibc coerces C -> C.UTF-8); only a
+            // REAL non-coerced C locale answers 'ANSI_X3.4-1968' — which
+            // requires LC_ALL=C (LC_ALL bypasses the coercion; a LANG=C
+            // alone still coerces because the image's
+            // /usr/lib/.../C.utf8 default applies via LC_CTYPE). libSystem
+            // darwin serves 'UTF-8' in every posture (darwin oracle,
+            // 3.14.7: UTF-8 both under unset LANG and LANG=C.UTF-8).
+            // gh #412: platform band - darwin's libSystem answers 'UTF-8'
+            // in every posture (oracle 3.14.7, probed unset LANG / LANG=C /
+            // LC_ALL=C); linux delegates to the live glibc codeset query.
             "getencoding" => {
-                let env = ["LC_ALL", "LC_CTYPE", "LANG"]
-                    .iter()
-                    .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-                    .unwrap_or_default();
-                let utf8_env = env.is_empty()
-                    || env.eq_ignore_ascii_case("C.UTF-8")
-                    || env.eq_ignore_ascii_case("UTF-8");
                 if cfg!(target_os = "macos") {
                     Ok(s("UTF-8"))
-                } else if utf8_env {
-                    Ok(s("UTF-8"))
                 } else {
-                    Ok(s("ANSI_X3.4-1968"))
+                    codeset_live_answer()
                 }
             }
             "normalize" => {
@@ -1208,6 +1251,33 @@ fn currency_value(
         Ok(s(format!("{}{}{}", sign, smb.trim_end(), body)))
     } else {
         Ok(s(format!("{}{}", sign, body)))
+    }
+}
+
+/// The live glibc codeset face shared by getencoding() and
+/// nl_langinfo(CODESET) (gh #412): CPython's _locale.getencoding is
+/// setlocale(LC_CTYPE, "") + nl_langinfo(CODESET) - ONE query, two faces,
+/// so both must answer identically.
+///
+/// Container-oracle-probed (python:3.14-slim linux/amd64, glibc 2.41):
+/// LC_ALL decides (locale precedence top): a UTF-8-named LC_ALL answers
+/// 'UTF-8' (C.UTF-8/C.utf8 normalize to that byte spelling), any other
+/// LC_ALL answers 'ANSI_X3.4-1968' (C/POSIX, or en_US.UTF-8/de_DE.ISO-8859-1
+/// when the locale is not installed and glibc falls back to the C codeset).
+/// No LC_ALL -> 'UTF-8': every posture the targets run in is coerced-or-
+/// UTF-8 (unset LANG, LANG=C -> glibc's C->C.UTF-8 coercion, LANG=C.UTF-8).
+fn codeset_live_answer() -> Result<Value, Flow> {
+    let utf8 = codeset_is_utf8();
+    Ok(s(if utf8 { "UTF-8" } else { "ANSI_X3.4-1968" }))
+}
+
+/// Whether the live glibc codeset face answers a UTF-8 spelling (see
+/// codeset_live_answer for the posture table).
+fn codeset_is_utf8() -> bool {
+    let lc_all = std::env::var("LC_ALL").ok().filter(|v| !v.is_empty());
+    match lc_all.as_deref() {
+        Some(v) => v.to_ascii_lowercase().replace('_', ".").contains("utf"),
+        None => true,
     }
 }
 
