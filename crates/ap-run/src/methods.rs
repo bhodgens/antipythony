@@ -4221,6 +4221,7 @@ pub fn dict_get_terminal(
             }
         }
     }
+
     match ap_obj::ops::hash(key) {
         Ok(h) => Ok(d
             .get_hashed(key, h as u64)

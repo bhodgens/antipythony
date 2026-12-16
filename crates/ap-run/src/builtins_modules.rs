@@ -13415,6 +13415,8 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
+
+        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -16387,6 +16389,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "chflags" => {
                 // gh #408: strict surrogate fence before the chflags(2) call.
                 let p = fs_path_arg(required(args, name)?, name)?;
+
                 let flags =
                     as_int_i64(args.get(1).ok_or_else(|| {
                         raise("TypeError", "chflags() missing required argument")
@@ -17082,6 +17085,7 @@ pub fn call_posixpath(
                 )?;
                 let ma = std::fs::metadata(std::path::Path::new(&a));
                 let mb = std::fs::metadata(std::path::Path::new(&b));
+
                 Ok(Value::Bool(match (ma, mb) {
                     (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                     _ => false,
@@ -33093,6 +33097,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         // buffer bytes ARE the frame payload (CPython mints
                         // a memoryview; the framer only reads the bytes).
                         | "getbuffer" => {
+
                             format!("io.{name}")
                         }
                         // gh #232: BytesIO.detach() — SpooledTemporaryFile.

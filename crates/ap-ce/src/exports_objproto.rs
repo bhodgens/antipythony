@@ -44,6 +44,13 @@ use std::sync::OnceLock;
 use ap_obj::value::Value;
 
 use crate::ffi_types::PyObjPtr;
+
+// t5-scalar R41: the fault-free foreign-block discriminator (the shim's
+// vm_read_overwrite probe; the same extern the containers/exports faces use).
+unsafe extern "C" {
+    fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
+}
+
 use crate::state::{
     ce_newref, err_clear, err_is_set, err_set, from_value, new_handle, py_none, CeHandle, CeKind,
     CePayload,
@@ -230,6 +237,25 @@ fn get_attr_impl(o: PyObjPtr, name: PyObjPtr, quiet: bool) -> PyObjPtr {
         return std::ptr::null_mut();
     };
     let attr = s.as_str().to_string();
+    // t5-scalar R41 — THE MODULE-ATTR IDENTITY FACE (the 'not_equal'
+    // wall): a foreign block PARKED on this (module, name) answers the
+    // ORIGINAL address, never a fresh mint (numpy's add_loops fetches
+    // 'not_equal' and compares [result+8] DIRECT to its &_PyUFunc_Type
+    // static — a re-minted CeObject fails the compare; see
+    // exports_containers::foreign_module_attr_values for the full
+    // producer trace). parked_at == o skips (the store path itself).
+    if let Some(orig) = crate::exports_containers::foreign_module_attr_lookup(o as usize, &attr)
+        .or_else(|| {
+            crate::exports_containers::foreign_module_alias_of(o as usize)
+                .and_then(|m| crate::exports_containers::foreign_module_attr_lookup(m, &attr))
+        })
+    {
+        if orig != o as usize && orig > 0x10000 {
+            let h = orig as CeHandle;
+            ce_newref(h);
+            return h as PyObjPtr;
+        }
+    }
     match (t.attr_get)(&v, &attr) {
         r if !r.ok => {
             err_set(&r.err_class, &r.err_msg);
@@ -387,6 +413,17 @@ pub unsafe extern "C" fn PyObject_SetAttr(o: PyObjPtr, name: PyObjPtr, v: PyObjP
     let Some(attr) = name_string(name, "PyObject_SetAttr") else {
         return -1;
     };
+    // t5-scalar R41: park the ORIGINAL foreign block under (module, name)
+    // BEFORE the conversion (numpy's InitOperators SetAttrStrings the
+    // ufuncs into the module ns; the later GetItem fetch must answer the
+    // original block — the '&_PyUFunc_Type' ob_type compare). The
+    // discriminator: real CPython-layout memory, never one of our mints.
+    if !v.is_null()
+        && unsafe { apx_foreign_cpython_object(v) } == 1
+        && !crate::state::is_minted(v as CeHandle)
+    {
+        crate::exports_containers::foreign_module_attr_note(o as usize, &attr, v as usize);
+    }
     // T5-CPPFN round-2: the HEAPTYPE-BLOCK face (pybind's
     // make_static_property_type output — setattr "__module__" lands here
     // straight after PyType_Ready) and the funcrec type block are NOT

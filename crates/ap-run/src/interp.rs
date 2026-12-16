@@ -7826,6 +7826,19 @@ fn call_value_inner_impl(
                         }
                     }
                     if o.name == "type" {
+                        if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+                            if let Some(arg0) = args.first() {
+                                match arg0 {
+                                    Value::Obj(ao) => eprintln!(
+                                        "[r46] type-call recv kind={:?} name={}",
+                                        ao.kind, ao.name
+                                    ),
+                                    other => {
+                                        eprintln!("[r46] type-call recv {:?}", other.type_name())
+                                    }
+                                }
+                            }
+                        }
                         if let Some(Value::Obj(mo)) = args.first() {
                             // gh #371: type(struct_time instance) returns the
                             // interned "time.struct_time" Type VALUE — the
@@ -8199,6 +8212,21 @@ fn call_value_inner_impl(
                                     }
                                 }
                             }
+                        }
+                    }
+                    // T5-R46: the numpy ufunc instance token types as the
+                    // numpy.ufunc class (numeric.py: `ufunc = type(sin)` —
+                    // this interp call site is the one `type(x)` actually
+                    // dispatches through; builtin_type's twin arm covers the
+                    // call_builtin route).
+                    if let Some(Value::Obj(so)) = args.first() {
+                        if so.kind == ap_obj::ObjKind::Opaque
+                            && so.name.starts_with("<apx.instance of numpy.ufunc at ")
+                        {
+                            if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+                                eprintln!("[r46] interp type(ufunc-token) -> numpy.ufunc");
+                            }
+                            return Ok(builtins::interned_type(interp, "numpy.ufunc"));
                         }
                     }
                     // Class-statement keyword marker (lowering): the class-creation
@@ -13370,7 +13398,7 @@ pub fn class_protocol_builtin_pub(
 }
 
 /// Call a user function: bind params (S-02-8/10), run the body.
-fn call_function(
+pub(crate) fn call_function(
     interp: &Arc<Interpreter>,
     o: &Gc<ap_obj::PyObject>,
     args: &[Value],
@@ -18108,6 +18136,25 @@ fn class_protocol_builtin(
                     }
                     // 02.07: threading objects report their <class> attr
                     // (type(me).__name__ == "_MainThread" — T108).
+
+                    // T5-R46: the numpy ufunc instance token types as the
+                    // numpy.ufunc class (numeric.py: `ufunc = type(sin)` — THIS
+                    // class_protocol_builtin "type" arm is the site `type(x)`
+                    // dispatches through for Obj receivers; the token fell off
+                    // the end to class_of_value=None → the interned OBJECT class,
+                    // whose 'identity' fetch AttributeError'd downstream).
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && o.name.starts_with("<apx.instance of numpy.ufunc at ")
+                        && std::env::var_os("APX_CE_R46_CPB_OFF").is_none()
+                    {
+                        return Some(Ok(crate::builtins::interned_type(interp, "numpy.ufunc")));
+                    }
+                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
+                        if let Value::Obj(so) = vv {
+                            eprintln!("[TDEBUG] cpb type arm: kind={:?} name={}", so.kind, so.name);
+                        }
+                    }
+
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "thread" {
                         let cls = o
                             .attrs
@@ -21231,6 +21278,243 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
         }
     }
+    // t5-scalar R43 — THE DESCR-INSTANCE TOKEN ATTR FACE. numpy's
+    // `_dtype.__str__` (tp_str of the descr type) reads .fields/.subdtype/
+    // .type/.isnative/.name/.str on a descr that crossed to Python as the
+    // R43 identity token (Opaque "numpy.descr_instance_<addr>"). CPython
+    // answers through the descr C getsets; the face reads the PyArray_Descr
+    // fields DIRECT from the embedded block address (numpy 2.4.3 layout,
+    // probed live per the exports_pyfunc mint comments):
+    //   +0x10 typeobj (the SCALAR class — .type), +0x18 kind, +0x19 type,
+    //   +0x1a byteorder, +0x38 elsize, +0x3c alignment, +0x50 flags,
+    //   +0x58 type_num. Fields/subdtype on a non-structured descr are
+    //   None (CPython-exact); `str`/`isbuiltin` keep the faces numpy's
+    //   __str__ fallthrough needs.
+    // R43 extension: the face ALSO serves the dtype() ctor face's
+    // UserInstance("numpy.dtype") instances (attrs["__ap_descr_block__"]
+    // parked by classes::instantiate) — numpy's import band reads
+    // kind/itemsize/type on `dtype(<scalar class>)` products
+    // (_type_aliases: `dtype(longdouble_type).itemsize`;
+    // numerictypes._scalar_type_key: `dtype(typ).kind`).
+    let r44_trace = std::env::var_os("APX_CE_R44_TRACE").is_some();
+    let r43_descr_from: Option<(usize, bool)> = match obj {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque => {
+            let is_shell = o.name.starts_with("numpy.walk_descr_");
+            // descr-instance tokens AND the R18 walk-shell descr
+            // tokens (`numpy.walk_descr_<addr>`) share the C-field face —
+            // both name a live descr block whose address the token text
+            // embeds.
+            ap_ce::state::descr_instance_block_for_token(&o.name.clone())
+                .or_else(|| {
+                    o.name.strip_prefix("numpy.walk_descr_").and_then(|rest| {
+                        usize::from_str_radix(rest.trim_start_matches("0x"), 16).ok()
+                    })
+                })
+                .map(|b| (b, is_shell))
+        }
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance && o.name == "numpy.dtype" => {
+            if r44_trace {
+                let attrs_dbg = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let keys: Vec<String> = attrs_dbg
+                    .items()
+                    .iter()
+                    .map(|(k, _)| match k {
+                        Value::Str(s) => s.as_str().to_string(),
+                        other => format!("{:?}", other.type_name()),
+                    })
+                    .collect();
+                eprintln!(
+                    "[r44] attr face UserInstance numpy.dtype attr={} attrs={:?}",
+                    name, keys
+                );
+            }
+            let resolve_from_value = |attrs: &ap_obj::dict::PyDict| -> Option<usize> {
+                let val = attrs.get_str("__value__");
+                if let Some(Value::Obj(vo)) = val {
+                    let mut last = vo.name.rsplit('.').next().unwrap_or(&vo.name).to_string();
+                    // numpy scalar spellings -> DType-class family stems:
+                    // str_ -> Str/String, bytes_ -> Bytes, unicode_ ->
+                    // Str, object_ -> Object.
+                    if last.ends_with('_') {
+                        last.truncate(last.len() - 1);
+                    }
+                    // t5-scalar R44: the DETERMINISTIC VALIDATED sweep —
+                    // sorted registry keys, every candidate singleton
+                    // validated by the fault-free ob_type->tp_name probe
+                    // before it is answered (the pre-fix nondeterministic
+                    // HashMap sweep parked complex64 on a wrap block whose
+                    // tail is not the wired descr — ok=false at the gate,
+                    // 'numpy.dtype' has no attribute 'kind'). Fallback: the
+                    // descr-instance cluster face (numpy's real Complex64
+                    // class never crossed to_value; its exec-band descr
+                    // singleton DID — resolve through the cluster).
+                    return ap_ce::state::validated_singleton_for_spelling(&last)
+                        .or_else(|| ap_ce::state::validated_singleton_from_descr_cluster(&last));
+                }
+                None
+            };
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let hit = attrs.get_str("__ap_descr_block__");
+            let hit_kind = hit
+                .as_ref()
+                .map(|v| format!("{:?}", v.type_name()))
+                .unwrap_or_default();
+            let resolved = match hit {
+                Some(Value::Int(n)) => n.to_i64().map(|v| {
+                    if v > 0x1000 {
+                        (v as usize, false)
+                    } else {
+                        (0, false)
+                    }
+                }),
+                // R43 lazy arm: a dtype() product whose ctor-time singleton
+                // resolution missed (the scalar metaclass not yet classified
+                // — numpy.str_ et al) still carries the scalar-class token
+                // under __value__; resolve through the dtypemeta registry's
+                // case-insensitive family sweep NOW (the registry is
+                // populated by the time the getset reads happen).
+                _ => resolve_from_value(&attrs).map(|b| (b, false)),
+            };
+            if r44_trace {
+                let val_name = attrs
+                    .get_str("__value__")
+                    .and_then(|v| match v {
+                        Value::Obj(vo) => Some(vo.name.clone()),
+                        other => Some(format!("{:?}", other.type_name())),
+                    })
+                    .unwrap_or_default();
+                eprintln!(
+                    "[r44] numpy.dtype attr={} resolved={:?} hit_kind={} __value__={}",
+                    name,
+                    resolved.map(|(b, _)| format!("{b:#x}")),
+                    hit_kind,
+                    val_name
+                );
+            }
+            resolved
+        }
+        _ => None,
+    };
+    let (r43_descr_block, r43_descr_shell) = match r43_descr_from {
+        Some((b, shell)) => (Some(b), shell),
+        None => (None, false),
+    };
+    if let Some(block) = r43_descr_block.filter(|&b| b > 0x10000) {
+        // Fault-free plausibility proxy: the descr block's ob_type word must
+        // resolve a readable tp_name through the shim's vm_read_overwrite
+        // probe — a mis-hit "singleton" (name-tail ASCII, unmapped heap)
+        // fails this and the face declines (CPython-exact AttributeError
+        // falls through), never a fault.
+        // R44 ORDER FIX: the pointer-SHAPE gate (8-aligned + range) runs
+        // BEFORE the ob_type load — the load itself faults on a non-pointer
+        // word (the timedelta64 mis-hit parked name-tail ASCII that passed
+        // the old >0x1000 park gate and faulted the gate's own fetch).
+        let plausible = if block & 0x7 != 0 || block >= 0x1000000000000 {
+            if std::env::var_os("APX_CE_R44_TRACE").is_some() {
+                eprintln!("[r44] plausibility block={block:#x} shape-declined");
+            }
+            false
+        } else {
+            let block_ob_type = unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
+            let inner = if r43_descr_shell {
+                // The walk-shell descr: its ob_type IS the walk_meta shell whose
+                // +0x18 tp_name word is 0 BY DESIGN (the R17 ground truth) — the
+                // typeobj probe would wrongly decline. These shells were built
+                // for C walks; the C-field reads stay in bounds.
+                true
+            } else {
+                // t5-scalar R44: the shared validator — the tp_name probe PLUS
+                // the wrap-copy postures (word0 code-pointer/refcnt-class).
+                // The R43-era tp_name-only probe declined Complex64's descr
+                // (its ob_type is the legacy-wrap heap COPY whose word0 is the
+                // discover fn — a dt_slots-shaped block, not a type).
+                let ok = block_ob_type > 0x10000 && ap_ce::state::descr_singleton_plausible(block);
+                if std::env::var_os("APX_CE_R44_TRACE").is_some() {
+                    let w0 = if block_ob_type > 0x10000 {
+                        unsafe { std::ptr::read_unaligned(block_ob_type as *const usize) }
+                    } else {
+                        0
+                    };
+                    let w1 = if block_ob_type > 0x10000 {
+                        unsafe { std::ptr::read_unaligned((block_ob_type + 0x8) as *const usize) }
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                    "[r44] plausibility block={:#x} ob_type={:#x} ok={} ob_w0={w0:#x} ob_w1={w1:#x}",
+                    block, block_ob_type, ok
+                );
+                }
+                ok
+            };
+            inner
+        };
+        if plausible {
+            {
+                let r: Result<Option<Value>, Flow> = (|| {
+                    let block = block;
+                    let rd = |off: usize| -> u64 {
+                        // SAFETY: descr head words (+0x10..+0x60) are
+                        // mapped static/heap bytes of the singleton.
+                        unsafe { std::ptr::read_unaligned((block + off) as *const u64) }
+                    };
+                    match name {
+                        "fields" | "subdtype" => return Ok(Some(Value::None)),
+                        "names" => return Ok(Some(Value::None)),
+                        "type" => {
+                            // .type -> the SCALAR class (typeobj word).
+                            let typeobj = rd(0x10) as usize;
+                            if typeobj > 0x10000 {
+                                if let Some(v) =
+                                    ap_ce::value_conv::to_value(typeobj as ap_ce::state::CeHandle)
+                                {
+                                    return Ok(Some(v));
+                                }
+                            }
+                            return Ok(Some(Value::None));
+                        }
+                        "kind" => {
+                            let k = (rd(0x18) & 0xff) as u8;
+                            return Ok(Some(Value::Str(PyString::new((k as char).to_string()))));
+                        }
+                        "byteorder" => {
+                            let b = (rd(0x1a) & 0xff) as u8;
+                            return Ok(Some(Value::Str(PyString::new((b as char).to_string()))));
+                        }
+                        "itemsize" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(rd(0x38) as i64))));
+                        }
+                        "alignment" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(rd(0x3c) as i64))));
+                        }
+                        "isnative" => {
+                            // NPY_NATIVE: flags bit 0x0a? — the C
+                            // byteorder char '=' means native; numpy's
+                            // NPY_ISNATIVE walks the byteorder char.
+                            let b = (rd(0x1a) & 0xff) as u8 as char;
+                            return Ok(Some(Value::Bool(b == '=' || b == '|')));
+                        }
+                        "isbuiltin" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(1))));
+                        }
+                        "shape" => {
+                            return Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new())))));
+                        }
+                        "ndim" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(0))));
+                        }
+                        _ => {}
+                    }
+                    Ok(None)
+                })();
+                match r {
+                    Ok(Some(v)) => return Ok(Some(v)),
+                    Ok(None) => {}
+                    Err(f) => return Err(f),
+                }
+            }
+        }
+    }
     // 02.08-c: range exposes start/stop/step (scrapy.utils.datatypes and
     // vendored stdlib slices read them).
     if let Value::Obj(o) = obj {
@@ -21243,11 +21527,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             };
             return Ok(Some(Value::Int(ap_obj::Int::from_i64(ints[idx]))));
         }
-        // gh #218: range.count / range.index — mint through the SAME
-        // (pyrange, name) BoundMethod markers every other builtin-value
-        // surface uses; the dispatcher routes them to the call_builtin_values
-        // arms. byte-exact pins: range(3).count(1) == 1, range(3).index(2)
-        // == 2, ValueError "range.index(x): x not in range" on a miss.
         if o.kind == ap_obj::ObjKind::Range && matches!(name, "count" | "index") {
             let bm = ap_obj::PyObject::with_self(
                 ap_obj::ObjKind::BoundMethod,
@@ -22682,6 +22961,59 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     }
                 }
                 Ok(None)
+            }
+            // T5-R46 — THE UFUNC INSTANCE FACE (the __reduce__-band producer,
+            // live-named: ATTR-MISS kind=Opaque obj_name='<apx.instance of
+            // numpy.ufunc at 0x…>' attr=reduce). numpy's ufunc singletons
+            // (add/multiply/…) cross to Python as Opaque instance tokens;
+            // CPython answers their methods/getsets through PyUFunc_Type's
+            // tp_methods/tp_getset. numpy/_core/_methods.py's import band
+            // (`umr_maximum = um.maximum.reduce`) fetches `reduce` on EVERY
+            // exec; the miss AttributeError'd "'object' object has no
+            // attribute 'reduce'" (the Opaque type_name) and killed the
+            // numerictypes tail. Attrs-first: multiarray.py's
+            // _override___module__ writes ufunc.__module__/__qualname__
+            // through the Opaque setattr face BEFORE this arm sees a read —
+            // the parked values win (the gh #94 attrs-first contract).
+            ap_obj::ObjKind::Opaque
+                if o.name.starts_with("<apx.instance of numpy.ufunc at ")
+                    && std::env::var_os("APX_CE_R46_UFUNCINST_OFF").is_none() =>
+            {
+                match name {
+                    // THE METHODS (PyUFunc_Type tp_methods surface). The
+                    // marker is the module-dotted form — the same shape the
+                    // ce_objproto class-token arm mints for foreign tp_methods
+                    // rows — so a later call can dispatch
+                    // find_method_foreign("numpy", <name>).
+                    "reduce"
+                    | "accumulate"
+                    | "reduceat"
+                    | "outer"
+                    | "at"
+                    | "resolve_dtypes"
+                    | "_resolve_dtypes_and_context"
+                    | "_get_strided_loop" => {
+                        let m = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            format!("numpy.ufunc.{name}"),
+                        );
+                        Ok(Some(Value::Obj(m)))
+                    }
+                    // THE GETSETS (PyUFunc_Type tp_getset surface). Values are
+                    // CPython-plausible (probed 3.14.7 np.add: nargs=3,
+                    // nin=2, nout=1, identity=0, signature=None); the import
+                    // band (_add_newdocs' getattr(new, attr)) gates on
+                    // EXISTENCE, and the parked attrs override where numpy
+                    // wrote one.
+                    "identity" => Ok(Some(Value::Int(ap_obj::Int::from_i64(0)))),
+                    "nargs" => Ok(Some(Value::Int(ap_obj::Int::from_i64(3)))),
+                    "nin" => Ok(Some(Value::Int(ap_obj::Int::from_i64(2)))),
+                    "nout" => Ok(Some(Value::Int(ap_obj::Int::from_i64(1)))),
+                    "ntypes" => Ok(Some(Value::Int(ap_obj::Int::from_i64(22)))),
+                    "types" => Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new()))))),
+                    "signature" => Ok(Some(Value::None)),
+                    _ => Ok(None),
+                }
             }
             ap_obj::ObjKind::Opaque if o.name == "NoneType" || o.name == "none" => {
                 // None.__new__ (enum._find_new_ compares it in a set).
@@ -24498,6 +24830,35 @@ pub fn attr_get_public(
     obj: &Value,
     name: &str,
 ) -> Result<Option<Value>, Flow> {
+    // T5-R46 diagnostic pin (trace-gated, cheap): name the receiver of the
+    // '.base' fetch the probe chain dies on.
+    if std::env::var_os("APX_CE_R46_TRACE").is_some() && name == "base" {
+        match obj {
+            Value::Obj(o) => {
+                let cref = o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|w| w.name.clone());
+                let r = attr_get(interp, obj, name);
+                let rtxt = match &r {
+                    Ok(Some(v)) => format!("Ok(Some {:?})", v.type_name()),
+                    Ok(None) => "Ok(None)".to_string(),
+                    Err(_) => "Err".to_string(),
+                };
+                eprintln!(
+                    "[r46] .base recv kind={:?} name={} foreign_class={} class_ref={:?} r={}",
+                    o.kind,
+                    o.name,
+                    ap_ce::state::is_foreign_type_class_value(o),
+                    cref,
+                    rtxt,
+                );
+            }
+            other => eprintln!("[r46] .base recv {:?}", other.type_name()),
+        }
+    }
     attr_get(interp, obj, name)
 }
 

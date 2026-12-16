@@ -165,14 +165,36 @@ unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
         return;
     }
     let mut md = methods;
-    // Bounded walk: a corrupt table cannot spin forever (64 rows cap —
-    // generous for any real module's method table).
-    for _ in 0..64 {
+    // Bounded walk: a corrupt table cannot spin forever (4096-row cap —
+    // T5-R42: the old 64-row cap TRUNCATED numpy's _multiarray_umath
+    // method table at frompyfunc (idx 63 of 76), leaving _make_extobj
+    // through _unique_hash (incl. _get_madvise_hugepage — the import
+    // numpy/_core/multiarray.py:20 fails on) unregistered; 64 rows is
+    // NOT generous for real CPython extension tables).
+    for _ in 0..4096 {
         if (*md).ml_name.is_null() {
             break;
         }
         let mn = CStr::from_ptr((*md).ml_name).to_string_lossy().into_owned();
         if let Some(meth) = (*md).ml_meth {
+            // T5-R45: def-row ABI dump under trace (the diagnostic that
+            // proved set_typeDict's own parse manufactured the 14-arg text
+            // — flags 0x1 METH_VARARGS with meth=Some(...) per row).
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                let flags = (*md).ml_flags;
+                let special = flags & !1i32 != 0 || flags & 1i32 == 0;
+                if special
+                    || mn == "set_typeDict"
+                    || mn == "array"
+                    || mn == "copyto"
+                    || mn == "frombuffer"
+                {
+                    eprintln!(
+                        "[r45] def {mn}: flags={flags:#x} meth={:?}",
+                        (*md).ml_meth.map(|f| f as usize)
+                    );
+                }
+            }
             crate::api::module_add_function(h, &mn, (*md).ml_flags, meth);
         }
         md = md.add(1);
@@ -237,6 +259,12 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
                         // exec. Root cause of that stop: PyCapsule_Import
                         // NULL'd without honoring its caller's contract;
                         // fixed in exports_capsule.rs this leaf.
+                        // t5-scalar R40: the R39 face's PyErr_Clear
+                        // both-machines fix removed a stale-ERRTB masking
+                        // artifact — a cleared-and-swallowed in-slot error
+                        // (numpy's LONGDOUBLE fallback arm calls PyErr_Clear
+                        // and continues) now CORRECTLY shows no error state
+                        // here; the slot itself decides success via rc.
                         let peek = crate::exports_errtb::errtb_peek()
                             .or_else(crate::state::err_peek)
                             .map(|(c, m)| format!("{c}: {m}"))
@@ -462,6 +490,10 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 // the 0x78-stride overlap — and CFLOAT's +0x8 is one of
                 // the words this walk-band face re-asserts).
                 crate::state::set_numpy_image_base(base);
+                // t5-scalar R39: prime the immortal singletons BEFORE any
+                // numpy code runs (GetDefaultIdentity hands the raw static
+                // to BYTE_setitem with no runtime face in between).
+                crate::state::prime_immortal_singletons();
                 crate::state::wire_numpy_walk_band_tails();
                 crate::state::wire_numpy_static_descr_tails();
                 crate::state::anchor_numpy_common_cache_early(base, trace);

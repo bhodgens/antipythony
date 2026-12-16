@@ -111,6 +111,12 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             crate::state::note_dtypemeta_class(&format!("numpy.{}DType", cc), h as usize);
             crate::state::note_dtypemeta_class(&format!("numpy.{}", cc), h as usize);
         }
+        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+            eprintln!(
+                "[r47] foreign-type class-token mint block={:#x} name={}",
+                h as usize, name
+            );
+        }
         let v = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name));
         crate::state::block_class_values()
             .lock()
@@ -159,6 +165,32 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                     return v;
                 }
             }
+        }
+        // t5-scalar R43 — THE DESCR-INSTANCE IDENTITY TOKEN (the _dtype.py
+        // `__str__` wall): an exec-band descr singleton (unminted block
+        // whose ob_type IS a recorded dtypemeta class block — the trace:
+        // BoolDType..ULongLongDType cluster) previously synthesized a FRESH
+        // '<foreign object at X>' Str PER CALL; numpy's `__str__` then read
+        // `.fields`/`.type` on a str. Cache ONE identity-stable token per
+        // descr address (the walk_descr face, one keyspace over);
+        // from_value's R43 arm answers the ORIGINAL block for the token.
+        if crate::state::is_descr_instance_block(h as usize) {
+            let v = ap_obj::Value::Obj(ap_obj::PyObject::new(
+                ap_obj::ObjKind::Opaque,
+                format!(
+                    "{}{:#x}",
+                    crate::state::DESCR_INSTANCE_TOKEN_PREFIX,
+                    h as usize
+                ),
+            ));
+            crate::state::block_class_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(h as usize, v.clone());
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!("[r43] to_value descr-instance h={:#x} -> token", h as usize);
+            }
+            return Some(v);
         }
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
@@ -258,15 +290,45 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         // served NAME-pattern-side in interp::attr_get (the only enrichment
         // proven to survive PyInit), and the pybind-class __qualname__ face
         // stays UNSERVED (the chain's new stop; filed as the follow-up wall).
+        // T5-R46: OUR OWN layout cells stand in for numpy's static type
+        // objects (the gh #182 bind: numpy's PyUFunc_Type import landed on
+        // the main binary's export cell). foreign_type_name on the CELL
+        // returns None (a cell is not a foreign type block), so ufunc
+        // instance tokens were minted "<apx.instance of object at …>" — and
+        // numeric.py's `ufunc = type(sin)` then answered the interned
+        // OBJECT class, whose 'identity' fetch AttributeError'd downstream
+        // (the type-obj has no attribute 'identity' wall). Map the known
+        // numpy layout cells to their public dotted type names.
+        let cell_type_name = || -> Option<&'static str> {
+            if std::env::var_os("APX_CE_R46_CELLNAME_OFF").is_some() {
+                return None;
+            }
+            match crate::exports_alias::name_for_cell(ob_type) {
+                Some("PyUFunc_Type") => Some("numpy.ufunc"),
+                _ => None,
+            }
+        };
+        let tok_name = cell_type_name()
+            .map(|s| s.to_string())
+            .or_else(|| crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle))
+            .unwrap_or_else(|| "object".to_string());
+        if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+            eprintln!("[r46] instance-token mint {} {:#x}", tok_name, h as usize);
+        }
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,
-            format!(
-                "<apx.instance of {} at {:#x}>",
-                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
-                    .unwrap_or_else(|| "object".to_string()),
-                h as usize
-            ),
+            format!("<apx.instance of {} at {:#x}>", tok_name, h as usize),
         )));
+    }
+    // T5-R42: the CPython-LAYOUT PyCapsuleObject BLOCK face. The block
+    // address IS the capsule numpy's macro ob_type compares validated;
+    // answer its co-allocated payload CeObject (the runtime capsule
+    // Opaque) so the seam getters/setters read the same fields.
+    if crate::exports_capsule::is_pycapsule_block(h) {
+        // SAFETY: h passed is_pycapsule_block (a live minted block); the
+        // CeObject rides at the pinned tail offset in the mint's allocation.
+        let ce = unsafe { crate::exports_capsule::pycapsule_block_ce_object(h) };
+        return to_value(ce);
     }
     if crate::state::is_funcrec_block(h) {
         return Some(Value::Obj(ap_obj::PyObject::new(
@@ -432,8 +494,16 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         {
             return Some(v);
         }
-        let name =
-            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
+        let name = crate::exports_pyfunc::foreign_type_name(h)
+            // T5-R46: a known LAYOUT CELL standing in for a numpy static type
+            // (the gh #182 bind — numpy's PyUFunc_Type import landed on our
+            // export cell) carries no real tp_name; its class token must be
+            // the public dotted name, not the cell's placeholder CStr.
+            .or_else(|| match crate::exports_alias::name_for_cell(h as usize) {
+                Some("PyUFunc_Type") => Some("numpy.ufunc".to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "<???>".to_string());
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] foreign_type h={:#x} name={:?}", h as usize, name);
         }

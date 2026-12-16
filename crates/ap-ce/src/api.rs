@@ -316,6 +316,20 @@ pub fn find_method(module: &str, name: &str) -> Option<(i32, PyCFunctionRaw)> {
         .map(|m| (m.flags, m.f))
 }
 
+/// T5-R42: lookup restricted to FOREIGN-image rows (the tp_methods walk's
+/// `foreign: true` registrations). The ce_objproto class-token dunder face
+/// consults THIS: a foreign row's `f` is the extension's own dispatcher —
+/// it never routes through the dotted dispatch's synthetic module-self (the
+/// NULL-m_self pybind hazard the blanket dunder exclusion guarded), so
+/// serving a dunder marker for it is safe (numpy's
+/// GetAttrString(ndarray, "__array_finalize__") is exactly this shape).
+pub fn find_method_foreign(module: &str, name: &str) -> Option<(i32, PyCFunctionRaw)> {
+    let tab = method_registry().lock().unwrap_or_else(|p| p.into_inner());
+    tab.iter()
+        .find(|m| m.foreign && m.module == module && m.name == name)
+        .map(|m| (m.flags, m.f))
+}
+
 /// The module ns dict for the import seam (builds the native module Value).
 pub fn module_ns(name: &str) -> Option<ap_obj::dict::PyDict> {
     let tab = module_registry().lock().unwrap_or_else(|p| p.into_inner());

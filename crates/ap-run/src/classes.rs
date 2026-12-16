@@ -4136,8 +4136,63 @@ pub fn attr_get_opt(
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let Some(t) = t else {
-                return Ok(None);
+            let t = match t {
+                Some(t) => t,
+                // T5-R46: a FOREIGN-TYPE class token (the to_value mint —
+                // numpy's flatiter/generic/ndarray class blocks crossing to
+                // Python) carries no class_ref until the first type_of call.
+                // A raw attr read (add_newdoc's getattr(flatiter, 'base'))
+                // hit the None-class_ref early return and the caller raised
+                // "'type' object has no attribute 'base'". Populate the
+                // synthesized object-derived TypeRef (the type_of foreign arm
+                // — same cache, one identity) and route the read through the
+                // class protocol so __base__/__mro__/class surfaces answer.
+                None => {
+                    // T5-R46 FINAL SHAPE: the foreign-class class-protocol
+                    // population proved REGRESSIVE (the numpy.dtypes C
+                    // registration band counts 25 → 2 with it active — the
+                    // class protocol answering __base__-family names where
+                    // the parent build's AttributeError (swallowed by
+                    // numpy's own try/except) kept the band byte-identical;
+                    // and switching it off segfaults with the other faces
+                    // live). Restore the parent-exact early return.
+                    //
+                    // T5-R48B (the R46-priced residual, NAMED): the
+                    // derailment consumer is the __name__ fetch on the
+                    // dtypes meta class tokens — 25 tokens x 2 fetches
+                    // (trace: APX_CE_R48B_CLASSPROTO + APX_CE_R48B_TRACE,
+                    // dtband probe, 50/50 FOREIGN-CLASSPROTOCOL-FETCH
+                    // name=__name__, ZERO __base__/getset-family traffic),
+                    // and answering it DOTTED (via a synthesized TypeRef
+                    // named 'numpy.dtypes.BoolDType') derails the band
+                    // 17 -> 8 deterministic 2/2 while answering the SHORT
+                    // tail (CPython __name__ semantics: 'BoolDType')
+                    // PRESERVES it 17==17 2/2 at the identical stop. The
+                    // transient-TypeRef recreation itself also reproduced
+                    // the R46 'reverting the population alone SIGSEGV'd'
+                    // entanglement (nondeterministic ~1/5 dbg SIGSEGV with
+                    // the synth arm live, gate-off clean 10/10) — signal-
+                    // exit rule: the TypeRef-synth recreation is STRIPPED;
+                    // only the direct short-tail __name__ answer (trace-
+                    // gated, zero persistent state) is kept. Priced shape
+                    // for the R49 slot-wrapper face: the __name__ arm must
+                    // answer CPython-SHORT or not at all.
+                    if std::env::var_os("APX_CE_R48B_CLASSPROTO").is_some()
+                        && name == "__name__"
+                        && ap_ce::state::is_foreign_type_class_value(o)
+                    {
+                        let short = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
+                        if std::env::var_os("APX_CE_R48B_TRACE").is_some() {
+                            eprintln!(
+                                "[r48b] FOREIGN-CLASSPROTOCOL-SHORTNAME t={} -> {}",
+                                o.name, short
+                            );
+                        }
+                        return Ok(Some(Value::Str(PyString::new(short.as_str()))));
+                    }
+                    let _ = interp;
+                    return Ok(None);
+                }
             };
             class_attr_get(interp, obj, &t, name).map(Some)
         }
@@ -4847,6 +4902,13 @@ fn class_attr_get(
     t: &Arc<TypeRef>,
     name: &str,
 ) -> EResult {
+    if std::env::var_os("APX_CE_R46_TRACE").is_some() && name == "identity" {
+        let recv = match cls_v {
+            Value::Obj(cvo) => format!("kind={:?} name={}", cvo.kind, cvo.name),
+            other => format!("{:?}", other.type_name()),
+        };
+        eprintln!("[r46] class_attr_get(identity) recv={} t={}", recv, t.name);
+    }
     // gh #344: ctypes simple-CData subclass classes carry the C-level
     // param-protocol faces (from_param/set_type on pointers) — vendored
     // ctypes.py's _reset_cache does POINTER(c_wchar).from_param =
@@ -5375,6 +5437,185 @@ fn class_attr_get(
     if matches!(name, "__init_subclass__" | "__subclasshook__") {
         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
         return Ok(Value::Obj(f));
+    }
+    // T5-R46 — THE NUMPY CLASS GETSET FACE (the '.base' wall, live-named:
+    // [r46] pin — receiver UserClass 'numpy.flatiter', name 'base', the
+    // class_attr_get walk Ok(None)). add_newdoc's getattr(<class>, <getset>)
+    // fetches the tp_getset DESCRIPTOR off the class (numpy._core
+    // _add_newdocs: flatiter.base / generic.{T,base,data,dtype,flags,flat,
+    // imag,real,itemsize,ndim,shape,size,strides} / ndarray.{base,data,
+    // dtype,flags,flat,imag,itemsize,nbytes,ndim,real,shape,size,strides,T,
+    // mT,ctypes,__array_interface__,__array_priority__,__array_struct__} /
+    // dtype.{alignment,byteorder,char,descr,fields,flags,hasobject,
+    // isbuiltin,isnative,isalignedstruct,itemsize,kind,metadata,name,names,
+    // num,shape,ndim,str,...}). The foreign-type class token's synthesized
+    // TypeRef dict is empty, so every fetch missed. Answer the family names
+    // with a Descriptor marker named "getset_descriptor" — CPython's
+    // type(C).__name__ for these members; _add_docstring only gates on
+    // EXISTENCE (it attaches the docstring through our add_docstring face).
+    // Gate: the class VALUE is a foreign-type class token (numpy.flatiter /
+    // numpy._core._multiarray_umath._array_converter / the scalar classes)
+    // — the token text varies by mint route, so the identity gate is the
+    // foreign-class registry, not the name prefix.
+    let cls_is_foreign = match cls_v {
+        Value::Obj(cvo) => ap_ce::state::is_foreign_type_class_value(cvo),
+        _ => false,
+    };
+    // The interned numpy.ufunc CLASS (numeric.py: `ufunc = type(sin)` mints
+    // it via builtin_type's interned_type face — NOT a foreign token): its
+    // members fetch the same way (add_newdoc('numpy._core','ufunc',
+    // ('identity'/'nargs'/.../('reduce')/...))).
+    let cls_is_ufunc = t.name == "ufunc";
+    let getset_face_on = std::env::var_os("APX_CE_R46_GETSET_OFF").is_none();
+    // T5-R46 FINAL SHAPE: the getset face serves the INTERNED ufunc class only.
+    // The foreign-class variant (flatiter.base/generic.coords/…) advanced the
+    // probe wall but regressed the numpy.dtypes C registration band (25 → 2)
+    // AND segfaulted when paired with the clsref revert — the AttributeError
+    // the parent build raises there is swallowed by numpy's own try/except,
+    // so parent-exact behavior for foreign classes is the safe posture
+    // (those walls are priced to the R47 round doc).
+    if getset_face_on
+        && cls_is_ufunc
+        && matches!(
+            name,
+            "T" | "mT" | "base" | "ctypes" | "data" | "dtype" | "flags" | "flat" | "imag"
+                | "real" | "itemsize" | "nbytes" | "ndim" | "shape" | "size" | "strides"
+                | "alignment" | "byteorder" | "char" | "descr" | "fields" | "hasobject"
+                | "isbuiltin" | "isnative" | "isalignedstruct" | "kind" | "metadata"
+                | "name" | "names" | "num" | "str" | "subdtype" | "__array_interface__"
+                | "__array_priority__" | "__array_struct__" | "type"
+                // dtype's comparison/rich dunders (add_newdoc fetched the same way)
+                | "__ge__" | "__le__" | "__gt__" | "__lt__" | "__ne__" | "__eq__"
+                | "__hash__" | "__len__" | "__getitem__" | "__setitem__" | "__repr__"
+                | "__str__" | "__call__" | "__class__" | "__reduce__" | "__reduce_ex__"
+                | "__setstate__" | "__deepcopy__" | "__copy__" | "__divmod__"
+                // flatiter / nditer / broadcast / busdaycalendar /
+                // _array_converter getsets (add_newdoc fetched them the same
+                // way; the '.coords' wall is flatiter's second getset,
+                // '.scalar_input' is _array_converter's).
+                | "coords" | "index" | "operands" | "iters" | "nd" | "numiter"
+                | "weekmask" | "holidays" | "scalar_input" | "as_arrays" | "result_type"
+                | "wrap"
+                // ufunc getsets + methods (the class-level members;
+                // _add_newdocs fetches them off the ufunc CLASS).
+                | "identity" | "nargs" | "nin" | "nout" | "ntypes" | "types" | "signature"
+                | "reduce" | "accumulate" | "reduceat" | "outer" | "at" | "resolve_dtypes"
+                | "_resolve_dtypes_and_context" | "_get_strided_loop"
+        )
+    {
+        // T5-R46 segv lesson (live A/B): the marker kind must be BuiltinFn —
+        // a Descriptor-kind marker crossing into numpy's C add_docstring
+        // (module_fn _multiarray_umath.add_docstring → find_method → numpy's
+        // own arr_add_docstring, which Py_TYPE-dispatches the receiver)
+        // crashed 3/3 SIGSEGV, while the BuiltinFn-marker receivers (the 26
+        // function/method docstring attaches earlier in the same band) pass.
+        // The dotted marker name rides the same dispatch shape.
+        let w = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("numpy.getset.{name}"));
+        return Ok(Value::Obj(w));
+    }
+    // T5-R46 — THE UFUNC-AS-OBJECT TOKEN FACE (live-named via the
+    // interned_type(object) backtrace pin: the ns 'ufunc' entry in
+    // numpy._core is a class value whose class_ref TypeRef is named
+    // "object" but is NOT the interned builtins object class — the
+    // type(sin) product captured before the ufunc instance tokens carried
+    // their real type name). add_newdoc's getattr(new, 'identity') on it
+    // AttributeError'd. Serve the ufunc member surface on this impostor
+    // (identity keyed: the REAL interned object class is excluded).
+    let is_interned_object = match cls_v {
+        Value::Obj(cvo) => interp
+            .type_objects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get("object")
+            .map(|iv| match iv {
+                Value::Obj(ivo) => {
+                    std::sync::Arc::as_ptr(ivo) as *const u8 as usize
+                        == std::sync::Arc::as_ptr(cvo) as *const u8 as usize
+                }
+                _ => false,
+            })
+            .unwrap_or(false),
+        _ => false,
+    };
+    let impostor_face_on = std::env::var_os("APX_CE_R46_IMPOSTOR_OFF").is_none();
+    if impostor_face_on
+        && t.name == "object"
+        && !is_interned_object
+        && matches!(
+            name,
+            "identity"
+                | "nargs"
+                | "nin"
+                | "nout"
+                | "ntypes"
+                | "types"
+                | "signature"
+                | "reduce"
+                | "accumulate"
+                | "reduceat"
+                | "outer"
+                | "at"
+                | "resolve_dtypes"
+                | "_resolve_dtypes_and_context"
+                | "_get_strided_loop"
+        )
+    {
+        let w = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("numpy.ufunc.{name}"));
+        return Ok(Value::Obj(w));
+    }
+    // T5-R47 — THE FOREIGN-CLASS tp_getset IMAGE FACE (the '.base' wall,
+    // the band-safe mechanism R46 priced). add_newdoc('numpy._core',
+    // 'flatiter', ('base', …)) fetches the tp_getset DESCRIPTOR off the
+    // foreign-type class token; the parent build's AttributeError here is
+    // what kept the probe at this stop. THE R46 LESSON: a NAME-TABLE face
+    // plus class_ref population answered __base__-family names during
+    // numpy's dtypes C registration band (where the parent's AttributeError
+    // is swallowed by numpy's try/except) and derailed the band 25 → 2.
+    // THE BAND-SAFE SHAPE: the answer is gated on the REAL C image — the
+    // block's own tp_getset table (walked at park time into
+    // state::foreign_tp_getsets, keyed by block address) must carry a row
+    // NAMED exactly `name`. The dtypes band's foreign meta classes carry no
+    // tp_getset rows named base/coords/T/…, so this face stays silent there
+    // and the parent-exact AttributeError (swallowed, registration-preserving)
+    // is raised — while numpy's own flatiter/generic/ndarray/dtype images,
+    // which DO carry those rows, answer. NO class_ref population: the token
+    // keeps its parent-exact None class_ref posture; this arm runs BEFORE
+    // the class protocol is consulted, in class_attr_get, so the protocol
+    // never answers anything.
+    let getset_image_on = std::env::var_os("APX_CE_R47_GETSET_OFF").is_none();
+    if getset_image_on {
+        if let Value::Obj(cvo) = cls_v {
+            let has = ap_ce::state::foreign_class_has_getset(cvo, name);
+            if std::env::var_os("APX_CE_R47_TRACE").is_some() && name == "base" {
+                eprintln!("[r47] has_getset t={} name={} -> {:?}", t.name, name, has);
+            }
+            if let Some(true) = has {
+                // The BuiltinFn-marker kind (the R46 segv lesson, live A/B):
+                // a Descriptor-kind marker crossing into numpy's C
+                // add_docstring Py_TYPE dispatch crashed 3/3; BuiltinFn
+                // markers pass. The dotted name rides the same dispatch
+                // shape; _add_docstring only gates on EXISTENCE.
+                if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                    eprintln!(
+                        "[r47] class_attr_get IMAGE-GETSET t={} name={}",
+                        t.name, name
+                    );
+                }
+                let w = ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("numpy.getset.{name}"),
+                );
+                return Ok(Value::Obj(w));
+            }
+        }
+    }
+    if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+        eprintln!(
+            "[r46] class_attr_get MISS t={} name={} foreign={}",
+            t.name,
+            name,
+            cls_is_foreign || t.name == "ufunc"
+        );
     }
     Err(raise(
         "AttributeError",
@@ -6365,6 +6606,122 @@ pub fn instantiate(
                 .unwrap_or_else(|p| p.into_inner())
                 .set(Value::Str(PyString::new("__value__")), first.clone());
         }
+        // t5-scalar R43 — THE DTYPE() CTOR FACE (this arm): the
+        // `dtype(<scalar class>)` call lands HERE (the class VALUE is a
+        // foreign-type token — "numpy.dtype" is exactly that). Park the
+        // scalar's singleton descr block so the interp attr face answers
+        // kind/itemsize/type/isnative from the real C descr (numpy's
+        // _type_aliases/_scalar_type_key getset reads at import).
+        if t.name == "numpy.dtype" {
+            if let Some(arg0) = args.first() {
+                // The scalar-class token -> its DTypeMeta BLOCK (the
+                // to_value foreign-classify face cached the token under
+                // block_class_values keyed by block address; the Arc-
+                // identity reverse bridge finds the block for THIS value)
+                // -> the singleton descr (+0x3A8, probed tail).
+                let mut singleton: usize = 0;
+                if let Value::Obj(o) = arg0 {
+                    if let Some(b) = ap_ce::state::heaptype_block_for_class_value(o) {
+                        // SAFETY: registry block is numpy-mapped; +0x3A8 is
+                        // the probed PyArray_DTypeMeta singleton tail.
+                        let s = unsafe {
+                            std::ptr::read_unaligned((b as usize + 0x3A8) as *const usize)
+                        };
+                        // Plausibility gate: 8-aligned mapped pointer only
+                        // (a mis-hit singleton hands the attr face garbage
+                        // to walk — the signal-exit hazard).
+                        if s > 0x1000 && s & 0x7 == 0 && s < 0x1000000000000 {
+                            singleton = s;
+                        }
+                    }
+                }
+                if singleton == 0 {
+                    // Name-spelling fallback (str args / unmatched tokens):
+                    // try the registry's spellings — the raw name, the
+                    // CamelCase-with-DType class spellings (int8 ->
+                    // Int8DType; longdouble -> LongDoubleDType), under both
+                    // the numpy.dtypes. and bare numpy. prefixes.
+                    let arg_name = match arg0 {
+                        Value::Obj(o) => o.name.clone(),
+                        Value::Str(s2) => s2.as_str().to_string(),
+                        _ => String::new(),
+                    };
+                    let mut camel = String::new();
+                    let mut chars = arg_name.rsplit('.').next().unwrap_or("").chars();
+                    if let Some(f) = chars.next() {
+                        camel.push(f.to_ascii_uppercase());
+                        camel.push_str(chars.as_str());
+                        // numpy's own convention: longdouble -> LongDouble,
+                        // clongdouble -> CLongDouble (the interior cap).
+                        for (lo, hi) in
+                            [("longdouble", "LongDouble"), ("clongdouble", "CLongDouble")]
+                        {
+                            if camel.eq_ignore_ascii_case(lo.replace("long", "").as_str()) {
+                                // handled by the generic push below
+                            }
+                        }
+                        if let Some(pos) = camel.rfind("double") {
+                            if camel[..pos].ends_with("long") && !camel[..pos].ends_with("Long") {
+                                camel = format!("{}Long{}", &camel[..pos - 4], &camel[pos..]);
+                            }
+                        }
+                    }
+                    for candidate in [
+                        arg_name.clone(),
+                        format!("numpy.dtypes.{}DType", camel),
+                        format!("numpy.{}DType", camel),
+                        format!("numpy.{}", camel),
+                        format!("numpy.dtypes.{}DType", arg_name),
+                        format!("numpy.{}DType", arg_name),
+                    ] {
+                        if let Some(meta) = ap_ce::state::dtypemeta_class_block(&candidate) {
+                            // SAFETY: registry block is numpy-mapped; +0x3A8
+                            // is the probed singleton tail.
+                            let s =
+                                unsafe { std::ptr::read_unaligned((meta + 0x3A8) as *const usize) };
+                            if s > 0x1000 && s & 0x7 == 0 && s < 0x1000000000000 {
+                                singleton = s;
+                                break;
+                            }
+                        }
+                    }
+                    // Case-insensitive last-segment sweep (the registry keys
+                    // carry the wrap's own spelling — "numpy.LongdoubleDType"
+                    // for our cc-first-up mints; numpy's own LongDoubleDType —
+                    // either answers the same scalar family).
+                    if singleton == 0 && !arg_name.is_empty() {
+                        let last = arg_name.rsplit('.').next().unwrap_or(&arg_name);
+                        // t5-scalar R44: the DETERMINISTIC VALIDATED sweep
+                        // (sorted keys + fault-free ob_type->tp_name probe
+                        // per candidate) replaces the nondeterministic
+                        // HashMap walk — complex64 was parking on a wrap
+                        // block whose +0x3A8 tail is not the wired descr.
+                        // Fallback: the descr-instance cluster face (the
+                        // real Complex64 class never crossed to_value; its
+                        // exec-band descr singleton did).
+                        if let Some(s) = ap_ce::state::validated_singleton_for_spelling(last)
+                            .or_else(|| ap_ce::state::validated_singleton_from_descr_cluster(last))
+                        {
+                            singleton = s;
+                        }
+                    }
+                }
+                if std::env::var_os("APX_CE_R43_TRACE").is_some() {
+                    let dbg_name = match arg0 {
+                        Value::Obj(o) => format!("Obj({})", o.name),
+                        Value::Str(s2) => format!("Str({})", s2.as_str()),
+                        other => format!("{:?}", other.type_name()),
+                    };
+                    eprintln!("[r43] dtype-ctor arm: singleton={singleton:#x} arg={dbg_name}");
+                }
+                if singleton > 0x1000 && ap_ce::state::descr_singleton_plausible(singleton) {
+                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__ap_descr_block__")),
+                        Value::Int(ap_obj::Int::from_i64(singleton as i64)),
+                    );
+                }
+            }
+        }
         return Ok(Value::Obj(io));
     }
     if is_module_type && new_f.is_none() && init_f.is_none() {
@@ -6829,6 +7186,63 @@ pub fn instantiate(
         return Ok(obj);
     }
     let mut obj = alloc_instance(t);
+    // t5-scalar R43 — THE DTYPE() CTOR FACE (the _dtype.py `__str__`
+    // successor wall): numpy's import band calls `dtype(<class token>)`
+    // dozens of times (_type_aliases: `dtype(longdouble_type).itemsize`,
+    // `sctype_list.sort(key=lambda x: dtype(x).itemsize)`;
+    // numerictypes._scalar_type_key: `dtype(typ).kind/.itemsize`). The
+    // generic alloc made a bare UserInstance with NO descr backing, and
+    // the first getset read died "AttributeError: 'numpy.dtype' object
+    // has no attribute 'itemsize'". CPython's legacy_dtype_default_new
+    // answers the SCALAR TYPE's singleton descr; park its block address
+    // on the instance (attrs["__ap_descr_block__"]) so the R43 attr face
+    // (interp::attr_get) serves kind/itemsize/type/isnative/... from the
+    // real C descr.
+    if t.name == "numpy.dtype" && matches!(cls, Value::Obj(_)) {
+        if let Some(arg0) = args.first() {
+            // The scalar class token -> its singleton descr block. The
+            // token names the class ("int8"/"numpy.int8"/DType-class
+            // spellings); the dtypemeta registry's suffix match resolves
+            // both (the dtypemeta_class_block matcher).
+            let arg_name = match arg0 {
+                Value::Obj(o) => o.name.clone(),
+                Value::Str(s2) => s2.as_str().to_string(),
+                _ => String::new(),
+            };
+            if !arg_name.is_empty() {
+                if let Some(meta) = ap_ce::state::dtypemeta_class_block(&arg_name) {
+                    // SAFETY: registry block is numpy-mapped; +0x3A8 is the
+                    // probed PyArray_DTypeMeta singleton tail.
+                    let singleton =
+                        unsafe { std::ptr::read_unaligned((meta + 0x3A8) as *const usize) };
+                    // t5-scalar R44: park only VALIDATED singletons (the
+                    // fault-free ob_type->tp_name probe — a wrap block's
+                    // unwired tail or a mis-hit name-tail word declines
+                    // here and never poisons the attr face's C walk).
+                    if singleton > 0x1000 && ap_ce::state::descr_singleton_plausible(singleton) {
+                        if let Value::Obj(io) = &obj {
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__ap_descr_block__")),
+                                Value::Int(ap_obj::Int::from_i64(singleton as i64)),
+                            );
+                        }
+                    }
+                } else {
+                    // Exact key missed: the deterministic validated sweep
+                    // (sorted keys, per-candidate plausibility probe).
+                    let last = arg_name.rsplit('.').next().unwrap_or(&arg_name);
+                    if let Some(singleton) = ap_ce::state::validated_singleton_for_spelling(last) {
+                        if let Value::Obj(io) = &obj {
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__ap_descr_block__")),
+                                Value::Int(ap_obj::Int::from_i64(singleton as i64)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     // T2 (wave-39, pytest CaptureIO(TextIOWrapper)): a stream-base
     // subclass instance must BE a stream so native stream method
     // dispatch works on it (native_attr keys on ObjKind::Opaque +
@@ -6931,6 +7345,15 @@ fn check_init_return(r: &Value, f: &Value) -> Result<(), Flow> {
 /// dict via PyObject's default).
 pub fn alloc_instance(t: &Arc<TypeRef>) -> Value {
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
+    if std::env::var_os("APX_CE_R43_TRACE").is_some() && t.name == "numpy.dtype" {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt
+            .lines()
+            .filter(|l| l.contains("ap_run::") || l.contains("ap_ce::"))
+            .take(12)
+            .collect();
+        eprintln!("[r43] alloc_instance numpy.dtype bt={}", frames.join(" | "));
+    }
     *(o.type_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(Arc::downgrade(t));
     // 02.03b: dict-subclass instances carry a REAL backing dict in
     // attrs["__ap_dict__"] (EnumDict and friends): item traffic routes

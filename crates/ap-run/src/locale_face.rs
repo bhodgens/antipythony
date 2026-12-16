@@ -33,7 +33,7 @@ use super::builtins_modules::{
 };
 use crate::builtins::py_str_of;
 use crate::locale_data::{
-    LocaleConvVal, C_LANGINFO, C_LOCALECONV, LOCALE_ALIAS_CORE, LOCALE_ENCODING_ALIAS_CORE,
+    langinfo_band, LocaleConvVal, C_LOCALECONV, LOCALE_ALIAS_CORE, LOCALE_ENCODING_ALIAS_CORE,
 };
 use ap_obj::dict::PyDict;
 use ap_obj::value::Value;
@@ -142,17 +142,36 @@ pub fn build_locale(_i: &crate::frame::Interpreter) -> Value {
         }
         let _ = ns.set(s("Error"), cv);
     }
-    // The 55 nl_langinfo constants (gh #226) + LC_* + CHAR_MAX.
-    for (code, _v) in C_LANGINFO {
+    // The 55 nl_langinfo constants (gh #226) + LC_* + CHAR_MAX. gh #414:
+    // the item codes are a platform band — darwin serves the sequential
+    // enum (matches the darwin oracle), linux serves glibc's
+    // category-offset numbering (langinfo.h: `(category << 16) | index`;
+    // run 49816150666's ubuntu reference dict). Both the constants AND the
+    // nl_langinfo(code) faces read the same langinfo_band() table.
+    for (code, _v) in langinfo_band() {
         ns_const(&ns, langinfo_const_name(*code), iconst(*code));
     }
-    ns_const(&ns, "LC_ALL", iconst(0));
-    ns_const(&ns, "LC_COLLATE", iconst(1));
-    ns_const(&ns, "LC_CTYPE", iconst(2));
-    ns_const(&ns, "LC_MONETARY", iconst(3));
-    ns_const(&ns, "LC_NUMERIC", iconst(4));
-    ns_const(&ns, "LC_TIME", iconst(5));
-    ns_const(&ns, "LC_MESSAGES", iconst(6));
+    // LC_* category ids are a band too (gh #414): darwin sequential
+    // 0..6; linux glibc LC_CTYPE=0 LC_NUMERIC=1 LC_TIME=2 LC_COLLATE=3
+    // LC_MONETARY=4 LC_MESSAGES=5 LC_ALL=6 (locale.h; the ubuntu
+    // reference's '6 3 0 4 1 2 5' print).
+    if cfg!(target_os = "macos") {
+        ns_const(&ns, "LC_ALL", iconst(0));
+        ns_const(&ns, "LC_COLLATE", iconst(1));
+        ns_const(&ns, "LC_CTYPE", iconst(2));
+        ns_const(&ns, "LC_MONETARY", iconst(3));
+        ns_const(&ns, "LC_NUMERIC", iconst(4));
+        ns_const(&ns, "LC_TIME", iconst(5));
+        ns_const(&ns, "LC_MESSAGES", iconst(6));
+    } else {
+        ns_const(&ns, "LC_CTYPE", iconst(0));
+        ns_const(&ns, "LC_NUMERIC", iconst(1));
+        ns_const(&ns, "LC_TIME", iconst(2));
+        ns_const(&ns, "LC_COLLATE", iconst(3));
+        ns_const(&ns, "LC_MONETARY", iconst(4));
+        ns_const(&ns, "LC_MESSAGES", iconst(5));
+        ns_const(&ns, "LC_ALL", iconst(6));
+    }
     ns_const(&ns, "CHAR_MAX", iconst(127));
     // alias dicts: real dicts with the core entries (lookup hits resolve,
     // misses fall through to normalize's pass-through contract).
@@ -223,64 +242,136 @@ pub fn build_locale(_i: &crate::frame::Interpreter) -> Value {
 }
 
 /// nl_langinfo item code -> the locale-module constant name that carries it.
+/// gh #414: platform-split like the constant mint — darwin serves the
+/// sequential codes, linux serves glibc's category-offset codes — so
+/// `nl_langinfo(locale.DAY_1)` resolves on BOTH platforms (user code reads
+/// the module constant then passes it back in). The linux arm is the
+/// `(category << 16) | index` decode of glibc langinfo.h; the non-item
+/// constants (CODESET/RADIXCHAR/THOUSEP/YESEXPR/NOEXPR live in the
+/// LC_CTYPE/LC_NUMERIC/LC_MESSAGES bands' index-0 slot minus one... in
+/// glibc's encoding they are the _NL_ITEM(LC_CTYPE/LC_NUMERIC/...,
+/// 0) enumeration values themselves) are spelled literally, verified
+/// against the live glibc probe (ubuntu 24.04) and run 49816150666's
+/// reference dict.
 fn langinfo_const_name(code: i64) -> &'static str {
-    match code {
-        0 => "CODESET",
-        1 => "D_T_FMT",
-        2 => "D_FMT",
-        3 => "T_FMT",
-        4 => "T_FMT_AMPM",
-        5 => "AM_STR",
-        6 => "PM_STR",
-        7 => "DAY_1",
-        8 => "DAY_2",
-        9 => "DAY_3",
-        10 => "DAY_4",
-        11 => "DAY_5",
-        12 => "DAY_6",
-        13 => "DAY_7",
-        14 => "ABDAY_1",
-        15 => "ABDAY_2",
-        16 => "ABDAY_3",
-        17 => "ABDAY_4",
-        18 => "ABDAY_5",
-        19 => "ABDAY_6",
-        20 => "ABDAY_7",
-        21 => "MON_1",
-        22 => "MON_2",
-        23 => "MON_3",
-        24 => "MON_4",
-        25 => "MON_5",
-        26 => "MON_6",
-        27 => "MON_7",
-        28 => "MON_8",
-        29 => "MON_9",
-        30 => "MON_10",
-        31 => "MON_11",
-        32 => "MON_12",
-        33 => "ABMON_1",
-        34 => "ABMON_2",
-        35 => "ABMON_3",
-        36 => "ABMON_4",
-        37 => "ABMON_5",
-        38 => "ABMON_6",
-        39 => "ABMON_7",
-        40 => "ABMON_8",
-        41 => "ABMON_9",
-        42 => "ABMON_10",
-        43 => "ABMON_11",
-        44 => "ABMON_12",
-        45 => "ERA",
-        46 => "ERA_D_FMT",
-        47 => "ERA_D_T_FMT",
-        48 => "ERA_T_FMT",
-        49 => "ALT_DIGITS",
-        50 => "RADIXCHAR",
-        51 => "THOUSEP",
-        52 => "YESEXPR",
-        53 => "NOEXPR",
-        56 => "CRNCYSTR",
-        _ => "NL_LANGINFO_?",
+    if cfg!(target_os = "macos") {
+        match code {
+            0 => "CODESET",
+            1 => "D_T_FMT",
+            2 => "D_FMT",
+            3 => "T_FMT",
+            4 => "T_FMT_AMPM",
+            5 => "AM_STR",
+            6 => "PM_STR",
+            7 => "DAY_1",
+            8 => "DAY_2",
+            9 => "DAY_3",
+            10 => "DAY_4",
+            11 => "DAY_5",
+            12 => "DAY_6",
+            13 => "DAY_7",
+            14 => "ABDAY_1",
+            15 => "ABDAY_2",
+            16 => "ABDAY_3",
+            17 => "ABDAY_4",
+            18 => "ABDAY_5",
+            19 => "ABDAY_6",
+            20 => "ABDAY_7",
+            21 => "MON_1",
+            22 => "MON_2",
+            23 => "MON_3",
+            24 => "MON_4",
+            25 => "MON_5",
+            26 => "MON_6",
+            27 => "MON_7",
+            28 => "MON_8",
+            29 => "MON_9",
+            30 => "MON_10",
+            31 => "MON_11",
+            32 => "MON_12",
+            33 => "ABMON_1",
+            34 => "ABMON_2",
+            35 => "ABMON_3",
+            36 => "ABMON_4",
+            37 => "ABMON_5",
+            38 => "ABMON_6",
+            39 => "ABMON_7",
+            40 => "ABMON_8",
+            41 => "ABMON_9",
+            42 => "ABMON_10",
+            43 => "ABMON_11",
+            44 => "ABMON_12",
+            45 => "ERA",
+            46 => "ERA_D_FMT",
+            47 => "ERA_D_T_FMT",
+            48 => "ERA_T_FMT",
+            49 => "ALT_DIGITS",
+            50 => "RADIXCHAR",
+            51 => "THOUSEP",
+            52 => "YESEXPR",
+            53 => "NOEXPR",
+            56 => "CRNCYSTR",
+            _ => "NL_LANGINFO_?",
+        }
+    } else {
+        match code {
+            14 => "CODESET",
+            131112 => "D_T_FMT",
+            131113 => "D_FMT",
+            131114 => "T_FMT",
+            131115 => "T_FMT_AMPM",
+            131110 => "AM_STR",
+            131111 => "PM_STR",
+            131079 => "DAY_1",
+            131080 => "DAY_2",
+            131081 => "DAY_3",
+            131082 => "DAY_4",
+            131083 => "DAY_5",
+            131084 => "DAY_6",
+            131085 => "DAY_7",
+            131072 => "ABDAY_1",
+            131073 => "ABDAY_2",
+            131074 => "ABDAY_3",
+            131075 => "ABDAY_4",
+            131076 => "ABDAY_5",
+            131077 => "ABDAY_6",
+            131078 => "ABDAY_7",
+            131098 => "MON_1",
+            131099 => "MON_2",
+            131100 => "MON_3",
+            131101 => "MON_4",
+            131102 => "MON_5",
+            131103 => "MON_6",
+            131104 => "MON_7",
+            131105 => "MON_8",
+            131106 => "MON_9",
+            131107 => "MON_10",
+            131108 => "MON_11",
+            131109 => "MON_12",
+            131086 => "ABMON_1",
+            131087 => "ABMON_2",
+            131088 => "ABMON_3",
+            131089 => "ABMON_4",
+            131090 => "ABMON_5",
+            131091 => "ABMON_6",
+            131092 => "ABMON_7",
+            131093 => "ABMON_8",
+            131094 => "ABMON_9",
+            131095 => "ABMON_10",
+            131096 => "ABMON_11",
+            131097 => "ABMON_12",
+            131116 => "ERA",
+            131118 => "ERA_D_FMT",
+            131120 => "ERA_D_T_FMT",
+            131121 => "ERA_T_FMT",
+            131119 => "ALT_DIGITS",
+            65536 => "RADIXCHAR",
+            65537 => "THOUSEP",
+            327680 => "YESEXPR",
+            327681 => "NOEXPR",
+            262159 => "CRNCYSTR",
+            _ => "NL_LANGINFO_?",
+        }
     }
 }
 
@@ -327,7 +418,10 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 let Some(code) = int_of(v) else {
                     return Err(raise("ValueError", "unsupported langinfo constant"));
                 };
-                match C_LANGINFO.iter().find(|(c, _)| *c == code) {
+                // gh #414: the value lookup follows the same platform band
+                // as the constant mint (langinfo_band()), so a code read
+                // from the module's own constants always resolves.
+                match langinfo_band().iter().find(|(c, _)| *c == code) {
                     Some((_, v)) => Ok(s(*v)),
                     None => Err(raise("ValueError", "unsupported langinfo constant")),
                 }
@@ -429,6 +523,9 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     ));
                 };
                 let category = int_of(cv).unwrap_or(-1);
+                // gh #414: the category band matches the LC_* constant
+                // mint (darwin 0..=6 sequential; linux glibc ids). Both
+                // bands occupy 0..=6, so the range check is identical.
                 let invalid_cat = !(0..=6).contains(&category);
                 // CPython 3.14 _setlocale: an invalid category fails the
                 // libc setlocale call itself (setlocale(99, ...) returns
@@ -482,14 +579,56 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     // Write through the environment (locale.py's contract: the
                     // C lib's setlocale(category, "") re-reads LANG/LC_*), then
                     // invoke libc setlocale so localeconv()/nl_langinfo() move.
+                    // gh #414: category id -> env key follows the LC_*
+                    // band (linux glibc: LC_CTYPE=0, LC_NUMERIC=1,
+                    // LC_TIME=2, LC_COLLATE=3, LC_MONETARY=4,
+                    // LC_MESSAGES=5, LC_ALL=6) — the OLD sequential map
+                    // would setlocale(LC_TIME, ...) when user code passes
+                    // locale.LC_COLLATE on linux.
                     let env_key = match category {
-                        0 => "LC_ALL",
-                        1 => "LC_COLLATE",
-                        2 => "LC_CTYPE",
-                        3 => "LC_MONETARY",
-                        4 => "LC_NUMERIC",
-                        5 => "LC_TIME",
-                        _ => "LC_MESSAGES",
+                        0 => {
+                            if cfg!(target_os = "macos") {
+                                "LC_ALL"
+                            } else {
+                                "LC_CTYPE"
+                            }
+                        }
+                        1 => {
+                            if cfg!(target_os = "macos") {
+                                "LC_COLLATE"
+                            } else {
+                                "LC_NUMERIC"
+                            }
+                        }
+                        2 => {
+                            if cfg!(target_os = "macos") {
+                                "LC_CTYPE"
+                            } else {
+                                "LC_TIME"
+                            }
+                        }
+                        3 => {
+                            if cfg!(target_os = "macos") {
+                                "LC_MONETARY"
+                            } else {
+                                "LC_COLLATE"
+                            }
+                        }
+                        4 => {
+                            if cfg!(target_os = "macos") {
+                                "LC_NUMERIC"
+                            } else {
+                                "LC_MONETARY"
+                            }
+                        }
+                        5 => {
+                            if cfg!(target_os = "macos") {
+                                "LC_TIME"
+                            } else {
+                                "LC_MESSAGES"
+                            }
+                        }
+                        _ => "LC_ALL",
                     };
                     setenv_c(env_key, &name_s);
                     if let Some(msg) = setenv_c_probe(env_key, &name_s) {
@@ -525,7 +664,12 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             }
             "getlocale" => {
                 // _parse_localename(setlocale(category)) — None-query posture.
-                let category = args.first().and_then(int_of).unwrap_or(2); // LC_CTYPE default
+                // gh #414: the LC_CTYPE default follows the LC_* band
+                // (darwin sequential 2; linux glibc 0).
+                let category = args
+                    .first()
+                    .and_then(int_of)
+                    .unwrap_or(if cfg!(target_os = "macos") { 2 } else { 0 });
                 let cur = libc_setlocale(category, None).unwrap_or_else(|| "C".to_string());
                 parse_localename_value(&cur)
             }

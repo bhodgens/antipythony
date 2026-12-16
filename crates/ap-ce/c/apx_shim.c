@@ -129,6 +129,60 @@ PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
 /* PyArg_ParseTuple (minimal S0 formats)                               */
 /* ------------------------------------------------------------------ */
 
+/* R45 THE FACE — CPython getargs.c fmt semantics: the fmt string is
+   SPECIFIERS + optional markers + a ':'/';' FUNCTION-NAME SUFFIX. The old
+   shim counted strlen(fmt) as the arity, so numpy's
+   PyArg_ParseTuple(args, "O:set_typeDict", &d) — ONE specifier, name
+   suffix inflating the string to 14 chars — manufactured
+   `TypeError: function takes exactly 14 arguments (1 given)` at the
+   first numerictypes-tail module_fn call (the R45 named stop).
+   Ground truth (BUILT cc extension on live 3.14.7, the f6b48d67
+   discipline): PyArg_ParseTuple("O:probe_parse") accepts 0/2/3 args; the
+   name suffix never participates in the arity check. apx_spec_count
+   walks the fmt with CPython's scan semantics: '|' marks the required/
+   optional boundary (positions after it still count as specifiers),
+   ':' ';' '$' terminate the fmt (name markers / keyword-only marker),
+   O!/O& consume their trailing char, and group punctuation is skipped. */
+static Py_ssize_t apx_spec_count(const char *fmt) {
+    Py_ssize_t n = 0;
+    const char *p = fmt;
+    if (!p) return 0;
+    while (*p) {
+        if (*p == ':' || *p == ';' || *p == '$') {
+            return n; /* the fn-name suffix starts here (or kwonly marker) */
+        }
+        switch (*p) {
+        case '|':
+        case '(':
+        case ')':
+        case '!':
+        case '&':
+        case ',':
+        case ' ':
+            /* markers and specifier punctuation: not positions */
+            break;
+        case 'O':
+            ++n;
+            if (p[1] == '!' || p[1] == '&') ++p; /* O! / O& two-char units */
+            break;
+        case 'w': case 's': case 'S': case 'U': case 't': case 'z':
+        case 'y': case 'Y': case 'i': case 'b': case 'c': case 'C':
+        case 'h': case 'l': case 'n': case 'L': case 'k': case 'K':
+        case 'I': case 'H': case 'f': case 'd': case 'D': case 'e':
+        case 'E':
+            ++n;
+            break;
+        default:
+            /* Unknown char: count it (defensive; the S0 surface never
+               emits exotic formats). */
+            ++n;
+            break;
+        }
+        ++p;
+    }
+    return n;
+}
+
 int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -139,7 +193,7 @@ int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
         return 0;
     }
 
-    Py_ssize_t want = (Py_ssize_t)strlen(fmt);
+    Py_ssize_t want = apx_spec_count(fmt);
     if (n != want) {
         /* CPython-matching arity error text (PyArg_ParseTuple). The fn
            name isn't plumbed to the shim on S0; CPython uses "function"
@@ -443,6 +497,38 @@ int apx_foreign_cpython_object(const void *obj) {
  * type dialect: tp_name is the one field the image always carries). So:
  * foreign TYPE iff (the object probe fires) OR (tp_name resolves to a
  * plausible printable C string through the fault-free cstr probe). */
+/* t5-scalar R31: fault-free 4-word read for the far-page word dump inside
+ * the fault handler (ce_bridge.rs). The dump must not fault the handler —
+ * one vm_read_overwrite covers the whole 32-byte window; *ok stays 0 on
+ * any unreadable target. Async-signal-safe (a syscall wrapper, no locks,
+ * no allocation). Byte value semantics: *ok = 1 iff ALL 4 words were read;
+ * words beyond a short read are left zero and *got reports the bytes read.
+ */
+void apx_read_words(unsigned long addr, unsigned long *out, unsigned long *got, int *ok);
+
+void apx_read_words(unsigned long addr, unsigned long *out, unsigned long *got, int *ok) {
+    *ok = 0;
+    if (got) {
+        *got = 0;
+    }
+    if (addr < 4096 || !out) {
+        return;
+    }
+    unsigned char buf[32];
+    vm_size_t nbytes = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)addr, (vm_size_t)sizeof(buf),
+        (vm_address_t)(uintptr_t)buf, &nbytes);
+    if (kr != KERN_SUCCESS || nbytes == 0) {
+        return;
+    }
+    __builtin_memcpy(out, buf, nbytes < 32 ? (size_t)nbytes : 32);
+    if (got) {
+        *got = (unsigned long)nbytes;
+    }
+    *ok = (nbytes >= 32);
+}
+
 int apx_cstr_plausible(const void *addr);
 int apx_foreign_cpython_type(const void *obj) {
     if ((uintptr_t)obj < 4096) {
@@ -831,7 +917,9 @@ static PyObject *apx_parse_one(char code, PyObject *item, va_list ap) {
 static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
     Py_ssize_t n = PyTuple_Size(args);
     if (n < 0) return 0;
-    Py_ssize_t want = (Py_ssize_t)strlen(fmt);
+    /* R45: specifier-count semantics (see apx_spec_count above) — the
+       ':'-suffixed fn name never counts toward the arity. */
+    Py_ssize_t want = apx_spec_count(fmt);
     if (n != want) {
         char msg[160];
         snprintf(msg, sizeof(msg),
@@ -840,9 +928,24 @@ static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
         PyErr_SetString(PyExc_TypeError, msg);
         return 0;
     }
-    for (Py_ssize_t i = 0; i < want; i++) {
+    for (Py_ssize_t i = 0; i < n; i++) {
         char c = fmt[i];
-        if (c == '|') break; /* optional-marker: remaining may be absent */
+        if (c == '|' || c == '(' || c == ')' || c == '!' || c == '&' ||
+            c == ',' || c == ' ') {
+            /* marker/punctuation: not a va position; the position index
+               still advances (specifiers count 1:1 with args). */
+            n++; want++; /* keep the loop over the raw fmt positions */
+            continue;
+        }
+        if (c == ':' || c == ';' || c == '$') break;
+        if (c == 'O' && (fmt[i+1] == '!' || fmt[i+1] == '&')) {
+            /* O!/O& unit: parse the ONE item, consume both fmt chars. */
+            PyObject *item = PyTuple_GetItem(args, i);
+            if (!item) return 0;
+            if (!apx_parse_one('O', item, ap)) return 0;
+            i++; /* skip the trailing !/& */
+            continue;
+        }
         PyObject *item = PyTuple_GetItem(args, i);
         if (!item) return 0;
         /* apx_parse_one consumes from the va_list (by-value copy;
@@ -1116,8 +1219,67 @@ PyObject *PyUnicode_FromFormat(const char *fmt, ...) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Py_BuildValue: the {s:i}/(ii)/s/i/O family the demand exercises.    */
+/* Py_BuildValue: the {s:i}/(ii)/s/i/O/[...] family the demand exercises.*/
 /* ------------------------------------------------------------------ */
+/* t5-scalar R40: numpy's SetNumericOps builds the ufunc signature objects
+   via "{s, [(i), (i, i), (i)]}" - a DICT whose value is a LIST of TUPLES
+   (the matmul/clip .types). The face now walks the CPython format subset:
+   '[' -> list until ']', '(' -> tuple until ')', recursive inside both.   */
+static PyObject *apx_build_one(const char **p, va_list *ap);
+
+/* Shared ( ... ) tuple walker: consumes through the matching ')'. */
+static PyObject *apx_build_tuple(const char **p, va_list *ap) {
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    int bad = 0;
+    (*p)++; /* past '(' */
+    while (**p && **p != ')' && n < 32) {
+        if (**p == ',' || **p == ' ') { (*p)++; continue; }
+        PyObject *v = apx_build_one(p, ap);
+        if (!v) { bad = 1; break; }
+        items[n++] = v;
+    }
+    if (**p == ')') (*p)++;
+    if (bad) {
+        for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
+        return NULL;
+    }
+    return apx_PyTuple_Pack(n, (PyObject *const *)items);
+}
+
+/* Shared [ ... ] list walker: consumes through the matching ']'. */
+static PyObject *apx_build_list(const char **p, va_list *ap) {
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    int bad = 0;
+    (*p)++; /* past '[' */
+    while (**p && **p != ']' && n < 32) {
+        if (**p == ',' || **p == ' ') { (*p)++; continue; }
+        PyObject *v;
+        if (**p == '(') {
+            v = apx_build_tuple(p, ap);
+        } else {
+            v = apx_build_one(p, ap);
+        }
+        if (!v) { bad = 1; break; }
+        items[n++] = v;
+    }
+    if (**p == ']') (*p)++;
+    if (bad) {
+        for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
+        return NULL;
+    }
+    extern PyObject *PyList_New(Py_ssize_t);
+    extern int PyList_SetItem(PyObject *, Py_ssize_t, PyObject *);
+    PyObject *l = PyList_New(n);
+    if (!l) {
+        for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) PyList_SetItem(l, i, items[i]); /* steals */
+    return l;
+}
+
 /* gh #404: `ap` is a POINTER — arm64/Linux pass va_list as a struct, so
    the old by-value form handed every call a COPY of the cursor and the
    va_arg advance was LOST: every tuple item re-read the FIRST vararg
@@ -1156,6 +1318,10 @@ static PyObject *apx_build_one(const char **p, va_list *ap) {
         Py_ssize_t len = va_arg(*ap, Py_ssize_t);
         return PyUnicode_FromStringAndSize(s, len);
     }
+    case '(':
+        return apx_build_tuple(p, ap);
+    case '[':
+        return apx_build_list(p, ap);
     default:
         PyErr_Format(PyExc_SystemError,
                      "Py_BuildValue: bad format char '%c'", **p);
@@ -1195,6 +1361,9 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
             if (*p == ',' || *p == ' ') { p++; continue; }
             PyObject *k = apx_build_one(&p, &ap);
             if (!k) { bad = 1; break; }
+            /* t5-scalar R40: the numpy signature dicts use the {s, [...]}
+               shape - a COMMA separates key and value; skip it. */
+            while (*p == ',' || *p == ' ') p++;
             PyObject *v = apx_build_one(&p, &ap);
             if (!v) { Py_DECREF(k); bad = 1; break; }
             if (PyDict_SetItem(d, k, v) != 0) {

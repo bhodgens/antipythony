@@ -1428,6 +1428,57 @@ pub fn pylong_block_register(block: usize, ce: usize) {
         .insert(block, ce);
 }
 
+/// t5-scalar R36 - THE PC-BLOCK PROVENANCE accessor (priced step 1 of
+/// NEXT-T5-SCALAR-R35.md): classify a crash-time address against EVERY
+/// registered pylong layout block. The mint records block->ce in the
+/// registry; a block's lifetime is process-long (no dealloc route), so a
+/// pc whose address equals a registered block names the block EXACTLY,
+/// and a pc landing in a gap names the neighboring blocks (the malloc-
+/// zone context). Returns the report lines (may be empty).
+pub fn pylong_block_provenance(addr: usize) -> String {
+    let reg = pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut out = String::new();
+    let ce_size = std::mem::size_of::<crate::state::CeObject>();
+    let total = 0x20 + ce_size + 64;
+    for (block, ce) in reg.iter() {
+        let b = *block;
+        let c = *ce;
+        let rel = addr as isize - b as isize;
+        if rel >= 0 && (rel as usize) < total {
+            out.push_str(&format!(
+                "  PROVENANCE-HIT pc inside registered block {b:#x} (rel={rel:#x}, ce={c:#x})\n"
+            ));
+        }
+    }
+    let mut below: Option<(usize, usize)> = None;
+    let mut above: Option<(usize, usize)> = None;
+    for (block, ce) in reg.iter() {
+        let b = *block;
+        let c = *ce;
+        if b <= addr && below.map_or(true, |(bb, _)| b > bb) {
+            below = Some((b, c));
+        }
+        if b > addr && above.map_or(true, |(bb, _)| b < bb) {
+            above = Some((b, c));
+        }
+    }
+    if let Some((b, c)) = below {
+        out.push_str(&format!(
+            "  below: block {b:#x} (pc-b={:#x}, ce={c:#x})\n",
+            addr - b
+        ));
+    }
+    if let Some((b, c)) = above {
+        out.push_str(&format!(
+            "  above: block {b:#x} (b-pc={:#x}, ce={c:#x})\n",
+            b - addr
+        ));
+    }
+    out
+}
+
 /// The CeHandle of the payload CeObject behind a pylong layout block.
 pub fn pylong_block_payload(h: CeHandle) -> Option<CeHandle> {
     pylong_block_registry()

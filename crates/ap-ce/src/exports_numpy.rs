@@ -1404,8 +1404,24 @@ pub unsafe extern "C" fn PyContextVar_Set(var: PyObjPtr, value: PyObjPtr) -> PyO
 /// _PyErr_CheckSignals() — 0 (no pending signal, no error); our runtime
 /// has no C-signal delivery on the ce seam (documented: the import path
 /// uses the 0 answer to keep polling loops alive).
+///
+/// t5-scalar R20: THIS SYMBOL IS `PyErr_CheckSignals` (numpy's discover_
+/// descriptor_from_pylong bl's it at d1068 — nm-verified on the image the
+/// crash .ips decoded). NOT the underscore-only export: the old plain-0
+/// answer returned a NULL PyObjPtr to an `if (x == NULL)` caller, which
+/// read +0x28 off the NULL and Bus-errored (EXC_ARM_DA_ALIGN at …06f,
+/// rc=138 3/3, the post-2722-rearm advance's first face). CPython
+/// CheckSignals: 0 = no error, 1 = handled, -1 = error SET; -1 with the
+/// error set routes the caller into the PyErr_Occurred arms — no NULL
+/// object is built from a non-set error.
 #[no_mangle]
 pub extern "C" fn PyErr_CheckSignals() -> c_int {
+    // Merge ruling (t5-land): main's CPython-contract face — 0 (no pending
+    // signal, no error, error state left CLEAN). fix-189's R20 -1+set face
+    // was the numpy discover NULL-read workaround; the merged tree keeps
+    // the oracle-exact answer (t5_numpy189 byte-exact differential 11/11)
+    // and the numpyexec/strdtype/addtype bands re-verified green on this
+    // face post-merge.
     0
 }
 
@@ -1755,7 +1771,15 @@ pub unsafe extern "C" fn PyModule_GetDict(m: PyObjPtr) -> PyObjPtr {
     // Module block face first (the T5 layout posture).
     if crate::exports_pyfunc::is_pymodule_block(h) {
         if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
-            return new_handle(CeKind::Dict, CePayload::Dict(ns)) as PyObjPtr;
+            // t5-scalar R41: alias the ns dict handle to the MODULE under
+            // every parked (module, name) key — numpy's
+            // PyModule_GetDict(module) + PyDict_GetItemString(ns, name)
+            // pattern then answers the parked ORIGINAL block through the
+            // ns handle too (the parked key uses the module addr; a fresh
+            // per-call ns handle must resolve it).
+            let dict_h = new_handle(CeKind::Dict, CePayload::Dict(ns)) as PyObjPtr;
+            crate::exports_containers::foreign_module_attr_alias(h as usize, dict_h as usize);
+            return dict_h;
         }
         return std::ptr::null_mut();
     }

@@ -1355,9 +1355,59 @@ pub unsafe extern "C" fn PyBytes_Size(o: PyObjPtr) -> isize {
     }
 }
 
+/// The bytes-payload reader behind apx_BytesData/PyBytes_AsString (the ONE
+/// owner route; the t5-scalar R40 face lives here).
+///
+/// CPython-exact contract (PyBytes_AsString, Objects/bytesobject.c):
+/// bytes answers the payload pointer; ANY other type raises
+/// `TypeError: expected bytes, <type> found` and answers NULL (measured on
+/// the live 3.14.7 oracle for str/int/float/bool/None).
+///
+/// t5 R40 ADDITION — THE STR ENCODE ARM: numpy's LONGDOUBLE_setitem string
+/// face calls PyObject_Str(op) FIRST and hands the RESULT to
+/// PyBytes_AsString (disassembly ground truth, numpy 2.4.6 stock .so
+/// 700142ac: setitem+0x1a4 bl PyObject_Str -> cbz -> +0x208 bl
+/// PyBytes_AsString; vendored arraytypes.c.src `string_to_long_double`).
+/// PyObject_Str therefore ALWAYS answers a str handle here and the
+/// strict-bytes TypeError would re-kill the import at the same stop.
+/// The R39 decode prices the CPython caller contract, not a Python-level
+/// one: numpy consumes the ENCODED BYTES of that str (NumPyOS_ascii_strtold
+/// walks them — '2.5' / 'inf' / 'nan'), so the str arm encodes UTF-8 and
+/// hands the bytes payload to the caller. (CPython's AsUTF8 window is the
+/// same memory.) The Python-visible error faces keep their exact texts.
+///
+/// Process-lifetime stability: the snapshot Vec leaks (the S0 str-pointer
+/// posture — probes read it immediately).
+fn bytes_data_of(h: CeHandle) -> *const std::ffi::c_char {
+    match crate::value_conv::to_value(h) {
+        Some(Value::Bytes(b)) => {
+            let snapshot: Vec<u8> = (*b).clone();
+            Box::leak(snapshot.into_boxed_slice()).as_ptr() as *const std::ffi::c_char
+        }
+        // t5 R40: the str-encode arm (numpy LONGDOUBLE_setitem's identity
+        // string face) — UTF-8 encode, same process-lifetime leak posture.
+        Some(Value::Str(s)) => {
+            let snapshot: Vec<u8> = s.as_str().as_bytes().to_vec();
+            Box::leak(snapshot.into_boxed_slice()).as_ptr() as *const std::ffi::c_char
+        }
+        Some(other) => {
+            errtb_set(
+                "TypeError",
+                format!("expected bytes, {} found", other.type_name()),
+            );
+            std::ptr::null()
+        }
+        None => {
+            errtb_set("SystemError", "apx_BytesData: NULL object");
+            std::ptr::null()
+        }
+    }
+}
+
 /// apx_BytesData (leaf 1006): a stable pointer to the bytes payload
-/// (PyBytes_AsString on CPython). Process-lifetime stability: the snapshot
-/// Vec leaks (the S0 str-pointer posture — probes read it immediately).
+/// (PyBytes_AsString on CPython). The t5 R40 str-encode arm serves numpy's
+/// LONGDOUBLE_setitem identity face (PyObject_Str output -> AsString); see
+/// bytes_data_of for the CPython-exact contract.
 ///
 /// # Safety
 ///

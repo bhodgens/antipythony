@@ -7,6 +7,13 @@
 use std::ffi::{c_char, c_int, c_long, c_void};
 
 use crate::ffi_types::PyObjPtr;
+
+// t5-scalar R41: the fault-free foreign-block discriminator (the shim's
+// vm_read_overwrite probe; the same extern the containers/dict faces use).
+unsafe extern "C" {
+    fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
+}
+
 use crate::state::{
     ce_newref, ce_xdecref, err_set, from_value, new_handle, py_false, py_none, py_true, CeHandle,
     CeKind, CePayload,
@@ -161,6 +168,22 @@ pub unsafe extern "C" fn PyLong_AsLong(o: PyObjPtr) -> std::ffi::c_long {
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsLongLong(o: PyObjPtr) -> i64 {
     let h = o as CeHandle;
+    // t5-scalar R20: the CPython-layout PyLong SCALAR BLOCK face (the
+    // identity-packing mint_pylong_layout_block product — numpy's
+    // discover_descriptor_from_pylong calls this with the block whose
+    // BLOCK START is the C-layout PyLongScalarObject, deliberately NOT a
+    // minted CeObject; derefing it as a handle read the lv_tag/data word
+    // as a payload flag and Bus-errored at discover_descriptor_from_pylong
+    // +55, rc=138). Restore the Int from the block's mapped payload
+    // CeObject (the pylong-block registry — the to_value route's face).
+    if crate::exports_pyfunc::is_pylong_block(h) {
+        if let Some(ce) = crate::exports_pyfunc::pylong_block_payload(h) {
+            if let Some(v) = crate::value_conv::as_i64(ce) {
+                return v;
+            }
+        }
+        return 0;
+    }
     match crate::value_conv::as_i64(h) {
         Some(v) => v,
         None => {
@@ -755,6 +778,181 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
     // G5: convert the value BEFORE taking the write guard. `d[k] = d` is
     // legal C, and to_value on the SAME handle would need this lock's read
     // side — write-then-read on one thread blocks forever.
+    // t5-scalar R40: a FOREIGN-block value (numpy's ufunc objects —
+    // _PyObject_New products, unminted, foreign-shaped) must park its BLOCK
+    // ADDRESS before the conversion: to_value on it answers the synthetic
+    // '<foreign object>' Str, and every later reader of this key (numpy's
+    // SetNumericOps → PyCallable_Check(add_ufunc)) then probes a STR. Park
+    // (dict payload addr, key repr) -> block handle — the same registry
+    // PyDict_GetItemString's R23 identity route answers from.
+    if !v.is_null() {
+        let d_addr = crate::exports_containers::dict_payload_addr_of(h);
+        let key_repr = ap_obj::ops::repr(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+            key.clone(),
+        )))
+        .unwrap_or_default();
+        // t5-scalar R41: also park under (dict handle addr, name) — the
+        // module-ns GetItem face's keyspace (the 'equal'/'not_equal'
+        // fetch answer). The d_addr==0 arm keeps the module HANDLE key.
+        if d_addr != 0 {
+            crate::exports_containers::foreign_dict_values_note(d_addr, key_repr, v as usize);
+        }
+        if crate::exports_pyfunc::is_pymodule_block(h) || !crate::state::is_minted(h) {
+            crate::exports_containers::foreign_module_attr_note(h as usize, &key, v as usize);
+        }
+        // T5-R42 (the ndarray face): a TYPE-shaped foreign block parked into
+        // a module ns (numpy: PyDict_SetItemString(ns, "ndarray",
+        // &PyArray_Type) — NOT AddType) must register its tp_methods image
+        // rows, or every later `ndarray.<method>` / GetAttrString on the
+        // class misses (the __array_finalize__ AttributeError wall this
+        // round's probe stopped at). The same walk foreign_type_ready_and_add
+        // runs for the AddType route.
+        if !v.is_null() && !crate::state::is_minted(v as CeHandle) {
+            let vh = v as CeHandle;
+            if crate::exports_pyfunc::apx_foreign_type_probe(vh) {
+                // SAFETY: vh passed apx_foreign_type_probe (fault-free
+                // mapped foreign memory); the +0xe8 read is the tp_methods
+                // ABI offset (the t5-detach ground truth).
+                let tpm = unsafe { std::ptr::read_unaligned((vh as usize + 0xe8) as *const u64) };
+                if tpm >= 0x1000 {
+                    // SAFETY: both words are probed-mapped image addresses.
+                    unsafe {
+                        crate::exports_t5r4::register_foreign_tp_methods_pub(
+                            vh as usize,
+                            tpm as usize,
+                        )
+                    };
+                }
+                // T5-R47 (the flatiter/generic class-getset band, the .base
+                // wall): ALSO walk the block's tp_getset table (+0xf8,
+                // cross-validated against the R42 tp_methods@0xe8 /
+                // tp_base@0x100 / tp_dict@0x108 anchors). PyGetSetDef =
+                // {name*, get, set, doc*, closure*} = 40 bytes; the
+                // sentinel is a NULL name. One bounded walk per block
+                // (the same 4096-row backstop as the tp_methods walk),
+                // into the identity-keyed getset registry — the
+                // class_attr_get face reads it through the Arc-identity
+                // reverse bridge, so answering stays gated on the REAL
+                // image carrying the row (the R46 name-table face's
+                // dtypes-band derailment mechanism, priced and closed).
+                // SAFETY: vh is probed-mapped foreign image memory; every
+                // row read is a bounded unaligned word read; the NULL-name
+                // sentinel terminates before any OOB (CPython ABI).
+                // tp_members (+0xf0) too: numpy.flatiter.base is a
+                // MEMBER_DESCRIPTOR (PyMemberDef table row), not a getset —
+                // ground-truthed on live 3.14.7 (numpy 2.4.3): flatiter
+                // tp_getset = {index, coords}, tp_members = {base};
+                // broadcast.ndim is a members row; ndarray/generic/dtype
+                // .base are getset rows. PyMemberDef on 3.14 = 40 bytes
+                // {name*, type@8, offset@16, flags@24, doc*@32} (live-table
+                // ground truth: broadcast = {numiter, nd, ndim} at stride
+                // 40), name at +0, NULL-name sentinel.
+                let tpmem = unsafe { std::ptr::read_unaligned((vh as usize + 0xf0) as *const u64) }
+                    as usize;
+                if tpmem >= 0x1000 {
+                    let mut mnames: Vec<String> = Vec::new();
+                    let mut mi = 0usize;
+                    loop {
+                        let name_ptr =
+                            unsafe { std::ptr::read_unaligned((tpmem + mi * 40) as *const u64) };
+                        if name_ptr < 0x1000 {
+                            break;
+                        }
+                        // SAFETY: the PyMemberDef name slot points into the
+                        // extension's static strings (CPython ABI).
+                        let mname = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        if !mname.is_empty() {
+                            mnames.push(mname);
+                        }
+                        mi += 1;
+                        if mi > 4096 {
+                            break; // corrupt-table backstop
+                        }
+                    }
+                    for mn in &mnames {
+                        let mut reg = crate::state::foreign_tp_getsets()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let entry = reg.entry(vh as usize).or_default();
+                        if !entry.iter().any(|n| n == mn) {
+                            entry.push(mn.clone());
+                        }
+                        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                            eprintln!("[r47] TPMEMBER-ROW type={:#x} name={}", vh as usize, mn);
+                        }
+                    }
+                }
+                let tpgs = unsafe { std::ptr::read_unaligned((vh as usize + 0xf8) as *const u64) }
+                    as usize;
+                if tpgs >= 0x1000 {
+                    let mut names: Vec<String> = Vec::new();
+                    let mut i = 0usize;
+                    loop {
+                        let name_ptr =
+                            unsafe { std::ptr::read_unaligned((tpgs + i * 40) as *const u64) };
+                        if name_ptr < 0x1000 {
+                            break;
+                        }
+                        // SAFETY: tp_name words in a real PyGetSetDef table
+                        // point into the extension's static strings (the
+                        // CPython ABI contract; the same posture the
+                        // tp_methods walk reads).
+                        let gname = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        if !gname.is_empty() {
+                            names.push(gname);
+                        }
+                        i += 1;
+                        if i > 4096 {
+                            break; // corrupt-table backstop (CPython tables are small)
+                        }
+                    }
+                    if !names.is_empty() {
+                        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                            eprintln!(
+                                "[r47] TPGETSET-ROW type={:#x} names={:?}",
+                                vh as usize, names
+                            );
+                        }
+                        // MERGE (not insert — the tp_members walk above may
+                        // have already seeded this entry; an insert would
+                        // clobber the merged member names).
+                        let mut reg = crate::state::foreign_tp_getsets()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let entry = reg.entry(vh as usize).or_default();
+                        for n in &names {
+                            if !entry.iter().any(|e| e == n) {
+                                entry.push(n.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // t5-scalar R41: ALSO park under the OWNING module handle when the
+        // receiver is a module ns (the store keyed on the ns dict handle
+        // only reaches the GetItem face; numpy's final PyObject_GetAttr(
+        // module, "equal") keys on the MODULE handle).
+        if let Some(modh) = crate::exports_containers::foreign_module_for_ns(h as usize) {
+            if modh != h as usize {
+                crate::exports_containers::foreign_module_attr_note(modh, &key, v as usize);
+            }
+        }
+        if std::env::var_os("APX_CE_R41_TRACE").is_some() && v.is_null() {
+            eprintln!(
+                "[r41] SETITEMSTR NULL-value dict={:#x} name={}",
+                h as usize, key
+            );
+        }
+    }
     let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
     // t5-scalar R10: the DICT-BLOCK face (the PyDict_New mint) — route the
     // set through the block's payload CeObject and keep ma_used in lockstep.
@@ -871,9 +1069,18 @@ pub unsafe extern "C" fn PyModule_AddObject(
     if crate::exports_pyfunc::is_pymodule_block(h) {
         if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
             let _ = ns.set(
-                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key.clone())),
                 crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
             );
+            // t5-scalar R41: park the ORIGINAL foreign block under
+            // (module, name) — the GetAttr/GetItem faces answer it (the
+            // 'not_equal' ufunc identity wall; see exports_containers).
+            if !v.is_null()
+                && unsafe { apx_foreign_cpython_object(v) } == 1
+                && !crate::state::is_minted(v as CeHandle)
+            {
+                crate::exports_containers::foreign_module_attr_note(h as usize, &key, v as usize);
+            }
             return 0;
         }
         return -1;
@@ -881,6 +1088,14 @@ pub unsafe extern "C" fn PyModule_AddObject(
     // G5: hoist the value conversion out of the write guard (same-handle
     // self-add would re-enter the payload lock's read side).
     let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
+    // t5-scalar R41: park before the conversion (same contract as the
+    // block face above).
+    if !v.is_null()
+        && unsafe { apx_foreign_cpython_object(v) } == 1
+        && !crate::state::is_minted(v as CeHandle)
+    {
+        crate::exports_containers::foreign_module_attr_note(h as usize, &key, v as usize);
+    }
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).
@@ -1161,7 +1376,14 @@ pub unsafe extern "C" fn PyErr_SetString(exc: PyObjPtr, msg: *const c_char) {
 /// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_Clear() {
-    crate::state::err_clear();
+    // t5-scalar R40: clear BOTH machines. numpy's LONGDOUBLE_setitem
+    // string face calls PyErr_Clear in its fallback swallow (bl PyErr_Clear
+    // at setitem+0x13c, disassembly ground truth) before the float
+    // fallback, and its caller re-raises only when PyErr_Occurred() says
+    // so. errtb_clear resets the S0 machine AND the rich ERRTB — a plain
+    // err_clear left a stale ERRTB row alive (the "expected bytes" from a
+    // prior band read back as the current error).
+    crate::exports_errtb::errtb_clear();
 }
 
 ///
@@ -1177,6 +1399,43 @@ pub unsafe extern "C" fn PyErr_Occurred() -> PyObjPtr {
     } else {
         std::ptr::null_mut()
     }
+}
+
+/// PyObject* PyObject_Type(PyObject *o) — Py_TYPE(o) with a NEW reference
+/// (CPython typeobject.c). t5-scalar R40: numpy's
+/// install_logical_ufunc_promoter calls PyObject_Type(ufunc) — the name was
+/// previously registered as a layout CELL (a DATA symbol), so the call
+/// jumped into non-executable memory (KERN_PROTECTION_FAILURE, .ips
+/// install_logical_ufunc_promoter+28 → PyObject_Type). The function face:
+/// read the ob_type word and hand back a new-ref handle on the type block.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_Type`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null answers NULL per CPython's contract (SystemError-set).
+/// Error paths write the thread-local indicator, never panic across the FFI.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Type(o: PyObjPtr) -> PyObjPtr {
+    let h = o as CeHandle;
+    if h.is_null() {
+        err_set("SystemError", "PyObject_Type: NULL argument");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: h is a plausible handle (minted or registered foreign block);
+    // +0x8 (ob_type) lies inside the mapped block head.
+    let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+    if ob_type <= 0x1000 {
+        err_set("SystemError", "PyObject_Type: ob_type not live");
+        return std::ptr::null_mut();
+    }
+    // NEW reference per CPython: bump the type block's refcount seam (the
+    // ce_newref registry counts handles; the block itself is immortal for
+    // numpy statics / our cells).
+    let th = ob_type as crate::state::CeHandle;
+    crate::state::ce_newref(th);
+    th as PyObjPtr
 }
 
 /// apx exception tokens: the header shim's PyExc_<Name> macros call these;

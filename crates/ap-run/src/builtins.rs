@@ -2985,6 +2985,13 @@ pub fn is_cface_marker(name: &str) -> bool {
 }
 
 pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    if std::env::var_os("APX_CE_R46_TRACE").is_some() && args.len() == 1 {
+        let kind_dbg = match &args[0] {
+            Value::Obj(o) => format!("Obj({:?}) {}", o.kind, o.name),
+            other => format!("{:?}", other.type_name()),
+        };
+        eprintln!("[r46] builtin_type recv {}", kind_dbg);
+    }
     match args.len() {
         0 => Err(raise("TypeError", "type() takes 1 or 3 arguments")),
         1 => {
@@ -3366,6 +3373,20 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // (CPython: type(lib).__name__ == "CDLL"); _FuncPtr likewise.
                     "ctypes.CDLL" => "CDLL".to_string(),
                     "ctypes._FuncPtr" => "_FuncPtr".to_string(),
+                    // T5-R46: a numpy ufunc instance token types as the
+                    // numpy.ufunc class (numeric.py: `ufunc = type(sin)` —
+                    // the CLASS object enters Python land ONLY through this
+                    // type() call; copyreg.pickle(ufunc, ...) then keys the
+                    // dispatch table on it). The interned dotted type carries
+                    // the CPython repr `<class 'numpy.ufunc'>` and the bare
+                    // __name__ 'ufunc' (the interned_type dotted-name contract,
+                    // issue #38 posture).
+                    n if n.starts_with("<apx.instance of numpy.ufunc at ") => {
+                        if std::env::var_os("APX_CE_R46_TRACE").is_some() {
+                            eprintln!("[r46] type(ufunc-token) -> interned numpy.ufunc");
+                        }
+                        return Ok(interned_type(interp, "numpy.ufunc"));
+                    }
                     // gh #249 (S2 restore): the memoryview Opaque reports its
                     // real type name (the generic Opaque arm says "object").
                     "memoryview" => "memoryview".to_string(),
@@ -6298,6 +6319,20 @@ pub fn install_builtins(interp: &Interpreter) {
 
 /// Interned type object (x.__class__ is T identity, V045).
 pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
+    // T5-R46 diagnostic: name the caller that interns the OBJECT type during
+    // the numpy band (the 'identity'-fetch receiver provenance).
+    if name == "object"
+        && std::env::var_os("APX_CE_R46_TRACE").is_some()
+        && std::env::var_os("APX_CE_R46_OBJBT").is_some()
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt
+            .lines()
+            .filter(|l| l.contains("ap_run::") || l.contains("ap_ce::"))
+            .take(12)
+            .collect();
+        eprintln!("[r46] interned_type(object) bt:{}", frames.join(" | "));
+    }
     if let Some(t) = interp
         .type_objects
         .lock()

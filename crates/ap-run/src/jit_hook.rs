@@ -617,6 +617,14 @@ pub fn init_tier(explicit: Option<&str>) {
             Err(_) => Err("SystemError: non-raise Flow in JIT augop".to_string()),
         }
     }));
+    // fused-loop leaf 18: the MONO-CALL fast lane. The extended route's
+    // h_call_mono face routes admitted Call sites through jit_call_mono
+    // (the dispatch shortcut with the per-call def-shape guard + the
+    // exact jit_call bail arm). Unwired (kill switch is compile-side:
+    // APX_OSR_MONO_CALL=0 refuses the ADMISSION, so no face swap is
+    // emitted), but install unconditionally so a pinned admission keeps
+    // serving.
+    ap_codegen_native::runtime::set_host_call_mono(Some(jit_call_mono));
     // P09 tier-1 Stage B: the FUSED d.get seam — the cfg-level DictGet
     // inst runs the EXACT terminal the tree fused arm (issue #39) runs:
     // enter_call parity, then `d.get(&k).unwrap_or(dv)`. A receiver that
@@ -986,6 +994,15 @@ pub fn init_tier(explicit: Option<&str>) {
     // probes THIS function (installed once per process; the lookup is
     // pure over the registry + the JIT cache, no interpreter state).
     ap_codegen_native::runtime::set_host_osr_poll(osr_registry_lookup);
+    // gh #415 (fix/415-reosr-dict): the transfer recorder — h_osr_poll
+    // calls it on every non-NULL poll answer so osr_registry_lookup's
+    // re-OSR gate can refuse the SECOND transfer of the same (fn_key,
+    // header) (the leaf-19 re-OSR Class-S break; see OSR_TRANSFERRED).
+    ap_codegen_native::runtime::set_host_osr_transferred(Some(|fn_key, header| {
+        OSR_TRANSFERRED.with(|s| {
+            s.borrow_mut().insert((fn_key, header));
+        });
+    }));
     // hp-forloop: the iterator-protocol seams (S-02-17). The JIT'd
     // for-loop desugaring lowers `for x in it:` to iter() once + next()
     // per step through these pointers. The host side routes through the
@@ -1766,6 +1783,35 @@ thread_local! {
     /// over the verdict.
     static OSR_REQUESTED: RefCell<std::collections::HashSet<(u64, u32)>> =
         RefCell::new(std::collections::HashSet::new());
+    /// fused-loop leaf 18: (fn_key, header) → delayed-enqueue poll count
+    /// for the MONO-CALL evidence gate. An entry > 0 means the enqueue was
+    /// postponed while a candidate Call site's feedback cell was still
+    /// Empty; the count bounds the wait (8 polls) so a site that never
+    /// records cannot starve the OSR compile.
+    static OSR_MONO_DELAY: RefCell<HashMap<(u64, u32), u32>> =
+        RefCell::new(HashMap::new());
+    /// gh #415 (fix/415-reosr-dict): (fn_key, header) pairs that have ALREADY
+    /// completed one OSR transfer. A second poll hit for the same pair is
+    /// answered NULL — the loop stays tier-0 for its remainder.
+    ///
+    /// Root cause (gh #415, the leaf-19 re-OSR Class-S break): the FIRST
+    /// typed-OSR transfer into a build()-re-loop shape is byte-exact, but a
+    /// SECOND transfer of the same (fn_key, header) — the re-OSR after the
+    /// first tiered body exited — loses exactly one dict-store iteration
+    /// (repro: dict_store_raw reloop_after_exit, '3000 2999' vs oracle
+    /// '3000 3000'; deterministic on darwin, 1-in-3 on leaf-18, ubuntu
+    /// clean — the lost key's INDEX varies with heap addresses run to run,
+    /// pinning the fault to the transfer/continuation interplay in the
+    /// typed-OSR extended route, not to the dict store). The mechanism is
+    /// deep (typed header loop ↔ in-module baseline continuation ↔ GC
+    /// timing); the honest gate removes the broken half of the path while
+    /// keeping leaf-19's gain (the FIRST transfer still rides the typed
+    /// OSR body; every later iteration of that loop shape stays tier-0,
+    /// which is byte-exact with the reference BY CONSTRUCTION — tier-0
+    /// is the conformance baseline). Kill switch: APX_OSR_REENTRY=1
+    /// restores the ungated re-OSR (the pre-fix behavior) for A/B runs.
+    static OSR_TRANSFERRED: RefCell<std::collections::HashSet<(u64, u32)>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 /// OSR registry probe (the h_osr_poll host seam). `fn_key`/`header` come
@@ -1813,6 +1859,18 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
         let fn_pinned = ap_codegen_native::deopt::state_of(fn_key)
             == ap_codegen_native::deopt::TierState::Disabled;
         if header_pinned || fn_pinned {
+            return std::ptr::null();
+        }
+        // gh #415 (fix/415-reosr-dict): the re-OSR gate. This (fn_key,
+        // header) already completed one transfer — a second entry hand-out
+        // is the broken path (the leaf-19 re-OSR Class-S break: one dict
+        // store lost per re-transfer). Answer null: this loop's remainder
+        // runs tier-0 (the conformance-exact route). The first transfer
+        // already captured the shape's performance win; APX_OSR_REENTRY=1
+        // restores the ungated pre-fix behavior for A/B measurement.
+        if std::env::var("APX_OSR_REENTRY").as_deref() != Ok("1")
+            && OSR_TRANSFERRED.with(|s| s.borrow().contains(&(fn_key, header)))
+        {
             return std::ptr::null();
         }
         return installed;
@@ -1903,6 +1961,45 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
     // fallback.
     let osr_snapshots: Vec<ap_codegen_native::feedback::CellSnapshot> =
         je.jit.feedback_cells.iter().map(|c| c.snapshot()).collect();
+    // fused-loop leaf 18 (the MONO-CALL evidence gate): when the candidate
+    // extended region carries a Call site whose feedback cell is still
+    // EMPTY, DELAY this enqueue by one poll (return null WITHOUT marking
+    // requested) — the first poll fires before the baseline body's first
+    // h_call has recorded, and an enqueue now would one-shot-compile the
+    // typed body with mono=false at the call site for the whole run.
+    // Iterating once more tier-0 gives the site its first record; the next
+    // poll enqueues with Mono(Func, _) evidence and the emitter emits the
+    // mono lane. Pure-arith regions have no Call sites and never delay
+    // (byte-identical with the pre-leaf-18 first-poll install). The bound
+    // (leaf18_mono_delay_count) is starvation insurance: after 8 delayed
+    // polls the enqueue proceeds regardless (the admission then reads
+    // whatever the cells hold — the same evidence rule every other
+    // snapshot probe uses).
+    {
+        let delay_key = (fn_key, header);
+        let delayed = OSR_MONO_DELAY.with(|m| {
+            let mut map = m.borrow_mut();
+            let c = map.get(&delay_key).copied().unwrap_or(0);
+            if c >= 8 {
+                return false;
+            }
+            let Some(ext) = ap_codegen_native::region::find_boxed_call_region(&je.cfg, header)
+            else {
+                return false;
+            };
+            if ap_codegen_native::region::region_has_empty_call_site(&je.cfg, &ext, &osr_snapshots)
+            {
+                map.insert(delay_key, c + 1);
+                true
+            } else {
+                map.remove(&delay_key);
+                false
+            }
+        });
+        if delayed {
+            return std::ptr::null();
+        }
+    }
     let sent = driver.request_osr(
         fn_key,
         &je.cfg.name,
@@ -2670,8 +2767,24 @@ fn jit_call(
 ) -> Result<(), PyException> {
     let callee = ctx.slots[callee_slot as usize].clone();
     // 02.05b CallIC: record the callee tag (callability feedback).
+    // fused-loop leaf 18: a def-shaped callee records the `Func` MARKER
+    // tag (the D5 IterVal precedent — only h_call writes it) instead of
+    // the coarse `Other`; the mono-call admission probe reads the
+    // (Func, _) Mono pair. Non-def callees keep the exact pre-leaf-18
+    // record (TypeTag::of(&callee)).
     if let Some(cell) = ctx.ic_cell(slot) {
-        cell.record(ap_codegen_native::feedback::TypeTag::of(&callee), None);
+        let is_def_shaped = match &callee {
+            ap_obj::Value::Obj(o) => {
+                o.kind == ap_obj::ObjKind::Function
+                    || (o.kind == ap_obj::ObjKind::BuiltinFn && o.fn_id.is_some())
+            }
+            _ => false,
+        };
+        if is_def_shaped {
+            cell.record(ap_codegen_native::feedback::TypeTag::Func, None);
+        } else {
+            cell.record(ap_codegen_native::feedback::TypeTag::of(&callee), None);
+        }
     }
     let args: Vec<Value> = ctx.args[arg_start as usize..(arg_start + argc) as usize].to_vec();
     // P09 tier-1 Stage B: the FUSED `d.get(k[, d])` dispatch — the same
@@ -2730,6 +2843,90 @@ fn jit_call(
         // machinery, and recursion re-enters the SAME JIT dispatch arm
         // (call_function), not this helper, for callee bodies.
         crate::interp::call_value_frame_pub(&h.interp, &h.frame, &callee, &args, &[])
+    };
+    match res {
+        Ok(v) => {
+            ctx.slots[dst_slot as usize] = v;
+            Ok(())
+        }
+        Err(f) => Err(flow_to_py(f)),
+    }
+}
+
+/// fused-loop leaf 18: the MONO-CALL fast lane (the host body behind
+/// `apjit_h_call_mono`). Installed once at JIT init via
+/// `set_host_call_mono`; the emitter arms that face only appear on
+/// extended-route Call sites whose feedback admitted Mono(Func, _).
+///
+/// Per call:
+///   1. Re-check the callee slot is a def-shaped function object
+///      (ObjKind::Function, or BuiltinFn carrying an fn_id — the exact
+///      shapes `call_value_inner_impl` routes to `call_function`). Any
+///      other value (the site went polymorphic post-compile, the callee
+///      slot was rebound, a `get` BoundMethod, ...) takes the BAIL arm:
+///      the EXACT `jit_call` body — byte-identical to the plain face.
+///   2. Record the SAME feedback tag `jit_call` records (the Func
+///      marker / TypeTag::of split) — the cells stay aligned with the
+///      plain route either way.
+///   3. Dispatch through `enter_call` + `call_function` directly,
+///      skipping the `call_value` → `call_value_inner_impl` match walk
+///      and the CALLTRACE flag reads `jit_call` pays. Everything
+///      observable (bind_params errors, frame/py_frames/super_stack
+///      pushes, recursion accounting, tracebacks, the callee's own JIT
+///      route) runs VERBATIM inside call_function — the lane is a
+///      dispatch shortcut, not a semantics change.
+///
+/// Recursion accounting: the lane pays ONE enter_call/exit_call pair,
+/// identical to call_value's wrapping (the gh #266 fused-arm precedent).
+/// A recursion-limit trip raises through `enter_call`'s Flow, converted
+/// by the same flow_to_py the plain route uses.
+fn jit_call_mono(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    callee_slot: u32,
+    arg_start: u32,
+    argc: u32,
+    dst_slot: u32,
+) -> Result<(), PyException> {
+    // 1. The per-call guard. Clone only the function OBJECT handle (one
+    //    refcount bump; the plain route clones the whole Value). Any other
+    //    value shape (the site went polymorphic post-compile, the callee
+    //    slot was rebound, a `get` BoundMethod, ...) takes the BAIL arm:
+    //    the EXACT jit_call body — byte-identical to the plain face.
+    let callee_obj = match &ctx.slots[callee_slot as usize] {
+        ap_obj::Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Function
+                || (o.kind == ap_obj::ObjKind::BuiltinFn && o.fn_id.is_some()) =>
+        {
+            Some(o.clone())
+        }
+        _ => None,
+    };
+    let Some(o) = callee_obj else {
+        return jit_call(ctx, slot, callee_slot, arg_start, argc, dst_slot);
+    };
+    // 2. The SAME feedback record the plain route makes (freshness — a
+    //    poly drift flips the cell and the next compile refuses).
+    if let Some(cell) = ctx.ic_cell(slot) {
+        cell.record(ap_codegen_native::feedback::TypeTag::Func, None);
+    }
+    let args: Vec<Value> = ctx.args[arg_start as usize..(arg_start + argc) as usize].to_vec();
+    // 3. The direct dispatch (call_value's enter/exit wrapper + the
+    //    inner_impl match walk, inline). The `caller` frame argument is
+    //    only read by routes the Function arm never reaches (builtins'
+    //    error contexts ride the callee frame); the Function arm's
+    //    call_function takes no caller. call_value's caller param exists
+    //    for non-Function dispatch arms only — call_function itself never
+    //    touches one (its own frame IS the callee frame).
+    let (interp, _caller) = {
+        let h = host(ctx);
+        (h.interp.clone(), h.frame.clone())
+    };
+    let res = {
+        interp.enter_call().map_err(flow_to_py)?;
+        let r = crate::interp::call_function(&interp, &o, &args, &[]);
+        interp.exit_call();
+        r
     };
     match res {
         Ok(v) => {

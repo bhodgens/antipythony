@@ -115,10 +115,7 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
         // dunder fetches through the type's own ns/slots, not this
         // fallback. Non-dunder names (the detach wall, torch/_tensor.py:
         // 799 `TensorBase.detach`) keep the face.
-        if o.kind == ap_obj::ObjKind::UserClass
-            && o.name.contains('.')
-            && !(name.starts_with("__") && name.ends_with("__"))
-        {
+        if o.kind == ap_obj::ObjKind::UserClass && o.name.contains('.') {
             // Token-identity gate: ONLY the foreign-static-type class
             // tokens (the value_conv mint) carry the method face. Plain
             // UserClass receivers must MISS (CPython's class-scope
@@ -126,7 +123,25 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
             if ap_ce::state::is_foreign_type_class_value(o) {
                 let full = o.name.clone();
                 if let Some((module, _bare)) = full.rsplit_once('.') {
-                    if ap_ce::api::find_method(module, name).is_some() {
+                    // T5-R42 (the ndarray face): DUNDER names are served for
+                    // FOREIGN-image rows only. The pre-fix blanket dunder
+                    // exclusion guarded the pybind sibling-fetch hazard
+                    // (a marker round-trip into a NULL-m_self PyCFunction
+                    // block); a foreign:true registry row never routes
+                    // through a synthetic self (call time answers the
+                    // python-visible TypeError), and numpy's PyInit
+                    // GetAttrString(ndarray, "__array_finalize__") is
+                    // exactly a dunder tp_methods fetch (the R42 wall).
+                    if ap_ce::api::find_method_foreign(module, name).is_some() {
+                        let marker = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            format!("{}.{}", module, name),
+                        );
+                        return ap_ce::exports_objproto::OpRes::val(Value::Obj(marker));
+                    }
+                    if !(name.starts_with("__") && name.ends_with("__"))
+                        && ap_ce::api::find_method(module, name).is_some()
+                    {
                         let marker = ap_obj::PyObject::new(
                             ap_obj::ObjKind::BuiltinFn,
                             format!("{}.{}", module, name),
