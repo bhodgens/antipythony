@@ -116,7 +116,7 @@ PyMODINIT_FUNC PyInit_genalloc(void) {
     PyObject *m = PyModule_Create(&g_def);
     if (m == NULL) return NULL;
     /* CPython: AddType runs PyType_Ready FIRST — the contract under test. */
-    if (PyModule_AddType(m, type_obj) < 0) {
+    if (PyModule_AddType(m, (PyTypeObject *)type_obj) < 0) {
         Py_DECREF(m);
         return NULL;
     }
@@ -203,7 +203,7 @@ PyObject *PyInit_genalloc(void) {
     PyObject *m = PyModule_Create(&g_def);
     if (m == NULL) return NULL;
     /* CPython: AddType runs PyType_Ready FIRST — the contract under test. */
-    if (PyModule_AddType(m, type_obj) < 0) {
+    if (PyModule_AddType(m, (PyTypeObject *)type_obj) < 0) {
         Py_DECREF(m);
         return NULL;
     }
