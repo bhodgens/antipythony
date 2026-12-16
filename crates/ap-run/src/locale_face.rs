@@ -683,7 +683,32 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 let localename = localename.split(':').next().unwrap_or("C").to_string();
                 parse_localename_value(&localename)
             }
-            "getencoding" => Ok(s("UTF-8")),
+            // gh #412: the getencoding face rides _locale.getencoding (the
+            // C accelerator), NOT locale.py's sys.getfilesystemencoding
+            // fallback — so it answers the CODESET face of the live libc
+            // posture, byte-exact per platform: C locale glibc serves
+            // 'ANSI_X3.4-1968' (ubuntu 24.04 + debian bookworm probes,
+            // glibc 2.39/2.41), C locale libSystem darwin serves 'UTF-8'
+            // (the darwin oracle's answer). A LANG=C.UTF-8 posture
+            // canonicalizes to 'UTF-8' on linux (the ubuntu CI runner's
+            // env; the row's earlier 'utf-8' expectation was the locale.py
+            // fallback spelling, not the accelerator's).
+            "getencoding" => {
+                let env = ["LC_ALL", "LC_CTYPE", "LANG"]
+                    .iter()
+                    .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                    .unwrap_or_default();
+                let utf8_env = env.is_empty()
+                    || env.eq_ignore_ascii_case("C.UTF-8")
+                    || env.eq_ignore_ascii_case("UTF-8");
+                if cfg!(target_os = "macos") {
+                    Ok(s("UTF-8"))
+                } else if utf8_env {
+                    Ok(s("UTF-8"))
+                } else {
+                    Ok(s("ANSI_X3.4-1968"))
+                }
+            }
             "normalize" => {
                 let loc = str_arg(args, 0, "normalize", "localename")?;
                 Ok(s(normalize(&loc)))
