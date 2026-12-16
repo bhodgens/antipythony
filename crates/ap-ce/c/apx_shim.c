@@ -1118,36 +1118,42 @@ PyObject *PyUnicode_FromFormat(const char *fmt, ...) {
 /* ------------------------------------------------------------------ */
 /* Py_BuildValue: the {s:i}/(ii)/s/i/O family the demand exercises.    */
 /* ------------------------------------------------------------------ */
-static PyObject *apx_build_one(const char **p, va_list ap) {
+/* gh #404: `ap` is a POINTER — arm64/Linux pass va_list as a struct, so
+   the old by-value form handed every call a COPY of the cursor and the
+   va_arg advance was LOST: every tuple item re-read the FIRST vararg
+   slot ('(s,i)',"x",5 built Int::Big(low32 of the char* pointer) in the
+   %d slot — the uninitialized-looking garbage the issue reports).
+   Pointer-passing makes the caller's cursor advance across items. */
+static PyObject *apx_build_one(const char **p, va_list *ap) {
     switch (**p) {
     case 'i':
     case 'b':
     case 'h':
         (*p)++;
-        return PyLong_FromLong(va_arg(ap, int));
+        return PyLong_FromLong(va_arg(*ap, int));
     case 'l':
         (*p)++;
-        return PyLong_FromLong(va_arg(ap, long));
+        return PyLong_FromLong(va_arg(*ap, long));
     case 'n':
         (*p)++;
-        return PyLong_FromSsize_t(va_arg(ap, Py_ssize_t));
+        return PyLong_FromSsize_t(va_arg(*ap, Py_ssize_t));
     case 'd':
     case 'f':
         (*p)++;
-        return PyFloat_FromDouble(va_arg(ap, double));
+        return PyFloat_FromDouble(va_arg(*ap, double));
     case 's':
         (*p)++;
-        return PyUnicode_FromString(va_arg(ap, const char *));
+        return PyUnicode_FromString(va_arg(*ap, const char *));
     case 'O':
         (*p)++;
-        return va_arg(ap, PyObject *);
+        return va_arg(*ap, PyObject *);
     case 'N':
         (*p)++;
-        return va_arg(ap, PyObject *); /* steals: same handle face */
+        return va_arg(*ap, PyObject *); /* steals: same handle face */
     case '#': {
         (*p)++;
-        const char *s = va_arg(ap, const char *);
-        Py_ssize_t len = va_arg(ap, Py_ssize_t);
+        const char *s = va_arg(*ap, const char *);
+        Py_ssize_t len = va_arg(*ap, Py_ssize_t);
         return PyUnicode_FromStringAndSize(s, len);
     }
     default:
@@ -1169,7 +1175,7 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
         int bad = 0;
         while (*p && *p != ')' && n < 32) {
             if (*p == ',' || *p == ' ') { p++; continue; }
-            PyObject *v = apx_build_one(&p, ap);
+            PyObject *v = apx_build_one(&p, &ap);
             if (!v) { bad = 1; break; }
             items[n++] = v;
         }
@@ -1187,9 +1193,9 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
         int bad = 0;
         while (*p && *p != '}') {
             if (*p == ',' || *p == ' ') { p++; continue; }
-            PyObject *k = apx_build_one(&p, ap);
+            PyObject *k = apx_build_one(&p, &ap);
             if (!k) { bad = 1; break; }
-            PyObject *v = apx_build_one(&p, ap);
+            PyObject *v = apx_build_one(&p, &ap);
             if (!v) { Py_DECREF(k); bad = 1; break; }
             if (PyDict_SetItem(d, k, v) != 0) {
                 Py_DECREF(k); Py_DECREF(v); bad = 1; break;
@@ -1200,7 +1206,7 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
         if (bad) { Py_DECREF(d); va_end(ap); return NULL; }
         r = d;
     } else {
-        r = apx_build_one(&fmt, ap);
+        r = apx_build_one(&fmt, &ap);
     }
     va_end(ap);
     return r;
