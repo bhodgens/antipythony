@@ -1423,7 +1423,21 @@ pub unsafe extern "C" fn apx_BytesData(o: PyObjPtr) -> *const std::ffi::c_char {
         errtb_set("SystemError", "apx_BytesData: NULL object");
         return std::ptr::null();
     }
-    bytes_data_of(h)
+    match crate::value_conv::to_value(h) {
+        Some(Value::Bytes(b)) => {
+            // CPython bytes contract: ob_s[size] is always NUL so %s prints
+            // stop at the payload (run 49685812864 ubuntu red: "ASCII abcV\x07"
+            // - the %s walked past the leaked slice into heap garbage).
+            let mut snapshot: Vec<u8> = (*b).clone();
+            snapshot.push(0);
+            Box::leak(snapshot.into_boxed_slice()).as_ptr() as *const std::ffi::c_char
+        }
+        _ => {
+            errtb_set("TypeError", "expected bytes");
+            std::ptr::null()
+        }
+    }
+
 }
 
 /// PyUnicode_GetLength: len(str) (code points).

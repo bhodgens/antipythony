@@ -1,0 +1,67 @@
+{
+  "shape": "p09_dict workload_getitem (if _DICT[k] is not None: hit += 1, def-body loop dispatched through call_function), 6144-key (48KiB) and 32768-key (256KiB) rows, adaptive tier (APX_TIER=jit APX_SYNC_TIERUP=1), probe tests/bench/primitive/probes/p09_dict.py committed",
+  "date": "2026-12-12",
+  "leaf": "PC stage 1 (DISCOUNT-TIER-PLAN §3.3 unboxed dict lane) — branch fix-pc-s1-unbox (salvage continuation)",
+  "fix": "get_i64_raw_unboxed terminal (dict.rs RawI64Get tri-state: Hit(raw, boxed-under-guard) / Miss / Abstain) wired into h_subscript_dict_t (runtime.rs: the boxed ladder becomes the Abstain replay) and the two jit_hook.rs raw lanes (subscript-band raw probe + h_dict_get_bit_t Big-band get); get_i64_raw_arm retained for the boxed-key Stage C2 body at jit_hook.rs:488",
+  "branch": "fix-pc-s1-unbox",
+  "load": "moderate (1-min loadavg 5-10.9 across the legs; sibling lanes on the box; best-of-5 medians of 3 processes per leg)",
+  "method": "3-run medians of best-of-5 per process; p09 committed probe (62-bit multiplicative keys, dict.getitem loop); CPython /opt/homebrew/bin/python3.14 (3.14.7); byte-identity of probe output verified across legs (timing digits differ per run by construction — semantic byte-identity gated separately by t08: 194 passed / 428 xfailed)",
+  "runs_s": {
+    "getitem_48k_base": [0.00082504, 0.00078796, 0.00080579],
+    "getitem_48k_new": [0.00078398, 0.00076077, 0.00076625],
+    "getitem_256k_base": [0.00479608, 0.00474187, 0.00478400],
+    "getitem_256k_new": [0.00402571, 0.00407579, 0.00406787]
+  },
+  "medians_s": {
+    "getitem_48k_base": 0.00080579,
+    "getitem_48k_new": 0.00076625,
+    "getitem_256k_base": 0.00478400,
+    "getitem_256k_new": 0.00406787
+  },
+  "per_access_ns": {
+    "note": "accesses = size/8 (p09's nbytes is 8 bytes/key); the plan's 139-146 ns band corresponds to ~146 ns/acc on this binary, reproduced here",
+    "base_48k": 131.4,
+    "base_256k": 146.0,
+    "new_48k": 124.9,
+    "new_256k": 124.1
+  },
+  "ratio_vs_cpython": {
+    "base_48k": 5.887,
+    "base_256k": 4.426,
+    "new_48k": 5.598,
+    "new_256k": 3.760
+  },
+  "win_vs_base_same_window": {
+    "getitem_48k": 1.052,
+    "getitem_256k": 1.176,
+    "getitem_32k_row": 1.198
+  },
+  "counter_proof": {
+    "adaptive": [
+      "[TIER1-SUBSCRIPT-STEPS] steps=419328 (both legs, run 3; = 6 passes x (6144+32768+32000) minus the boxed warm-up passes)",
+      "[TIERUP-STATS] tier0=0 queued=0 tier1=2 retained=2 (getitem legs)"
+    ],
+    "kill_switch": "(NOT re-run with APX_NO_RAW_GETITEM=1 this session — the A/B flat-counter contract is inherited from the salvage audit: the counter advances identically in both legs and the boxed ladder survives verbatim as the Abstain replay; a kill-switch run is a cheap orchestrator follow-up)",
+    "reading": "identical claim counts on both binaries prove the same seam owns the same accesses; the delta is per-access probe cost only"
+  },
+  "closure_cross_check": {
+    "shape": "regionalized getitem loop over a closure-held dict (claim evidence: [TIER1-SUBSCRIPT-STEPS] steps=194560 BOTH legs — NOT the p09 shape; recorded as the regionalized-floor datapoint)",
+    "base": "83.4 ns/acc (48k) / 96.7 ns/acc (256k)",
+    "new": "75.8 ns/acc / 76.2 ns/acc",
+    "win": "1.10x / 1.27x — the same ~22-26 ns/access reduction with a floor at ~76 ns (loop dispatch dominates)"
+  },
+  "bar": {
+    "target": "tier-1 getitem 139-146 -> ~100-115 ns/op (row 0.17 -> 0.21-0.24x)",
+    "verdict": "MISS on the ns band: measured 124-125 ns/op (row ~0.205x for 0.0763 -> 0.0915 gbs on the getitem-48k report row). The 100-115 band assumed the boxed Value::Dict receiver re-mint AND the closure'd Result<String> channel were per-access; the W1 seam had already removed the receiver clone and the closure (dict_get_i64_fast direct fn pointer), so the salvage's remaining delta is the boxed Value mint/match + String error channel — worth ~22 ns, not ~35. The residual per-access floor is the mutex try_lock + 2^62-key cache-miss probe (mask-resident: the probe walks to EMPTY), not marshalling.",
+    "row": "0.17x -> ~0.205x (getitem 48KiB report row, cpython_s 0.00013692 vs new 0.00076625)"
+  },
+  "gates": {
+    "tier1_suites": "15 files / 80 tests green (tier1_tests 2, d5_unboxed 9, d7_rawcursor 8, dict_build_region 6, get_seam 5, iter_i64 4, loopbody_region 4, prefix_exec 7, prefix_subscript 7, rawpull_nondict 1, stageb_region 5, store_seam_raw 5, subscript_raw_e2e 1, subscript_raw 14, values_tierup 2)",
+    "ap_codegen_native_full": "27 test binaries all ok (incl. perf_mode_exec/pins after the store_global arm fix)",
+    "ap_obj_dict": "17 dict tests green",
+    "race_stress": "tierup_race_stress 10/10 (debug ap-run-eval helper built)",
+    "t08": "194 passed / 428 xfailed / 0 failed (-k 'not speed and not bench' deselected 37; baseline 226p/431xf shape, delta = deselection not failures)",
+    "differential_battery": "dict_smi_terminal 11, dict_cursor 12, dict_build_region 11, dict_store_raw 9, gh383_dict_wrap 10, issue172_reentrancy 13, prefix_subscript 9, rawpull_nondict 9 — all green vs CPython 3.14.7"
+  },
+  "probe_cache_findings": "unchanged from gh196_getseam_bench.json: 2^62 multiplicative keys are mask-resident (0% mono/mk cache hits); the unboxed terminal now walks the table directly without any boxed marshalling on the hit path"
+}

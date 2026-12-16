@@ -110,6 +110,10 @@ fn parent_of(class: &str) -> Option<&'static str> {
         | "ConnectionRefusedError"
         | "ConnectionResetError"
         | "ConnectionError" => Some("OSError"),
+        // gh #338 deep band: the socket error family is OSError-derived
+        // (CPython exceptions.c maps gaierror/herror/timeout ⊂ OSError);
+        // EXC_TREE (classes.rs) carries the same rows for the payload walk.
+        "herror" | "gaierror" | "timeout" => Some("OSError"),
         _ => Some("Exception"),
     }
 }
@@ -203,6 +207,19 @@ pub struct ExceptionValue {
     /// DEFINING module's __file__ (T2 gate finding 2: library frames used
     /// to render with the driver script's path for every frame).
     pub tb: Vec<(String, usize, String)>,
+    /// gh #268 wall 3: set by `from_py` for a seam-flattened KeyError —
+    /// args[0] is then the ALREADY-RENDERED key repr (the (class, msg)
+    /// string channel loses the key's VALUE type), so py_str's KeyError
+    /// arm returns it verbatim instead of repr-ing again (which
+    /// double-quoted every JIT-carried miss).
+    pub prerendered_str: bool,
+    /// gh #338 deep band: the instance's real class derives from OSError
+    /// (walked off the live TypeRef MRO at instance-recovery time — a
+    /// USER subclass `class E(OSError)` has no tree entry, so the
+    /// class-NAME table alone misses it). CPython's BaseException.__str__
+    /// errno special case fires on isinstance(OSError), which includes
+    /// every user subclass; this flag is the same decision, byte-exact.
+    pub oserror_derived: bool,
 }
 
 impl ExceptionValue {
@@ -245,6 +262,12 @@ impl ExceptionValue {
             instance: None,
             raise_line: 0,
             tb: Vec::new(),
+            prerendered_str: false,
+            // Name-table default: the builtin OSError family IS derived;
+            // unknown names resolve at instance-recovery time (interp.rs
+            // walks the real TypeRef MRO and overwrites this).
+            oserror_derived: crate::exc_hier::is_subclass(class, "OSError")
+                && parent_of(class).is_some(),
         }
     }
 
@@ -252,6 +275,15 @@ impl ExceptionValue {
     /// exception. The message becomes args[0] (a str) so `str(e)` renders
     /// byte-identically, EXCEPT KeyError whose str() is the repr of args[0]
     /// (S-01-24/V043) — the args value is already the key there.
+    /// gh #268 wall 3: the JIT host-call seam flattens a KeyError into the
+    /// message `repr(key)` (str_args = py_str = repr of the key — the ONLY
+    /// thing the (class, msg) string channel can carry; the key's VALUE
+    /// type is lost). Packing that text as args[0] and repr-ing it AGAIN
+    /// in py_str double-quotes (`str(e)` == `"'2'"` vs CPython `'2'`).
+    /// The message IS the fully-rendered key repr, so for a seam-flattened
+    /// KeyError args[0] keeps the message VERBATIM and py_str's KeyError
+    /// arm must return it as-is — a STR_MARKER-flagged arg marks this
+    /// pre-rendered case so py_str skips the re-repr.
     pub fn from_py(exc: ap_obj::exc::PyException) -> Self {
         let msg = exc.message;
         // gh #250 part A: re-attach the tb frames the JIT host-call seam
@@ -259,6 +291,15 @@ impl ExceptionValue {
         let carried_tb = exc.tb_frames;
         let mut ev = if exc.class == "MemoryError" && msg.is_empty() {
             ExceptionValue::new("MemoryError", vec![])
+        } else if exc.class == "KeyError" && !msg.is_empty() {
+            // The seam message is repr(key) already rendered — mark it
+            // pre-rendered (see the PRERENDER note above).
+            let mut ev = ExceptionValue::new(
+                exc.class,
+                vec![ap_obj::Value::Str(ap_obj::PyString::new(msg))],
+            );
+            ev.prerendered_str = true;
+            ev
         } else {
             ExceptionValue::new(
                 exc.class,
@@ -337,7 +378,11 @@ impl ExceptionValue {
         // "Error" and inherits OSError formats errno/strerror/filename).
         // CPython decides by isinstance(OSError); our class-string table
         // (exc_hier.rs OSError parents) is the same closed set.
+        // gh #338 deep band: `oserror_derived` carries the LIVE MRO
+        // decision for user subclasses the name table can't know
+        // (class E(OSError) rendered via its instance).
         if self.class == "OSError"
+            || self.oserror_derived
             || matches!(
                 self.class.as_str(),
                 "PermissionError"
@@ -380,6 +425,13 @@ impl ExceptionValue {
             0 => Ok(String::new()),
             1 => {
                 if self.class == "KeyError" {
+                    if self.prerendered_str {
+                        // gh #268 wall 3: args[0] is the seam-flattened
+                        // key repr (from_py's prerendered_str marker) —
+                        // return it verbatim; repr-ing again would
+                        // double-quote every JIT-carried miss.
+                        return ap_obj::ops::to_str(&self.args[0]);
+                    }
                     ap_obj::ops::repr(&self.args[0])
                 } else {
                     ap_obj::ops::to_str(&self.args[0])

@@ -45,3 +45,46 @@ next(dict_view) raises 'object' object is not an iterator vs CPython's
 'dict_keys'... - reproducible on untouched keys view; noted for the view
 owner.
 
+
+## gh #268 wall 4 LANDED (perf/268-rawpull @ 7fbd7e53 base, UNMERGED)
+
+Raw-smi pull extended to the non-dict iterables (2026-12-09 session, this
+worktree). The D7 claim scheme (SmiCursorCacheEntry + per-arm hit-path
+re-verify) generalized with an arm discriminant (RawArm: DictKeys/
+DictValues/List/Tuple/Range/Set); RawSmiStep gains SmiList/SmiTuple/
+SmiRange/SmiSet; per-family counters TIER1_RAW_LIST/TUPLE/RANGE/SET_STEPS
+(one per claimed family — the RAW vs RAWVAL split convention; nonzero-only
+[TIER1-RAW*-STEPS] stats lines). OQ-1 (i64::MIN == GUARD_FAIL_SENTINEL)
+RESOLVED option (a-lazy), pinned in the RawSmiStep comment block
+(runtime.rs) + tier1_rawpull_nondict.rs pins (e)/(b): an iterator whose
+yield domain can contain a non-encodable value never claims raw — range
+refuses at capture (window check, i128-exact, subsumes the >=2^60
+status-bit collision), list/tuple/set refuse per pull (NonSmiElement;
+cursor parked on the element, cache cleared, boxed takes exactly it).
+Claims gate on POSITIVE smis (the emitter's sign-bit slow-classification
+channel); the dict keys/values claims now share that gate via the same
+rule shape. iter.rs gains next_list_raw/next_tuple_raw/next_set_raw (the
+next_key_raw protocol minus the Mutated channel — list/tuple/range are
+stable views, pinned invariant) + PyIterator::next_range_raw (rides the
+T121 lock-free cursor; boxed/raw pulls share one cursor). Set snapshot
+rides the SHARED Option<Vec<Value>> slot — raw and boxed take ONE
+snapshot (issue #169's lazy window shared by construction).
+
+Evidence (tests/bench/tier1/gh268_rawpull_nondict_bench.json, quiet
+window 3.7, load per run recorded):
+- list 1.52x / tuple 1.68x / set 1.46x raw-vs-boxed OFF (per-element
+  boxed mint killed); counters exactly n per family ON, flat OFF.
+- range flat (1.00x): the range workload body never installs a typed
+  region — the finder's range-loop admission is a PRE-EXISTING gap
+  (disabled=1 on BASE 7fbd7e53 too, first-hand verified). The range
+  claim is helper-pinned (tier1_rawpull_nondict.rs) + byte-exact in the
+  differential; E2E claim fires only after the finder admits range
+  loops. Filed as the follow-up.
+- Gates: codegen FULL 175/0 (incl. tier1_rawpull_nondict 7/7,
+  tier1_d7_rawcursor 9/9, tier1_iter_i64 5/5); ic_invalidation 17/0;
+  tier_seam 12/0; race_stress 10/0; issue172 13/0; issue179 21/0;
+  ap-run battery green except the pre-existing i48_str_coercion_paths
+  red (verified failing on BASE too); rawpull_nondict_differential
+  13 shapes x 3 configs (tree/adaptive/APX_NO_RAW_ITER=1) byte-exact
+  vs CPython 3.14.7; rawpull_counter_leg (list+tuple claim E2E, kill
+  switch flat, stdout ON==OFF).

@@ -231,10 +231,11 @@ def cmp_to_key(mycmp):
         __hash__ = None
     return K
 
-try:
-    from _functools import cmp_to_key
-except ImportError:
-    pass
+# gh #386: CPython rebinds cmp_to_key from _functools's C function. The
+# engine's sorted()/list.sort class-K path runs on THIS Python def (a C
+# marker rebinding broke the class-K wrapper — probe 2026-12-12), so the
+# import arm stays OFF; _functools.cmp_to_key still exists for dir() parity
+# and dispatches to the same impl.
 
 
 ################################################################################
@@ -443,8 +444,14 @@ class partial:
     __class_getitem__ = classmethod(GenericAlias)
 
 
+# gh #386: CPython rebinds partial from _functools's C type. The engine's
+# partial-OBJECT machinery lives on THIS Python class (the '<partial:...>'
+# marker instances), so the import arm binds ONLY the Placeholder pair —
+# identity with _functools.Placeholder is preserved (gh #377), partial
+# itself keeps the Python implementation. _functools.partial exists for
+# dir() parity and isinstance(..., _functools.partial) answers True.
 try:
-    from _functools import partial, Placeholder, _PlaceholderType
+    from _functools import Placeholder, _PlaceholderType
 except ImportError:
     pass
 
@@ -726,10 +733,10 @@ def _lru_cache_wrapper(user_function, maxsize, typed, _CacheInfo):
     wrapper.___ap_lru_wrapper__ = True
     return wrapper
 
-try:
-    from _functools import _lru_cache_wrapper
-except ImportError:
-    pass
+# gh #386: CPython rebinds _lru_cache_wrapper from _functools's C type.
+# The whole lru_cache surface (fnmatch/fractions/glob/inspect/ipaddress)
+# runs on THIS Python wrapper, so the import arm stays OFF;
+# _functools._lru_cache_wrapper exists for dir() parity.
 
 
 ################################################################################

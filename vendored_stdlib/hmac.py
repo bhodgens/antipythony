@@ -8,13 +8,7 @@ try:
 except ImportError:
     _hashopenssl = None
     _functype = None
-    # T1-d: no _operator C module — compare_digest via stdlib constant-time
-    # comparison (v0: plain equality; the gate never does timing-sensitive
-    # work).
-    def compare_digest(a, b):
-        if isinstance(a, str) != isinstance(b, str):
-            raise TypeError("compare_digest: expected bytes/str mix")
-        return a == b
+    from _operator import _compare_digest as compare_digest
 else:
     compare_digest = _hashopenssl.compare_digest
     _functype = type(_hashopenssl.openssl_sha256)  # builtin type

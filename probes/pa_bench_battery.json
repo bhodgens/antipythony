@@ -1,0 +1,366 @@
+{
+ "ts": "2026-12-11 19:58:28",
+ "load_start": 7.77,
+ "runs": [
+  {
+   "probe": "p09_dict.py",
+   "impl": "base",
+   "rows": {
+    "dict.build@49152": {
+     "ap_best_s": 0.00047875,
+     "cp_best_s": 0.00011358,
+     "ratio": 0.23724281984334203,
+     "spread_min": 0.00047875,
+     "spread_max": 0.00049038
+    },
+    "dict.get@49152": {
+     "ap_best_s": 0.00173,
+     "cp_best_s": 0.00017438,
+     "ratio": 0.10079768786127168,
+     "spread_min": 0.00173,
+     "spread_max": 0.00184921
+    },
+    "dict.getitem@49152": {
+     "ap_best_s": 0.00172683,
+     "cp_best_s": 0.00014671,
+     "ratio": 0.08495914479132284,
+     "spread_min": 0.00172683,
+     "spread_max": 0.00181558
+    },
+    "dict.iter@49152": {
+     "ap_best_s": 0.00064279,
+     "cp_best_s": 8.717e-05,
+     "ratio": 0.1356119416916878,
+     "spread_min": 0.00064279,
+     "spread_max": 0.00068413
+    },
+    "dict.build@262144": {
+     "ap_best_s": 0.00247479,
+     "cp_best_s": 0.00059396,
+     "ratio": 0.2400042023767673,
+     "spread_min": 0.00247479,
+     "spread_max": 0.00262804
+    },
+    "dict.get@262144": {
+     "ap_best_s": 0.00936067,
+     "cp_best_s": 0.00097975,
+     "ratio": 0.10466665313487175,
+     "spread_min": 0.00936067,
+     "spread_max": 0.00976483
+    },
+    "dict.getitem@262144": {
+     "ap_best_s": 0.00925987,
+     "cp_best_s": 0.00116658,
+     "ratio": 0.12598233020549965,
+     "spread_min": 0.00925987,
+     "spread_max": 0.00982908
+    },
+    "dict.iter@262144": {
+     "ap_best_s": 0.00343792,
+     "cp_best_s": 0.00046546,
+     "ratio": 0.13539000325778378,
+     "spread_min": 0.00343792,
+     "spread_max": 0.00366396
+    },
+    "dict.build_32k@256000": {
+     "ap_best_s": 0.00238546,
+     "cp_best_s": 0.00058762,
+     "ratio": 0.2463340403947247,
+     "spread_min": 0.00238546,
+     "spread_max": 0.00256887
+    },
+    "dict.get_32k@256000": {
+     "ap_best_s": 0.00928029,
+     "cp_best_s": 0.00096071,
+     "ratio": 0.1035215494343388,
+     "spread_min": 0.00928029,
+     "spread_max": 0.01012325
+    },
+    "dict.getitem_32k@256000": {
+     "ap_best_s": 0.00913842,
+     "cp_best_s": 0.00111563,
+     "ratio": 0.12208127882062765,
+     "spread_min": 0.00913842,
+     "spread_max": 0.00950429
+    },
+    "dict.iter_32k@256000": {
+     "ap_best_s": 0.003389,
+     "cp_best_s": 0.00046083,
+     "ratio": 0.13597816465033932,
+     "spread_min": 0.003389,
+     "spread_max": 0.00354442
+    }
+   }
+  },
+  {
+   "probe": "p09_dict.py",
+   "impl": "head",
+   "rows": {
+    "dict.build@49152": {
+     "ap_best_s": 0.00045225,
+     "cp_best_s": 0.00011358,
+     "ratio": 0.25114427860696514,
+     "spread_min": 0.00045225,
+     "spread_max": 0.00047558
+    },
+    "dict.get@49152": {
+     "ap_best_s": 0.00065896,
+     "cp_best_s": 0.00017438,
+     "ratio": 0.26462911254097365,
+     "spread_min": 0.00065896,
+     "spread_max": 0.00067713
+    },
+    "dict.getitem@49152": {
+     "ap_best_s": 0.00049892,
+     "cp_best_s": 0.00014671,
+     "ratio": 0.2940551591437505,
+     "spread_min": 0.00049892,
+     "spread_max": 0.00051196
+    },
+    "dict.iter@49152": {
+     "ap_best_s": 0.00027321,
+     "cp_best_s": 8.717e-05,
+     "ratio": 0.31905859961202,
+     "spread_min": 0.00027321,
+     "spread_max": 0.00028117
+    },
+    "dict.build@262144": {
+     "ap_best_s": 0.00343333,
+     "cp_best_s": 0.00059396,
+     "ratio": 0.1729982262118701,
+     "spread_min": 0.00343333,
+     "spread_max": 0.00347512
+    },
+    "dict.get@262144": {
+     "ap_best_s": 0.00357138,
+     "cp_best_s": 0.00097975,
+     "ratio": 0.27433373093874075,
+     "spread_min": 0.00357138,
+     "spread_max": 0.00361712
+    },
+    "dict.getitem@262144": {
+     "ap_best_s": 0.00269267,
+     "cp_best_s": 0.00116658,
+     "ratio": 0.43324284074914493,
+     "spread_min": 0.00269267,
+     "spread_max": 0.00272037
+    },
+    "dict.iter@262144": {
+     "ap_best_s": 0.00143033,
+     "cp_best_s": 0.00046546,
+     "ratio": 0.3254214062489076,
+     "spread_min": 0.00143033,
+     "spread_max": 0.00148763
+    },
+    "dict.build_32k@256000": {
+     "ap_best_s": 0.00333175,
+     "cp_best_s": 0.00058762,
+     "ratio": 0.17636977564343062,
+     "spread_min": 0.00333175,
+     "spread_max": 0.00337658
+    },
+    "dict.get_32k@256000": {
+     "ap_best_s": 0.00347321,
+     "cp_best_s": 0.00096071,
+     "ratio": 0.27660579118452383,
+     "spread_min": 0.00347321,
+     "spread_max": 0.00350742
+    },
+    "dict.getitem_32k@256000": {
+     "ap_best_s": 0.00264542,
+     "cp_best_s": 0.00111563,
+     "ratio": 0.4217213145738673,
+     "spread_min": 0.00264542,
+     "spread_max": 0.00266342
+    },
+    "dict.iter_32k@256000": {
+     "ap_best_s": 0.00141108,
+     "cp_best_s": 0.00046083,
+     "ratio": 0.32657964112594606,
+     "spread_min": 0.00141108,
+     "spread_max": 0.00145342
+    }
+   }
+  },
+  {
+   "probe": "p06_str.py",
+   "impl": "base",
+   "rows": {
+    "str.find@49152": {
+     "ap_best_s": 7.46e-06,
+     "cp_best_s": 2.75e-05,
+     "ratio": 3.6863270777479897,
+     "spread_min": 7.46e-06,
+     "spread_max": 7.92e-06
+    },
+    "str.replace@49152": {
+     "ap_best_s": 4.92e-06,
+     "cp_best_s": 5.96e-06,
+     "ratio": 1.211382113821138,
+     "spread_min": 4.92e-06,
+     "spread_max": 5.21e-06
+    },
+    "str.split@49152": {
+     "ap_best_s": 3.142e-05,
+     "cp_best_s": 3.133e-05,
+     "ratio": 0.9971355824315722,
+     "spread_min": 3.142e-05,
+     "spread_max": 3.2e-05
+    },
+    "str.join@49152": {
+     "ap_best_s": 4.75e-06,
+     "cp_best_s": 3.67e-06,
+     "ratio": 0.7726315789473683,
+     "spread_min": 4.75e-06,
+     "spread_max": 4.79e-06
+    },
+    "str.upper@49152": {
+     "ap_best_s": 4e-06,
+     "cp_best_s": 1.533e-05,
+     "ratio": 3.8325000000000005,
+     "spread_min": 4e-06,
+     "spread_max": 4.25e-06
+    },
+    "str.find@1048576": {
+     "ap_best_s": 0.00010379,
+     "cp_best_s": 0.00058546,
+     "ratio": 5.640813180460546,
+     "spread_min": 0.00010379,
+     "spread_max": 0.00010525
+    },
+    "str.replace@1048576": {
+     "ap_best_s": 3.746e-05,
+     "cp_best_s": 0.00012175,
+     "ratio": 3.250133475707422,
+     "spread_min": 3.746e-05,
+     "spread_max": 3.812e-05
+    },
+    "str.split@1048576": {
+     "ap_best_s": 0.00047492,
+     "cp_best_s": 0.00064688,
+     "ratio": 1.3620820348690306,
+     "spread_min": 0.00047492,
+     "spread_max": 0.00048987
+    },
+    "str.join@1048576": {
+     "ap_best_s": 6.092e-05,
+     "cp_best_s": 7.404e-05,
+     "ratio": 1.215364412344058,
+     "spread_min": 6.092e-05,
+     "spread_max": 6.171e-05
+    },
+    "str.upper@1048576": {
+     "ap_best_s": 3.688e-05,
+     "cp_best_s": 0.00032667,
+     "ratio": 8.857646420824295,
+     "spread_min": 3.688e-05,
+     "spread_max": 3.742e-05
+    }
+   }
+  },
+  {
+   "probe": "p06_str.py",
+   "impl": "head",
+   "rows": {
+    "str.find@49152": {
+     "ap_best_s": 7.54e-06,
+     "cp_best_s": 2.75e-05,
+     "ratio": 3.647214854111406,
+     "spread_min": 7.54e-06,
+     "spread_max": 7.71e-06
+    },
+    "str.replace@49152": {
+     "ap_best_s": 4.29e-06,
+     "cp_best_s": 5.96e-06,
+     "ratio": 1.3892773892773893,
+     "spread_min": 4.29e-06,
+     "spread_max": 4.33e-06
+    },
+    "str.split@49152": {
+     "ap_best_s": 2.996e-05,
+     "cp_best_s": 3.133e-05,
+     "ratio": 1.0457276368491322,
+     "spread_min": 2.996e-05,
+     "spread_max": 3.071e-05
+    },
+    "str.join@49152": {
+     "ap_best_s": 4.79e-06,
+     "cp_best_s": 3.67e-06,
+     "ratio": 0.7661795407098121,
+     "spread_min": 4.79e-06,
+     "spread_max": 4.83e-06
+    },
+    "str.upper@49152": {
+     "ap_best_s": 3.67e-06,
+     "cp_best_s": 1.533e-05,
+     "ratio": 4.177111716621254,
+     "spread_min": 3.67e-06,
+     "spread_max": 3.87e-06
+    },
+    "str.find@1048576": {
+     "ap_best_s": 0.00010258,
+     "cp_best_s": 0.00058546,
+     "ratio": 5.707350360694092,
+     "spread_min": 0.00010258,
+     "spread_max": 0.00010425
+    },
+    "str.replace@1048576": {
+     "ap_best_s": 3.662e-05,
+     "cp_best_s": 0.00012175,
+     "ratio": 3.3246859639541237,
+     "spread_min": 3.662e-05,
+     "spread_max": 3.704e-05
+    },
+    "str.split@1048576": {
+     "ap_best_s": 0.00047817,
+     "cp_best_s": 0.00064688,
+     "ratio": 1.3528243093460484,
+     "spread_min": 0.00047817,
+     "spread_max": 0.00049067
+    },
+    "str.join@1048576": {
+     "ap_best_s": 6.104e-05,
+     "cp_best_s": 7.404e-05,
+     "ratio": 1.2129750982961993,
+     "spread_min": 6.104e-05,
+     "spread_max": 6.208e-05
+    },
+    "str.upper@1048576": {
+     "ap_best_s": 3.596e-05,
+     "cp_best_s": 0.00032667,
+     "ratio": 9.084260289210233,
+     "spread_min": 3.596e-05,
+     "spread_max": 3.712e-05
+    }
+   }
+  }
+ ],
+ "cpython": {
+  "p09_dict.py": {
+   "dict.build@49152": 0.00011358,
+   "dict.get@49152": 0.00017438,
+   "dict.getitem@49152": 0.00014671,
+   "dict.iter@49152": 8.717e-05,
+   "dict.build@262144": 0.00059396,
+   "dict.get@262144": 0.00097975,
+   "dict.getitem@262144": 0.00116658,
+   "dict.iter@262144": 0.00046546,
+   "dict.build_32k@256000": 0.00058762,
+   "dict.get_32k@256000": 0.00096071,
+   "dict.getitem_32k@256000": 0.00111563,
+   "dict.iter_32k@256000": 0.00046083
+  },
+  "p06_str.py": {
+   "str.find@49152": 2.75e-05,
+   "str.replace@49152": 5.96e-06,
+   "str.split@49152": 3.133e-05,
+   "str.join@49152": 3.67e-06,
+   "str.upper@49152": 1.533e-05,
+   "str.find@1048576": 0.00058546,
+   "str.replace@1048576": 0.00012175,
+   "str.split@1048576": 0.00064688,
+   "str.join@1048576": 7.404e-05,
+   "str.upper@1048576": 0.00032667
+  }
+ }
+}

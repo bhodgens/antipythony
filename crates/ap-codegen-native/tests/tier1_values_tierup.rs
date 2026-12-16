@@ -145,7 +145,7 @@ fn values_for_head_prefix_admitted_and_compiles() {
         "block 0 must carry the zero-arg view-mint Call over the LoadAttr dst"
     );
     assert!(
-        block_prefix_eligible(&func.blocks[0]),
+        block_prefix_eligible(&func, &func.blocks[0]),
         "the values prefix block must be ADMITTED (gh #259: it rejected every compile)"
     );
     let snaps = hot_snaps(&func);
@@ -183,7 +183,7 @@ fn argd_prefix_call_stays_ineligible() {
         .any(|i| matches!(i, Inst::Call(_, args, _) if !args.is_empty()));
     assert!(has_argd_call, "block 0 must carry the arg'd Call shape");
     assert!(
-        !block_prefix_eligible(&func.blocks[0]),
+        !block_prefix_eligible(&func, &func.blocks[0]),
         "an arg'd prefix Call must stay prefix-INELIGIBLE (fail-closed)"
     );
 }

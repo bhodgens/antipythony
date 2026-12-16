@@ -92,6 +92,33 @@ pub enum IterState {
     /// is column-agnostic (CPython shares di_used across the three
     /// view types), so the SAME dict_cursor() stamp serves.
     DictValuesCursor(Gc<ap_obj::dict::PyDict>, ap_obj::dict::DictCursor),
+    /// gh #359 FI1 (W2 profile rank 4): LAZY dict_items view iteration —
+    /// the `for k, v in d.items()` / `for kv in d.items()` shape. The old
+    /// route snapshotted the whole `(key, value)` Vec at view-iterate time
+    /// AND minted one fresh tuple per pair eagerly (6144 GC tuple allocs +
+    /// 2×6144 Value clones BEFORE pull 0 — the flat ~237 ns/op wall that
+    /// survived every tier). This arm pulls the entry PAIR column
+    /// in place through `PyDict::next_pair` (the byte-identical
+    /// validation-block twin of next_key/next_value — same D1 protocol:
+    /// sticky RuntimeError boundary, disarm at exhaustion, one lock +
+    /// two Value clones PER PULL).
+    ///
+    /// REUSED RESULT TUPLE: the third field is the previous pull's
+    /// `Value::Tuple([k, v])` payload. CPython's dict_itemiterator reuses
+    /// its one di_pair slot whenever the consumer dropped it (refcnt==1)
+    /// — a fresh tuple only when the yielded pair is still referenced.
+    /// The exact mirror is `Arc::get_mut` on the parked handle: Some =
+    /// uniquely held (consumer released it) → write both slots in place,
+    /// zero allocation; None = still referenced (e.g. `list(d.items())`
+    /// keeps every element) → mint a fresh tuple, byte-identical to the
+    /// old eager tuples. `is`-identity across iterations therefore
+    /// matches CPython (probe: CP yields the SAME tuple object per loop
+    /// unless the element is retained).
+    DictItemsCursor(
+        Gc<ap_obj::dict::PyDict>,
+        ap_obj::dict::DictCursor,
+        Option<Value>,
+    ),
     /// M05 (memperf wave M2): lazy char iteration over a str — the old arm
     /// eagerly minted one PyString per code point at iter() time (a 10MB
     /// string cost 10M GC allocations before the for-loop's first step).
@@ -154,6 +181,20 @@ pub struct PyIterator {
     /// for an independent per-step cursor (stop/step are immutable after
     /// construction). Non-Range iterators keep the Mutex path.
     pub range_cursor: std::sync::atomic::AtomicI64,
+    /// gh #403: the Range bounds ride the same lock-free protocol —
+    /// write-once at construction (the exact values the state was built
+    /// with), read-only after. `next()`/`next_range_raw()` used to take the
+    /// state Mutex on EVERY pull just to READ stop/step (the cont-check's
+    /// operands): one lock/unlock round-trip per loop step per worker on
+    /// the T121 shape, ~750k pulls x 4 workers on the sized leg. stop/step
+    /// have NO writers anywhere (verified: the only IterState::Range
+    /// constructors pass immutable bounds; next_slow mutates `cur` only,
+    /// and the `big` bigint escape hatch has zero producers per the #176
+    /// domain note), so a Relaxed load returns exactly the bytes the Mutex
+    /// read returned. Non-Range iterators leave these at 0 (unreachable
+    /// behind `range_active` = false).
+    pub range_stop: std::sync::atomic::AtomicI64,
+    pub range_step: std::sync::atomic::AtomicI64,
     /// T121-perf: true when `range_cursor` is a live Range cursor.
     pub range_active: std::sync::atomic::AtomicBool,
     /// G1/F5 (oom-bughunt 2026-11-06): the registered table id this
@@ -188,6 +229,158 @@ pub fn dead_iter_ids_pending() -> bool {
     DEAD_ITER_IDS
         .try_with(|d| !d.borrow().is_empty())
         .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// gh #268 wall 4: the non-dict raw pull fns. Protocol (the next_key_raw
+// template): the cursor lives in the SHARED iterator state and every pull
+// runs IN PLACE under the caller's state guard — parked-on-refusal (no
+// advance), clean exhaustion answers Exhausted. There is NO Mutated path
+// for list/tuple/range: they are STABLE VIEWS (list/tuple share the live
+// container — mutation is visible through the same reads the boxed arm
+// makes, never an error; range bounds are immutable after construction).
+// The set snapshot rides the SHARED Option<Vec<Value>> slot — taken at the
+// FIRST raw pull exactly like the boxed arm's first pull (same
+// elements_snapshot source, same order/content; issue #169's
+// lazy-snapshot window is shared by construction).
+//
+// OQ-1 per-pull refusal (the encoding rule): an element that cannot ride
+// the raw return channel — non-Smi, an i64::MIN Smi (== GUARD_FAIL_
+// SENTINEL), or any negative/non-positive smi (the emitter's sign-bit
+// slow-classification channel) — answers NonSmiElement with the cursor
+// parked ON that element; the caller clears the cache and boxes; the
+// boxed pull takes exactly that element and the loop continues.
+// ---------------------------------------------------------------------------
+
+/// The one pull answer for all four non-dict families.
+pub enum RawNondictPull {
+    /// The family's positive-smi payload (matches the RawSmiStep variant
+    /// the jit_hook hit path maps it to).
+    Yield(RawYield),
+    /// Clean exhaustion (the loop's exit edge).
+    Exhausted,
+    /// Per-pull refusal: the cursor is parked ON the element; the boxed
+    /// pull must take exactly it (NonSmiKey precedent).
+    NonSmiElement,
+}
+
+/// The per-family yield payload (family = which RawSmiStep variant +
+/// selection counter the consumer advances).
+pub enum RawYield {
+    List(i64),
+    Tuple(i64),
+    Range(i64),
+    Set(i64),
+}
+
+/// Classify one element for the raw channel: Some(v) iff the element is
+/// a positive smi (the wall-4 claim gate — see the module comment).
+fn raw_encodable(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(Int::Smi(s)) if *s > 0 => Some(*s),
+        _ => None,
+    }
+}
+
+/// The list raw pull (Fix-C semantics: reads the CURRENT contents via
+/// `PyList::get` — append extends, shrink truncates, exactly like the
+/// boxed SharedList arm; `get` is O(1) on both storage arms).
+pub fn next_list_raw(l: &Gc<PyList>, cur: &mut usize) -> RawNondictPull {
+    let v = l.get(*cur);
+    match v {
+        None => RawNondictPull::Exhausted,
+        Some(elem) => match raw_encodable(&elem) {
+            Some(n) => {
+                *cur += 1;
+                RawNondictPull::Yield(RawYield::List(n))
+            }
+            None => RawNondictPull::NonSmiElement, // parked ON *cur
+        },
+    }
+}
+
+/// The tuple raw pull (immutable container).
+pub fn next_tuple_raw(t: &Gc<Tuple>, cur: &mut usize) -> RawNondictPull {
+    if *cur >= t.0.len() {
+        return RawNondictPull::Exhausted;
+    }
+    match raw_encodable(&t.0[*cur]) {
+        Some(n) => {
+            *cur += 1;
+            RawNondictPull::Yield(RawYield::Tuple(n))
+        }
+        None => RawNondictPull::NonSmiElement, // parked ON *cur
+    }
+}
+
+/// The set raw pull: snapshot at the first pull through the SHARED slot
+/// (the boxed arm's exact snapshot source + order), then classify.
+pub fn next_set_raw(
+    s: &Gc<ap_obj::dict::PySet>,
+    elems: &mut Option<Vec<Value>>,
+    cur: &mut usize,
+) -> RawNondictPull {
+    if elems.is_none() {
+        *elems = Some(s.iter().collect());
+    }
+    // Just-populated (or pre-existing) snapshot: the is_none() arm above
+    // guarantees Some here (clippy::unwrap_used is crate-allowed; the
+    // let-else form keeps the invariant local).
+    let Some(items) = elems.as_ref() else {
+        return RawNondictPull::Exhausted;
+    };
+    if *cur >= items.len() {
+        return RawNondictPull::Exhausted;
+    }
+    match raw_encodable(&items[*cur]) {
+        Some(n) => {
+            *cur += 1;
+            RawNondictPull::Yield(RawYield::Set(n))
+        }
+        None => RawNondictPull::NonSmiElement, // parked ON *cur
+    }
+}
+
+impl PyIterator {
+    /// The range raw pull — the T121 LOCK-FREE cursor is the live range
+    /// cursor (boxed next() answers from this atomic), so the raw pull
+    /// rides the same RMW: interleaved boxed/raw pulls share one cursor
+    /// and the advance semantics (cont-check, checked-add overflow
+    /// termination) are byte-identical to the boxed fast path. The claim
+    /// gate guarantees the in-band window, so the value never collides
+    /// with the return-channel status bits.
+    pub fn next_range_raw(&self) -> RawNondictPull {
+        if !self.range_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return RawNondictPull::Exhausted;
+        }
+        let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
+        // gh #403: the bounds mirror replaces the per-pull state-Mutex read
+        // (write-once construction values; no writers — see next()).
+        let (stop, step) = (
+            self.range_stop.load(std::sync::atomic::Ordering::Relaxed),
+            self.range_step.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let cont = if step >= 0 { cur < stop } else { cur > stop };
+        if !cont {
+            return RawNondictPull::Exhausted;
+        }
+        // Same checked-advance contract as the boxed pull (iter.rs
+        // next_range / next_slow Range arm): on overflow the final
+        // element is delivered and the cursor parks at the extreme.
+        let next = match cur.checked_add(step) {
+            Some(next) => next,
+            None => {
+                if step >= 0 {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                }
+            }
+        };
+        self.range_cursor
+            .store(next, std::sync::atomic::Ordering::Relaxed);
+        RawNondictPull::Yield(RawYield::Range(cur))
+    }
 }
 
 impl Drop for PyIterator {
@@ -229,10 +422,19 @@ impl PyIterator {
             IterState::Range { cur, .. } => *cur,
             _ => 0,
         };
+        // gh #403: seed the bounds mirror at the same write-once point (the
+        // exact values the state carries; zero for non-Range, unreachable
+        // behind range_active).
+        let (stop, step) = match &state {
+            IterState::Range { stop, step, .. } => (*stop, *step),
+            _ => (0, 0),
+        };
         let active = matches!(&state, IterState::Range { .. });
         Gc::new(PyIterator {
             state: Mutex::new(state),
             range_cursor: std::sync::atomic::AtomicI64::new(cur),
+            range_stop: std::sync::atomic::AtomicI64::new(stop),
+            range_step: std::sync::atomic::AtomicI64::new(step),
             range_active: std::sync::atomic::AtomicBool::new(active),
             table_id: std::cell::Cell::new(None),
             dict_error: std::cell::Cell::new(false),
@@ -366,18 +568,13 @@ impl PyIterator {
             return self.next_slow();
         }
         let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
-        let (stop, step) = {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            match &*st {
-                IterState::Range { stop, step, .. } => (*stop, *step),
-                // State was swapped away from Range (nobody does this
-                // today); revert to the Mutex path.
-                _ => {
-                    drop(st);
-                    return self.next_slow();
-                }
-            }
-        };
+        // gh #403: stop/step come from the write-once bounds mirror (same
+        // values the state Mutex held; no writers exist) — the per-pull
+        // lock/unlock round-trip that only READ them is gone.
+        let (stop, step) = (
+            self.range_stop.load(std::sync::atomic::Ordering::Relaxed),
+            self.range_step.load(std::sync::atomic::Ordering::Relaxed),
+        );
         let cont = if step >= 0 { cur < stop } else { cur > stop };
         if !cont {
             return None;
@@ -521,6 +718,53 @@ impl PyIterator {
                 // the same dict_error Cell; exhaustion disarms.
                 match d.next_value(cur) {
                     Ok(v) => v,
+                    Err(_) => {
+                        self.dict_error.set(true);
+                        None
+                    }
+                }
+            }
+            IterState::DictItemsCursor(d, cur, reused) => {
+                // gh #359 FI1: the PAIR column (next_pair — same
+                // byte-identical validation block). The yielded element is
+                // a Value::Tuple([k, v]); the iterator parks the handle and
+                // REUSES it in place on the next pull whenever the consumer
+                // dropped it (Arc uniquely owned — CPython's di_pair-slot
+                // posture), else mints a fresh tuple (consumer still holds
+                // it — list(d.items()) keeps every old tuple, so each
+                // element must be a distinct object). Sticky rejection and
+                // disarm ride the same dict_error Cell.
+                match d.next_pair(cur) {
+                    Ok(Some((k, v))) => {
+                        // Reuse attempt in an inner scope so the &mut
+                        // borrow of `reused` ends before the return.
+                        let reused_out = {
+                            match reused.as_mut() {
+                                Some(Value::Tuple(t)) => {
+                                    match std::sync::Arc::get_mut(t) {
+                                        Some(slots) if slots.0.len() == 2 => {
+                                            slots.0[0] = k.clone();
+                                            slots.0[1] = v.clone();
+                                            // CPython INCREFs di_pair and
+                                            // hands the SAME object out —
+                                            // park-and-clone; the slot
+                                            // stays ours for next pull.
+                                            Some(reused.clone())
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(v) = reused_out {
+                            return v;
+                        }
+                        let t = Value::Tuple(std::sync::Arc::new(ap_obj::value::Tuple(vec![k, v])));
+                        *reused = Some(t.clone());
+                        Some(t)
+                    }
+                    Ok(None) => None,
                     Err(_) => {
                         self.dict_error.set(true);
                         None
@@ -775,10 +1019,21 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
     let mut out = Vec::new();
     // 02.08f (s020): CallFn needs interp access (pull_iter special-case);
     // pull eagerly here so zip()/list() over an iter(callable, sent) works.
-    if matches!(
-        &*it.state.lock().unwrap_or_else(|p| p.into_inner()),
-        IterState::CallFn { .. }
-    ) {
+    // gh #311: UserNext (user __iter__-returns-self objects — shlex.shlex,
+    // email.feedparser.BufferedSubFile) is the same interp-access class:
+    // the inline iterator carries NO table id, so list(lex) answered [] via
+    // the premature-exhaustion arm. Pull obj.__next__ per step here.
+    let state_kind = {
+        let s = it.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&*s, IterState::CallFn { .. }) {
+            1
+        } else if matches!(&*s, IterState::UserNext { .. }) {
+            2
+        } else {
+            0
+        }
+    };
+    if state_kind == 1 {
         let interp = crate::interp::current_interp_for_bindings_pub();
         let id = it.table_id.get();
         if let Some(id) = id {
@@ -796,6 +1051,30 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
             }
             return DrainOutcome::Done(out);
         }
+    } else if state_kind == 2 {
+        let obj = {
+            let s = it.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &*s {
+                IterState::UserNext { obj } => obj.clone(),
+                _ => unreachable!("state_kind == 2"),
+            }
+        };
+        let interp = crate::interp::current_interp_for_bindings_pub();
+        let next_fn = match crate::classes::special_lookup(&interp, &obj, "__next__") {
+            Some((f, _)) => f,
+            // Object lost __next__: CPython treats iterator-without-__next__
+            // as exhausted-at-first-pull (same posture as pull_iter_inner).
+            None => return DrainOutcome::Done(out),
+        };
+        loop {
+            match crate::interp::call_value_pub(&interp, &next_fn, std::slice::from_ref(&obj), &[])
+            {
+                Ok(v) => out.push(v),
+                Err(Flow::Raise(e)) if e.class == "StopIteration" => break,
+                Err(f) => return DrainOutcome::Failed(out, f),
+            }
+        }
+        return DrainOutcome::Done(out);
     }
     while let Some(v) = it.next() {
         out.push(v);

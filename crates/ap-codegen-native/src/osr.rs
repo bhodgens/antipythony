@@ -28,10 +28,24 @@
 use crate::cfg::{BlockId, Func, Inst, LocalId, TempId};
 use ap_obj::value::Value;
 
-/// Fixed-size transfer buffer cap (pon `OSR_MAX_LIVE = 16`). Functions
-/// whose (locals + live-in) exceed this at any loop header are
-/// OSR-ineligible — an explicit, reported gate, not a silent drop.
-pub const OSR_MAX_LIVE: usize = 16;
+/// Fixed-size transfer buffer cap (pon's original `OSR_MAX_LIVE = 16`,
+/// raised to 64 by fused-loop leaf 8). Functions whose (locals + live-in)
+/// exceed this at any loop header are OSR-ineligible — an explicit,
+/// reported gate, not a silent drop.
+///
+/// Leaf-8 sizing evidence (2026-12-14): the buffer is an Explicit stack
+/// slot in every poll-bearing tier-0 frame, `8 + 16 * OSR_MAX_LIVE` bytes
+/// (the layout assert below pins it) — 264 B at the old 16, 1032 B at 64.
+/// The dict-get loop shape (leaf brief) carries 24 live slots at its
+/// header and was refused under the 16 cap; 64 admits every shape in the
+/// differential corpora (max observed live_count = 24) with a stack cost
+/// under 1 KB per polled loop. A 100-distinct-loop-fn probe measures peak
+/// RSS identical to the cap-16 build (registry/entry memory, not the
+/// buffer, dominates — the buffer exists only while a tier-0 frame is on
+/// the stack). Values > 64 stay ineligible: the transfer cost is linear
+/// per iteration only at transfer time, but the fixed slot is per FRAME,
+/// so the cap stays a constant, not adaptive.
+pub const OSR_MAX_LIVE: usize = 64;
 
 /// `repr(C)` transfer buffer (pon shape): tier-0 writes, OSR entry reads.
 /// Slots carry BOXED values directly ([`Value`] — 16 bytes each; both
@@ -133,6 +147,9 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             // L1: both the object AND the key/index are reads.
             Inst::Subscript(o, k, d) => (vec![*o, *k], vec![*d]),
             Inst::StoreLocal(s, _) => (vec![*s], vec![]),
+            // gh #359: StoreGlobal reads the value temp, writes nothing
+            // (the store goes to the globals dict through the host seam).
+            Inst::StoreGlobal(_, v) => (vec![*v], vec![]),
             Inst::StoreAttr(o, _, v) => (vec![*o, *v], vec![]),
             Inst::StoreSubscript(o, k, v) => (vec![*o, *k, *v], vec![]),
             Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => (vec![*a, *b], vec![*d]),
@@ -401,6 +418,8 @@ fn reads_of(i: &Inst) -> Vec<TempId> {
         | Inst::Truthy(_, d)
         | Inst::UnaryOp(_, _, d) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
+        // gh #359: StoreGlobal reads its value temp (writes the dict).
+        Inst::StoreGlobal(_, v) => vec![*v],
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],

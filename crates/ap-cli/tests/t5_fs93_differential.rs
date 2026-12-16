@@ -17,18 +17,22 @@
 
 mod common;
 
+#[path = "common/probe_bin.rs"]
+mod probe_bin;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const RUNS: usize = 3;
 
 fn antipythony() -> String {
-    let p = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("release").join("antipythony"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/release")
-            .join("antipythony"),
-    };
+    // config-redirect ladder (shared helper): CARGO_TARGET_DIR first, else the
+    // workspace .cargo/config.toml target-dir (probe_bin.rs::target_root).
+    let p = std::env::var("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| probe_bin::target_root())
+        .join("release")
+        .join("antipythony");
     p.to_string_lossy().into_owned()
 }
 
@@ -37,10 +41,7 @@ fn scratch_dir(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let d = std::env::temp_dir().join(format!(
-        "apcli-t5fs93-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let d = std::env::temp_dir().join(format!("apcli-t5fs93-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&d).expect("scratch dir");
     d
 }
@@ -162,10 +163,7 @@ fn t5_fs93_fromspec_build_ext_heaptype_block_byte_exact_vs_cpython() {
         String::from_utf8_lossy(&cc.stderr)
     );
 
-    let probe = root
-        .join("tests")
-        .join("ce-examples")
-        .join("fs93_probe.py");
+    let probe = root.join("tests").join("ce-examples").join("fs93_probe.py");
 
     let cpy_dir = dir.join("cpydir");
     std::fs::create_dir_all(&cpy_dir).expect("cpydir");
@@ -256,8 +254,7 @@ fn t5_fs93_fromspec_build_ext_heaptype_block_byte_exact_vs_cpython() {
             .split_whitespace()
             .find_map(|t| t.strip_prefix("block="))
             .unwrap_or("0");
-        let block = usize::from_str_radix(block_word.trim_start_matches("0x"), 16)
-            .unwrap_or(0);
+        let block = usize::from_str_radix(block_word.trim_start_matches("0x"), 16).unwrap_or(0);
         assert!(
             block > 0x10000,
             "run {run}: heaptype_block_for_spec answered 0 (the pre-#93 \

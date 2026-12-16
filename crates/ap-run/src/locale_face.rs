@@ -200,6 +200,25 @@ pub fn build_locale(_i: &crate::frame::Interpreter) -> Value {
             s("LC_MESSAGES"),
         ]),
     );
+    // gh #382 residual 2: the oracle locale face is a SOURCE file face —
+    // loader a real SourceFileLoader instance, __builtins__ a dict. The
+    // fn1 dunders above (__loader__/__builtins__ rows in the dir list) were
+    // marker faces; the real dunder rows come from new_module's tables.
+    if let Some(li) = crate::builtins_modules::current_interp() {
+        let file = format!(
+            "{}/locale.py",
+            crate::embedded_stdlib::build_time_vendored_dir()
+        );
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins_modules::make_source_file_loader_instance("locale", &file),
+        );
+        let bd = PyDict::new();
+        for (k, v) in li.builtins.items() {
+            let _ = bd.set(k, v);
+        }
+        let _ = ns.set(s("__builtins__"), Value::Dict(bd));
+    }
     finish(m, ns)
 }
 
@@ -391,10 +410,14 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 currency_value(v, symbol, grouping, international)
             }
             "getpreferredencoding" => {
-                // darwin C-posture: getpreferredencoding answers the lowercase
-                // "utf-8" CODESET while getencoding() answers "UTF-8" —
-                // distinct spellings probed from the oracle (gh #226).
-                Ok(s("utf-8"))
+                // Platform band (gh #226 + run 49765861596): darwin answers the
+                // lowercase CODESET spelling "utf-8" while getencoding() says
+                // "UTF-8"; linux canonicalizes both to "UTF-8".
+                if cfg!(target_os = "macos") {
+                    Ok(s("utf-8"))
+                } else {
+                    Ok(s("UTF-8"))
+                }
             }
             "setlocale" => {
                 // gh #226 completion: real libc setlocale. category int, locale

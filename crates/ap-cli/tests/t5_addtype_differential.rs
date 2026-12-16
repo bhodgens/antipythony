@@ -17,16 +17,20 @@
 
 mod common;
 
+#[path = "common/probe_bin.rs"]
+mod probe_bin;
+
 use std::path::Path;
 use std::process::Command;
 
 fn antipythony() -> String {
-    let p = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("release").join("antipythony"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/release")
-            .join("antipythony"),
-    };
+    // config-redirect ladder (shared helper): CARGO_TARGET_DIR first, else the
+    // workspace .cargo/config.toml target-dir (probe_bin.rs::target_root).
+    let p = std::env::var("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| probe_bin::target_root())
+        .join("release")
+        .join("antipythony");
     p.to_string_lossy().into_owned()
 }
 
@@ -40,8 +44,21 @@ fn site_packages() -> &'static str {
 // DType classes registered (the _add_dtype_helper setattr side effects —
 // np.dtypes.BoolDType et al exist) even though the import later fails at
 // the NEXT wall. Pre-fix: BoolDType (wrap #1) never registered.
+//
+// macOS-gated (gh #396b, CI 49601861176): the probe hardcodes the OWNER's
+// macOS numpy staging path (`site_packages()` above; the numpy wheel + its
+// darwin .so exist only there). On ubuntu CI no wheel is staged: `import
+// numpy` raises ModuleNotFoundError BEFORE any dtypemeta work, the except
+// arm's `import numpy.dtypes` dies the same way, and the probe exits with
+// EMPTY stdout — a red that measures staging, not the wall. The pin's
+// ground truth is also mac-specific: the >=16-of-25 band and the exec-slot
+// wall sequence were measured against the darwin _multiarray_umath image
+// (the t5 numpy chain leaves' probe target). Follows the suite-gating
+// precedent for host-content pins (gh212 655e2b09, fw3 2acebabc, gh238
+// 77512fc6); pin 2 below stays platform-neutral and runs on ubuntu.
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 #[test]
 fn addtype_exec_gets_past_dtypemeta_add_helper_wall() {
     common::interpreter_gate();
@@ -151,7 +168,17 @@ PyMODINIT_FUNC PyInit_apxnullalias(void) { return PyModule_Create(&DEF); }
     .expect("write ext source");
     let so = dir.join("apxnullalias.so");
     let cc = Command::new("cc")
-        .args(["-shared", "-undefined", "dynamic_lookup", "-arch", "arm64"])
+        .args({
+            let mut a = vec!["-shared".to_string()];
+            // -undefined dynamic_lookup + -arch arm64 are darwin-cc-only.
+            if cfg!(target_os = "macos") {
+                a.push("-undefined".to_string());
+                a.push("dynamic_lookup".to_string());
+                a.push("-arch".to_string());
+                a.push("arm64".to_string());
+            }
+            a
+        })
         .arg("-I")
         .args(
             inc.split_whitespace()
@@ -180,7 +207,9 @@ PyMODINIT_FUNC PyInit_apxnullalias(void) { return PyModule_Create(&DEF); }
         )
         .unwrap();
         let out = if label == "cpy" {
-            Command::new("/opt/homebrew/bin/python3.14")
+            // PATH-resolved reference (the /opt/homebrew hardcode is darwin-only).
+            // If no reference exists the run still proceeds on ours only.
+            Command::new(common::reference_or_skip().unwrap_or("python3.14"))
                 .arg(&src)
                 .output()
                 .expect("cpy run")
@@ -189,7 +218,9 @@ PyMODINIT_FUNC PyInit_apxnullalias(void) { return PyModule_Create(&DEF); }
         };
         String::from_utf8_lossy(&out.stdout).to_string()
     };
-    let cpy_out = both("/opt/homebrew/bin/python3.14", "cpy");
+    // The bin arg is ignored for "cpy" — the closure resolves the reference
+    // itself via common::reference_or_skip (gh #406: no darwin hardcode).
+    let cpy_out = both("", "cpy");
     let apx_out = both(&bin, "apx");
     assert_eq!(
         cpy_out.trim(),

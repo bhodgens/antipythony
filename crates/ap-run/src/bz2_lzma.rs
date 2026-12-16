@@ -73,16 +73,21 @@ fn as_int_arg(v: &Value, what: &str) -> Result<i64, Flow> {
 
 pub fn build_bz2(_interp: &crate::frame::Interpreter) -> Value {
     let (m, ns) = crate::builtins_modules::new_module("bz2");
-    for n in [
-        "compress",
-        "decompress",
-        "open",
-        "BZ2File",
-        "BZ2Compressor",
-        "BZ2Decompressor",
-    ] {
+    for n in ["compress", "decompress", "open"] {
         crate::builtins_modules::fn1(&ns, "bz2", n);
     }
+    // gh #345: BZ2File/BZ2Compressor/BZ2Decompressor were fn markers (kind
+    // `function`); CPython exposes C types. Install real class values.
+    for cls in ["BZ2File", "BZ2Compressor", "BZ2Decompressor"] {
+        let _ = ns.set(s(cls), install_plain_class("bz2", cls));
+    }
+    // gh #345: _builtin_open (builtin_function_or_method on the C module) and
+    // _streams (module; bz2.py imports `_streams` from compression/_common).
+    {
+        let ob = crate::builtins_modules::marker("bz2._builtin_open");
+        let _ = ns.set(s("_builtin_open"), ob);
+    }
+    let _ = ns.set(s("_streams"), streams_module_for("bz2"));
     // gh #238: module attrs bz2.py's module-level names expose. CPython 3.14
     // has NO top-level `error` on bz2 (OSError is raised directly) — ours is
     // kept deliberately (see the install_error_class note below) and pinned
@@ -294,16 +299,17 @@ pub fn build_lzma(_interp: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(k), i(v));
     }
-    for n in [
-        "compress",
-        "decompress",
-        "open",
-        "LZMAFile",
-        "LZMACompressor",
-        "LZMADecompressor",
-        "is_check_supported",
-    ] {
+    for n in ["compress", "decompress", "open", "is_check_supported"] {
         crate::builtins_modules::fn1(&ns, "lzma", n);
+    }
+    // gh #345: real class values for the three class names (were fn markers).
+    for cls in ["LZMAFile", "LZMACompressor", "LZMADecompressor"] {
+        let _ = ns.set(s(cls), install_plain_class("lzma", cls));
+    }
+    // gh #345: _streams module + the C-module filter-properties fn pair.
+    let _ = ns.set(s("_streams"), streams_module_for("lzma"));
+    for f in ["_decode_filter_properties", "_encode_filter_properties"] {
+        let _ = ns.set(s(f), crate::builtins_modules::marker(&format!("lzma.{f}")));
     }
     // gh #238: module attrs lzma.py's import block exposes (builtins, io, os)
     // plus the _MODE_* stream-state constants and __all__. The Rust-native
@@ -791,6 +797,48 @@ fn lzma_decompress_alone(data: &[u8], out: &mut Vec<u8>) -> Result<Vec<u8>, Flow
 // ===========================================================================
 // shared: error exception class installation (zlib pattern)
 // ===========================================================================
+
+/// gh #345: a real (kind=`type`) class value for a bz2/lzma class name.
+/// CPython exposes these as C types; the v1 streaming surface stays out, so
+/// the type has an empty dict (construction via the default object face;
+/// method access raises AttributeError — the documented v1 gap, same shape
+/// as zlib's streaming exclusion).
+fn install_plain_class(module: &str, name: &str) -> Value {
+    if let Some(interp) = current_interp() {
+        let t = ap_obj::classes::TypeObject::create(
+            name.to_string(),
+            format!("{module}.{name}"),
+            vec![crate::classes::object_class(&interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("{module}.{name} mro"));
+        let _ = t.dict.set(s("__module__"), s(module));
+        ap_obj::classes::make_class_value(t)
+    } else {
+        crate::builtins_modules::marker(&format!("{module}.{name}"))
+    }
+}
+
+/// gh #345: the `_streams` module face (CPython: `bz2._streams` /
+/// `lzma._streams` are the `compression._common` re-export modules the
+/// vendored .py shims import). Exposes the io/os module attrs those modules
+/// carry at import time.
+fn streams_module_for(module: &str) -> Value {
+    let (m, ns) = crate::builtins_modules::new_module(&format!("{module}._streams"));
+    let _ = ns.set(s("io"), crate::builtins_modules::module_attr_for("io"));
+    let _ = ns.set(s("os"), crate::builtins_modules::module_attr_for("os"));
+    let _ = ns.set(
+        s("__all__"),
+        list_val(vec![s("DecompressReader"), s("Stream")]),
+    );
+    for n in ["DecompressReader", "Stream"] {
+        let _ = ns.set(s(n), install_plain_class(&format!("{module}._streams"), n));
+    }
+    let _ = module;
+    crate::builtins_modules::finish(m, ns)
+}
 
 fn install_error_class(ns: &PyDict, module: &str, base_name: &str) {
     if let Some(interp) = current_interp() {

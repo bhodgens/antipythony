@@ -9,21 +9,6 @@
 # types for Template/Formatter; the native registration must be dropped so
 # augment_with_vendored fills these names (see s027 note in Rust).
 
-def _ap_raise_keyerror(key_repr):
-    # Forward to the native dispatcher (string._ap_raise_keyerror) so the
-    # KeyError renders with the args repr; fall back to a direct raise when
-    # the native surface is absent (standalone runs).
-    try:
-        import string as _string
-
-        native = getattr(_string, '_ap_raise_keyerror', None)
-        if native is not None:
-            native(key_repr)
-    except KeyError:
-        raise
-    raise KeyError(key_repr)
-
-
 class Template:
     """A string class for supporting $-substitutions."""
 
@@ -97,9 +82,10 @@ class Template:
             elif safe:
                 out.append(self.delimiter + name)
             else:
-                # Route through the native raise so the KeyError renders with
-                # the args repr (CPython: str(e) == repr(key)).
-                _ap_raise_keyerror(name)
+                # gh #315: raise inline — the helper name must not leak into
+                # dir(string) (CPython-exact face); the runtime renders
+                # KeyError with the args repr.
+                raise KeyError(name)
         return ''.join(out)
 
     def substitute(self, mapping=None, /, **kwds):

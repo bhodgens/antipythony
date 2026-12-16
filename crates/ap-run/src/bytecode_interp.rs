@@ -95,6 +95,12 @@ struct Compiled {
 }
 
 thread_local! {
+    /// gh #366 (J3): const-str memo — compiled-body Arc ptr -> per-idx
+    /// Option<Value> slots (Str consts only). Same key/lifetime discipline
+    /// as BC_IC: the BC_CACHE pin keeps the pointer stable for the process;
+    /// entries die with the thread.
+    static CONST_STR_MEMO: RefCell<HashMap<usize, RefCell<Vec<Option<Value>>>>> =
+        RefCell::new(HashMap::new());
     /// def-ptr -> compiled body (None = lowerer fallback — decided ONCE per
     /// function, never re-attempted per call).
     static BC_CACHE: RefCell<HashMap<usize, Option<Arc<Compiled>>>> =
@@ -348,11 +354,21 @@ static BC_EXECS: AtomicU64 = AtomicU64::new(0);
 static BP_HIST: OnceLock<ap_bytecode::stats::OpHistogram> = OnceLock::new();
 
 /// Read once at the dispatch-loop seam (profile-only knob).
+///
+/// gh #366 (J4): was a PER-FRAME `std::env::var` — every bytecode frame
+/// entry took the process environment lock to re-read a diagnostic knob
+/// (~150-400ns/call; a noop bytecode def call measured 1.17us fixed vs
+/// CPython 0.04us, and this lock was a chunk of it). Read ONCE per process
+/// (the APX_SORT_FASTPATH / APX_DICT_BULK_FACE precedent): the knob is a
+/// launch-time toggle, never mutated mid-run.
 #[inline]
 fn bp_stats_on() -> bool {
-    std::env::var("APX_BP_STATS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    static BP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BP_ON.get_or_init(|| {
+        std::env::var("APX_BP_STATS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
 }
 
 /// Emit the top-20 pair/triple histogram table to stderr (called from the
@@ -489,6 +505,41 @@ fn sync_frame_line(frame: &Frame, line: u32) {
     let l = line.max(1) as usize;
     frame.last_line.set(l);
     frame.line_track.set(l);
+}
+
+/// gh #358 dict-floor A1 kill-switch: APX_DICT_BC_I64=0 disables the
+/// bytecode (Dict, i64-band Int) inline read arm AND the B1 fast arm in
+/// `methods::dict_get_terminal` — every generic path runs verbatim
+/// (byte-identical A/B). Read once per process (smi-terminal OnceLock
+/// precedent — env reads are not free on the hot path and the knob is
+/// an A/B gate, not a runtime control).
+pub(crate) fn bc_i64_arm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_BC_I64")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// gh #358/#359 TIER-ROUTE R1: RETIRED. The (Dict, Str) terminal route was
+/// built (get_str_decidable, then probe_cache_get_hashed) and measured —
+/// both terminals REGRESSED the lane (0.886-0.902x vs the generic body,
+/// 12+ interleaved A/B legs, every str shape incl. the mono-cache's served
+/// shape). The knob was removed with the arm; the verdict note lives in
+/// methods::subscript_get's Dict arm.
+///
+/// gh #358/#359 TIER-ROUTE R2 kill-switch: APX_DICT_ROUTE_BULKBUILD=0
+/// disables the BuildDict display-buffer bulk-face flush — the opcode
+/// reverts to the verbatim per-pair `set` loop (byte-identical A/B).
+/// Read once per process (same OnceLock precedent).
+pub(crate) fn bc_route_bulkbuild_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_ROUTE_BULKBUILD")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
 }
 
 fn raise_flow(class: &str, msg: impl Into<String>) -> Flow {
@@ -967,22 +1018,84 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
     if !family_ok {
         return None;
     }
+    // gh #358 PA-lite follow-on (found by promotion on the DEFAULT path;
+    // the same divergence exists on `APX_TIER=bytecode` since fp-calls):
+    // the numbers-tower GETSET members answer VALUES in the tree route's
+    // value layer (builtins_modules.rs — CPython numerator/denominator/
+    // real/imag are getset descriptors, not methods), and that value arm
+    // runs BEFORE the mint-gate table. A fast-mint here would preempt it
+    // and hand back a BoundMethod marker — a WRONG VALUE, not a wrong
+    // route. Skip the getsets entirely; the full attr_get below owns them
+    // and returns the tree-exact int/float.
+    if matches!(
+        (obj, name),
+        (
+            Value::Int(_) | Value::Bool(_),
+            "real" | "imag" | "numerator" | "denominator"
+        ) | (Value::Float(_), "real" | "imag")
+    ) {
+        return None;
+    }
     // CPython identity pin: a fresh BoundMethod per read (d.get is d.get
     // is False) — never memoize. Same mint site as the walk's arm.
-    // Mint name: the walk's arm answers the value-table families with the
-    // DOTTED marker ("pystr.startswith" — native_attr's exact mint; the
+    // Mint name: the walk's arm answers ALL the value-table families with
+    // the DOTTED marker ("pystr.startswith" AND "pydict.update" —
+    // native_attr's exact mint at builtins_modules type_tag arm; the
     // BoundMethod call route dispatches dotted markers through
-    // call_named_kw -> call_builtin_values). list/dict/set families keep
-    // the BARE name (methods::call_method's own arms answer those).
+    // call_named_kw -> call_builtin_values with the receiver riding
+    // args[0] AND the kwargs slice intact). gh #391: list/dict/set used
+    // to keep the BARE name on the theory that methods::call_method's own
+    // arms answer them — true for POSITIONAL calls only. A kwarg'd call
+    // (d.update(x=1), vars(self).update(...) in vendored
+    // importlib.metadata EntryPoint.__init__) hit call_method_kw, which
+    // has no "update"/"setdefault" arm, fell past the dotted dispatch
+    // (bare name), and landed on the user-method path with func=None ->
+    // 'NoneType' object is not callable on every call AFTER the
+    // auto-promote threshold moved the body to bytecode dispatch (the
+    // entry_points(group=...) empty-list shape). Mint the same dotted
+    // marker the tree tier mints — one dispatch shape, kwargs included.
+    let dotted = matches!(
+        obj,
+        Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Int(_)
+            | Value::Bool(_)
+            | Value::Float(_)
+            | Value::Tuple(_)
+            | Value::Dict(_)
+            | Value::List(_)
+            | Value::Set(_)
+            | Value::Frozen(_)
+    );
     let mint_name = match obj {
         Value::Str(_) => format!("pystr.{name}"),
         Value::Bytes(_) => format!("pybytes.{name}"),
         Value::Int(_) | Value::Bool(_) => format!("pyint.{name}"),
         Value::Float(_) => format!("pyfloat.{name}"),
         Value::Tuple(_) => format!("pytuple.{name}"),
+        Value::Dict(_) => format!("pydict.{name}"),
+        Value::List(_) => format!("pylist.{name}"),
+        Value::Set(_) | Value::Frozen(_) => format!("pyset.{name}"),
         _ => name.to_string(),
     };
     let m = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, mint_name, obj.clone());
+    // gh #389: the dotted families MUST carry the dispatch marker in func —
+    // the tree tier's native_attr mint (builtins_modules.rs pystr/pybytes/
+    // pyint/pyfloat/pytuple arm) wires func = Some(marker(name)) and the
+    // BoundMethod call route then dispatches via the user-method arm with
+    // the receiver PREPENDED ([self]+args). A func-less dotted mint enters
+    // the v0 route instead: call_named_kw(&o.name, args, kwargs) hands the
+    // kwargs'd call to call_builtin_values WITHOUT the receiver — args[0]
+    // is a kwarg VALUE (or absent entirely), the (tag, fname) arms decline,
+    // and the marker surfaces as `NameError: name 'pystr.format' is not
+    // defined` (timeit.Timer.__init__ line 130, template.format(stmt=...,
+    // setup=..., init=...)). Hoisted first-class reads diverged too: the
+    // v0 positional route rendered f("a","b") on the WRONG receiver ("a"
+    // not "a-b"). Same marker the walk mint stores — one dispatch shape.
+    if dotted {
+        *m.func.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(crate::builtins_modules::marker_pub(&m.name));
+    }
     Some(Value::Obj(m))
 }
 
@@ -1024,6 +1137,9 @@ fn run_frame(
     c: &Compiled,
 ) -> Result<Option<Value>, Flow> {
     let code = &c.code;
+    // gh #366 (J3): const-str memo key — the Arc pointer BC_CACHE pins for
+    // the process (stable, never aliases; see const_value_memoized).
+    let code_key = std::sync::Arc::as_ptr(&c.code) as usize;
     let n_instr = code.instrs.len();
 
     // Fixed locals vec, slot-indexed. `None` = UNBOUND (the
@@ -1220,7 +1336,7 @@ fn run_frame(
         match ins {
             // ---- constants -------------------------------------------------
             Instr::LoadConst(idx) => {
-                let v = match const_value(code, idx) {
+                let v = match const_value_memoized(code_key, code, idx) {
                     Ok(v) => v,
                     Err(f) => break Err((cur_line, f)),
                 };
@@ -1784,6 +1900,91 @@ fn run_frame(
                 sync_frame_line(frame, cur_line);
                 let k = pop!();
                 let o = pop!();
+                // gh #358 F-C: the (Dict, Smi) inline arm — the p09
+                // getitem shape's hot route. `methods::subscript_get`'s
+                // Dict arm does: subscript_key (discarded for Dict),
+                // ops::hash (the smi identity: |v| <= 2^59 < the 2^61-1
+                // identity band, hash(v)==v except -1 -> -2 — the exact
+                // dict.rs `smi_hash_is` constant), a NaN-key scan (the
+                // key is an Int — never taken), then `get_hashed`. This
+                // arm skips straight to `get_hashed` with the identity
+                // hash and raises the identical ExceptionValue the Dict
+                // arm builds on a miss (byte-exact KeyError text),
+                // routing through raise_or_propagate! like the other
+                // inline arms (same handler-table walk `hop!` does).
+                // Every other receiver/key shape falls through to the
+                // generic hop UNCHANGED. Kill-switch (APX_DICT_SMI_TERMINAL
+                // shared with the dict.rs D2 terminal — turning the
+                // terminal off makes get_hashed run its generic body
+                // verbatim; a separate knob is unnecessary because the
+                // ONLY semantic delta here is "skip the redundant hash",
+                // and the hash-identity claim is owned by smi_hash_is).
+                if let (Value::Dict(d), Value::Int(Int::Smi(kv))) = (&o, &k) {
+                    let h = if *kv == -1 { -2i64 } else { *kv } as u64;
+                    match d.get_hashed(&k, h) {
+                        Some(v) => {
+                            stack.push(v);
+                            pc += 1;
+                            continue 'dispatch;
+                        }
+                        None => {
+                            raise_or_propagate!(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![k.clone()],
+                            )));
+                        }
+                    }
+                }
+                // gh #358 dict-floor A1: the (Dict, i64-band Int) inline arm
+                // — the p09 getitem shape's Big-key route. The Smi arm above
+                // declines Int::Big keys (~7/8 of the p09 key domain: values
+                // in [2^59, 2^62)); they fell to the generic
+                // `subscript_get` hop: a discarded `subscript_key` Key mint,
+                // the full `ops::hash` dispatch, then `read_with_replay`'s
+                // `probe_safe` whose (Int, Int) candidate compare clones
+                // the Int and DEEP-clones a BigUint per probe step
+                // (`as_int` -> `eq_int` -> `cmp_int` -> `to_big`).
+                // `get_i64_raw_arm` (the PC-s1 terminal the JIT seam
+                // already rides) answers the SAME verdict with pure payload
+                // arithmetic: to_i64 exact both sides, no clone, no Key
+                // mint, one bounded try_lock. Semantics: an Int key is
+                // always hashable (hash cannot fail — no unhashable
+                // TypeError path to reproduce); the hash rides the exact
+                // `hash_i64` band logic (identity |x| < 2^61-1 with -1 ->
+                // -2, modular beyond — equal ints have equal hashes, the
+                // table invariant); hit = stored value verbatim; DEFINITIVE
+                // miss (EMPTY-terminated recurrence) = the identical
+                // KeyError ExceptionValue the Smi arm raises above
+                // (byte-exact payload: the key object itself); ABSTAIN
+                // (Bool/Float/Obj entry class per #172/#175, kill-switch
+                // off, or a contended try_lock) = fall through to the
+                // generic hop UNCHANGED (the pre-lane behavior — never a
+                // wrong answer). Kill-switch APX_DICT_BC_I64=0 disables
+                // this arm only (separate from APX_DICT_SMI_TERMINAL so
+                // the bytecode widening A/Bs alone).
+                if bc_i64_arm_enabled() {
+                    if let (Value::Dict(d), Value::Int(big)) = (&o, &k) {
+                        if let Some(raw) = big.to_i64() {
+                            if raw < ap_obj::int::SMI_MIN || raw > ap_obj::int::SMI_MAX {
+                                let h = ap_obj::hash::hash_i64(raw) as u64;
+                                match d.get_i64_raw_arm(raw, h) {
+                                    Ok(Some(v)) => {
+                                        stack.push(v);
+                                        pc += 1;
+                                        continue 'dispatch;
+                                    }
+                                    Ok(None) => {
+                                        raise_or_propagate!(Flow::Raise(ExceptionValue::new(
+                                            "KeyError",
+                                            vec![k.clone()]
+                                        )));
+                                    }
+                                    Err(()) => {}
+                                }
+                            }
+                        }
+                    }
+                }
                 let v = hop!(crate::methods::subscript_get(&o, &k));
                 stack.push(v);
                 pc += 1;
@@ -2142,6 +2343,63 @@ fn run_frame(
                         ));
                     }
                 };
+                // TIER-ROUTE R2 (gh #358/#359, owner ruling): the display
+                // build routes through the FB2 bulk face — pairs buffer
+                // with ONE hash per key (`PyDict::hash_key`, the exact
+                // function the per-pair `set` ran internally), then flush
+                // through `insert_many_hashed` (one lock, one
+                // entries.reserve, one epoch bump; first-key-kept +
+                // dup-overwrite + insertion order = the landed S-01-21/23
+                // contract). Byte-exactness: an unhashable key raises the
+                // V043 TypeError here exactly where the per-pair loop's
+                // `set` raised it (at that element; all keys/values are
+                // already fully evaluated BEFORE BuildDict pops them, so
+                // no user code can observe the buffer-vs-store ordering);
+                // `first_unhashable_type` names the tuple member the
+                // generic probe names. Kill-switch
+                // APX_DICT_ROUTE_BULKBUILD=0 reverts to the verbatim
+                // per-pair loop (byte-identical A/B).
+                if bc_route_bulkbuild_enabled() {
+                    let mut pairs: Vec<(Value, Value, i64)> = Vec::with_capacity(count as usize);
+                    let mut hash_err: Option<ExceptionValue> = None;
+                    for pair in items.chunks(2) {
+                        match ap_obj::dict::PyDict::hash_key(&pair[0]) {
+                            Ok(h) => pairs.push((pair[0].clone(), pair[1].clone(), h)),
+                            Err(_) => {
+                                // V043 text owned here, identical to the
+                                // tree display's mint (key_type_name for
+                                // the bytearray face).
+                                let k = &pair[0];
+                                let ktn = crate::methods::key_type_name(k);
+                                let inner = if let Value::Tuple(t) = k {
+                                    crate::methods::first_unhashable_type(k).unwrap_or_else(|| {
+                                        t.0.first()
+                                            .map(|e| crate::methods::key_type_name(e))
+                                            .unwrap_or_else(|| ktn.clone())
+                                    })
+                                } else {
+                                    ktn.clone()
+                                };
+                                hash_err = Some(ExceptionValue::msg(
+                                    "TypeError",
+                                    format!(
+                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                        ktn, inner
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = hash_err {
+                        raise_or_propagate!(Flow::Raise(e));
+                    }
+                    let dict = ap_obj::dict::PyDict::new();
+                    dict.insert_many_hashed(pairs);
+                    stack.push(Value::Dict(dict));
+                    pc += 1;
+                    continue 'dispatch;
+                }
                 let dict = ap_obj::dict::PyDict::new();
                 // Items are in push order: key, value, key, value, ...
                 for pair in items.chunks(2) {
@@ -2916,6 +3174,49 @@ fn cmp_ir(k: CompareOp) -> CmpOp {
 }
 
 /// Decode a const-pool entry (same shapes the walker's literal arms build).
+///
+/// gh #366 (J3): STR const memo. `Const::Str` used to mint a fresh
+/// `PyString` (Box<str> malloc + memcpy + Arc header alloc) on EVERY
+/// LoadConst execution — a str-literal receiver rode that mint per call.
+/// CPython loads const objects by pointer from its co_consts tuple: the
+/// SAME object every execution (str consts are shared, and identity
+/// `is` on a repeated literal const is True in CPython). Memoize per
+/// (compiled-body ptr, pool idx) in a thread-local table keyed by the
+/// Arc pointer the BC_CACHE already pins for the process (same lifetime
+/// discipline as the IC tables — the key never aliases, entries die with
+/// the thread). Memoizing ONLY Str: ints mint as unboxed Smi values
+/// (cheaper than a HashMap probe), and Bytes/Wtf8 are rare. Semantics:
+/// strings are immutable, and CPython's own const sharing makes the
+/// shared-object identity MORE exact, not less.
+fn const_value_memoized(code_arc_ptr: usize, code: &CodeObject, idx: u32) -> Result<Value, Flow> {
+    {
+        CONST_STR_MEMO.with(|m| {
+            let mut table = m.borrow_mut();
+            let entry = table
+                .entry(code_arc_ptr)
+                .or_insert_with(|| std::cell::RefCell::new(Vec::new()));
+            let mut vec = entry.borrow_mut();
+            let i = idx as usize;
+            if i < vec.len() {
+                if let Some(v) = &vec[i] {
+                    return Ok(v.clone());
+                }
+            } else {
+                vec.resize(i + 1, None);
+            }
+            // Decode fresh (const pool entries are never Str-None after
+            // fill; a None slot is a first-touch).
+            if let Const::Str(s) = code.consts.get(idx) {
+                let v = Value::Str(PyString::new(s.clone()));
+                vec[i] = Some(v.clone());
+                Ok(v)
+            } else {
+                const_value(code, idx)
+            }
+        })
+    }
+}
+
 fn const_value(code: &CodeObject, idx: u32) -> Result<Value, Flow> {
     match code.consts.get(idx) {
         Const::Int(i) => Ok(Value::Int(Int::from_i64(*i))),

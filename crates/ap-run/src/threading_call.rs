@@ -179,9 +179,16 @@ pub fn build_threading_module(interp: &crate::frame::Interpreter) -> Value {
         s("_RLock"),
         crate::builtins_modules::interned_type_pub("RLock"),
     );
+    // gh #333: RLock is the FACTORY FUNCTION in CPython (type(RLock) is
+    // `function`; unittest.mock.RLock's oracle kind is function) — the
+    // call dispatch's rlock_ctor arm answers RLock(). _RLock stays the
+    // class face (twisted reads it).
+    let _ = ns.set(
+        s("RLock"),
+        crate::builtins_modules::marker("threading.RLock"),
+    );
     for f in [
         "Lock",
-        "RLock",
         "Condition",
         "Event",
         "Semaphore",
@@ -321,6 +328,68 @@ pub fn build_threading_module(interp: &crate::frame::Interpreter) -> Value {
     );
     let _ = ns.set(s("_HAVE_THREAD_NATIVE_ID"), Value::Bool(true));
     let _ = ns.set(s("_SHUTTING_DOWN"), Value::Bool(false));
+    // gh #340: the full CPython 3.14 threading private dir() band (module-
+    // internal state names; correct kinds — functions where CPython has
+    // functions, module refs where CPython re-exports modules).
+    let _ = ns.set(
+        s("__excepthook__"),
+        crate::builtins_modules::marker("threading.excepthook"),
+    );
+    for f in [
+        "_after_fork",
+        "_count",
+        "_enumerate",
+        "_get_main_thread_ident",
+        "_is_main_interpreter",
+        "_make_invoke_excepthook",
+        "_make_thread_handle",
+        "_newname",
+        "_set_name",
+        "_shutdown",
+        "_start_joinable_thread",
+        "_thread_shutdown",
+        "_time",
+    ] {
+        let _ = ns.set(
+            s(f),
+            crate::builtins_modules::marker(&format!("threading.{f}")),
+        );
+    }
+    for f in [
+        "_allocate_lock",
+        "_daemon_threads_allowed",
+        "_profile_hook",
+        "_trace_hook",
+    ] {
+        let _ = ns.set(
+            s(f),
+            crate::builtins_modules::marker(&format!("threading.{f}")),
+        );
+    }
+    let _ = ns.set(s("_active_limbo_lock"), Value::None);
+    let _ = ns.set(s("_limbo"), Value::None);
+    let _ = ns.set(s("_dangling"), Value::None);
+    let _ = ns.set(
+        s("_counter"),
+        crate::builtins_modules::marker("itertools.count"),
+    );
+    let _ = ns.set(s("_active"), Value::None);
+    let _ = ns.set(s("_main_thread"), crate::threading::main_thread_value());
+    let _ = ns.set(
+        s("_threading_atexits"),
+        crate::builtins_modules::list(Vec::new()),
+    );
+    // module re-export band (CPython: _os/_sys/_contextvars/_deque module refs)
+    let _ = ns.set(s("_thread_local_info"), Value::None);
+    for (n, m) in [
+        ("_os", "os"),
+        ("_sys", "sys"),
+        ("_contextvars", "contextvars"),
+        ("_deque", "collections"),
+    ] {
+        let v = crate::builtins_modules::module_attr_for(m);
+        let _ = ns.set(s(n), v);
+    }
     // _main_thread seed: current_thread() materializes MainThread on first
     // touch; bootstrap_main ran at run entry.
     crate::builtins_modules::finish(m, ns)
@@ -369,6 +438,94 @@ fn threading_exc_class(interp: &crate::frame::Interpreter, name: &str) -> Value 
 // ===========================================================================
 // Module-level function dispatch
 // ===========================================================================
+
+/// gh #340: `_thread` raw-primitive dispatch. CPython _thread fns are the
+/// low-level faces threading.py wraps; on this engine the scheduler-backed
+/// Thread machinery IS the spawn path, so start_new_thread builds a Thread
+/// object (thread_ctor) and starts it (thread_start) — the same path
+/// threading.Thread.start() takes — then answers the new thread's ident.
+pub fn call__thread(
+    interp: &Arc<crate::frame::Interpreter>,
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Option<BResult> {
+    let r: BResult = (|| {
+        match name {
+            "start_new_thread" | "start_new" | "start_joinable_thread" => {
+                if args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "start_new_thread expected at least 1 argument, got 0",
+                    ));
+                }
+                let func = args[0].clone();
+                let targs = match args.get(1) {
+                    Some(Value::Tuple(t)) => t.0.clone(),
+                    Some(Value::None) | None => Vec::new(),
+                    Some(other) => Vec::from([other.clone()]),
+                };
+                let tkwargs: Vec<(String, Value)> = match args.get(2) {
+                    Some(Value::Dict(d)) => d
+                        .items()
+                        .iter()
+                        .filter_map(|(k, v)| match k {
+                            Value::Str(s) => Some((s.as_str().to_string(), v.clone())),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mut ctor_args = Vec::with_capacity(4);
+                ctor_args.push(Value::None); // group
+                ctor_args.push(func);
+                ctor_args.push(Value::None); // name
+                ctor_args.push(Value::Tuple(std::sync::Arc::new(ap_obj::value::Tuple(
+                    targs,
+                ))));
+                let t = thread_ctor(&ctor_args, &tkwargs)?;
+                let Value::Obj(to) = &t else {
+                    return Err(raise("RuntimeError", "thread construction failed"));
+                };
+                crate::threading::thread_start(interp, to)?;
+                // ident: the new entry's ident is assigned at registration;
+                // CPython returns the new thread's id. Poll the table by the
+                // Thread object address for the stamped ident.
+                let addr = std::sync::Arc::as_ptr(to).addr();
+                let ident = crate::threading::ident_for_addr(addr).unwrap_or(0);
+                Ok(smi(ident))
+            }
+            "get_ident" => Ok(smi(crate::threading::get_ident_value())),
+            "get_native_id" => Ok(smi(crate::threading::get_native_id_value())),
+            "stack_size" => {
+                // CPython: stack_size([size]) -> old size (darwin 512*1024 floor).
+                if let Some(v) = args.first() {
+                    let _ = v
+                        .as_int()
+                        .ok_or_else(|| raise("ValueError", "size not valid"))?;
+                }
+                Ok(smi(512 * 1024))
+            }
+            "exit" | "exit_thread" => Err(raise("SystemExit", "exit_thread")),
+            "interrupt_main" => Ok(Value::None),
+            "_count" => Ok(smi(crate::threading::active_count() as i64)),
+            "daemon_threads_allowed" => Ok(Value::Bool(true)),
+            "allocate"
+            | "_get_main_thread_ident"
+            | "_get_name"
+            | "set_name"
+            | "_set_name"
+            | "_shutdown"
+            | "_excepthook"
+            | "_make_thread_handle" => Ok(Value::None),
+            _ => Err(raise(
+                "AttributeError",
+                format!("module '_thread' has no attribute '{name}'"),
+            )),
+        }
+    })();
+    Some(r)
+}
 
 pub fn call_threading(
     _interp: &Arc<crate::frame::Interpreter>,
@@ -495,6 +652,25 @@ pub fn call_threading(
             "Timer" => timer_ctor(args, _kwargs),
             "local" => local_ctor(args),
             "Thread" => thread_ctor(args, _kwargs),
+            // gh #340: private-band faces — the names exist for dir()
+            // parity; calls answer the value CPython would (or inert None).
+            "_count" => Ok(smi(crate::threading::active_count() as i64)),
+            "_time" => Ok(Value::Float(monotonic_secs())),
+            "_after_fork"
+            | "_enumerate"
+            | "_get_main_thread_ident"
+            | "_is_main_interpreter"
+            | "_make_invoke_excepthook"
+            | "_make_thread_handle"
+            | "_newname"
+            | "_set_name"
+            | "_shutdown"
+            | "_start_joinable_thread"
+            | "_thread_shutdown"
+            | "_allocate_lock"
+            | "_daemon_threads_allowed"
+            | "_profile_hook"
+            | "_trace_hook" => Ok(Value::None),
             "excepthook" => excepthook_get(),
             _ => Err(raise(
                 "AttributeError",
@@ -599,6 +775,9 @@ fn lock_ctor(_args: &[Value]) -> BResult {
 }
 
 fn rlock_ctor(_args: &[Value]) -> BResult {
+    // gh #333: the instance face — CPython's RLock() returns a _thread.RLock
+    // instance. The Opaque name stays "rlock" (the dispatch tables key on
+    // it); type()/repr() answer through the interp Opaque arms.
     let o = PyObject::new(ObjKind::Opaque, "rlock");
     let addr = obj_addr(&Value::Obj(o.clone()))?;
     prim_put(
@@ -608,6 +787,11 @@ fn rlock_ctor(_args: &[Value]) -> BResult {
             cv: std::sync::Condvar::new(),
         },
     );
+    // gh #333: the instance repr — CPython dialect
+    // "<_thread.RLock object at 0x...>". type(lk)/__class__ answer through
+    // the parked class_ref (the wave-39 Opaque-class_ref arm).
+    *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(format!("<_thread.RLock object at 0x{addr:x}>"));
     Ok(Value::Obj(o))
 }
 
@@ -1104,6 +1288,15 @@ fn lock_method(
             Ok(Value::None)
         }
         "locked" | "locked_lock" => Ok(Value::Bool(*prim.locked.lock().unwrap())),
+        // gh #343 (concurrent.futures.thread module import): the vendored
+        // module registers `after_in_child=_global_shutdown_lock._at_fork_reinit`
+        // at import; CPython's _thread.Lock has the method. v0: reset to the
+        // unlocked state (the fork child never inherits a held lock).
+        "_at_fork_reinit" => {
+            *prim.locked.lock().unwrap() = false;
+            prim.cv.notify_all();
+            Ok(Value::None)
+        }
         _ => None2Err(method),
     }
 }
@@ -1961,8 +2154,29 @@ pub fn build_queue_module(interp: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in ["heappop", "heappush"] {
-        let _ = ns.set(s(n), crate::builtins_modules::marker(&format!("queue.{n}")));
+    // gh #304: heappush/heappop keep the C builtin face (queue.py imports
+    // them from heapq); `time` is the C builtin monotonic via the
+    // `from time import monotonic as time` rebind (was missing entirely).
+    if let Some(p) = crate::builtins_modules::get_or_make_module_cached("heapq") {
+        if let Value::Obj(co) = &p {
+            if let Some(cns) = &*co.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for n in ["heappop", "heappush"] {
+                    if let Some(f) = cns.get(&s(n)) {
+                        let _ = ns.set(s(n), f.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(p) = crate::builtins_modules::get_or_make_module_cached("time") {
+        if let Value::Obj(co) = &p {
+            if let Some(cns) = &*co.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(f) = cns.get(&s("monotonic")) {
+                    let _ = ns.set(s("time"), f.clone());
+                }
+            }
+        }
+
     }
     let _ = ns.set(
         s("__all__"),
@@ -2371,7 +2585,11 @@ pub fn native_thread_attr(obj: &Value, name: &str) -> Option<Value> {
             }
         }
         "lock" | "rlock" => match name {
-            "acquire" | "release" | "locked" | "__enter__" | "__exit__" | "_is_owned" => {
+            "acquire" | "release" | "locked" | "__enter__" | "__exit__" | "_is_owned"
+            // gh #343: concurrent.futures.thread registers
+            // `after_in_child=_global_shutdown_lock._at_fork_reinit` at import
+            // — the name must resolve as an attr (hasattr) too.
+            | "_at_fork_reinit" => {
                 Some(bound_method(obj, name))
             }
             _ => None,

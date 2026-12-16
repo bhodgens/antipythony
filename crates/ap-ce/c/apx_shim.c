@@ -471,6 +471,18 @@ int apx_foreign_cpython_object(const void *obj) {
     if (ob_type < 4096) {
         return 0;
     }
+    /* gh #330: a MINTED CeObject (T5-RELSGV onward) carries a layout-cell
+     * address in ob_type — a large pointer-shaped word that passed every
+     * gate below and misclassified the mint as FOREIGN. PyModule_AddType
+     * then ran foreign_type_ready_and_add over a 152-byte allocation,
+     * reading/writing at +0xe8/+0x100/+0x108/+0x150 (heap corruption; the
+     * parallel-run SIGSEGV). The cell table is exact: a foreign image's
+     * ob_type points into ITS OWN image, never at our exported cells.
+     * Fault-free: pure table lookup on the already-read word. */
+    extern int apx_cell_word_is_ours(unsigned long);
+    if (apx_cell_word_is_ours(ob_type) == 1) {
+        return 0;
+    }
     if (refcnt == 1 || refcnt == 0xffffffffUL || (refcnt >> 56) != 0) {
         return 1;
     }
@@ -604,33 +616,197 @@ int apx_cstr_plausible(const void *addr) {
 
 #else /* !__APPLE__ (gh #89) */
 
-/* Conservative non-Apple stubs: same names/contracts, always "unreadable"
- * (0). No mach symbols referenced here, so the shim compiles on Linux.
- * Correctness holds by the callers' contract — 0 routes module_create and
- * the foreign-object checks to their safe fallback path. A future
- * process_vm_readv(2)-based probe can replace these bodies without
- * touching any caller. */
+/* ------------------------------------------------------------------ */
+/* gh #394: Linux faces for the fault-free foreign-object probe band.  */
+/* The gh #89 stubs below always answered 0 ("unreadable"), which made */
+/* apx_foreign_cpython_type classify EVERY candidate — including torch */
+/* THPDtypeType-shape foreign static type images — as NOT foreign on   */
+/* Linux. PyModule_AddType then skipped foreign_type_ready_and_add     */
+/* entirely: tp_dict (+0x108) stayed 0 and                            */
+/* addtype_foreign_static_populates_tp_dict failed deterministically   */
+/* on the ubuntu x86_64 runner (left: 0, right: 0; zero macOS repro).  */
+/* The Linux equivalent of vm_read_overwrite is process_vm_readv(2) —  */
+/* same process (vm self-read), EFAULT/ESRCH on unmapped ranges        */
+/* instead of a fault. build.rs defines _GNU_SOURCE so glibc's         */
+/* <sys/uio.h> declares it (clang >= 16 hard-errors on the implicit    */
+/* declaration under -std=c11 otherwise; the define is a no-op on      */
+/* Apple per the existing build.rs lineage audit).                     */
+/* ------------------------------------------------------------------ */
+#include <sys/uio.h>
+#include <sys/types.h>
+#include <unistd.h>
+/* gh #182 follow-up: the /proc/self/mem read-only-page fallback in
+ * apx_linux_range_readable (open/pread/close). */
+#include <fcntl.h>
+
+/* apx_cstr_plausible is defined later in this band (same layout as the
+   Apple band's forward declaration before apx_foreign_cpython_type). */
+int apx_cstr_plausible(const void *addr);
+
+/* 1 = the whole [addr, addr+len) range is readable (fault-free),
+ * 0 = any part is unmapped/unreadable. Same contract shape as the
+ * Apple band's vm_read_overwrite usage.
+ *
+ * gh #182 follow-up (the alloc-family red's true root): process_vm_readv
+ * ALONE does NOT satisfy this contract on modern kernels. The remote-iove
+ * self-read pins the remote pages with pin_user_pages_remote, and kernels
+ * refuse FOLL_FORCE without FOLL_WRITE for pinned GUP — a private
+ * READ-ONLY mapping (the program's rodata, where Rust byte-string
+ * literals like a foreign type's tp_name live) answers EFAULT even though
+ * the bytes are perfectly readable (verified live on linux/x86_64 6.x:
+ * rodata EFAULT 1..512B, stack/bss full success). macOS never sees this:
+ * vm_read_overwrite reads rodata like any mapped page. The divergence
+ * made apx_cstr_plausible answer 0 for rodata tp_names on Linux, so
+ * apx_foreign_cpython_type classified zero-family UNREADY static type
+ * images (ob_type == 0 -> the object probe already missed) as NOT
+ * foreign, PyModule_AddType fell to the in-process name route (which
+ * still returns 0!), and foreign_type_ready_and_add — the only writer
+ * of the tp_alloc@0x130 slot family — never ran:
+ * foreign_static_type_ready_seeds_alloc_family panicked tp_alloc == 0
+ * 3/3 on the ubuntu x86_64 runner while the sibling tp_dict pin passed
+ * (its image's ob_type is a large pointer -> the object probe fires on
+ * the writable stack image; it never walks rodata).
+ *
+ * Fallback: pread(2) on /proc/self/mem. The kernel services that read
+ * through access_remote_vm in the ptrace posture, which reads private
+ * read-only pages fault-free (unmapped ranges answer EIO/ENODEV, never
+ * fault). Open/close per call: the fallback fires only when the
+ * process_vm_readv fast path EFAULTed (rodata-shaped reads on the
+ * AddType/attr walks — tens of calls per classification), so the two
+ * extra syscalls are noise, and a per-call fd keeps the helper free of
+ * first-call static-init races under the parallel test binaries. */
+static int apx_linux_range_readable(const void *addr, size_t len) {
+    if ((uintptr_t)addr < 4096) {
+        return 0;
+    }
+    /* Fast path: remote-I/O form with riov = NULL-local — EFAULT on any
+     * unmapped byte of the range, full length on writable/shared memory.
+     * Covers the whole span with one remote iovec. */
+    struct iovec liov;
+    struct iovec riov;
+    liov.iov_base = (void *)(uintptr_t)addr;
+    liov.iov_len = len;
+    riov.iov_base = (void *)(uintptr_t)addr;
+    riov.iov_len = len;
+    ssize_t n = process_vm_readv(getpid(), &liov, 1, &riov, 1, 0);
+    if (n == (ssize_t)len) {
+        return 1;
+    }
+    /* Read-only-page fallback (see block comment): /proc/self/mem pread
+     * at the address-as-offset. Verdict byte-identical to the Apple
+     * face: full readable span -> 1, anything the kernel refuses -> 0. */
+    int fd = open("/proc/self/mem", O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    unsigned char sink[512];
+    if (len > sizeof(sink)) {
+        /* Bounded callers pass <= 296; refuse absurd spans rather than
+         * grow an unbounded stack buffer. */
+        close(fd);
+        return 0;
+    }
+    ssize_t got = pread(fd, sink, len, (off_t)(uintptr_t)addr);
+    close(fd);
+    return got == (ssize_t)len ? 1 : 0;
+}
+
+/* gh #89 contract (byte-identical verdicts to the Apple face): reads
+ * two words through the fault-free probe — a minted handle's ob_type
+ * is a tiny CeKind byte; a foreign static PyTypeObject's ob_type points
+ * at PyType_Type (a real address). */
 int apx_foreign_cpython_object(const void *obj) {
-    (void)obj;
+    if ((uintptr_t)obj < 4096) {
+        return 0;
+    }
+    unsigned char buf[32];
+    if (apx_linux_range_readable(obj, sizeof(buf)) != 1) {
+        return 0;
+    }
+    __builtin_memcpy(buf, obj, sizeof(buf));
+    unsigned long refcnt, ob_type;
+    __builtin_memcpy(&refcnt, buf, 8);
+    __builtin_memcpy(&ob_type, buf + 8, 8);
+    if (ob_type <= 0x11) {
+        return 0;
+    }
+    if (ob_type < 4096) {
+        return 0;
+    }
+    extern int apx_cell_word_is_ours(unsigned long);
+    if (apx_cell_word_is_ours(ob_type) == 1) {
+        return 0;
+    }
+    if (refcnt == 1 || refcnt == 0xffffffffUL || (refcnt >> 56) != 0) {
+        return 1;
+    }
     return 0;
 }
 
+/* The TYPE-shaped foreign probe: foreign TYPE iff (the object probe
+ * fires) OR (tp_name (+0x18) resolves to a plausible printable C
+ * string through the fault-free cstr probe). */
 int apx_foreign_cpython_type(const void *obj) {
-    (void)obj;
+    if ((uintptr_t)obj < 4096) {
+        return 0;
+    }
+    if (apx_foreign_cpython_object(obj) == 1) {
+        return 1;
+    }
+    unsigned char buf[296];
+    if (apx_linux_range_readable(obj, sizeof(buf)) != 1) {
+        return 0;
+    }
+    unsigned long tp_name;
+    __builtin_memcpy(&tp_name, (const unsigned char *)obj + 0x18, 8);
+    if (tp_name < 4096) {
+        return 0;
+    }
+    if (apx_cstr_plausible((const void *)(uintptr_t)tp_name) == 1) {
+        return 1;
+    }
     return 0;
 }
 
 int apx_cstr_plausible(const void *addr) {
-    (void)addr;
+    if ((uintptr_t)addr < 4096) {
+        return 0;
+    }
+    unsigned char buf[256];
+    if (apx_linux_range_readable(addr, sizeof(buf)) != 1) {
+        return 0;
+    }
+    __builtin_memcpy(buf, addr, sizeof(buf));
+    unsigned char first = buf[0];
+    if (first < 0x20 || first > 0x7E) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(buf) && i < 255; i++) {
+        unsigned char b = buf[i];
+        if (b == 0) {
+            return 1;
+        }
+        if (b < 0x20 || b > 0x7E) {
+            return 0;
+        }
+    }
     return 0;
 }
 
 void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
-    (void)addr;
-    (void)out;
-    if (ok) {
-        *ok = 0;
+    *ok = 0;
+    if (addr < 4096) {
+        return;
     }
+    unsigned char b = 0;
+    if (apx_linux_range_readable((const void *)(uintptr_t)addr, 1) != 1) {
+        return;
+    }
+    b = *(const unsigned char *)(uintptr_t)addr;
+    if (out) {
+        *out = b;
+    }
+    *ok = 1;
 }
 
 #endif /* __APPLE__ */
@@ -691,30 +867,30 @@ PyObject *PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kw,
                                       const char *fmt, char **keywords,
                                       ...);
 
-static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
+static PyObject *apx_parse_one(char code, PyObject *item, va_list ap) {
     switch (code) {
     case 'O': {
-        PyObject **out = va_arg(*ap, PyObject **);
+        PyObject **out = va_arg(ap, PyObject **);
         *out = item;
         Py_RETURN_NONE;
     }
     case 'i':
     case 'l': {
-        long *out = va_arg(*ap, long *);
+        long *out = va_arg(ap, long *);
         long v = PyLong_AsLong(item);
         if (v == -1 && PyErr_Occurred()) return NULL;
         *out = v;
         Py_RETURN_NONE;
     }
     case 'n': {
-        Py_ssize_t *out = va_arg(*ap, Py_ssize_t *);
+        Py_ssize_t *out = va_arg(ap, Py_ssize_t *);
         long long v = PyLong_AsLongLong(item);
         if (v == -1 && PyErr_Occurred()) return NULL;
         *out = (Py_ssize_t)v;
         Py_RETURN_NONE;
     }
     case 'd': {
-        double *out = va_arg(*ap, double *);
+        double *out = va_arg(ap, double *);
         double v = PyFloat_AsDouble(item);
         if (v != v && PyErr_Occurred()) return NULL;
         *out = v;
@@ -723,7 +899,7 @@ static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
     case 's':
     case 'S':
     case 'U': {
-        char **out = va_arg(*ap, char **);
+        char **out = va_arg(ap, char **);
         Py_ssize_t size = 0;
         const char *s = PyUnicode_AsUTF8AndSize(item, &size);
         if (!s) return NULL;
@@ -772,8 +948,9 @@ static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
         }
         PyObject *item = PyTuple_GetItem(args, i);
         if (!item) return 0;
-        /* apx_parse_one consumes from the va_list via pointer. */
-        if (!apx_parse_one(c, item, &ap)) return 0;
+        /* apx_parse_one consumes from the va_list (by-value copy;
+           the walk advances monotonically so caller copies suffice). */
+        if (!apx_parse_one(c, item, ap)) return 0;
     }
     return 1;
 }
@@ -1103,6 +1280,12 @@ static PyObject *apx_build_list(const char **p, va_list *ap) {
     return l;
 }
 
+/* gh #404: `ap` is a POINTER — arm64/Linux pass va_list as a struct, so
+   the old by-value form handed every call a COPY of the cursor and the
+   va_arg advance was LOST: every tuple item re-read the FIRST vararg
+   slot ('(s,i)',"x",5 built Int::Big(low32 of the char* pointer) in the
+   %d slot — the uninitialized-looking garbage the issue reports).
+   Pointer-passing makes the caller's cursor advance across items. */
 static PyObject *apx_build_one(const char **p, va_list *ap) {
     switch (**p) {
     case 'i':

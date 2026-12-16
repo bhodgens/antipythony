@@ -6,13 +6,60 @@
 //! beyond the fixed-width scalar formats. Wire formats: big-endian default
 //! (`>`/`!`/`@`/`=`), `<` little-endian; scalars b/B/h/H/i/I/l/L/q/Q/?/x.
 
+use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Tuple, Value};
 
-use crate::builtins_modules::{finish, new_module, raise, s};
+use crate::builtins_modules::{finish, marker, new_module, ns_const, raise, s};
+/// gh #316: CPython 3.14.7 struct.__doc__ (byte-exact module docstring).
+const STRUCT_DOC: &str = "Functions to convert between Python values and C structs.
+Python bytes objects are used to hold the data representing the C struct.
+The format string (explained below) describes the layout of data
+in the C struct.
+
+The optional first format char indicates byte order, size and alignment:
+  @: native order, size & alignment (default)
+  =: native order, std. size & alignment
+  <: little-endian, std. size & alignment
+  >: big-endian, std. size & alignment
+  !: same as >
+
+The remaining characters indicate types of args and must match exactly;
+these can be preceded by a decimal repeat count:
+  x: pad byte (no data); c: char; b: signed byte; B: unsigned byte;
+  ?: _Bool; h: short; H: unsigned short; i: int; I: unsigned int;
+  l: long; L: unsigned long; q: long long; Q: unsigned long long;
+  f: float; d: double; e: half-float;
+  F: float complex; D: double complex.
+Special cases (preceding decimal count indicates length):
+  s: byte string (array of char); p: Pascal string (with count byte).
+Special cases (only available in native format):
+  n: ssize_t; N: size_t;
+  P: an integer type that is wide enough to hold a pointer.
+Whitespace between formats is ignored.
+
+The variable struct.error is an exception raised on errors.
+";
 
 pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("struct");
+    // gh #316 face: the C-module functions are builtin_function_or_method
+    // faces (cfn markers); __all__ + __doc__ carry CPython's byte-exact
+    // module identity surface.
+    ns_const(&ns, "__doc__", s(STRUCT_DOC));
+    let _ = ns.set(
+        s("__all__"),
+        Value::List(ap_obj::value::PyList::from_vec(vec![
+            s("calcsize"),
+            s("pack"),
+            s("pack_into"),
+            s("unpack"),
+            s("unpack_from"),
+            s("iter_unpack"),
+            s("Struct"),
+            s("error"),
+        ])),
+    );
     for n in [
         "pack",
         "unpack",
@@ -20,12 +67,24 @@ pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
         "pack_into",
         "unpack_from",
         "iter_unpack",
-        "Struct",
     ] {
-        let _ = ns.set(
-            s(n),
-            crate::builtins_modules::marker(&format!("struct.{n}")),
-        );
+        crate::builtins_modules::cfn_ext(&ns, "struct", "_struct", n);
+    }
+    // gh #316: struct._clearcache (CPython 3.14 face) — accept-and-discard
+    // (the v0 codecs have no internal cache to clear).
+    crate::builtins_modules::cfn_ext(&ns, "struct", "_struct", "_clearcache");
+    {
+        let st = marker("struct.Struct");
+        // gh #316 class face: __module__ == "_struct" (CPython), __qualname__
+        // == "Struct"; type()/repr faces live in builtin_type/object.rs.
+        if let Value::Obj(o) = &st {
+            let _ = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new("__module__")), s("_struct"));
+        }
+        let _ = ns.set(s("Struct"), st);
     }
     let _ = ns.set(
         s("error"),
@@ -43,6 +102,11 @@ pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
 
 /// Entry from call_native("struct", ...) AND from the module markers.
 pub(crate) fn call_struct(name: &str, args: &[Value]) -> Option<crate::builtins_modules::BResult> {
+    // gh #316: _clearcache takes no args and clears nothing in the v0
+    // engine — handle before the fmt-arg coercion.
+    if name.rsplit('.').next() == Some("_clearcache") {
+        return Some(Ok(Value::None));
+    }
     // Module-level functions take fmt first; instance methods carry the
     // Opaque self (attrs `<fmt>`) first.
     let (fmt, rest): (String, &[Value]) = match args.first() {
@@ -85,6 +149,11 @@ pub(crate) fn call_struct(name: &str, args: &[Value]) -> Option<crate::builtins_
         name,
         "calcsize" | "pack" | "unpack" | "pack_into" | "unpack_from" | "iter_unpack"
     ) {
+        // gh #316: _clearcache is accept-and-discard (no internal format
+        // cache in the v0 engine).
+        if name == "_clearcache" {
+            return Some(Ok(Value::None));
+        }
         return None;
     }
     let r: crate::builtins_modules::BResult = (|| -> crate::builtins_modules::BResult {
@@ -250,15 +319,21 @@ fn unpack_bytes(fmt: &str, data: &[u8]) -> BResultV<Value> {
 }
 
 fn strip_order(fmt: &str) -> (&str, bool) {
+    // Second element = STANDARD size mode (CPython: '<', '=', '>' and '!'
+    // switch every code to its STANDARD size — calcsize("<l") == 4 while
+    // calcsize("l"/"@l") == 8 on LP64; gh #335 wave.py struct.pack('<L4s…')
+    // died on the 8-byte native 'L').
     if let Some(rest) = fmt.strip_prefix('<') {
         (rest, true)
+    } else if fmt.starts_with('=') || fmt.starts_with('>') || fmt.starts_with('!') {
+        (fmt.trim_start_matches(['=', '>', '!']), true)
     } else {
-        (fmt.trim_start_matches(['@', '=', '>', '!']), false)
+        (fmt.trim_start_matches('@'), false)
     }
 }
 
 fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
-    let (f, _) = strip_order(fmt);
+    let (f, std_size) = strip_order(fmt);
     let mut total = 0usize;
     let mut chars = f.chars().peekable();
     loop {
@@ -290,8 +365,26 @@ fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
         let unit = match c {
             'x' | 'b' | 'B' | 'c' | '?' => 1usize,
             'h' | 'H' => 2,
-            'i' | 'I' | 'l' | 'L' | 'f' => 4,
+            // gh #344 (host-truth fix): on darwin/arm64 (LP64) `long` is 8
+            // bytes NATIVE (no prefix or '@') — the CPython oracle pins
+            // calcsize("l"/"L") == 8 and the vendored ctypes
+            // _check_size(c_long) asserts against it. STANDARD byte-order
+            // prefixes ('<'/'='/'>'/'!') use the 4-byte standard size
+            // (gh #335: wave.py struct.pack('<L4s…')).
+            'l' | 'L' => {
+                if std_size {
+                    4
+                } else {
+                    8
+                }
+            }
+            'i' | 'I' | 'f' => 4,
             'q' | 'Q' | 'd' | 'n' | 'N' => 8,
+            // gh #344: the ctypes complex codes (ctypes.c_double_complex's
+            // _check_size asserts calcsize("D") == 16 vs the CPython oracle).
+            'D' => 16,
+            'F' => 8,
+            'G' => 32,
             // T1-d (zipfile): 's' (bytes) and 'p' (pascal string) count
             // toward the size with their repeat count.
             's' | 'p' => 1, // repeat count in `count` handles the size
@@ -309,11 +402,20 @@ fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
     Ok(Value::Int(ap_obj::Int::from_i64(total as i64)))
 }
 
-fn scalar_width(c: char) -> Option<usize> {
+fn scalar_width(c: char, std_size: bool) -> Option<usize> {
     match c {
         'b' | 'B' | '?' | 'c' => Some(1usize),
         'h' | 'H' => Some(2),
-        'i' | 'I' | 'l' | 'L' | 'f' => Some(4),
+        // gh #344: LP64 darwin/arm64 — long is 8 (CPython oracle calcsize).
+        // gh #335: '<'/'='/'>'/'!' switch to STANDARD sizes — 'l'/'L' are 4.
+        'l' | 'L' => {
+            if std_size {
+                Some(4)
+            } else {
+                Some(8)
+            }
+        }
+        'i' | 'I' | 'f' => Some(4),
         'q' | 'Q' | 'd' | 'n' | 'N' => Some(8),
         _ => None,
     }
@@ -342,6 +444,42 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
         } else {
             count_str.parse().unwrap_or(1)
         };
+        // gh #325: 's' (bytes) / 'p' (pascal string) consume ONE value for
+        // the whole repeat count (the count IS the field size) — they must
+        // NOT sit inside the per-repeat loop below, which would consume
+        // `count` arguments (zipfile's len(filename) int landed in the
+        // 's' slot: TypeError "required argument is not a bytes-like").
+        if c == 's' || c == 'p' {
+            let payload: Vec<u8> = match vals.get(vi) {
+                Some(Value::Bytes(b)) => b.iter().cloned().collect(),
+                Some(Value::Str(st)) => st.as_str().bytes().collect(),
+                None => Vec::new(),
+                Some(other) => {
+                    let tn = other.type_name().to_string();
+                    return Err(raise(
+                        "TypeError",
+                        format!("required argument is not a bytes-like object: got {tn}"),
+                    ));
+                }
+            };
+            vi += 1;
+            if c == 's' {
+                // CPython: pad with NUL on the right, truncate on the right
+                // ("4s" of b'PK' -> b'PK\0\0'; "4s" of b'abcde' -> b'abcd').
+                let mut field = payload;
+                field.resize(count, 0);
+                out.extend_from_slice(&field[..count]);
+            } else {
+                // 'p': first byte stores the length (min(count-1, len)),
+                // then that many payload bytes, then pad with NUL.
+                let n = count.saturating_sub(1).min(payload.len());
+                let mut field = vec![n as u8];
+                field.extend_from_slice(&payload[..n]);
+                field.resize(count, 0);
+                out.extend_from_slice(&field);
+            }
+            continue;
+        }
         for _ in 0..count {
             match c {
                 'x' => out.push(0),
@@ -378,7 +516,7 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                     }
                 }
                 _ => {
-                    let width = match scalar_width(c) {
+                    let width = match scalar_width(c, little) {
                         Some(w) => w,
                         None => {
                             // Issue #4 (umbrella): CPython wording.
@@ -491,12 +629,33 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
         } else {
             count_str.parse().unwrap_or(1)
         };
+        // gh #325: 's' unpacks `count` bytes verbatim; 'p' reads the
+        // length byte then that many payload bytes (padded to count-1).
+        // ONE value per format spec — handled OUTSIDE the per-count loop
+        // (the repeat count is the byte width, not a repeat).
+        if c == 's' || c == 'p' {
+            if off + count > data.len() {
+                return Err(raise("struct.error", "unpack buffer too short"));
+            }
+            let field = &data[off..off + count];
+            off += count;
+            let v: Value = if c == 's' {
+                Value::Bytes(Gc::new(field.to_vec()))
+            } else {
+                // 'p': first byte is the length prefix.
+                let n = field.first().copied().unwrap_or(0) as usize;
+                let n = n.min(count.saturating_sub(1));
+                Value::Bytes(Gc::new(field[1..1 + n].to_vec()))
+            };
+            out.push(v);
+            continue;
+        }
         for _ in 0..count {
             if c == 'x' {
                 off += 1;
                 continue;
             }
-            let width = match scalar_width(c) {
+            let width = match scalar_width(c, little) {
                 Some(w) => w,
                 None => {
                     // Issue #4 (umbrella): CPython wording.
@@ -579,7 +738,62 @@ pub(crate) fn struct_ctor(args: &[Value]) -> Option<crate::builtins_modules::BRe
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "struct.Struct");
     {
         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = attrs.set(s("<fmt>"), Value::Str(PyString::new(fmt)));
+        let _ = attrs.set(s("<fmt>"), Value::Str(PyString::new(fmt.clone())));
+        // gh #316 (Struct class face): park a REAL "Struct" TypeRef on the
+        // instance (class_ref) — type(st)/st.__class__/type_of consult it
+        // the same way stream Opaques do (CPython: type(Struct('<iH')) is
+        // _struct.Struct, __name__ "Struct", __module__ "_struct").
+        if let Some(interp) = crate::builtins_modules::current_interp() {
+            thread_local! {
+                static STRUCT_TY: std::cell::RefCell<Option<std::sync::Arc<ap_obj::classes::TypeObject>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let ty = STRUCT_TY.with(|c| {
+                let mut b = c.borrow_mut();
+                if b.is_none() {
+                    let t = ap_obj::classes::TypeObject::create(
+                        "Struct".to_string(),
+                        "Struct".to_string(),
+                        vec![crate::classes::object_class(&interp)],
+                        PyDict::new(),
+                        ap_obj::classes::TypeFlags::default(),
+                        None,
+                    )
+                    .expect("Struct class mro");
+                    let _ = t.dict.set(
+                        Value::Str(PyString::new("__module__")),
+                        Value::Str(PyString::new("_struct")),
+                    );
+                    // CPython reprs the class <class '_struct.Struct'> —
+                    // mint the class VALUE now (set-once back-pointer) and
+                    // park the repr on it.
+                    let cv = ap_obj::classes::make_class_value(t.clone());
+                    if let Value::Obj(cvo) = &cv {
+                        *cvo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some("<class '_struct.Struct'>".to_string());
+                    }
+                    *b = Some(t);
+                }
+                b.clone().unwrap()
+            });
+            *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(ty);
+        }
+        // CPython-exact repr `Struct('<iH>')` — park it on the instance so
+        // the default object repr never leaks.
+        let fmt_disp = fmt
+            .chars()
+            .flat_map(|c| {
+                // CPython reprs the format via Python str repr (single
+                // quotes; escape backslash and quote).
+                match c {
+                    '\\' => vec!['\\', '\\'],
+                    '\'' => vec!['\\', '\''],
+                    other => vec![other],
+                }
+            })
+            .collect::<String>();
+        *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(format!("Struct('{fmt_disp}')"));
     }
     Some(Ok(Value::Obj(o)))
 }

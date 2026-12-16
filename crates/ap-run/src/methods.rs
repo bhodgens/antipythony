@@ -7,6 +7,7 @@ use crate::exc_hier::ExceptionValue;
 use crate::frame::Interpreter;
 use crate::Flow;
 
+use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
@@ -392,6 +393,54 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             Ok(Value::Tuple(Gc::new(Tuple(out))))
         }
         (Value::Dict(d), _) => {
+            // TIER-ROUTE R1 VERDICT (gh #358/#359): the (Dict, Str) terminal
+            // route was BUILT AND MEASURED here and REGRESSED the lane —
+            // both candidate terminals (get_str_decidable, then the
+            // mono-key probe_cache_get_hashed route the JIT seam rides)
+            // ran 0.886-0.902x vs the generic body across 12+ interleaved
+            // A/B legs on every str shape (32k distinct keys AND the
+            // mono-cache's served 256-key repeated shape). The generic
+            // body below is already the cheapest landed route for Str
+            // queries (py_hash's on-object cache + one guard-safe probe
+            // beat both terminals' extra machinery: the &str memo's
+            // HashMap lookup, the ladder tick + stamp + row-miss
+            // double-walk). Route verdict per the brief: KEPT TREE (the
+            // generic body), arm REMOVED, no dead knob left. The residual
+            // str-row gap is the bytecode opcode -> subscript_get hop +
+            // probe (emitter-scale inline work — PC campaign class).
+            // TIER-ROUTE R3 (gh #358/#359): the (Dict, i64-band Int) arm
+            // — TREE-tier parity with the bytecode loop's landed A1 arm.
+            // Every non-promoted caller (module-level code, cold paths,
+            // tree-fallback bodies) pays the generic probe below with a
+            // per-candidate BigUint deep clone on the p09 ~7/8 Big-key
+            // domain. `get_i64_raw_arm` answers with pure payload
+            // arithmetic. Semantics: an Int key is always hashable (no
+            // unhashable path to reproduce); hash rides the exact
+            // `hash_i64` band logic; hit = value verbatim; DEFINITIVE
+            // miss = the identical KeyError payload (the key object);
+            // ABSTAIN (undecidable entry class per #172/#175, kill-switch
+            // off, contended try_lock) = fall through to the generic body
+            // UNCHANGED. Kill-switch: rides APX_DICT_BC_I64 (the shared
+            // A1/B1/R3 A/B surface, default ON).
+            if crate::bytecode_interp::bc_i64_arm_enabled() {
+                if let Value::Int(i) = &key {
+                    if let Some(raw) = i.to_i64() {
+                        if raw < ap_obj::int::SMI_MIN || raw > ap_obj::int::SMI_MAX {
+                            let h = ap_obj::hash::hash_i64(raw) as u64;
+                            match d.get_i64_raw_arm(raw, h) {
+                                Ok(Some(v)) => return Ok(v),
+                                Ok(None) => {
+                                    return Err(Flow::Raise(ExceptionValue::new(
+                                        "KeyError",
+                                        vec![key.clone()],
+                                    )));
+                                }
+                                Err(()) => {}
+                            }
+                        }
+                    }
+                }
+            }
             // Unhashable lookup keys raise the dict-key phrasing (V043):
             // outer key type + the offending member type (CPython scans
             // tuples for the first unhashable element).
@@ -412,13 +461,23 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     ));
                 }
             };
-            // Identity-before-equality for NaN keys (V053): floats are
-            // inline copies in our Value repr, so object identity is
-            // unobservable — any stored NaN key answers a NaN lookup.
-            // Documented approximation (same variable in the corpus).
+            // gh #392: identity-before-equality for NaN keys — CPython's
+            // lookdict pointer terminal, anchor form. A NaN key lookup
+            // answers ONLY the entry whose key anchors the SAME token
+            // (anchor equality; per the registry's bits-key contract on
+            // `anchor_of_nan`, same-bit-pattern NaNs are one anchor —
+            // the runtime's object-identity precision for inline floats).
+            // A NaN with a DIFFERENT bit pattern falls through and raises
+            // KeyError via the get_hashed miss below (values_eq's Float
+            // arm answers false for every NaN pair). V053's
+            // any-NaN-matches-any-NaN approximation is retired.
             if matches!(key, Value::Float(f) if f.is_nan()) {
                 for (k, v) in d.items() {
-                    if matches!(k, Value::Float(f) if f.is_nan()) {
+                    if let Some((ka, qa)) = ap_obj::dict::nan_identity_pair(&k, key) {
+                        if ka == qa {
+                            return Ok(v);
+                        }
+                    } else if crate::interp::value_is_pub(&k, key) {
                         return Ok(v);
                     }
                 }
@@ -1346,7 +1405,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     match d.get(key) {
                         Some(v) => return Ok(v),
                         None => {
-                            return Err(raise("KeyError", format!("{:?}", key)));
+                            // gh #384: bare-object payload (CPython args[0]
+                            // IS the key; {key:?} minted Rust Debug text).
+                            return Err(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![key.clone()],
+                            )));
                         }
                     }
                 }
@@ -1369,7 +1433,11 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     match d.get(key) {
                         Some(v) => return Ok(v),
                         None => {
-                            return Err(raise("KeyError", format!("{:?}", key)));
+                            // gh #384: bare-object payload.
+                            return Err(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![key.clone()],
+                            )));
                         }
                     }
                 }
@@ -1563,26 +1631,47 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
             Ok(())
         }
         Value::Dict(d) => {
-            // Unhashable key: exact dict-key TypeError (V043/V046 phrasing).
-            if let Err(e) = ap_obj::ops::hash(key) {
-                return Err(Flow::Raise(
-                    ExceptionValue::msg(
+            // gh #358/#359 dict-floor C1: hash ONCE. The arm previously paid
+            // `contains_key` (a full `hash_of` + guard-safe probe) and then
+            // `set` (another `hash_of` + probe) — two hashes and two probe
+            // walks per store on the dict-comp/StoreSubscript hot shape.
+            // `ap_obj::ops::hash` IS `hash::py_hash` (ops.rs:802) — the
+            // exact function `contains_key`/`set` run internally via
+            // `Self::hash_of` — and `contains_hashed`/`set_hashed` are
+            // the exact guard-safe faces those callers route into, so
+            // the observable sequence (watch-event decision probe, insert
+            // probe, epoch bump, watcher event) is byte-identical with
+            // the redundant hash/probe pair removed. Unhashable key: the
+            // hash attempt errs BEFORE any probe or watcher fire (the old
+            // first-call failure point), and the arm re-raises the
+            // V043/V046-exact TypeError the old body minted (`ops::hash`'s
+            // own PyException carries the bare `hash()` phrasing, which
+            // is a DIFFERENT byte string — the V043 text is owned here,
+            // exactly as it was pre-C1).
+            let h = match ap_obj::ops::hash(key) {
+                Ok(h) => h,
+                Err(_) => {
+                    // V043 exact: outer = the key's own type (bytearray face
+                    // via key_type_name), inner = the FIRST unhashable
+                    // member for tuple/list keys — the same scan the
+                    // subscript_get Dict arm runs. (The pre-C1 body minted
+                    // outer twice here — a tuple-with-list STORE key read
+                    // `unhashable type: 'tuple'` vs the pinned inner
+                    // 'list'; C1 preserved that text verbatim, this
+                    // tier-route leaf re-ran the corpus pin and caught it.)
+                    let outer = key_type_name(key);
+                    let inner = first_unhashable_type(key).unwrap_or_else(|| outer.clone());
+                    return Err(Flow::Raise(ExceptionValue::msg(
                         "TypeError",
                         format!(
                             "cannot use '{}' as a dict key (unhashable type: '{}')",
-                            key_type_name(key),
-                            key_type_name(key)
+                            outer, inner
                         ),
-                    )
-                    .tap(|_| {
-                        let _ = e;
-                    }),
-                ));
-            }
-            // Plan 10 S2 slice 3: watcher events ride the store chokepoint
-            // (present/absent decides MODIFIED vs ADDED).
-            let existed = d.contains_key(key);
-            d.set(key.clone(), v.clone()).map_err(Flow::from_py)?;
+                    )));
+                }
+            };
+            let existed = d.contains_hashed(key, h as u64);
+            d.set_hashed(key.clone(), v.clone(), h as u64);
             crate::weakrefs::fire_dict_watch(obj, Some(key), Some(&v), if existed { 1 } else { 0 });
             Ok(())
         }
@@ -1667,7 +1756,9 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                 }
                 if crate::classes::is_dict_derived(&t) {
                     if let Some(d) = crate::classes::dict_backing(obj) {
-                        return d.set(key.clone(), v).map_err(Flow::from_py);
+                        // gh #392: dict-derived instance backing store —
+                        // NaN-anchored form (binds the anchor pre-probe).
+                        return d.set_nan_anchored(key.clone(), v).map_err(Flow::from_py);
                     }
                 }
             }
@@ -2105,6 +2196,22 @@ pub fn call_method_kw(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<MResult> {
+    // gh #311: bytes/str translate(table, /, delete=b'') — the shlex quote
+    // fast path calls `s.encode().translate(None, delete=safe_chars)`; the
+    // kwargs previously fell through call_method (positional-only) and
+    // `delete` was silently IGNORED (every string got quoted). Merge the
+    // delete kwarg positionally.
+    if name == "translate" && matches!(obj, Value::Bytes(_) | Value::Str(_)) && !kwargs.is_empty() {
+        let mut merged: Vec<Value> = args.to_vec();
+        for (k, v) in kwargs {
+            if k == "delete" {
+                merged.push(v.clone());
+            }
+            // CPython translate() has no other kwargs: an unknown kw would
+            // raise TypeError; v0 posture keeps ignoring extras.
+        }
+        return call_method(interp, obj, name, &merged);
+    }
     if kwargs.is_empty() || !matches!(name, "decode" | "encode") {
         return call_method(interp, obj, name, args);
     }
@@ -2141,6 +2248,139 @@ pub fn call_method(
         }
     }
     let r: Option<MResult> = match (obj, name) {
+        // gh #331/#343 (http.cookies BaseCookie, concurrent.futures band):
+        // dict.__setitem__/__getitem__/__delitem__/get called UNBOUND with a
+        // dict-SUBCLASS instance receiver (cookies.py's `M = self[key]` after
+        // `dict.__setitem__(self, key, M)`). The (Value::Dict, name) arms
+        // below only match a plain dict payload; a UserInstance receiver fell
+        // through every arm and the write silently no-op'd. Route through the
+        // instance's __ap_dict__ backing (the same store d[k]=v uses).
+        (
+            Value::Obj(o),
+            "__setitem__" | "__getitem__" | "__delitem__" | "get" | "setdefault",
+        ) if o.kind == ap_obj::ObjKind::UserInstance => {
+            let has_dict_base = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .map(|t| {
+                    t.mro
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .any(|m| m.name == "dict")
+                })
+                .unwrap_or(false);
+            if has_dict_base {
+                if let Some(d) = crate::classes::dict_backing(obj) {
+                    // gh #333: the UNBOUND form (dict.__getitem__(d, k) —
+                    // logging.config's ConvertingDict.__getitem__) carries
+                    // the receiver in args[0] AND the receiver param —
+                    // one_arg then read the receiver as the key and the
+                    // lookup KeyError'd on the instance. Shape-disambiguate:
+                    // unbound getitem/delitem = 2 args, setitem = 3.
+                    let unbound = match name {
+                        "__setitem__" => args.len() >= 3,
+                        "__getitem__" | "__delitem__" => args.len() >= 2,
+                        _ => false,
+                    };
+                    let args_eff: &[Value] = if unbound { &args[1..] } else { args };
+                    let k = one_arg(args_eff)?.clone();
+                    match name {
+                        "__setitem__" => {
+                            let v = args.get(1).cloned().unwrap_or(Value::None);
+                            let existed = d.contains_key(&k);
+                            d.set(k.clone(), v.clone()).map_err(Flow::from_py).ok();
+                            crate::weakrefs::fire_dict_watch(
+                                &Value::Dict(d.clone()),
+                                Some(&k),
+                                Some(&v),
+                                if existed { 1 } else { 0 },
+                            );
+                            Some(Ok(Value::None))
+                        }
+                        // gh #384: bare-object KeyError payloads (the
+                        // {k:?} mint produced the Rust Debug text).
+                        "__getitem__" => match d.get(&k) {
+                            Some(v) => Some(Ok(v)),
+                            None => Some(Err(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![k.clone()],
+                            )))),
+                        },
+                        "__delitem__" => {
+                            let gone = d.pop(&k);
+                            if gone.is_some() {
+                                crate::weakrefs::fire_dict_watch(
+                                    &Value::Dict(d.clone()),
+                                    Some(&k),
+                                    None,
+                                    2,
+                                );
+                                Some(Ok(Value::None))
+                            } else {
+                                Some(Err(Flow::Raise(ExceptionValue::new(
+                                    "KeyError",
+                                    vec![k.clone()],
+                                ))))
+                            }
+                        }
+                        "get" => {
+                            let dv = args.get(1).cloned().unwrap_or(Value::None);
+                            Some(Ok(d.get(&k).unwrap_or(dv)))
+                        }
+                        _ => {
+                            let dv = args.get(1).cloned().unwrap_or(Value::None);
+                            if let Some(v) = d.get(&k) {
+                                Some(Ok(v))
+                            } else {
+                                d.set(k.clone(), dv.clone()).map_err(Flow::from_py).ok();
+                                Some(Ok(dv))
+                            }
+                        }
+                    }
+                } else {
+                    // dict-derived instance with no backing dict yet: treat
+                    // as an empty dict for reads, seed one for writes.
+                    match name {
+                        "__getitem__" | "__delitem__" => {
+                            let kk = one_arg(args)?.clone();
+                            // gh #384: bare-object payload.
+                            Some(Err(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![kk],
+                            ))))
+                        }
+                        "get" => Some(Ok(args.get(1).cloned().unwrap_or(Value::None))),
+                        _ => {
+                            let d = PyDict::new();
+                            let k = one_arg(args)?.clone();
+                            let v = args.get(1).cloned().unwrap_or(Value::None);
+                            let _ = d.set(k, v.clone());
+                            if let Value::Obj(o2) = obj {
+                                let _ = o2
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .set(
+                                        Value::Str(PyString::new("__ap_dict__")),
+                                        Value::Dict(d),
+                                    );
+                            }
+                            if name == "__setitem__" {
+                                Some(Ok(Value::None))
+                            } else {
+                                Some(Ok(v))
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        }
         // fix_bytes: bytes method surface routes through
         // call_builtin_values' pybytes arms (find/count/replace/split/...).
         (Value::Bytes(_), "find")
@@ -2243,9 +2483,24 @@ pub fn call_method(
                 // (index + type_name message) is identical.
                 let mut total = 0usize;
                 let mut all_ascii = s.is_ascii();
+                let mut lone: Option<&Gc<PyString>> = None;
                 for (n, p) in items.iter().enumerate() {
                     match p {
                         Value::Str(x) => {
+                            // gh #366 (J2): single-piece join — CPython's
+                            // str_join returns the lone piece ITSELF
+                            // (PyUnicode_JoinUnicode: seqlen == 1 ->
+                            // return the item with a refcount bump, no
+                            // copy, no new object). Mirror the identity:
+                            // only fire when the separator contributes
+                            // zero pieces besides the one (total is the
+                            // item's own length), and the piece is a
+                            // plain str (a str-subclass item goes through
+                            // the copy like CPython's exact-unicode
+                            // check: _PyUnicode_GetExactChecked → copy).
+                            if n == 0 {
+                                lone = Some(x);
+                            }
                             total += x.as_bytes().len();
                             all_ascii &= x.is_ascii();
                         }
@@ -2259,6 +2514,16 @@ pub fn call_method(
                                 ),
                             )));
                         }
+                    }
+                }
+                // J2 early-return: exactly one item, plain str — return
+                // the same Value (identity preserved, `r is item`), no
+                // writer pass, no mint. CPython quirk preserved: a
+                // non-empty separator with a 1-item list still returns
+                // the item alone (the separator never appears).
+                if items.len() == 1 {
+                    if let Some(x) = lone {
+                        return Some(Ok(Value::Str(x.clone())));
                     }
                 }
                 return Some(Ok(str_join_writer_items(s, &items, total, all_ascii)));
@@ -3015,12 +3280,47 @@ pub fn call_method(
         // `dict.__setitem__(self, ...)` unbound calls; plain dict values
         // also need the method surface for `d.__setitem__` attr reads.
         (Value::Dict(d), "__setitem__") => {
-            let k = one_arg(args)?.clone();
-            let v = args.get(1).cloned().unwrap_or(Value::None);
+            // gh #331/#343: the TYPE-face `dict.__setitem__` marker binds an
+            // empty orphan dict as its __self__ (interned-type method face);
+            // the unbound CPython form `dict.__setitem__(receiver, key, val)`
+            // arrives here with args[0] = the REAL receiver. When args[0] is
+            // a dict payload or a dict-derived instance NOT identical to the
+            // bound self, re-point at it (3-arg unbound shape). The plain
+            // bound shape `d.__setitem__(k, v)` keeps the 2-arg path below.
+            let d = match args.first() {
+                Some(Value::Dict(od)) if args.len() >= 3 && !std::sync::Arc::ptr_eq(od, d) => {
+                    od.clone()
+                }
+                Some(Value::Obj(io))
+                    if args.len() >= 3
+                        && io.kind == ap_obj::ObjKind::UserInstance =>
+                {
+                    match crate::classes::dict_backing(&args[0]) {
+                        Some(bd) => bd,
+                        None => d.clone(),
+                    }
+                }
+                _ => d.clone(),
+            };
+            // Unbound 3-arg shape: key/val are args[1]/args[2]; bound 2-arg
+            // shape keeps one_arg/args[1].
+            let (k, v) = if args.len() >= 3 {
+                (
+                    args.get(1).cloned().unwrap_or(Value::None),
+                    args.get(2).cloned().unwrap_or(Value::None),
+                )
+            } else {
+                (
+                    one_arg(args)?.clone(),
+                    args.get(1).cloned().unwrap_or(Value::None),
+                )
+            };
             // Plan 10 S2 slice 3: watcher events ride the dict-mutation
             // chokepoint (present/absent decides MODIFIED vs ADDED).
+            // gh #392: the NaN-anchored store binds the anchor BEFORE the
+            // probe (see PyDict::set_nan_anchored).
             let existed = d.contains_key(&k);
-            d.set(k.clone(), v.clone()).map_err(Flow::from_py).ok();
+            d.set_nan_anchored(k.clone(), v.clone()).map_err(Flow::from_py).ok();
             crate::weakrefs::fire_dict_watch(
                 &Value::Dict(d.clone()),
                 Some(&k),
@@ -3137,11 +3437,109 @@ pub fn call_method(
         // the receiver; calling it needs a call arm. CPython: dict.__len__
         // is the same slot len() uses.
         (Value::Dict(d), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(d.len() as i64)))),
+        // gh #333: the UNBOUND descriptor form — dict.__getitem__(d, k)
+        // binds the dict TYPE as the receiver (see the interp descriptor
+        // arm); the REAL dict rides args[0].
+        // gh #380: this is the CLASS of call sites, not one name —
+        // gh #331/gh #333 landed __getitem__ alone and the sibling unbound
+        // dict.__setitem__/__delitem__/__contains__ fetches still died
+        // ('NoneType' object is not callable / silently no-op'd) for
+        // dict-SUBCLASS receivers (SimpleCookie.__set does
+        // dict.__setitem__(self, key, M)). One arm answers the whole
+        // family: receiver = args[0], backing via dict_backing (which
+        // accepts a plain Dict payload AND a UserInstance __ap_dict__).
+        (
+            Value::Obj(o),
+            "__getitem__" | "__setitem__" | "__delitem__" | "__contains__",
+        )
+            if o.kind == ap_obj::ObjKind::Type && o.name == "dict" =>
+        {
+            let recv = match args.first() {
+                Some(v) => v,
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "unbound dict slot needs a dict argument",
+                    )))
+                }
+            };
+            let k = match args.get(1) {
+                Some(v) => v,
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!("{} expected 2 arguments, got 1", name),
+                    )))
+                }
+            };
+            let d = match crate::classes::dict_backing(recv) {
+                Some(d) => d,
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!("'{}' object is not subscriptable", recv.type_name()),
+                    )))
+                }
+            };
+            match name {
+                // gh #384: the KeyError payload is the BARE OBJECT (CPython:
+                // args[0] is the key; str(e) reprs it via
+                // ExceptionValue::py_str's KeyError arm). The old
+                // format!("{k:?}") minted the RUST Debug text
+                // (Str(PyString("nope")) / Int(Smi(42))) as a str arg —
+                // e.args[0] printed the debug wrapper instead of the key.
+                "__getitem__" => match d.get(k) {
+                    Some(v) => Some(Ok(v)),
+                    None => Some(Err(Flow::Raise(ExceptionValue::new(
+                        "KeyError",
+                        vec![k.clone()],
+                    )))),
+                },
+                "__setitem__" => {
+                    let v = args.get(2).cloned().unwrap_or(Value::None);
+                    let existed = d.contains_key(k);
+                    match d.set(k.clone(), v.clone()) {
+                        Ok(_) => {
+                            crate::weakrefs::fire_dict_watch(
+                                &Value::Dict(d.clone()),
+                                Some(k),
+                                Some(&v),
+                                if existed { 1 } else { 0 },
+                            );
+                            Some(Ok(Value::None))
+                        }
+                        Err(f) => Some(Err(Flow::from_py(f))),
+                    }
+                }
+                // gh #384: bare-object payload (see the __getitem__ note).
+                "__delitem__" => match d.pop(k) {
+                    Some(_) => {
+                        crate::weakrefs::fire_dict_watch(
+                            &Value::Dict(d.clone()),
+                            Some(k),
+                            None,
+                            2,
+                        );
+                        Some(Ok(Value::None))
+                    }
+                    None => Some(Err(Flow::Raise(ExceptionValue::new(
+                        "KeyError",
+                        vec![k.clone()],
+                    )))),
+                },
+                _ => Some(crate::interp::contains(k, &Value::Dict(d.clone())).map(Value::Bool)),
+            }
+        }
         (Value::Dict(d), "__getitem__") => {
             let k = one_arg(args)?;
             match d.get(k) {
                 Some(v) => Some(Ok(v)),
-                None => Some(Err(raise("KeyError", format!("{k:?}")))),
+                // gh #384: bare-object payload (CPython args[0] IS the key;
+                // the old {k:?} minted the Rust Debug text as a str arg).
+                None => Some(Err(Flow::Raise(ExceptionValue::new(
+                    "KeyError",
+                    vec![k.clone()],
+                )))),
             }
         }
         (Value::Dict(_), "__contains__") => {
@@ -3155,7 +3553,40 @@ pub fn call_method(
             // the `in` operator is now by construction).
             Some(crate::interp::contains(k, obj).map(Value::Bool))
         }
+        // gh #283: set/frozenset bound __contains__ (difflib's
+        // `isbjunk = self.bjunk.__contains__` Shape) had NO call arm —
+        // the bound marker fell through and the call died
+        // "'NoneType' object is not callable". Same membership engine
+        // as the `in` op (the Set arm: identity + NaN + rich-compare
+        // fallback).
+        (Value::Set(_), "__contains__") | (Value::Frozen(_), "__contains__") => {
+            let k = one_arg(args)?;
+            Some(crate::interp::contains(k, obj).map(Value::Bool))
+        }
         (Value::List(l), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(l.len() as i64)))),
+        // gh #277 (en-route): bound dunder CALLS on builtin values —
+        // l.__iter__() returned None (no arm), so dict(section) via the
+        // MutableMapping mixin (keys() -> iter(self)) died with
+        // 'NoneType' object is not callable. iter() itself routes through
+        // iterable_of, which has its own arms; this serves the METHOD
+        // surface with the same engine.
+        (v, "__iter__") => {
+            let it = match crate::interp::iterable_of_public(v) {
+                Ok(it) => it,
+                Err(f) => return Some(Err(f)),
+            };
+            let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+            if let Some(interp) = crate::builtins_modules::current_interp() {
+                let id = interp
+                    .next_iter_id
+                    .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+                let mut its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+                it.table_id.set(Some(id));
+                its.insert(id, it);
+            }
+            Some(Ok(Value::Obj(obj)))
+        }
         (Value::Tuple(t), "__len__") => {
             Some(Ok(Value::Int(ap_obj::Int::from_i64(t.0.len() as i64))))
         }
@@ -3758,6 +4189,39 @@ pub fn dict_get_terminal(
     key: &Value,
     default: &Value,
 ) -> Result<Value, Flow> {
+    // TIER-ROUTE R1 VERDICT (gh #358/#359): the (Dict, Str) arm was built
+    // and measured here; both candidate terminals regressed the lane
+    // (0.89-0.90x, see subscript_get's verdict note). KEPT TREE — removed,
+    // no dead knob. The generic walk below is the str route.
+    // gh #358 dict-floor B1: the i64-band Int fast arm — the p09 dict.get
+    // shape's Big-key route. The generic walk below pays `ops::hash`
+    // (full Value dispatch) + `get_hashed`'s Smi-band miss (Big keys are
+    // outside `smi_hash_is`) + `read_with_replay`'s clone-per-candidate
+    // probe. `get_i64_raw_arm` answers with pure payload arithmetic
+    // (same terminal the JIT .get seam rides). Tri-state replay
+    // contract: hit = value verbatim; DEFINITIVE miss = the default
+    // (exactly the generic `get_hashed -> None -> default` answer);
+    // ABSTAIN (undecidable entry class per #172/#175, kill-switch off,
+    // contended try_lock) = fall through to the generic walk verbatim.
+    // An Int key is always hashable, so the Err(TypeError) unhashable
+    // path below is untouched by this arm. Kill-switch: rides
+    // APX_DICT_BC_I64 (the bytecode i64-arm knob — same A/B surface,
+    // same default ON; the dict.rs terminals keep their own switches).
+    if crate::bytecode_interp::bc_i64_arm_enabled() {
+        if let Value::Int(i) = key {
+            if let Some(raw) = i.to_i64() {
+                if raw < ap_obj::int::SMI_MIN || raw > ap_obj::int::SMI_MAX {
+                    let h = ap_obj::hash::hash_i64(raw) as u64;
+                    match d.get_i64_raw_arm(raw, h) {
+                        Ok(Some(v)) => return Ok(v),
+                        Ok(None) => return Ok(default.clone()),
+                        Err(()) => {}
+                    }
+                }
+            }
+        }
+    }
+
     match ap_obj::ops::hash(key) {
         Ok(h) => Ok(d
             .get_hashed(key, h as u64)

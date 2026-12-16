@@ -118,8 +118,16 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                 // the per-arm typing below must still run for
                 // BinOp/LoadGlobal/etc.) D4: StoreSubscript rides the same
                 // no-pre-advance rule as Subscript — its match arm reads
-                // the snapshot at THIS index and advances.
-                if !matches!(inst, Inst::Subscript(..) | Inst::StoreSubscript(..)) {
+                // the snapshot at THIS index and advances. Leaf 03-b:
+                // DictGet rides the same no-pre-advance rule (its match
+                // arm reads the snapshot at THIS index and advances —
+                // with the pre-advance the arm read the NEXT site's cell
+                // (or out of bounds) and the dst stayed boxed, killing
+                // the body block's StoreLocal admission).
+                if !matches!(
+                    inst,
+                    Inst::Subscript(..) | Inst::StoreSubscript(..) | Inst::DictGet(..)
+                ) {
                     snap_idx += 1;
                 }
             }
@@ -199,6 +207,34 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                 // (dynamically checked, sound by guard).
                 Inst::IterNext(_, d, _) => {
                     info.temps[d.0 as usize] = Inferred::SmiLocal;
+                }
+                // PC stage 3 leaf 03-b: the BARE dict-get VALUE site. A
+                // MONO(Dict, IntI64) DictGet site's result is a
+                // GUARD-CHECKED unboxed i64 int — the bare-get typed seam
+                // (h_dict_get_val_t) returns the raw i64 value on an
+                // i64-magnitude hit. Get semantics make None (miss or
+                // stored-None) a LEGAL answer the unboxed register cannot
+                // carry, so the seam side-exits to the twin on exactly
+                // those (the twin recomputes the block boxed-exact and
+                // lets the None flow) — value-exact by the side-exit
+                // contract. The dst temp is unboxable exactly like a
+                // Subscript result (SmiBin); a site without the hot
+                // snapshot stays Unknown (boxed) — the region finder then
+                // rejects any block consuming its result. The slot
+                // numbering is the deterministic walk (snap_idx mirrors
+                // the site count; DictGet consumes its own index like
+                // every specializable inst).
+                Inst::DictGet(..) => {
+                    let hot = snapshots.get(snap_idx).is_some_and(|s| {
+                        s.state == FeedbackState::Mono
+                            && matches!(s.tags, Some((TypeTag::Dict, TypeTag::IntI64)))
+                    });
+                    if hot {
+                        if let Inst::DictGet(_, _, _, d) = inst {
+                            info.temps[d.0 as usize] = Inferred::SmiBin;
+                        }
+                    }
+                    snap_idx += 1;
                 }
                 Inst::Compare(op, a, b, d) => {
                     if relational(*op) && operand_ok(&info, *a) && operand_ok(&info, *b) {
@@ -350,6 +386,8 @@ fn temps_of(inst: &Inst) -> Vec<TempId> {
             r
         }
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
+        // gh #359: StoreGlobal reads its value temp only (writes the dict).
+        Inst::StoreGlobal(_, v) => vec![*v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::MatchExc(_, _, d) => vec![*d],
         Inst::StageExc(d) => vec![*d],

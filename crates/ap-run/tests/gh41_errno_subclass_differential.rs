@@ -26,8 +26,8 @@ fn ap_run_eval() -> String {
     // Same ladder as crates/ap-cli/tests/common/probe_bin.rs::target_root via
     // tests/common/mod.rs::ap_run_eval_bin: CARGO_BIN_EXE_ if cargo provides
     // it, then CARGO_TARGET_DIR, then the workspace's .cargo/config.toml
-    // redirect target-0304c (a plain target/ fallback ENOENTs when
-    // CARGO_TARGET_DIR is unset — cargo never exports that redirect here).
+    // target-dir redirect read from disk (a plain target/ fallback ENOENTs
+    // when CARGO_TARGET_DIR is unset — cargo never exports the redirect here).
     common::ap_run_eval_bin().to_string_lossy().into_owned()
 }
 

@@ -23,6 +23,9 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "common/probe_bin.rs"]
+mod probe_bin;
+
 fn workspace_root() -> std::path::PathBuf {
     // CARGO_MANIFEST_DIR = crates/ap-cli — the workspace root is two up.
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -70,15 +73,13 @@ fn cli_bin(name: &str) -> std::path::PathBuf {
     // (tests/common/probe_bin.rs::target_root, same as build_ext_gate.rs):
     // cargo may place THIS integration-test binary under
     // build/ap-cli/<hash>/out/, so current_exe()-relative math is unreliable.
-    // CARGO_TARGET_DIR first, else the .cargo/config.toml redirect target-0304c
-    // (cargo does NOT export that redirect to test processes).
-    let profile_dir = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::PathBuf::from(d).join("debug"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("target-0304c")
-            .join("debug"),
-    };
+    // CARGO_TARGET_DIR first, else the .cargo/config.toml target-dir redirect
+    // read by probe_bin.rs::target_root (cargo does NOT export that redirect
+    // to test processes).
+    let profile_dir = std::env::var("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| probe_bin::target_root())
+        .join("debug");
     let cand = profile_dir.join(name);
     assert!(
         cand.exists(),

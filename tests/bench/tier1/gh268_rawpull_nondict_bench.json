@@ -1,0 +1,76 @@
+{
+ "shape": "gh #268 wall 4 dedicated non-dict iter loops (list/tuple/range/set; for v in CONTAINER: t += v), 65536 elements, adaptive tier, function-local named workloads — probe tests/bench/tier1/probes/gh268_rawpull_probe.py",
+ "date": "2026-12-09",
+ "leaf": "gh #268 wall 4: raw-pull to non-dict iterables (branch perf/268-rawpull @ worktree /private/tmp/w268-rawpull, base 7fbd7e53)",
+ "verdict": "PASS on list/tuple/set (raw claim kills the per-element boxed Value mint: 1.52x / 1.68x / 1.46x vs the OFF boxed floor); range NEUTRAL-BLOCKED-PREEXISTING: the range workload body never installs a typed region (finder leaves it boxed — verified identical on BASE 7fbd7e53), so the raw range claim never executes E2E; it is pinned at helper level (tier1_rawpull_nondict.rs family pins) and byte-exact in the differential. OQ-1 resolved: i64::MIN can never ride the raw return (GUARD_FAIL_SENTINEL + the emitter's sign-bit slow-classification) — range refuses out-of-band windows at capture, list/tuple/set refuse per pull (NonSmiElement precedent); positive-smi-only claim gate.",
+ "branch": "perf/268-rawpull",
+ "load": "quiet window entered at 3.7 (<4 bar met; per-run pre/post loads recorded in runs_ms.loads; several 60s waits when transient spikes crossed 4)",
+ "method": "3-run medians of best-of-5 per process; identical binary for ON/OFF (APX_NO_RAW_ITER=1 is the only delta); CPython /opt/homebrew/bin/python3.14 (3.14.7); dedicated NEW probe shapes only (gh268_rawpull_probe.py) — no rows added to the committed bench_report schema (gh #267, master OQ-5)",
+ "runs_ms": {
+  "list": {
+   "cpython": [64.1986, 60.0398, 59.6768],
+   "ap_raw_on": [104.7044, 103.3437, 104.695],
+   "ap_boxed_off": [158.4658, 160.4796, 158.5703],
+   "loads": [[3.7, 3.7], [3.7, 5.57], [5.57, 3.16]]
+  },
+  "range": {
+   "cpython": [81.1521, 77.2915, 77.0284],
+   "ap_raw_on": [275.0973, 276.1668, 274.9839],
+   "ap_boxed_off": [273.6917, 275.3014, 275.3916],
+   "loads": [[3.16, 3.47], [3.47, 3.47], [3.47, 5.35]]
+  },
+  "tuple": {
+   "cpython": [62.4541, 64.1986, 62.3756],
+   "ap_raw_on": [85.3835, 86.5888, 85.4528],
+   "ap_boxed_off": [143.9952, 143.0316, 143.4296],
+   "loads": [[5.35, 3.88], [3.88, 3.73], [3.73, 3.73]]
+  },
+  "set": {
+   "cpython": [71.0895, 69.1305, 71.9626],
+   "ap_raw_on": [112.1877, 113.7316, 116.3536],
+   "ap_boxed_off": [166.2544, 166.2839, 172.1754],
+   "loads": [[3.73, 3.73], [3.73, 4.07], [4.07, 3.57]]
+  }
+ },
+ "medians_ms": {
+  "list":  {"cpython": 60.0398, "ap_raw_on": 104.695, "ap_boxed_off": 158.5703},
+  "range": {"cpython": 77.291,  "ap_raw_on": 275.1039, "ap_boxed_off": 275.3047},
+  "tuple": {"cpython": 62.454,  "ap_raw_on": 85.4528,  "ap_boxed_off": 143.4296},
+  "set":   {"cpython": 71.0897, "ap_raw_on": 113.732,  "ap_boxed_off": 166.2795}
+ },
+ "ratio_vs_cpython": {
+  "list":  {"ap_raw_on": 1.744, "ap_boxed_off": 2.641},
+  "range": {"ap_raw_on": 3.559, "ap_boxed_off": 3.562},
+  "tuple": {"ap_raw_on": 1.368, "ap_boxed_off": 2.297},
+  "set":   {"ap_raw_on": 1.6,   "ap_boxed_off": 2.339}
+ },
+ "raw_win_vs_boxed": {"list": 1.515, "range": 1.001, "tuple": 1.678, "set": 1.462},
+ "bar": {
+  "target": "per shape: raw win vs the boxed floor where the boxed per-element mint was the binding cost (honest per shape; set allowed lower if snapshot cost dominates)",
+  "verdict": "PASS list 1.52x / tuple 1.68x / set 1.46x; range 1.00x (flat) — the region never installs (see verdict + counter_proof)"
+ },
+ "counter_proof": {
+  "APX_TIER_STATS lines, same runs, ON vs OFF": {
+   "list": {
+    "on": ["[TIER1-ELEM-STEPS] steps=2490368", "[TIER1-RAWLIST-STEPS] steps=2490368"],
+    "off": ["[TIER1-ELEM-STEPS] steps=2490368", "(no RAWLIST line — flat)"]
+   },
+   "tuple": {
+    "on": ["[TIER1-ELEM-STEPS] steps=2490368", "[TIER1-RAWTUPLE-STEPS] steps=2490368"],
+    "off": ["[TIER1-ELEM-STEPS] steps=2490368", "(no RAWTUPLE line — flat)"]
+   },
+   "set": {
+    "on": ["[TIER1-ELEM-STEPS] steps=2490368", "[TIER1-RAWSET-STEPS] steps=2490368"],
+    "off": ["[TIER1-ELEM-STEPS] steps=2490368", "(no RAWSET line — flat)"]
+   },
+   "range": {
+    "on": [],
+    "off": [],
+    "reading": "NO counters at all: the range workload never installs a typed region (disabled=1 at tier-up on LANDED and BASE alike — the finder's range-loop admission is a pre-existing gap, not a wall-4 regression; the claim machinery itself is pinned at helper level and the differential proves byte-exactness)"
+   }
+  },
+  "reading": "identical ELEM counts ON/OFF prove identical loop execution; each family counter advancing to exactly the ELEM total with the seam wired proves every typed element was claimed raw (zero boxed Values minted per element). The tier1_rawpull_nondict.rs pins prove zero-boxed-mints + per-family counter isolation + refusal semantics at helper level; the rawpull_counter_leg.rs gate proves list+tuple claim E2E with the kill switch flat."
+ },
+ "set_snapshot_note": "set lands 1.46x (NOT lower than list) — the shared-snapshot design (the raw pull rides the boxed arm's own Option<Vec<Value>> slot, one snapshot shared by both paths) means the snapshot cost is paid once regardless of route; the raw win is the per-element mint removal, same as list.",
+ "items_note": "items() NOT claimed (out of scope per gh #268 / leaf spec); StrChars/BytesCursor stay Boxed (out of scope)."
+}

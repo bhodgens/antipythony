@@ -361,6 +361,32 @@ pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
             }
             cached
         }
+        // gh #371: struct_time instances share ONE TypeRef — the payload
+        // cached on the interned "time.struct_time" Type PyObject (the
+        // module slot value). type_of's generic Opaque fallthrough mints a
+        // fresh object-derived TypeRef per call, so `type(t) is
+        // time.struct_time` failed. Resolve the module slot's class_ref
+        // (identity by construction). Must sit BEFORE the wave-39 arm (an
+        // instance built through the Type-call path carries a class_ref
+        // pointing at a FRESH payload from that call).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" => {
+            if let Some(interp) = crate::builtins_modules::current_interp() {
+                let slot = crate::builtins::interned_type(&interp, "time.struct_time");
+                if let Value::Obj(to) = &slot {
+                    let cr = to
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(t) = cr {
+                        return Some(t);
+                    }
+                }
+            }
+            // fall through to the generic arms when the interned Type has
+            // no payload yet (first touch before any type() probe).
+            None
+        }
         // T2 (wave-39): stream-derived instances are Opaque carrying the
         // user class ref; super()/isinstance must see the user class.
         Value::Obj(o)
@@ -438,6 +464,69 @@ pub fn class_of_value(interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
+        }
+        // gh #371: struct_time instances resolve the class VALUE cached on
+        // the interned "time.struct_time" Type PyObject (the module slot
+        // object) — the shared-payload identity `type(t) is
+        // time.struct_time` requires. Sits BEFORE the wave-39 arm (the
+        // Type-call construction route stamps a FRESH class_ref per ctor).
+        // gh #382 residual 2: the module __loader__ SourceFileLoader
+        // instances (the make_source_file_loader_instance Opaque shape)
+        // resolve the machinery loader class the same way — type(loader) is
+        // _frozen_importlib_external.SourceFileLoader, not `object`.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "SourceFileLoader" => {
+            let interp = crate::builtins_modules::current_interp()?;
+            let slot = crate::builtins_modules::make_source_file_loader_class("SourceFileLoader");
+            let _ = interp;
+            if let Value::Obj(to) = &slot {
+                let cr = to
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if cr.is_some() {
+                    return cr;
+                }
+            }
+            None
+        }
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" => {
+            if let Some(slot) = crate::importer::sys_modules_get("time") {
+                if let Value::Obj(mo) = &slot {
+                    if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                        if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                            let cr = to
+                                .class_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            if cr.is_some() {
+                                return cr;
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        // gh #344: the _ctypes C-TYPE markers carry a CACHED class_ref (the
+        // synthesized payload base_type_ref mints) — type(Structure) reads
+        // through it so `type(Structure)` is the `type` CLASS VALUE and
+        // ctypes._endian's metaclass derivation sees a real type.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::BuiltinFn
+                && matches!(
+                    o.name.as_str(),
+                    "_ctypes._SimpleCData"
+                        | "_ctypes.Structure"
+                        | "_ctypes.Union"
+                        | "_ctypes.Array"
+                        | "_ctypes._Pointer"
+                        | "_ctypes.CFuncPtr"
+                        | "_ctypes.CField"
+                ) =>
+        {
+            base_type_ref(interp, v).ok().flatten()
         }
         _ => None,
     }
@@ -593,6 +682,15 @@ pub const EXC_TREE: &[(&str, Option<&str>)] = &[
     ("MemoryError", Some("Exception")),
     ("NameError", Some("Exception")),
     ("OSError", Some("Exception")),
+    // gh #338 deep band: the socket error family rides the same tree so
+    // a NATIVE raise (gai_flow's name-only EV) catches via the registry
+    // payload walk (exc_class("gaierror").is_subclass(OSError)) — the
+    // vendored socket.py class defs re-exec over these same names, so the
+    // UserClass path and this row agree on the MRO. Rows sit AFTER the
+    // OSError parent (install_exception_classes requires parents first).
+    ("herror", Some("OSError")),
+    ("gaierror", Some("OSError")),
+    ("timeout", Some("OSError")),
     // 02.04 completion: the OSError family (unittest/gettext chain).
     ("FileNotFoundError", Some("OSError")),
     ("PermissionError", Some("OSError")),
@@ -1221,6 +1319,17 @@ pub fn exec_class_def(
     } else {
         format!("{}.<locals>.{}", frame.scope_path, c.name)
     };
+    // gh #265 / gc018: the class-body frame also carries the TRUE dotted
+    // qualname chain (Outer.Inner) — the scope_path above embeds <locals>
+    // between class components (required for scope_of matching against the
+    // lowerer's scope keys) but CPython's __qualname__ chain has none.
+    // Nested class-body defs join frame.qualname (Stmt::LocalDef) instead of
+    // the scope_path so method/`__del__` qualnames match CPython byte-exact.
+    class_frame_val.qualname = if frame.qualname.is_empty() || frame.qualname == "<module>" {
+        c.name.clone()
+    } else {
+        format!("{}.{}", frame.qualname, c.name)
+    };
     class_frame_val.class_ns_inst = prepared_inst.clone();
     let class_frame = Arc::new(class_frame_val);
     // T1-d: CPython class namespaces carry __module__ (NamedTupleMeta reads
@@ -1245,6 +1354,28 @@ pub fn exec_class_def(
     {
         use crate::runtime_state as rs;
         rs::with_active_mut(rs::CURRENT_CLASS_NS_T_acc(), |c| *c = Some(ns.clone()));
+    }
+    // gh #379: CPython binds the class-body DOCSTRING (first statement is a
+    // bare string constant) to `ns["__doc__"]` BEFORE the body runs —
+    // email/_policybase.py's @_{extend,append}_docstrings decorators read
+    // `attr.__doc__` on every class-dict value (incl. `HeaderRegistry()`
+    // instances) and EmailPolicy's `"""+` marker docstring; with the entry
+    // missing, instance __doc__ reads AttributeError'd and the whole
+    // email.policy import died. Stmt::Line markers interleave — scan past
+    // them (same shape as the function __doc__ mint in interp.rs).
+    {
+        let doc = c.body.iter().find_map(|st| match st {
+            ap_ir::Stmt::ExprStmt(ap_ir::Expr::LitStr(s)) => Some(s.clone()),
+            _ => None,
+        });
+        if let Some(doc) = doc {
+            if ns.get(&Value::Str(PyString::new("__doc__"))).is_none() {
+                let _ = ns.set(
+                    Value::Str(PyString::new("__doc__")),
+                    Value::Str(PyString::new(doc)),
+                );
+            }
+        }
     }
     let body_res = exec_block(interp, &class_frame, &c.body, reg);
     {
@@ -1414,6 +1545,29 @@ pub fn exec_class_def(
                     out
                 }
                 Value::None => vec![],
+                // gh #382 residual 4 (fix-stdlib-sweep2 ruling): CPython
+                // accepts ANY iterable for __slots__ — a dict iterates its
+                // KEYS (statistics.py NormalDist declares
+                // `__slots__ = {'_mu': 'doc', '_sigma': 'doc'}`, 3.14 slot
+                // docstrings). Values are ignored by type.__new__.
+                Value::Dict(d) => {
+                    let mut out = Vec::new();
+                    for (k, _) in d.items() {
+                        match k {
+                            Value::Str(sk) => out.push(sk.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
                 other => {
                     return Err(raise(
                         "TypeError",
@@ -1721,6 +1875,30 @@ pub fn exec_class_def(
             *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) = Some(meta.clone());
         }
     }
+    // Class-1b (gh #327): the _collections_abc-backed stub-class NAMES
+    // minted as VENDORED user classes (collections.ChainMap/UserDict/
+    // UserList/UserString — v0 dict/list/str bases resolve metaclass
+    // `type`) carry the ABCMeta flavor in CPython. When the resolved
+    // metaclass is the plain `type` payload, install the ABCMeta flavor
+    // so type(C).__name__ / C.__class__ answer ABCMeta the CPython way.
+    // Bases/behavior stay untouched (dict-subclass v0 semantics intact).
+    {
+        let meta_is_plain = t
+            .metaclass
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|m| m.name == "type")
+            .unwrap_or(true);
+        if meta_is_plain
+            && crate::builtins::ABC_META_FLAVORED_REPR
+                .iter()
+                .any(|(n, _)| *n == t.name.as_str())
+        {
+            *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                Some(crate::builtins::abcmeta_class(interp));
+        }
+    }
     let class_v = ap_obj::classes::make_class_value(t.clone());
 
     // Module marker: builtin exceptions report "builtins" (e010); user
@@ -1744,9 +1922,54 @@ pub fn exec_class_def(
     };
     let _ = t.dict.set(
         Value::Str(PyString::new("__module__")),
-        Value::Str(PyString::new(module_name)),
+        Value::Str(PyString::new(module_name.clone())),
     );
 
+    // gh #348 deep band (PEP 649): a class WITH annotations synthesizes its
+    // __annotate__ marker into the class DICT (CPython 3.14: every
+    // annotated class carries a real def in its tp_dict; probe cls4/cls6 —
+    // C.__annotate__ answers kind `function`, __qualname__
+    // "C.__annotate__", __module__ the defining module, signature
+    // "(format, /)"). Classes WITHOUT annotations carry NONE (cls5: D/
+    // object/int answer nothing). The marker is a BuiltinFn bound to the
+    // class VALUE via slice_parts[0] (the __ap_fn_annotate__ dispatch reads
+    // __annotations__ off its receiver); the face rows (kind/name/qualname/
+    // repr/dir) come from annotate_marker.rs, with the QUALNAME stamped at
+    // mint (f"<name>.__annotate__" — per-class, unlike the shared fn face).
+    // Function-scope plain functions with NO annotations carry __annotate__
+    // in CPython too, but our marker-with-attrs mint per zero-annotation
+    // def is deferred (kept open with the issue).
+    if t.dict
+        .get(&Value::Str(PyString::new("__annotations__")))
+        .is_some()
+    {
+        let marker = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_fn_annotate__");
+        {
+            let mut parts = marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+            if parts.is_empty() {
+                parts.push(class_v.clone());
+            }
+        }
+        {
+            let mut am = marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = am.set(
+                Value::Str(PyString::new("__qualname__")),
+                Value::Str(PyString::new(format!(
+                    "{}.{}.__annotate__",
+                    module_name.clone(),
+                    c.name
+                ))),
+            );
+            let _ = am.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new(module_name.clone())),
+            );
+        }
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__annotate__")),
+            Value::Obj(marker),
+        );
+    }
     // Slot members become member descriptors on the class (S-03-13:
     // data descriptors; type(A.__dict__["x"]).__name__ is member_descriptor).
     if let Some(slots) = &t.flags.slots {
@@ -2105,6 +2328,18 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                 None,
             )
             .map_err(|_| raise("TypeError", "cannot synthesize builtin base class"))?;
+            // Class-1b (gh #327): the _collections_abc-backed stub Types
+            // (os.PathLike, io.IOBase family, collections.ChainMap family,
+            // ...) carry the ABCMeta flavor — the synthesized payload must
+            // too, so vendored subclasses (zipfile.ZipExtFile(BufferedIOBase))
+            // resolve their metaclass from the base chain the CPython way.
+            if crate::builtins::ABC_META_FLAVORED_REPR
+                .iter()
+                .any(|(n, _)| *n == o.name.as_str())
+            {
+                *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                    Some(crate::builtins::abcmeta_class(interp));
+            }
             // T1-d (attr/_make.py): dynamic tuple subclasses
             // (type("XAttributes", (tuple,), body)) must CONSTRUCT from an
             // iterable like tuple() does — mark the synthesized base so
@@ -2208,6 +2443,52 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                     Value::Str(PyString::new("property")),
                 );
             }
+            Ok(Some(t))
+        }
+        // gh #344: the _ctypes C-TYPE markers (_SimpleCData/Structure/Union/
+        // Array/_Pointer/CFuncPtr/CField) are REAL type objects in CPython —
+        // the vendored ctypes.py subclasses them (class c_int(_SimpleCData))
+        // and ctypes._endian derives metaclasses from type(Structure).
+        // Synthesize the TypeRef CACHED on the marker (one payload per face);
+        // the instantiate hook routes subclass construction through the
+        // native cdata/funcptr faces.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::BuiltinFn
+                && matches!(
+                    o.name.as_str(),
+                    "_ctypes._SimpleCData"
+                        | "_ctypes.Structure"
+                        | "_ctypes.Union"
+                        | "_ctypes.Array"
+                        | "_ctypes._Pointer"
+                        | "_ctypes.CFuncPtr"
+                        | "_ctypes.CField"
+                ) =>
+        {
+            let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
+            if let Some(t) = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                return Ok(Some(t));
+            }
+            let flags = TypeFlags {
+                slots: None,
+                is_exception: false,
+                builtin_exc: false,
+            };
+            let t = TypeObject::create(
+                bare.clone(),
+                bare,
+                vec![object_class(interp)],
+                PyDict::new(),
+                flags,
+                None,
+            )
+            .map_err(|_| raise("TypeError", "cannot synthesize ctypes base class"))?;
+            *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
             Ok(Some(t))
         }
         // T1-d: catch-all — any remaining function-base (BuiltinFn or Function)
@@ -2699,6 +2980,7 @@ pub fn bind_function_owned(f: &Value, receiver: Value, owner: Option<&Arc<TypeRe
             // the registry held a second strong count on fresh objects.
             let m = ap_obj::PyObject {
                 kind: ap_obj::ObjKind::BoundMethod,
+                kind_override: std::sync::atomic::AtomicU8::new(0),
                 name: o.name.clone(),
                 fn_id: None,
                 self_value: std::sync::Mutex::new(Some(receiver)),
@@ -2721,6 +3003,7 @@ pub fn bind_function_owned(f: &Value, receiver: Value, owner: Option<&Arc<TypeRe
                 type_ref: std::sync::RwLock::new(None),
                 descr_kind: std::sync::Mutex::new(None),
                 method_owner: std::sync::Mutex::new(owner.map(std::sync::Arc::downgrade)),
+                native_state: std::sync::Mutex::new(None),
             };
             let mo = ap_obj::int::Gc::new(m);
             return Value::Obj(mo);
@@ -3121,6 +3404,33 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                         && vo.name.starts_with("<partial:"));
                     return Ok(is_partial);
                 }
+                // gh #386: the _functools face's interned Type keyed
+                // "functools.partial" (CPython: _functools.partial IS
+                // functools.partial) answers the same probe as
+                // isinstance(x, functools.partial): the vendored Python
+                // partial class instances (UserInstance named "partial")
+                // AND the '<partial:...>' marker fns. interned_type strips
+                // the dotted key to the bare name — match both spellings.
+                if matches!(t, Value::Obj(to) if to.kind == ap_obj::ObjKind::Type
+                    && matches!(to.name.as_str(), "partial" | "functools.partial"))
+                {
+                    let is_partial = match x {
+                        Value::Obj(vo)
+                            if vo.kind == ap_obj::ObjKind::BuiltinFn
+                                && vo.name.starts_with("<partial:") =>
+                        {
+                            true
+                        }
+                        Value::Obj(vo) if vo.kind == ap_obj::ObjKind::UserInstance => {
+                            matches!(
+                                crate::classes::type_of(interp, x),
+                                Some(tc) if tc.name == "partial"
+                            )
+                        }
+                        _ => false,
+                    };
+                    return Ok(is_partial);
+                }
                 // W113 (parsel Selector._get_root_type): lxml's element
                 // CLASSES are dotted call markers in the shim; real lxml
                 // isinstance(x, etree._Element) checks the element types.
@@ -3266,6 +3576,35 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                 // Our runtime lost the ABCMeta pointer in the
                 // _collections_abc import flow, so run the equivalent
                 // structural check directly.
+                // gh #386: isinstance(functools.partial(...),
+                // _functools.partial) — CPython's _functools.partial IS
+                // functools.partial; our interned Type keyed
+                // "functools.partial" (bare name "partial") must accept the
+                // vendored Python partial-class instances (subject class
+                // name "partial"). Resolved via __class__ (type_of's
+                // class_ref may be unset on these instances).
+                if matches!(type_name_of_check(t), "partial" | "functools.partial") {
+                    let rc = crate::interp::current_interp_handle();
+                    let cn = (|| {
+                        let cv = crate::interp::attr_get_public(&rc, x, "__class__")
+                            .ok()
+                            .flatten()?;
+                        crate::interp::attr_get_public(&rc, &cv, "__name__")
+                            .ok()
+                            .flatten()
+                    })();
+                    let name_s = match cn.as_ref() {
+                        // __name__ on a class value rides the class-value
+                        // marker (Namespace/Type name); strings also accepted
+                        // for plain str names.
+                        Some(Value::Obj(no)) => Some(no.name.clone()),
+                        Some(Value::Str(sv)) => Some(sv.as_str().to_string()),
+                        _ => None,
+                    };
+                    if name_s.as_deref() == Some("partial") {
+                        return Ok(true);
+                    }
+                }
                 if let Some(xct) = crate::classes::type_of(interp, x) {
                     if crate::classes::is_dict_derived(&xct)
                         && matches!(
@@ -4345,13 +4684,28 @@ fn instance_attr(
     // and the re-entry looped to RecursionError.
     if !crate::interp::getattribute_no_hook_active() {
         if let Some((ga, _)) = t.lookup_with_owner("__getattr__") {
-            return call_value(
+            match call_value(
                 interp,
                 &module_frame(interp),
                 &ga,
                 &[obj.clone(), Value::Str(PyString::new(name))],
                 &[],
-            );
+            ) {
+                Ok(v) => return Ok(v),
+                Err(Flow::Raise(e)) if e.class == "AttributeError" => {
+                    // gh #344: mark that the user __getattr__ raised for
+                    // THIS name and record its message, so the generic
+                    // fallback re-raises the ORIGINAL text (CPython
+                    // semantics — the dlsym/dunder message survives).
+                    let msg = e.args.first().and_then(|v| match v {
+                        Value::Str(st) => Some(st.as_str().to_string()),
+                        _ => None,
+                    });
+                    crate::interp::getattr_raised_mark(name, &msg.unwrap_or_default());
+                    return Err(Flow::Raise(e));
+                }
+                Err(other) => return Err(other),
+            }
         }
     }
     // gh #260: __format__ answers on plain instances ONLY as a strict face —
@@ -4481,6 +4835,23 @@ fn instance_attr(
             }
         }
     }
+    // gh #344: a user __getattr__ that RAISED for this name must propagate
+    // ITS message (CPython semantics) — consume the mark and re-raise with
+    // the recorded text instead of the generic "'T' object has no attribute".
+    if let Some(msg) = crate::interp::getattr_raised_message(name) {
+        if !msg.is_empty() {
+            return Err(raise("AttributeError", msg));
+        }
+    }
+    // gh #379: `instance.__doc__` on a class with NO docstring anywhere in
+    // its MRO resolves through object to None (CPython: instances inherit
+    // type.__doc__; no entry = None, NOT AttributeError).
+    // email/contentmanager.py's ContentManager has no docstring and
+    // _policybase._extend_docstrings reads attr.__doc__ on the
+    // ContentManager() instance the policy carries.
+    if name == "__doc__" {
+        return Ok(Value::None);
+    }
     Err(raise(
         "AttributeError",
         format!("'{}' object has no attribute '{}'", t.name, name),
@@ -4531,12 +4902,30 @@ fn class_attr_get(
     t: &Arc<TypeRef>,
     name: &str,
 ) -> EResult {
+
     if std::env::var_os("APX_CE_R46_TRACE").is_some() && name == "identity" {
         let recv = match cls_v {
             Value::Obj(cvo) => format!("kind={:?} name={}", cvo.kind, cvo.name),
             other => format!("{:?}", other.type_name()),
         };
         eprintln!("[r46] class_attr_get(identity) recv={} t={}", recv, t.name);
+    // gh #344: ctypes simple-CData subclass classes carry the C-level
+    // param-protocol faces (from_param/set_type on pointers) — vendored
+    // ctypes.py's _reset_cache does POINTER(c_wchar).from_param =
+    // c_char_p.from_param. An inert identity classmethod is the honest
+    // v0 face (the C-level arg-conversion contract is a documented gap).
+    {
+        let is_cd = t
+            .mro
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == "_SimpleCData" || m.name == "_ctypes._SimpleCData");
+        if is_cd && (name == "from_param" || name == "set_type") {
+            let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "ctypes.from_param");
+            return Ok(Value::Obj(m));
+        }
+
     }
     // type's own slots resolve FIRST (S-03-12: __name__, __bases__,
     // __mro__, __qualname__, __dict__ ...).
@@ -4729,6 +5118,18 @@ fn class_attr_get(
             // _DeprecateByteStringMeta (vendored _collections_abc) to type —
             // its __instancecheck__ (the ByteString deprecation hook) then
             // never resolved.
+            // gh #325/#317 face: classes subclassing the io ABC bases
+            // (zipfile.ZipExtFile/_ZipWriteFile, tempfile.SpooledTemporaryFile)
+            // have ABCMeta as their metaclass in CPython — C.__class__ (and
+            // type(C)) answers ABCMeta.
+            if t.mro.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m.name.as_str(),
+                    "BufferedIOBase" | "IOBase" | "RawIOBase" | "TextIOBase"
+                )
+            }) {
+                return Ok(crate::builtins_modules::interned_type_pub("ABCMeta"));
+            }
             let meta = t
                 .metaclass
                 .read()
@@ -4959,38 +5360,52 @@ fn class_attr_get(
     // 02.04a (interp bug #4, vendored-stdlib stress): object's virtual
     // methods answer at class level (types.py reads object.__init__ and
     // object().__str__ for WrapperDescriptorType etc).
-    if matches!(
-        name,
-        "__init__"
-            | "__new__"
-            | "__str__"
-            | "__repr__"
-            | "__eq__"
-            // T1 (http.cookies Morsel: `__ne__ = object.__ne__`): __ne__ joins
-            // the object-virtual allowlist.
-            // 02.08f (s026): type.__ne__ must NEGATE identity (typing.py's
-            // is_protocol gate ); the virtual marker answers
-            // identity-eq so Ne needs its own negated marker.
-            | "__ne__"
-            | "__hash__"
-            // 02.08f (s026 TypedDict): _TypedDictMeta.__annotate__ walks
-            // base.__annotate__ on every base; object must carry a marker
-            // that answers None-equivalent (no annotations) instead of
-            // AttributeError.
-            | "__annotate__"
-            | "__doc__"
-            | "__format__"
-            | "__reduce_ex__"
-            | "__sizeof__"
-            | "__dir__"
-            | "__getattribute__"
-            | "__setattr__"
-            | "__delattr__"
-            | "__reduce__"
-            // 02.03b-fix: _py_abc.__subclasscheck__ probes
+    // gh #348 deep band: USER CLASSES in CPython 3.14 carry __annotate__
+    // ONLY when annotated (cls5: an unannotated D answers
+    // hasattr(D, "__annotate__") == False; object/int likewise) — the
+    // virtual marker must NOT fire for __annotate__ when the class (or any
+    // MRO dict) has no real entry AND the class carries no annotations.
+    // TypedDict's tp_dict.__annotate__ (a REAL def set by vendored
+    // typing.py) is a class-dict hit at step 2 and never reaches here.
+    let annotate_virtual_ok = name != "__annotate__"
+        || t.lookup("__annotate__").is_none()
+            && t.dict
+                .get(&Value::Str(PyString::new("__annotations__")))
+                .is_none();
+    if annotate_virtual_ok
+        && matches!(
+            name,
+            "__init__"
+                | "__new__"
+                | "__str__"
+                | "__repr__"
+                | "__eq__"
+                // T1 (http.cookies Morsel: `__ne__ = object.__ne__`): __ne__ joins
+                // the object-virtual allowlist.
+                // 02.08f (s026): type.__ne__ must NEGATE identity (typing.py's
+                // is_protocol gate ); the virtual marker answers
+                // identity-eq so Ne needs its own negated marker.
+                | "__ne__"
+                | "__hash__"
+                // 02.08f (s026 TypedDict): _TypedDictMeta.__annotate__ walks
+                // base.__annotate__ on every base; object must carry a marker
+                // that answers None-equivalent (no annotations) instead of
+                // AttributeError.
+                | "__annotate__"
+                | "__doc__"
+                | "__format__"
+                | "__reduce_ex__"
+                | "__sizeof__"
+                | "__dir__"
+                | "__getattribute__"
+                | "__setattr__"
+                | "__delattr__"
+                | "__reduce__"
+                // 02.03b-fix: _py_abc.__subclasscheck__ probes
             // cls.__subclasshook__ (object's classmethod default: None).
-            | "__subclasshook__"
-    ) && t.mro.lock().unwrap().iter().any(|m| m.name == "object")
+                | "__subclasshook__"
+        )
+        && t.mro.lock().unwrap().iter().any(|m| m.name == "object")
     {
         if name == "__doc__" {
             return Ok(Value::None);
@@ -6337,6 +6752,100 @@ pub fn instantiate(
         *io.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(ns);
         return Ok(Value::Obj(io));
     }
+    // gh #344: ctypes simple-CData subclasses (c_int/c_double/... from the
+    // vendored ctypes.py class bodies) construct through the native cdata
+    // face: the instance is an Opaque over the CVal registry with the
+    // SUBCLASS's name as the type (CPython: type(c_int(5)) is c_int, and
+    // its repr <c_int(5)> uses the subclass name). Detection: the MRO
+    // carries _SimpleCData (the _ctypes base).
+    let is_cdata_sub = t
+        .mro
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.name == "_SimpleCData" || m.name == "_ctypes._SimpleCData");
+    if is_cdata_sub {
+        let tname = t.name.clone();
+        let init_v = args.first();
+        return crate::ctypes_mod::make_cdata(&tname, init_v);
+    }
+    // gh #344: CFuncPtr subclasses (CFUNCTYPE(restype, *argtypes) prototypes,
+    // CDLL._FuncPtr). Construction with (function-address,) or (name, dll)
+    // parks the callable on an Opaque; CALLING the instance routes through
+    // the _FuncPtr call arm. No-arg prototype instantiation is inert.
+    let is_funcptr_sub = t
+        .mro
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.name == "CFuncPtr" || m.name == "_ctypes.CFuncPtr" || m.name == "_CFuncPtr");
+    if is_funcptr_sub {
+        let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "ctypes._FuncPtr");
+        if let Some(v) = args.first() {
+            // The vendored CDLL.__getitem__ constructs _FuncPtr((name, dll)).
+            // Resolve the symbol NOW (dlsym) so the instance carries the
+            // live <addr> + <sym> the call-through face reads; the dll
+            // handle rides args[1].
+            if let Value::Tuple(t) = v {
+                let sym_name = match t.0.first() {
+                    Some(Value::Str(st)) => Some(st.as_str().to_string()),
+                    _ => None,
+                };
+                let handle = match t.0.get(1) {
+                    Some(Value::Obj(dll)) => dll
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("_handle")))
+                        .and_then(|hv| match hv {
+                            Value::Int(n) => n.to_i64().map(|x| x as u64),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let (Some(sym), Some(hkey)) = (sym_name, handle) {
+                    match crate::ctypes_mod::dlsym_pub(hkey, &sym) {
+                        Ok(addr) => {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = a.set(
+                                Value::Str(PyString::new("<sym>")),
+                                Value::Str(PyString::new(sym)),
+                            );
+                            let _ = a.set(
+                                Value::Str(PyString::new("<addr>")),
+                                Value::Int(ap_obj::Int::from_i64(addr)),
+                            );
+                        }
+                        Err(msg) => {
+                            // CPython's _FuncPtr((name, dll)) ctor raises
+                            // AttributeError with the dlsym text — the
+                            // CDLL.__getattr__ contract the t5_ctypes
+                            // differential pins (A2).
+                            let _ = o;
+                            return Err(raise("AttributeError", msg));
+                        }
+                    }
+                }
+            } else {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new("<proto_addr>")), v.clone());
+            }
+        }
+        // Inherit the class-level _argtypes_/_restype_ (CFUNCTYPE sets them).
+        for an in ["_argtypes_", "_restype_"] {
+            if let Some(cv) = t.dict.get(&Value::Str(PyString::new(an))) {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new(an)), cv.clone());
+            }
+        }
+        return Ok(Value::Obj(o));
+    }
     // T1-d (attr/_make.py _make_attr_tuple_class + twisted
     // _DeprecatedProperty): tuple/list/set/str/dict/property subclasses
     // with NO user __new__/__init__ construct their backing builtin from
@@ -6873,7 +7382,12 @@ pub fn is_dict_derived(t: &Arc<TypeRef>) -> bool {
 /// The backing dict of a dict-derived instance (None for other values).
 pub fn dict_backing(v: &Value) -> Option<Gc<PyDict>> {
     match v {
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => o
+        // gh #380: the unbound dict-slot arms (methods.rs / interp call
+        // markers) receive PLAIN dicts too — `dict.__setitem__(d, k, v)` on
+        // a Value::Dict receiver must route to the same backing the bound
+        // `d[k] = v` writes. Accept the Dict payload directly.
+        Value::Dict(d) => Some(d.clone()),
+        Value::Obj(o) => o
             .attrs
             .lock()
             .unwrap_or_else(|p| p.into_inner())

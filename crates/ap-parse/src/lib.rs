@@ -244,6 +244,96 @@ pub fn collect_stmt_lines(ast: &ModuleAst) -> Vec<usize> {
     out
 }
 
+/// gh #348 deep band: SOURCE LINES of module-scope AnnAssign statements in
+/// pre-order walk order. CPython 3.14's `__conditional_annotations__` set
+/// carries the run-time ordinal of each module-level annotated assignment
+/// that was EXECUTED; the ordinal is the index among module-scope AnnAssign
+/// statements in pre-order (c04/c11/c14 probes: statements inside compound
+/// bodies — if/for/while/try/match — count, statements inside def/class
+/// bodies do not; c19: a dead `if 0:` site still consumes its ordinal).
+/// The runtime maps the executing statement's source line (Stmt::Line
+/// markers) onto this table: index = ordinal, entry = line. Same walk and
+/// order as `collect_stmt_lines`.
+pub fn collect_module_ann_sites(ast: &ModuleAst) -> Vec<usize> {
+    use ruff_python_ast as rast;
+    use ruff_text_size::Ranged;
+
+    let source = ast.source();
+    let mut line_starts: Vec<usize> = Vec::with_capacity(64);
+    line_starts.push(0usize);
+    for (i, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
+    fn offset_to_line(line_starts: &[usize], off: usize) -> usize {
+        match line_starts.binary_search(&off) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        }
+    }
+    fn walk(
+        body: &[rast::Stmt],
+        line_starts: &[usize],
+        source_len: usize,
+        in_module_body: bool,
+        out: &mut Vec<usize>,
+    ) {
+        let off = |node: &dyn Ranged| node.start().to_u32() as usize;
+        for s in body {
+            if let rast::Stmt::AnnAssign(_) = s {
+                if in_module_body {
+                    out.push(offset_to_line(line_starts, off(s).min(source_len)));
+                }
+            }
+            match s {
+                rast::Stmt::If(i) => {
+                    walk(&i.body, line_starts, source_len, in_module_body, out);
+                    for c in &i.elif_else_clauses {
+                        walk(&c.body, line_starts, source_len, in_module_body, out);
+                    }
+                }
+                rast::Stmt::While(w) => {
+                    walk(&w.body, line_starts, source_len, in_module_body, out);
+                    walk(&w.orelse, line_starts, source_len, in_module_body, out);
+                }
+                rast::Stmt::For(f) => {
+                    walk(&f.body, line_starts, source_len, in_module_body, out);
+                    walk(&f.orelse, line_starts, source_len, in_module_body, out);
+                }
+                rast::Stmt::With(w) => walk(&w.body, line_starts, source_len, in_module_body, out),
+                rast::Stmt::Try(t) => {
+                    walk(&t.body, line_starts, source_len, in_module_body, out);
+                    for h in &t.handlers {
+                        let rast::ExceptHandler::ExceptHandler(hi) = h;
+                        walk(&hi.body, line_starts, source_len, in_module_body, out);
+                    }
+                    walk(&t.orelse, line_starts, source_len, in_module_body, out);
+                    walk(&t.finalbody, line_starts, source_len, in_module_body, out);
+                }
+                rast::Stmt::Match(m) => {
+                    for c in &m.cases {
+                        walk(&c.body, line_starts, source_len, in_module_body, out);
+                    }
+                }
+                // def/class bodies are NOT module-scope (c09/c12: their
+                // annotations never enter the module set or the numbering).
+                rast::Stmt::FunctionDef(_) | rast::Stmt::ClassDef(_) => {}
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        &ast.module().body,
+        &line_starts,
+        source.len(),
+        true,
+        &mut out,
+    );
+    out
+}
+
 /// A parsed Python module plus the source text it came from.
 ///
 /// Owning the source keeps [`ModuleAst::line_col`] total: every ruff byte

@@ -36,6 +36,33 @@ pub mod runtime;
 pub mod tierup;
 pub mod worker_stack;
 
+/// Amendment A-4 (gh #352): the opt-in perf-mode profile flag.
+///
+/// Read ONCE per process at the tier-init seam (jit_hook::init_tier ->
+/// [`perf_mode_flags::init`]); codegen consults [`perf_mode_flags::enabled`]
+/// at COMPILE time only — a perf-mode region is compiled under the profile
+/// the run started with, never toggled mid-process (the amendment's
+/// artifact-story anti-goal). Byte-exact (strict) mode is the DEFAULT:
+/// `enabled() == false` compiles the exact historical lowering.
+pub mod perf_mode_flags {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static PERF_MODE: AtomicU8 = AtomicU8::new(0);
+
+    /// Initialize from the resolved flag (true = APX_PERF_MODE=1 / --perf).
+    /// Called once from ap-run's tier-init seam; the flag is set once per
+    /// process — one profile per run.
+    pub fn init(on: bool) {
+        PERF_MODE.store(if on { 1 } else { 0 }, Ordering::Relaxed);
+    }
+
+    /// Whether the perf-mode profile is active for this process. Codegen
+    /// reads this at compile time to select the P1 machine-word lowering.
+    pub fn enabled() -> bool {
+        PERF_MODE.load(Ordering::Relaxed) == 1
+    }
+}
+
 /// Codegen failure. Every unsupported construct is explicit — fail-closed,
 /// never silent wrong-code (leaf gate).
 #[derive(Debug, PartialEq, Eq, Clone)]

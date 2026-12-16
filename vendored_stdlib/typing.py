@@ -614,6 +614,11 @@ def _any_repr(cls=None):
 Any.__repr__ = _any_repr
 Any.__str__ = _any_repr
 
+# gh #321: CPython 3.14 has no module-level `_any_repr` (pristine typing.py
+# puts the repr on _AnyMeta.__repr__; our metaclass shim keeps the helper
+# function). `del` restores dir() parity — the class attrs keep the binding.
+del _any_repr
+
 
 @_SpecialForm
 def NoReturn(self, parameters):
@@ -3814,7 +3819,11 @@ def dataclass_transform(
     return decorator
 
 
-type _Func = Callable[..., Any]
+# gh #321: the PEP 695 `type _Func = ...` statement is outside the v1
+# grammar (the compiler silently drops the name — the module face was
+# missing `_Func`). The explicit TypeAliasType constructor is the same
+# object shape CPython builds (type(typing._Func) is TypeAliasType).
+_Func = TypeAliasType("_Func", Callable[..., Any])
 
 
 def override[F: _Func](method: F, /) -> F:

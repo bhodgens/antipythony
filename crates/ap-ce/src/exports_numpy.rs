@@ -1433,18 +1433,29 @@ pub extern "C" fn PyErr_CheckSignals() -> i32 {
 
 /// _PyErr_SetFromErrno(exc) — errno -> exception instance message; our
 /// face reads libc errno and raises with CPython's OSError dialect
-/// (strerror included). errno rides the libc `__error()` accessor (the
-/// TLS errno; the extern block is the documented libc surface).
+/// (strerror included). errno rides the TLS errno accessor: `__error()`
+/// on darwin (libSystem), `__errno_location()` on Linux (glibc).
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetFromErrno(exc: PyObjPtr) -> PyObjPtr {
-    extern "C" {
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
         fn __error() -> *mut c_int;
-        fn strerror(errnum: c_int) -> *const c_char;
     }
+    #[cfg(not(target_os = "macos"))]
+    unsafe extern "C" {
+        fn __errno_location() -> *mut c_int;
+    }
+    #[cfg(target_os = "macos")]
     let errno = unsafe { *__error() };
+    #[cfg(not(target_os = "macos"))]
+    let errno = unsafe { *__errno_location() };
     let class = type_name_of(exc);
     // SAFETY: strerror returns a live NUL-terminated static string per the
-    // C standard; read immediately.
+    // C standard; read immediately. strerror is C-standard (both libSystem
+    // and glibc export it) - declared in its own cfg-free extern block.
+    extern "C" {
+        fn strerror(errnum: c_int) -> *const c_char;
+    }
     let msg = unsafe {
         std::ffi::CStr::from_ptr(strerror(errno))
             .to_string_lossy()

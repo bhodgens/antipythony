@@ -72,6 +72,12 @@ pub enum ObjKind {
 /// on [`ObjKind`]; unused fields stay default.
 pub struct PyObject {
     pub kind: ObjKind,
+    /// Class-1 (gh #327): post-mint taxonomy override — 0 = none (report
+    /// `kind`), 1 = report builtin_function_or_method. Exists because Gc is
+    /// Arc (kind itself is immutable post-mint) and C-accel module faces are
+    /// re-kinded AFTER the vendored def executes (importer.rs
+    /// C_ACCEL_FACES). The call path is unaffected; only type_name reads it.
+    pub kind_override: std::sync::atomic::AtomicU8,
     /// Type/name string (function name, class name, module name, `<lambda>`).
     pub name: String,
     /// For Function: index into the executor's function table.
@@ -118,6 +124,12 @@ pub struct PyObject {
     /// For BoundMethod: the class whose dict the function was found in
     /// (zero-arg super() start-class, S-03-17/18).
     pub method_owner: Mutex<Option<std::sync::Weak<crate::classes::TypeObject>>>,
+    /// gh #365 F2 (W5): typed native payload slot for builtin objects that
+    /// carry opaque Rust state (the hashlib live-hasher cores). Lives and
+    /// dies with the object — no side tables, no address-keyed maps, no
+    /// reference cycles (the payload must NOT hold a strong Gc back to this
+    /// object; Weak handles are the contract). None on every other object.
+    pub native_state: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl Drop for PyObject {
@@ -137,6 +149,7 @@ impl PyObject {
     pub fn new(kind: ObjKind, name: impl Into<String>) -> Gc<PyObject> {
         let o = Gc::new(PyObject {
             kind,
+            kind_override: std::sync::atomic::AtomicU8::new(0),
             name: name.into(),
             fn_id: None,
             self_value: Mutex::new(None),
@@ -157,6 +170,7 @@ impl PyObject {
             type_ref: RwLock::new(None),
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
+            native_state: Mutex::new(None),
         });
         crate::gc_gate::gc_register_pub(&Value::Obj(o.clone()));
         o
@@ -173,6 +187,7 @@ impl PyObject {
     pub fn with_fn_id(kind: ObjKind, name: impl Into<String>, fn_id: u32) -> Gc<PyObject> {
         let o = Gc::new(PyObject {
             kind,
+            kind_override: std::sync::atomic::AtomicU8::new(0),
             name: name.into(),
             fn_id: Some(fn_id),
             self_value: Mutex::new(None),
@@ -193,6 +208,7 @@ impl PyObject {
             type_ref: RwLock::new(None),
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
+            native_state: Mutex::new(None),
         });
         crate::gc_gate::gc_register_pub(&Value::Obj(o.clone()));
         o
@@ -200,9 +216,85 @@ impl PyObject {
 
     /// The Python type name this object reports (`type(v).__name__`).
     pub fn type_name(&self) -> String {
+        // gh #318/#319/#292/#304/#325 fleet: C-level module functions
+        // (cfunc1 markers AND Python functions stamped `__ap_cfunc__` by
+        // vendored stdlib face-fixups) type as builtin_function_or_method
+        // everywhere the generic name is consulted. Functions stamped
+        // `__ap_mwrapper__` (inspect slot-wrapper getset face) answer
+        // method-wrapper. PYTHON functions without a stamp keep "function".
+        if matches!(self.kind, ObjKind::Function | ObjKind::BuiltinFn) {
+            let attrs = self.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if attrs.get_str("__ap_cfunc__").is_some() {
+                return "builtin_function_or_method".to_string();
+            }
+            if attrs.get_str("__ap_mwrapper__").is_some() {
+                return "method-wrapper".to_string();
+            }
+        }
+        // Class-1 (gh #327): a post-mint taxonomy override wins — the
+        // C-accel face flip (importer.rs C_ACCEL_FACES) re-kinds vendored
+        // def callables to builtin_function_or_method without touching
+        // the (immutable-through-Arc) kind field.
+        if self
+            .kind_override
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
+        {
+            return "builtin_function_or_method".to_string();
+        }
+        if self
+            .kind_override
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 2
+        {
+            // Class-1 (gh #327): a C-backed marker re-exported where CPython
+            // exposes a pure-Python def (collections.namedtuple is `def
+            // namedtuple(...)` in 3.14; functools/sched re-export it) must
+            // report `function` although the callable face is a marker.
+            return "function".to_string();
+        }
         match self.kind {
-            ObjKind::Function | ObjKind::BuiltinFn => "function".to_string(),
-            ObjKind::BoundMethod => "method".to_string(),
+            // Class-1 kind taxonomy split (gh #327): CPython reports
+            // builtin_function_or_method for C callables (`type(math.sqrt)
+            // is types.BuiltinFunctionType`) while Python-level defs stay
+            // `function`. BoundMethod follows the underlying callable:
+            // bound of a builtin (func slot None or a BuiltinFn marker)
+            // reports builtin_function_or_method (`type(''.join)`), bound
+            // of a user def stays `method`.
+            ObjKind::BuiltinFn => {
+                // gh #348 deep band: the PEP 649 __annotate__ markers are
+                // real functions (CPython synthesizes a def) — the generic
+                // BuiltinFn name answers builtin_function_or_method.
+                if self.name == "__ap_fn_annotate__" || self.name == "__ap_mod_annotate__" {
+                    return "function".to_string();
+                }
+                "builtin_function_or_method".to_string()
+            }
+            ObjKind::BoundMethod => {
+                // gh #286: re.Pattern methods are CPython method_descriptors
+                // — their BOUND face reports `builtin_method` (unlike plain
+                // builtin methods like ''.join, which report
+                // builtin_function_or_method). The runtime's Pattern bound
+                // markers are name-keyed "re.Pattern.<m>".
+                if self.name.starts_with("re.Pattern.") {
+                    return "builtin_method".to_string();
+                }
+                let builtin_bound =
+                    match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                        Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
+                        // Receiver-less native placeholder (method-surface mint
+                        // with no func slot): CPython's bound C method shape.
+                        // A bound of a non-Obj value can't be a user def.
+                        None => true,
+                        _ => false,
+                    };
+                if builtin_bound {
+                    "builtin_function_or_method".to_string()
+                } else {
+                    "method".to_string()
+                }
+            }
+            ObjKind::Function => "function".to_string(),
             ObjKind::Type | ObjKind::UserClass => "type".to_string(),
             ObjKind::Module => "module".to_string(),
             ObjKind::Range => "range".to_string(),
@@ -214,6 +306,13 @@ impl PyObject {
             ObjKind::NamedTuple => self.name.clone(),
             ObjKind::UserInstance => self.name.clone(),
             ObjKind::Descriptor => self.name.clone(),
+            ObjKind::Opaque if self.name == "JSONDecoder" || self.name == "JSONEncoder" => {
+                // gh #382 residual 1 (fix-stdlib-sweep2 ruling): json's
+                // _default_decoder/_default_encoder are INSTANCES of the C
+                // classes — type(x).__name__ is the class name, not `object`
+                // (the generic Opaque fallback).
+                self.name.clone()
+            }
             ObjKind::Opaque => "object".to_string(),
         }
     }
@@ -401,6 +500,31 @@ impl PyObject {
             };
         }
         match self.kind {
+            // gh #275: compile() products render CPython's code-object repr
+            // `<code object {co_name} at 0x.., file "{co_filename}", line
+            // {co_firstlineno}>` (attrs carried by the <code> marker mint).
+            ObjKind::Namespace if self.name == "<code>" => {
+                let a = self.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let get_str = |k: &str| -> String {
+                    match a.get(&crate::value::Value::Str(crate::PyString::new(k))) {
+                        Some(crate::value::Value::Str(v)) => v.as_str().to_string(),
+                        _ => String::new(),
+                    }
+                };
+                let line = match a.get(&crate::value::Value::Str(crate::PyString::new(
+                    "co_firstlineno",
+                ))) {
+                    Some(crate::value::Value::Int(n)) => n.to_i64().unwrap_or(1),
+                    _ => 1,
+                };
+                format!(
+                    "<code object {} at 0x{:x}, file \"{}\", line {}>",
+                    get_str("co_name"),
+                    ptr,
+                    get_str("co_filename"),
+                    line
+                )
+            }
             ObjKind::UserInstance => {
                 format!(
                     "<{}.{} object at 0x{:x}>",
@@ -454,6 +578,22 @@ impl PyObject {
                     }
                 }
             }
+            // Class-1 (gh #327): C callables repr CPython's
+            // `<built-in function NAME>` (bare last path component —
+            // repr(math.sqrt) is `<built-in function sqrt>`); the old
+            // default fell through to the obj-at-0x form. Marker reprs
+            // parked in repr_text (operator faces, class factories) still
+            // win at the top of this fn.
+            ObjKind::BuiltinFn => {
+                // gh #348 deep band: the PEP 649 __annotate__ markers repr
+                // as real functions (<function __annotate__ at 0x...>) —
+                // CPython synthesizes a def.
+                if self.name == "__ap_fn_annotate__" || self.name == "__ap_mod_annotate__" {
+                    return format!("<function __annotate__ at 0x{:x}>", ptr);
+                }
+                let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
+                format!("<built-in function {bare}>")
+            }
             // CPython: `<function QUALNAME at 0x...>` — class-qualified for a
             // method (`A.m`, issue #55 residual 3). The qualname comes from
             // the existing `attrs["__qualname__"]` the class-creation paths
@@ -464,18 +604,48 @@ impl PyObject {
             ObjKind::Function => {
                 format!("<function {} at 0x{:x}>", self.repr_qualname(), ptr)
             }
-            // CPython: `<bound method QUALNAME of RECEIVER-REPR>` (issue #55
-            // residual 2). The qualname rides the underlying Function (the
-            // `func` slot bind_function copies — same Gc, same attrs); the
-            // receiver renders through its own repr, recursively. Both the
-            // method address (in the receiver repr) and the receiver address
-            // are live pointers, so pins mask `0x...` and two live receivers
-            // still print differently.
+            // CPython: a bound of a USER def is `<bound method QUALNAME of
+            // RECEIVER-REPR>` (issue #55 residual 2); a bound of a BUILTIN
+            // (func slot None or a BuiltinFn marker) is
+            // `<built-in method NAME of RECEIVER-REPR>`. The qualname rides
+            // the underlying Function (the `func` slot bind_function copies
+            // — same Gc, same attrs); the receiver renders through its own
+            // repr, recursively. Both the method address (in the receiver
+            // repr) and the receiver address are live pointers, so pins mask
+            // `0x...` and two live receivers still print differently.
             ObjKind::BoundMethod => {
+                let func_builtin =
+                    match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                        Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
+                        None => true,
+                        // Bound of a non-Obj value: not a user def either.
+                        _ => true,
+                    };
                 let qual = match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                     Some(crate::value::Value::Obj(f)) => f.repr_qualname(),
                     _ => self.name.clone(),
                 };
+                if func_builtin {
+                    let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
+                    let recv = self
+                        .self_value
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    return match recv {
+                        Some(crate::value::Value::Obj(r)) => format!(
+                            "<built-in method {bare} of {}>",
+                            r.default_repr(crate::value::addr_of(&r))
+                        ),
+                        Some(other) => {
+                            let mut out = String::new();
+                            let mut active = std::collections::HashSet::new();
+                            other.fmt_repr(&mut out, &mut active);
+                            format!("<built-in method {bare} of {out}>")
+                        }
+                        None => format!("<built-in method {bare}>"),
+                    };
+                }
                 // Snapshot the receiver OUT of the lock before recursing:
                 // the receiver's repr may reach back into this object.
                 let recv = self
@@ -501,6 +671,20 @@ impl PyObject {
                     // keep the generic shape rather than fabricate one.
                     None => format!("<{} object at 0x{:x}>", self.name, ptr),
                 }
+            }
+            // gh #316 face: C-function face markers render CPython's
+            // `<built-in function NAME>`; the struct.Struct class-face
+            // marker renders the qualified class repr.
+            ObjKind::BuiltinFn if self.name.starts_with("__ap_cfn__.") => {
+                let bare = self
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, b)| b)
+                    .unwrap_or(&self.name);
+                format!("<built-in function {bare}>")
+            }
+            ObjKind::BuiltinFn if self.name == "struct.Struct" => {
+                "<class '_struct.Struct'>".to_string()
             }
             _ => format!("<{} object at 0x{:x}>", self.name, ptr),
         }

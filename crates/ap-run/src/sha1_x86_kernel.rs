@@ -93,10 +93,10 @@ pub(crate) mod x86_64 {
             #[allow(clippy::cast_ptr_alignment)]
             let block_ptr = block.as_ptr() as *const __m128i;
 
-            let mut w0 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(block_ptr.offset(0)), mask);
-            let mut w1 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(block_ptr.offset(1)), mask);
-            let mut w2 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(block_ptr.offset(2)), mask);
-            let mut w3 = _mm_shuffle_epi8::<0>(_mm_loadu_si128(block_ptr.offset(3)), mask);
+            let mut w0 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.offset(0)), mask);
+            let mut w1 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.offset(1)), mask);
+            let mut w2 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.offset(2)), mask);
+            let mut w3 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.offset(3)), mask);
             let mut w4;
 
             let mut h0 = state_abcd;

@@ -1973,20 +1973,71 @@ pub fn call_mbc(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
     if !matches!(op, "encode" | "decode") {
         return None;
     }
+    // gh #186: the raw multibyte codec surfaces are METH_VARARGS|KEYWORDS with
+    // the signature (input, errors=None): at most 2 POSITIONAL args, `errors`
+    // must be str or None (a GIVEN None means the strict default on this
+    // signature, unlike bytes.decode where None raises — probed 3.14.7:
+    // dec(b'ab', None) runs strict, dec(b'ab', 1) -> TypeError). Reproduce
+    // CPython's exact texts:
+    //   {op}() takes at most 2 arguments ({n} given)
+    //   {op}() missing required argument 'input' (pos 1)
+    //   {op}() argument 'errors' must be str or None, not {type}
+    //   {op}() got an unexpected keyword argument '{k}'
+    if args.len() > 2 {
+        return Some(Err(raise(
+            "TypeError",
+            format!("{}() takes at most 2 arguments ({} given)", op, args.len()),
+        )));
+    }
     let payload: &Value = match args.first() {
         Some(v) => v,
         None => {
             return Some(Err(raise(
                 "TypeError",
-                format!("{}() missing required argument", op),
+                format!("{}() missing required argument 'input' (pos 1)", op),
             )))
         }
     };
+    for (k, _) in kwargs {
+        if k != "errors" {
+            return Some(Err(raise(
+                "TypeError",
+                format!("{}() got an unexpected keyword argument '{}'", op, k),
+            )));
+        }
+    }
     let errors = match kwargs.iter().find(|(k, _)| k == "errors") {
-        Some((_, Value::Str(es))) => es.as_str().to_string(),
-        _ => match args.get(1) {
+        Some((_, v)) => match v {
+            Value::Str(es) => es.as_str().to_string(),
+            Value::None => "strict".to_string(),
+            other => {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!(
+                        "{}() argument 'errors' must be str or None, not {}",
+                        op,
+                        other.type_name()
+                    ),
+                )))
+            }
+        },
+        None => match args.get(1) {
             Some(Value::Str(es)) => es.as_str().to_string(),
-            _ => "strict".to_string(),
+            // gh #186: a positional errors=None IS the strict default on this
+            // signature (probed: dec(b'\x81\x30', None) raises the strict
+            // UnicodeDecodeError, not a TypeError).
+            Some(Value::None) => "strict".to_string(),
+            Some(other) => {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!(
+                        "{}() argument 'errors' must be str or None, not {}",
+                        op,
+                        other.type_name()
+                    ),
+                )))
+            }
+            None => "strict".to_string(),
         },
     };
     let r: BResult = (|| {
@@ -2036,11 +2087,6 @@ pub fn mbc_incremental_method_pub(recv: &Value, method: &str, args: &[Value]) ->
     mbc_incremental_method(recv, method, args)
 }
 
-/// The `_multibytecodec` incremental/stream mixin methods on instances whose
-/// wrapper class set `codec = <the getcodec namespace>`. Dispatched from
-/// methods.rs when the receiver is an instance whose class inherits one of
-/// the Multibyte* types; the CODEC name rides the instance attr `codec` or
-/// the class attr (namespace object).
 fn mbc_incremental_method(recv: &Value, method: &str, args: &[Value]) -> Option<BResult> {
     let codec_v = {
         let interp = crate::builtins_modules::current_interp()?;

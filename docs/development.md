@@ -50,9 +50,47 @@ unset (macOS/Linux `env -u`):
 env -u APX_TIER -u APX_TIER_STATS -u APX_TIER_DEBUG -u APX_TIER1_STATS \
     -u APX_TIERUP_STATS -u APX_OSR_STATS -u APX_CALLDBG -u APX_CE_TRACE \
     -u APX_GC_THRESHOLD -u APX_HASHDBG -u APX_TDEBUG -u APX_SCHED_TRACE \
-    -u APX_BP_DEBUG \
+    -u APX_BP_DEBUG -u APX_AUTO_PROMOTE -u APX_AUTO_PROMOTE_STATS \
+    -u APX_AUTO_PROMOTE_TRIPS \
     cargo test -p ap-run --test import_guard_differential
 ```
+
+### Tier policy: opt-in knobs vs. auto-promotion (gh #358 PA-lite)
+
+Historically all tiers beyond the default tree-walker were strictly opt-in:
+`APX_TIER` selects a mode explicitly and the runtime never changes tier by
+itself (`effective_tier` was a static, run-wide read). The primitive-perf
+campaign (gh #358 W1) established that this made the *shipping default*
+dict-loop rows tree-dispatch-bound (280 ns/op vs 83 ns/op on the bytecode
+route — a 3.4x gap inside one binary).
+
+Amended policy:
+
+1. The tree-walker remains the COLD default. Hot loop bodies and hot called
+   defs are **auto-promoted to the bytecode interpreter** on the existing
+   lowerer (tree→bytecode only — the rung is semantics-preserving dispatch
+   with the standard `Ok(None)` tree fallback; no speculation, no deopt,
+   no background compiler thread). Trip points: per-code-object call-entry
+   counter (4) + tree-walker `for` back-edge counter (8); promotion pins
+   SUBSEQUENT calls, one-promotion-per-code-object, counted in a
+   thread-local table keyed on the `Arc<FnDef>` pointer (the same identity
+   key `tier_override` and the bytecode cache use).
+2. **Tier-1/JIT stays strictly opt-in** (`APX_TIER=adaptive|jit`, AoT
+   pipeline unchanged) until the tier-1 emission-floor campaign lands and
+   the gh #359 background-install anomaly is pinned. `APX_AUTO_PROMOTE=tier1`
+   is rejected loudly. The product's no-JIT static-binary posture is
+   unaffected by auto-promotion.
+3. `APX_AUTO_PROMOTE=0` pins the tree tier for the whole run (escape hatch,
+   benchmark baselines, and any tier-policy debugging); an explicit
+   `APX_TIER` value or `--tier` flag suppresses auto-promotion (explicit
+   mode wins). `APX_AUTO_PROMOTE_TRIPS=<n>` overrides the threshold (gate
+   hook); `APX_AUTO_PROMOTE_STATS=1` prints the `[AUTO-PROMO] promos=N
+   lower_fallbacks=N call_trip=N loop_trip=N` exercise line under the
+   existing APX_TIER_STATS report seam.
+4. Gates: `gh358_autopromote_differential` pins kill-switch-off zero
+   footprint (cold runs byte-identical to the pre-change build), trip
+   shapes, one-pin stability, gh #359-class comp-shape cleanliness on the
+   bytecode ladder, and promoted-frame traceback fidelity.
 
 Explicit per-test opt-ins (e.g. the JIT-exercise gate's
 `APX_TIER_STATS=1`) are re-applied by the harness AFTER the scrub; the

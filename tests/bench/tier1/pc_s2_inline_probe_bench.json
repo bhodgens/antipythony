@@ -1,0 +1,34 @@
+{
+  "shape": "two probes: (a) p09_dict.py getitem rows (the 2^62 Big-key bench shape the plan targets), (b) a NEW smi-band probe (tests/bench/tier1/probes/pc_s2_smirow_probe.py, 2^40 identity-band keys, the shape the sub-c row can serve), each 6144 accesses/loop",
+  "date": "2026-12-13",
+  "leaf": "PC stage 2 (DISCOUNT-TIER-PLAN §3.2 inlined smi probe emission) — branch fix-pc-s2-inline-probe",
+  "fix": "(2b) unboxed mono-Smi probe-cache row (dict.rs PROBE_ROW_SMI: dict_stamp/epoch/ka/value_raw, raw-word serve, bump_epoch hygiene) + (2c) inline smi-row probe emission: the typed-region Subscript arm emits apjit_h_subscript_smirow_t AHEAD of the full seam (out_raw ExplicitSlot backing + hit/miss CFG join); the helper validates (Dict tag, #176 identity-band, epoch pre-filter, row compare) and on a hit serves the raw payload + canonical Smi write-through in ONE call with NO lock and NO probe walk; every non-hit abstains to the pre-stage-2 seam verbatim",
+  "branch": "fix-pc-s2-inline-probe",
+  "load": "mixed window (sibling lanes active; best-of-5 medians of 3-5 interleaved legs per cell)",
+  "runs_s_48k_p09": {
+    "getitem_base": [0.00079433, 0.00078167, 0.00078854],
+    "getitem_new": [0.00079825, 0.00080338, 0.00084954]
+  },
+  "per_access_ns": {
+    "p09_48k_base": 128.3,
+    "p09_48k_new": 130.8,
+    "p09_32k_ratio": 1.011,
+    "smiband_add_base": 1996.4,
+    "smiband_add_new": 2037.8,
+    "smiband_isnone_base": 2625.5,
+    "smiband_isnone_new": 2646.4
+  },
+  "verdict": "MISS on the plan band (~60-80 ns) — DISCLOSED, with root cause: the sub-c row is the MONO-KEY row (Stage C's one-row-per-thread design). The p09 bench shape has 6144 DISTINCT keys per dict: a mono row can only ever serve ONE key of them, and (2b)'s unboxing + (2c)'s inline emission make that one-key lane faster WITHOUT changing which accesses it can serve. The mk multi-key table (64x2 rows) still owns every ladder-served access on the bench shape, and the row-probe path abstains per access on the p09 shape's 2^62 keys ANYWAY (the #176 identity-band gate: hash(2^62 key) is modular, not identity). Net measured: p09 getitem 128.3 -> 130.8 ns/op (0.982x, inside noise), row stays ~0.17x; the smi-band mono shape is also flat (0.98-0.99x) because the mk table wins those accesses before the mono row is consulted. The probe overhead on the abstain path is ~2-3 ns/access (one Acquire load + 4-word compare + band check, noise-level). WHAT THE STAGE ACTUALLY BOUGHT: the inline emission seam is LANDED and exact (3 new pins + all PC gates green) — sub-stage 2d (region-loop fusion, plan §3.1) is where the per-access host-call floor itself is removed; a MULTI-key unboxed row (mk rows hold raw words already — a mk-probe inline emission) is the direct follow-up lever this stage wired the emitter for.",
+  "gates": {
+    "tier1_suites": "15 files / 80 tests green (tier1_tests 2, d5_unboxed 9, d7_rawcursor 8, dict_build_region 6, get_seam 5, iter_i64 4, loopbody_region 4, prefix_exec 7, prefix_subscript 7, rawpull_nondict 1, stageb_region 5, store_seam_raw 5, subscript_raw_e2e 1, subscript_raw 14, values_tierup 2)",
+    "new_pins": "tier1_smirow_probe 3/3 (compile-shape with the probe emitted; identity-band hit exact + claim==4; 2^62 abstain boundary claim==0)",
+    "ap_codegen_native_full": "27 test binaries ok (188 tests)",
+    "ap_obj_dict": "153 tests green (16 files)",
+    "race_stress": "tierup_race_stress 10/10 x4 consecutive runs",
+    "t08": "194 passed / 428 xfailed / 0 failed (-k 'not speed and not bench' deselected 37; identical to the stage-1 baseline shape)",
+    "differential_battery": "dict_smi_terminal 10, get_seam 11, gh383_dict_wrap 9, issue172_reentrancy 13, prefix_subscript 9, rawpull_nondict 11, dict_cursor 12, dict_build_region 9, dict_store_raw 9 — all green vs CPython 3.14.7; battery outputs byte-identical across APX_NO_RAW_GETITEM=1 (kill-switch) and base-vs-new",
+    "counter_parity": "[TIER1-SUBSCRIPT-STEPS] steps=419328 on BOTH legs (base cefc78c2 build vs sub-c tip build) — the claim-per-access contract holds with the inline probe claiming exactly as the seam did"
+  },
+  "commits": ["8e561e98 pc-s2 sub-b: probe-cache mono-Smi row unboxed", "0fc11fda pc-s2 sub-c: inline smi-row probe emission"],
+  "row": "p09 getitem 48KiB: ~0.17x (unchanged, disclosed — the target band is NOT reached on this stage; the emission seam it landed is the prerequisite the plan's stage-3 (region-loop fusion) needs)"
+}

@@ -47,6 +47,7 @@ fn usage() -> i32 {
          \x20 run [--no-cache] <file.py>  execute (fetched deps join sys.path)\n\
          \x20 build <file.py> [-o out]    write the cached build artifact\n\
          \x20 build --wasm <file.py>       emit <stem>.wasm (Plan 03 backend)\n\
+         \x20 build --pyc <file.py>        emit a CPython-3.14-loadable <stem>.pyc (#351)\n\
          \x20 build --hybrid <file.py>     native binary + embedded wasm payload (04.05)\n\
          \x20 build-ext <src.c> [-o out.so] [--emit-header]   compile a C extension against the antipythony headers (10.03)\n\
          \x20 host <module.wasm> [args]    run a .wasm via the built-in ap-host\n\
@@ -65,8 +66,14 @@ fn run(args: &[String]) -> Result<i32, String> {
     // seam; no default flips.
     let mut tier: Option<String> = None;
     let mut tier_seam: Option<String> = None;
+    let mut perf = false;
     while i < args.len() {
         match args[i].as_str() {
+            "--perf" => {
+                // Amendment A-4 (gh #352): opt-in perf-mode profile.
+                perf = true;
+                i += 1;
+            }
             "--tier" => {
                 tier = Some(
                     args.get(i + 1)
@@ -120,7 +127,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         Some("--notices") | Some("notices") => Ok(ap_cli::notices::cmd_notices()),
         Some("new") => cmd_new(&rest),
         Some("add") => cmd_add(&rest),
-        Some("run") => cmd_run(&rest, false, tier.as_deref(), tier_seam.as_deref()),
+        Some("run") => cmd_run(&rest, false, tier.as_deref(), tier_seam.as_deref(), perf),
         Some("build") => cmd_build(&rest),
         Some("build-ext") => build_ext::build_ext(&rest).map(|_| 0),
         Some("cache") => cmd_cache(&rest),
@@ -128,12 +135,12 @@ fn run(args: &[String]) -> Result<i32, String> {
         // Single-file legacy form: `antipythony file.py` (02.02 seam).
         Some(other) if other.ends_with(".py") => {
             let r2: Vec<&str> = vec![other];
-            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref())
+            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref(), perf)
         }
         Some(other) if other != "run" && rest.iter().any(|a| a.ends_with(".py")) => {
             // `--tier 0 file.py` fell through the pre-scan into verb position.
             let r2: Vec<&str> = std::iter::once(other).chain(rest.iter().copied()).collect();
-            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref())
+            cmd_run(&r2, false, tier.as_deref(), tier_seam.as_deref(), perf)
         }
         Some(other) => {
             eprintln!("antipythony: unexpected argument '{other}'");
@@ -378,6 +385,7 @@ fn cmd_run(
     _wasm: bool,
     tier: Option<&str>,
     tier_seam: Option<&str>,
+    perf: bool,
 ) -> Result<i32, String> {
     let mut path: Option<String> = None;
     let mut no_cache = false;
@@ -389,10 +397,18 @@ fn cmd_run(
     // (earlier flag wins; this local default fills the common case).
     let mut tier = tier.map(|s| s.to_string());
     let mut tier_seam = tier_seam.map(|s| s.to_string());
+    let mut perf = perf;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
             "--no-cache" => no_cache = true,
+            "--perf" => {
+                // Amendment A-4 (gh #352): flags-after-verb acceptance.
+                // NOTE: the shared `i += 1` after the match owns the
+                // advance — no inner increment (double-advance swallowed
+                // the path argument, found by probe).
+                perf = true;
+            }
             "--tier" => {
                 tier = Some(
                     rest.get(i + 1)
@@ -541,6 +557,7 @@ fn cmd_run(
         .unwrap_or_else(|_| path.clone());
     let tier_owned = tier.map(|s| s.to_string());
     let tier_seam_owned = tier_seam.map(|s| s.to_string());
+    let perf_owned = perf;
     let exit_code = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
@@ -570,6 +587,12 @@ fn cmd_run(
             if let Some(spec) = &tier_seam_owned {
                 std::env::set_var("APX_TIER_SEAM_OVERRIDE", spec);
             }
+            // Amendment A-4 (gh #352): forward --perf into run_module's
+            // init seam (thread_local — set ON the interpreter thread,
+            // same discipline as the tier flag above).
+            if perf_owned {
+                ap_run::perf_flag::set();
+            }
             let mut out = std::io::stdout();
             let mut err = std::io::stderr();
             let outcome = ap_run::run_module(&source, &script_path, &mut out, &mut err);
@@ -593,6 +616,7 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
     let mut target: Option<ap_codegen_native::aot::AotTarget> = None;
     let mut wasm = false;
     let mut hybrid = false;
+    let mut pyc = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -600,6 +624,12 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
             // native AoT flags by inspection (-o/--target/--wasm parsing).
             "--wasm" => {
                 wasm = true;
+                i += 1;
+                continue;
+            }
+            // #351: the CPython-3.14 .pyc distribution shape.
+            "--pyc" => {
+                pyc = true;
                 i += 1;
                 continue;
             }
@@ -663,6 +693,26 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
     // a guard placed inside the hybrid branch below is unreachable.
     if wasm && hybrid {
         return Err("antipythony: build: --hybrid and --wasm are mutually exclusive".to_string());
+    }
+    if pyc && (wasm || hybrid) {
+        return Err(
+            "antipythony: build: --pyc is mutually exclusive with --wasm/--hybrid".to_string(),
+        );
+    }
+
+    // ---- #351: the CPython-3.14 .pyc distribution shape ----
+    if pyc {
+        let source = std::fs::read_to_string(&path)
+            .map_err(|e| format!("antipythony: cannot read {path}: {e}"))?;
+        let out_path = out.unwrap_or_else(|| {
+            Path::new(&path)
+                .file_stem()
+                .map(|s| PathBuf::from(s).with_extension("pyc"))
+                .unwrap_or_else(|| PathBuf::from("app.pyc"))
+        });
+        ap_cli::pyc::build_pyc(&source, &path, &out_path)?;
+        println!("built {} (pyc)", out_path.display());
+        return Ok(0);
     }
 
     // ---- 04.04: the wasm distribution shape ----

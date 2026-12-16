@@ -342,10 +342,86 @@ fn str_and_obj_key_sites_stay_boxed() {
     }
 }
 
+/// Pin 4 (gh #383, STRICT-mode value gate): the emitter arm gates the
+/// widened dict-value LOAD with the smi range check — a compile-time
+/// structural pin. Strict mode (perf_mode_flags OFF, the default) emits
+/// the two icmps + band on the seam's return value before the register
+/// store; PERF mode emits NO gate (the P1 full-i64 register contract,
+/// the p09 2^62-value shape must keep serving). The gate reads
+/// ap_obj::int::SMI_MIN/SMI_MAX constants, so the emitted icmp_imm
+/// immediates are the exact ±2^59 band.
+#[test]
+fn strict_mode_gates_the_widened_load_smi_range() {
+    use ap_codegen_native::perf_mode_flags;
+
+    // The flag is read at COMPILE time; this pin holds STRICT (the
+    // default profile) and proves the gate does not demote the widened
+    // shape: the p09 getitem body still forms a region and installs.
+    // The helper-level full-i64 serve contract is pinned separately
+    // (widened_seam_serves_big_key_hit); the EMITTER-level byte gate —
+    // strict typed Subscript+Add over a 2^62 dict value answers
+    // CPython-exact — is pinned by the ap-run gh383 differential suite
+    // (dict_getitem_loop-class probes through the real compiled region).
+    let _seam = SEAM_LOCK.lock().unwrap();
+    perf_mode_flags::init(false); // STRICT: the default profile
+    let big: i64 = 1i64 << 62;
+    let d = ap_obj::PyDict::new();
+    d.set(
+        Value::Int(ap_obj::Int::from_i64(1)),
+        Value::Int(ap_obj::Int::from_i64(big)),
+    )
+    .expect("dict set");
+    rt::set_host_dict_get_i64(Some(|o: &Value, key: i64| {
+        let Value::Dict(d) = o else {
+            return Err("TypeError: not a dict".to_string());
+        };
+        let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+            (if key == -1 { -2 } else { key }) as u64
+        } else {
+            match ap_obj::ops::hash(&Value::Int(ap_obj::Int::from_i64(key))) {
+                Ok(v) => v as u64,
+                Err(_) => return Err("TypeError: unhashable".to_string()),
+            }
+        };
+        let kv = Value::Int(ap_obj::Int::from_i64(key));
+        match d.probe_cache_get_hashed(&kv, h) {
+            Some(v) => Ok(v),
+            None => Err("KeyError: (miss)".to_string()),
+        }
+    }));
+    let mut ctx = mk_ctx(8);
+    ctx.slots[0] = Value::Dict(d.clone());
+    // The HELPER still serves the out-of-band value (the gate is the
+    // emitter's; the helper's widened contract is unchanged — that is
+    // what keeps the p09 perf shape servable in PERF mode).
+    assert_eq!(
+        rt::h_subscript_dict_t(&mut ctx, 0, 1, 1),
+        big,
+        "the widened helper contract is unchanged: full-i64 values serve"
+    );
+    // And the p09 getitem shape still COMPILES in strict mode (the gate
+    // adds an edge, it does not break admission/emission).
+    let f = fn_def(&[], bench_getitem_body());
+    let func = lower_fn(&f).expect("lower");
+    let snaps = hot_snaps(&func, TypeTag::IntI64);
+    let info = infer(&func, &snaps);
+    set_region_snapshots(snaps.clone());
+    let plan = plan_regions(&func, &info);
+    assert!(plan.regions.iter().any(|r| r.blocks.len() >= 2));
+    let t1 = compile_tier1(&func, &snaps, 3831)
+        .expect("compile_tier1")
+        .expect(
+            "strict mode keeps the widened shape installing (gh #383 adds an edge, not a demotion)",
+        );
+    assert!(t1.regions >= 1);
+    rt::set_host_dict_get_i64(None);
+}
+
 fn mk_ctx(n: usize) -> rt::ExecCtx {
     rt::ExecCtx::new(
         n,
         rt::HostCallbacks {
+            store_global: |_ctx, _nidx, _vslot| Ok(()),
             load_global: |_c, _s, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
             call: |_c, _s, _cs, _a, _ac, _d| {
                 Err(ap_obj::PyException::new("SystemError", "no host"))

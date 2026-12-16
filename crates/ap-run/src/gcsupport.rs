@@ -23,7 +23,7 @@ use ap_obj::int::Gc;
 use ap_obj::value::{interned_key, PyList, PyString, Tuple, Value};
 use ap_obj::PyObject;
 
-use crate::builtins_modules::{i, s, BResult};
+use crate::builtins_modules::{i, interned_type_pub, s, BResult};
 use crate::exc_hier::ExceptionValue;
 
 pub type EResult = Result<Value, Flow>;
@@ -139,6 +139,12 @@ pub fn weakref_ref(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
         .get(1)
         .cloned()
         .or_else(|| kwarg_value(kwargs, "callback").cloned());
+    // gh #324: a ref SUBCLASS construction (vendored KeyedRef.__new__ /
+    // user `class KR(ref)`) reaches the seam as ref.__new__(cls, ob, cb) —
+    // register the weakref entry with the CALLER-SUPPLIED token (the
+    // allocated subclass instance) so the instance answers the callable-ref
+    // surface (x() -> referent) like a plain token.
+    let pre_token = kwarg_value(kwargs, "__ap_pre_token__").cloned();
     let target_addr = target_addr_of(target);
     // s016: interned Type objects (list, dict, ...) are NOT GC-tracked
     // (interp.type_objects holds them), so a weak token reports dead at the
@@ -155,7 +161,10 @@ pub fn weakref_ref(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
         Some(Value::Str(x)) if x.as_str() == "_weakref_proxy" => "_weakref_proxy",
         _ => "_weakref_token",
     };
-    let token = PyObject::new(ap_obj::ObjKind::Opaque, token_name);
+    let token = match pre_token {
+        Some(Value::Obj(t)) => t,
+        _ => PyObject::new(ap_obj::ObjKind::Opaque, token_name),
+    };
     let entry_index = ap_gc::weakref_entry_count();
     let wseq = ap_gc::weakref_next_seq();
     {
@@ -721,11 +730,17 @@ fn build_gc_module_inner() -> Value {
     let ns = PyDict::new();
     let _ = ns.set(s("__name__"), s("gc"));
     let _ = ns.set(s("__file__"), Value::None);
-    let _ = ns.set(s("__doc__"), Value::None);
+    // gh #382 residual 2: oracle gc.__doc__ is the C-module docstring and
+    // __loader__ is the _frozen_importlib.BuiltinImporter CLASS OBJECT
+    // (type(x).__name__ == "type"), not the gh #243 None quartet.
+    let _ = ns.set(
+        s("__doc__"),
+        s("This module provides access to the garbage collector for reference cycles."),
+    );
+    let _ = ns.set(s("__loader__"), interned_type_pub("BuiltinImporter"));
     // gh #243/#244: the builtin-module dunder quartet (CPython gc face).
     let _ = ns.set(s("__package__"), s(""));
     let _ = ns.set(s("__spec__"), Value::None);
-    let _ = ns.set(s("__loader__"), Value::None);
     for n in [
         "collect",
         "get_count",
@@ -945,9 +960,12 @@ pub fn build_weakref_module_pub() -> Value {
     // of the ref type — construction produces the same token.
     let _ = ns.set(s("KeyedRef"), ref_type);
     let _ = ns.set(s("proxy"), marker("weakref.proxy"));
-    for n in ["getweakrefcount", "getweakrefs", "finalize"] {
+    // Class-1 (gh #327): weakref.finalize is a CLASS in CPython (repr
+    // <class 'weakref.finalize'>); getweakrefcount/getweakrefs stay fns.
+    for n in ["getweakrefcount", "getweakrefs"] {
         let _ = ns.set(s(n), marker(&format!("weakref.{n}")));
     }
+    let _ = ns.set(s("finalize"), interned_type_pub("finalize"));
     let proxy_type = Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "ProxyType"));
     let cproxy_type = Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "CallableProxyType"));
     let _ = ns.set(s("ProxyType"), proxy_type.clone());
@@ -958,6 +976,13 @@ pub fn build_weakref_module_pub() -> Value {
     );
     // The mapping/set surfaces (02.04 completion): Opaque-backed native
     // classes over the weakref token machinery (keys/values weakly held).
+    // Class-1b (gh #327): CPython's WeakKeyDictionary/WeakValueDictionary
+    // are _collections_abc ABCMeta classes. The ABCMeta answer rides the
+    // builtins.rs type() name-match arm (ABC_META_FLAVORED_REPR includes
+    // both names) — the faces stay the native Opaque Types because the
+    // interned-Type mint broke the vendored weakref.py chain (its
+    // KeyedRef subclass of a synthesized builtin base loses the callable
+    // ref surface; gc_differential weakvaluedict probe).
     for cls in [WKD, WVD, WS, "WeakMethod"] {
         let _ = ns.set(
             s(cls),

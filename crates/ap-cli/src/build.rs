@@ -118,8 +118,66 @@ fn crt_staticlib_from(exe_path: Option<&Path>, target: AotTarget) -> Result<Path
     )
 }
 
+/// gh #375: the fresh-checkout build-order gap. `cargo build -p ap-cli` (or
+/// `--bin antipythony`) builds only ap-cli's DEPENDENCY graph — ap-aot-crt
+/// is a workspace member but NOT a dependency, so its staticlib never
+/// materializes and the first `antipythony build` dies with the
+/// "staticlib not found" error until the user runs `cargo build -p
+/// ap-aot-crt` separately. When the miss happens inside a live cargo
+/// checkout (the checkout manifest is discoverable from the running exe or
+/// CARGO_MANIFEST_DIR and `cargo` is on PATH), build the CRT on demand —
+/// ONE cargo invocation, then re-probe. Installed binaries (no checkout /
+/// no cargo) keep the loud error unchanged.
+fn ensure_crt_built(target: AotTarget, hybrid: bool) -> Result<(), String> {
+    let _ = target;
+    // Only a cargo checkout can rebuild: the manifest dir baked at BUILD
+    // time must still exist at RUN time (an installed binary baked paths
+    // from its build machine — never rebuild against those).
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    if !manifest.join("Cargo.toml").exists() {
+        return Err("not a cargo checkout".to_string());
+    }
+    let pkg = if hybrid {
+        "ap-aot-crt-hybrid"
+    } else {
+        "ap-aot-crt"
+    };
+    let st = std::process::Command::new("cargo")
+        .args(["build", "-p", pkg])
+        .current_dir(&manifest)
+        .env(
+            "CARGO_BUILD_JOBS",
+            std::env::var("CARGO_BUILD_JOBS").unwrap_or_else(|_| "4".to_string()),
+        )
+        .status()
+        .map_err(|e| format!("cargo spawn failed: {e}"))?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(format!("cargo build -p {pkg} failed (rc={st})"))
+    }
+}
+
+/// One retry: run the on-demand CRT build, then re-run the probe closure.
+/// Returns the probe's Ok, or the probe's ORIGINAL error text when the
+/// on-demand build was impossible/failed (the loud message above is the
+/// contract; never replace it with the retry detail alone).
+fn crt_with_on_demand_build(
+    probe: impl Fn() -> Result<PathBuf, String>,
+    hybrid: bool,
+) -> Result<PathBuf, String> {
+    match probe() {
+        Ok(p) => Ok(p),
+        Err(orig) => match ensure_crt_built(AotTarget::MacosNative, hybrid) {
+            Ok(()) => probe().map_err(|_| orig),
+            Err(_) => Err(orig),
+        },
+    }
+}
+
 fn crt_staticlib(target: AotTarget) -> Result<PathBuf, String> {
-    crt_staticlib_from(std::env::current_exe().ok().as_deref(), target)
+    let exe = std::env::current_exe().ok();
+    crt_with_on_demand_build(|| crt_staticlib_from(exe.as_deref(), target), false)
 }
 
 #[cfg(test)]
@@ -308,7 +366,8 @@ fn crt_staticlib_hybrid_from(
 }
 
 fn crt_staticlib_hybrid(target: AotTarget) -> Result<PathBuf, String> {
-    crt_staticlib_hybrid_from(std::env::current_exe().ok().as_deref(), target)
+    let exe = std::env::current_exe().ok();
+    crt_with_on_demand_build(|| crt_staticlib_hybrid_from(exe.as_deref(), target), true)
 }
 
 /// The `build --hybrid` verb body: the SAME native pipeline (parse →

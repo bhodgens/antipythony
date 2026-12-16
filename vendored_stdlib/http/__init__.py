@@ -1,10 +1,9 @@
-# antipythony deviation shim (DEVIATIONS.toml): CPython's http/__init__.py
-# defines HTTPStatus(IntEnum) whose members carry multi-argument values
-# (200, 'OK', '...') fed to a custom __new__ — enum-member creation with
-# custom __new__ is a documented v0 gap in this runtime. The T1 scrapy chain
-# (http.cookies via scrapy.utils.curl) needs only the module surface and the
-# status CONSTANTS. Members are single-value IntEnum; .phrase/.description
-# attributes are provided via the class body so CPython-field reads still work.
+"""antipythony vendored http/__init__ — gh #370 RFC-9110 alias rows.
+
+3.14 renamed the 413/414/416/422 rows to the RFC-9110 names (the old
+aliases are GONE, not kept) and added 418 IM_A_TEAPOT. Phrase table
+matches 3.14's responses module.
+"""
 
 import enum
 
@@ -51,13 +50,14 @@ class HTTPStatus(enum.IntEnum):
     GONE = 410
     LENGTH_REQUIRED = 411
     PRECONDITION_FAILED = 412
-    REQUEST_ENTITY_TOO_LARGE = 413
-    REQUEST_URI_TOO_LONG = 414
+    CONTENT_TOO_LARGE = 413
+    URI_TOO_LONG = 414
     UNSUPPORTED_MEDIA_TYPE = 415
-    REQUESTED_RANGE_NOT_SATISFIABLE = 416
+    RANGE_NOT_SATISFIABLE = 416
     EXPECTATION_FAILED = 417
+    IM_A_TEAPOT = 418
     MISDIRECTED_REQUEST = 421
-    UNPROCESSABLE_ENTITY = 422
+    UNPROCESSABLE_CONTENT = 422
     LOCKED = 423
     FAILED_DEPENDENCY = 424
     TOO_EARLY = 425
@@ -92,19 +92,78 @@ _PHRASES = {
     405: "Method Not Allowed", 406: "Not Acceptable",
     407: "Proxy Authentication Required", 408: "Request Timeout",
     409: "Conflict", 410: "Gone", 411: "Length Required",
-    412: "Precondition Failed", 413: "Request Entity Too Large",
-    414: "Request-URI Too Long", 415: "Unsupported Media Type",
-    416: "Requested Range Not Satisfiable", 417: "Expectation Failed",
-    421: "Misdirected Request", 422: "Unprocessable Entity", 423: "Locked",
+    412: "Precondition Failed", 413: "Content Too Large",
+    414: "URI Too Long", 415: "Unsupported Media Type",
+    416: "Range Not Satisfiable", 417: "Expectation Failed",
+    418: "I'm a Teapot", 421: "Misdirected Request",
+    422: "Unprocessable Content", 423: "Locked",
     424: "Failed Dependency", 425: "Too Early", 426: "Upgrade Required",
     428: "Precondition Required", 429: "Too Many Requests",
     431: "Request Header Fields Too Large",
     451: "Unavailable For Legal Reasons", 500: "Internal Server Error",
-    501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable",
-    504: "Gateway Timeout", 505: "HTTP Version Not Supported",
-    506: "Variant Also Negotiates", 507: "Insufficient Storage",
-    508: "Loop Detected", 510: "Not Extended",
-    511: "Network Authentication Required",
+    501: "Not Implemented", 502: "Bad Gateway",
+    503: "Service Unavailable", 504: "Gateway Timeout",
+    505: "HTTP Version Not Supported", 506: "Variant Also Negotiates",
+    507: "Insufficient Storage", 508: "Loop Detected",
+    510: "Not Extended", 511: "Network Authentication Required",
 }
 
-_DESCRIPTIONS = {k: "" for k in _PHRASES}
+_DESCRIPTIONS = {
+    100: "Request received, please continue",
+    101: "Switching to new protocol; upgrade in header",
+    200: "Standard response for successful HTTP requests",
+    201: "Request has been fulfilled; new resource created",
+    202: "Request accepted, processing not yet complete",
+    203: "Request processed; information may be from another source",
+    204: "Request fulfilled; nothing to send",
+    205: "Ask the sender to reset its content window",
+    206: "Partial resource",
+    300: "The URL has multiple alternatives; the user must choose one",
+    301: "The URL has changed permanently; the new URL is in the Location header",
+    302: "The URL has changed temporarily; the new URL is in the Location header",
+    303: "The response to the request can be found under another URI",
+    304: "The resource has not been modified since the last request",
+    305: "Content should be accessed through a proxy",
+    307: "The request should be repeated with another URI",
+    308: "The request and all future requests should be repeated with another URI",
+    400: "The request cannot be fulfilled due to bad syntax",
+    401: "Authentication is possible but has failed",
+    402: "Payment required",
+    403: "The request was a legal request, but the server is refusing to respond",
+    404: "Nothing matches the given URI",
+    405: "Specified method is invalid for this resource",
+    406: "URI not acceptable; the server cannot satisfy the Accept headers",
+    407: "Proxy authentication required",
+    408: "The client did not produce a request within the expected time",
+    409: "The request could not be completed due to a conflict",
+    410: "The requested resource is no longer available",
+    411: "The server refuses to accept the request without a Content-Length",
+    412: "The server does not meet one of the preconditions",
+    413: "The request is too large to process",
+    414: "The URI provided was too long for the server to process",
+    415: "The request entity has an unsupported media type",
+    416: "The client has asked for a portion of the file; the server cannot supply that portion",
+    417: "The expectation given could not be met",
+    418: "The server refuses to brew coffee because it is a teapot",
+    421: "The request was directed at a server that is not able to produce a response",
+    422: "The request was well-formed but could not be processed",
+    423: "The requested resource is locked",
+    424: "The request failed due to failure of a previous request",
+    425: "Too early to process the request",
+    426: "The client should switch to a different protocol",
+    428: "The origin server requires the request to be conditional",
+    429: "The user has sent too many requests in a given amount of time",
+    431: "The server refuses to process the request because of header fields",
+    451: "Unavailable for legal reasons",
+    500: "Internal server error",
+    501: "The server does not recognize the request method",
+    502: "The server received an invalid response from upstream",
+    503: "The server is currently unavailable",
+    504: "The server did not receive a timely response from upstream",
+    505: "The server does not support the HTTP protocol version",
+    506: "Content negotiation resulted in a circular reference",
+    507: "The server cannot store the representation",
+    508: "The server detected an infinite loop while processing",
+    510: "Further extensions are required",
+    511: "Network authentication is required",
+}

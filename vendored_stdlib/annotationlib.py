@@ -1,12 +1,18 @@
 """antipythony deviation shim — annotationlib (see docs/lxml-shim.md)."""
 
+import enum
 import types
 
 
-class Format:
+class Format(enum.IntEnum):
+    # gh #348 residual: member values are byte-pinned to CPython 3.14
+    # (annotationlib.Format) — VALUE_WITH_FAKE_GLOBALS exists between VALUE
+    # and FORWARDREF and STRING sorts LAST (probed 3.14.7: list(Format) ->
+    # VALUE=1, VALUE_WITH_FAKE_GLOBALS=2, FORWARDREF=3, STRING=4).
     VALUE = 1
-    FORWARDREF = 2
-    STRING = 3
+    VALUE_WITH_FAKE_GLOBALS = 2
+    FORWARDREF = 3
+    STRING = 4
 
 
 class ForwardRef:
@@ -117,6 +123,11 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
         _sys_ga.stderr.write("[GA] dict-ok %r\n" % (d is not None))
     if _ga:
         _sys_ga.stderr.write("[GA] pre-hasattr\n")
+    # gh #348: a MODULE's __annotations__ rows carry SOURCE strings ('int');
+    # CPython's get_annotations answers EVALUATED objects (Format.VALUE).
+    # Route a module with an __annotate__ face through the callable (same
+    # as the class path below) so the VALUE format resolves. A module whose
+    # callable is missing (importer-executed modules) keeps the raw dict.
     if d is not None and hasattr(d, "get"):
         if _ga:
             _sys_ga.stderr.write("[GA] pre-dget\n")
@@ -124,6 +135,67 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
             own = d.get("__annotations__")
         except Exception:
             own = None
+        # gh #348: MODULE face — the __annotate__ callable answers the
+        # EVALUATED dict (Format.VALUE); the recorded rows are source
+        # strings. Module objects aren't `type`, so the class annotate_fn
+        # path below never fires for them — consult the callable HERE when
+        # the module carries one (importer-executed modules keep raw rows).
+        if (
+            own is not None
+            and getattr(obj, "__class__", None).__name__ == "module"
+        ):
+            mod_annotate = None
+            try:
+                mod_annotate = getattr(obj, "__annotate__", None)
+            except Exception:
+                mod_annotate = None
+            if callable(mod_annotate) and repr(mod_annotate).startswith(
+                "<function __annotate__"
+            ):
+                _fmt_eff = format if format is not None else annotation_format
+                # gh #348 residual: CPython keeps the SOURCE annotations
+                # separately from the evaluated dict — get_annotations(STRING)
+                # answers source strings even AFTER a VALUE read evaluated the
+                # dict, and FORWARDREF evals the source names against the
+                # module globals (probed 3.14.7). The callable itself raises
+                # NotImplementedError for both; the module face answers from
+                # the marker's pristine source snapshot (__ap_source_anns__)
+                # instead. VWFG (2) needs an owner argument — ValueError.
+                if _fmt_eff == 2 or getattr(_fmt_eff, "value", None) == 2:
+                    raise ValueError(
+                        "format must be Format.VALUE, Format.FORWARDREF or"
+                        " Format.STRING"
+                    )
+                if _fmt_eff == 4 or getattr(_fmt_eff, "value", None) == 4:
+                    _src = None
+                    try:
+                        _src = getattr(mod_annotate, "__ap_source_anns__", None)
+                    except Exception:
+                        _src = None
+                    if isinstance(_src, dict):
+                        return dict(_src)
+                if _fmt_eff == 3 or getattr(_fmt_eff, "value", None) == 3:
+                    # FORWARDREF answers the LIVE annotations dict with every
+                    # remaining SOURCE row eval'd against the module globals
+                    # (oracle: post-hoc user rows survive, probed 3.14.7).
+                    if own is not None:
+                        _mdict = getattr(obj, "__dict__", None) or {}
+                        _out = {}
+                        for _k, _v in own.items():
+                            if isinstance(_v, str):
+                                try:
+                                    _out[_k] = eval(_v, dict(_mdict))
+                                except Exception:
+                                    _out[_k] = _v
+                            else:
+                                _out[_k] = _v
+                        return _out
+                try:
+                    res = mod_annotate(_fmt_eff)
+                    if isinstance(res, dict):
+                        return res
+                except Exception:
+                    pass
         if own is not None:
             # 02.08f (s020): resolve single-name SOURCE strings through the
             # function's __globals__ (inspect.signature parity).

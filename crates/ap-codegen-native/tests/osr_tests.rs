@@ -33,7 +33,9 @@ fn buffer_layout_is_fixed() {
     // tier-0 emitter and the OSR entry read/write at these FIXED offsets
     // (02.05f: the slots carry Value directly — both transfer sides are
     // Rust compiled from this crate, so no usize-punning shim is needed).
-    assert_eq!(OSR_MAX_LIVE, 16);
+    // fused-loop leaf 8 raised the cap 16 -> 64 (1032 B per polled frame,
+    // measured RSS-neutral; see osr.rs leaf-8 doc comment).
+    assert_eq!(OSR_MAX_LIVE, 64);
     assert_eq!(
         std::mem::size_of::<ap_codegen_native::osr::OsrTransferBuffer>(),
         8 + 16 * OSR_MAX_LIVE

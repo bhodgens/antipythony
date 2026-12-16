@@ -125,6 +125,11 @@ pub struct Frame {
     /// interpreter lock taken. Arc<Cell<usize>> keeps the frame_stack
     /// Vec-of-Arc shape untouched for its readers.
     pub line_track: std::sync::Arc<Cell<usize>>,
+    /// gh #348 deep band: set true the first time the module frame reaches
+    /// an AnnAssign (the __conditional_annotations__ set materializes even
+    /// when every annotation statement is inside a dead branch — the set
+    /// allocation happens once, the ORDINALS only on execution).
+    pub has_run_ann_site: Cell<bool>,
     pub is_module: bool,
     /// Class-body frames: the dotted qualname prefix nested classes extend
     /// (S-03-04 `Outer.Inner`); empty elsewhere.
@@ -153,6 +158,13 @@ pub struct Frame {
     /// stacklevel walk attributed exec-frame warnings to the CALLER's file.
     /// None everywhere except exec frames.
     pub exec_co_filename: std::cell::RefCell<Option<String>>,
+    /// gh #358 PA-lite: the code-object identity (`Arc<FnDef>` pointer)
+    /// for loop back-edge promotion counting. 0 = module / comprehension /
+    /// class frames (never counted — no FnEntry dispatch exists for them,
+    /// which is exactly why dict.build comp pseudo-frames are unaffected,
+    /// gh #362). Separate from `fn_key` (the ce_bridge PyCode_Addr2Line
+    /// stamp, generator frames only) to leave that contract untouched.
+    pub promo_key: std::cell::Cell<usize>,
     /// Issue #66: single-slot GLOBALS read cache (the tree-tier twin of the
     /// bytecode tier's fp-inlinecache global entry). Hot loops re-read the
     /// same 1-2 globals (the dict, the iterable) per step; the full probe
@@ -215,10 +227,12 @@ impl Frame {
             declared_nonlocals: empty_declared(),
             qualname: "<module>".to_string(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: true,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -255,10 +269,12 @@ impl Frame {
             declared_nonlocals,
             qualname: qualname.to_string(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -286,10 +302,12 @@ impl Frame {
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -329,10 +347,12 @@ impl Frame {
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
             fn_key: std::cell::Cell::new(0),
+            promo_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            has_run_ann_site: std::cell::Cell::new(false),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             exec_co_filename: std::cell::RefCell::new(None),
@@ -883,6 +903,12 @@ pub struct Interpreter {
     /// mapping + APX-debug diagnostics. Relaxed fetch_add on the hot path
     /// (line==0 only), diagnostic loads elsewhere.
     pub stmt_ordinal_at: std::sync::atomic::AtomicUsize,
+    /// gh #348 deep band (PEP 649): module-level AnnAssign SITE ordinals in
+    /// pre-order walk order (ap_parse::collect_module_ann_sites — write-once
+    /// at module entry, like stmt_lines). The AnnAssign arm maps its
+    /// execution-time walker ordinal onto these to record
+    /// `__conditional_annotations__` entries.
+    pub mod_ann_sites: std::sync::OnceLock<Vec<usize>>,
     /// Real exception CLASSES by name (02.03: the BaseException tree as
     /// TypeObject-backed class values; populated at entry).
     /// 02.09b P7 (decision 2): Mutex (shared executor state).
@@ -1045,6 +1071,7 @@ impl Interpreter {
             fs_depth: AtomicUsize::new(0),
             stmt_ordinal: Mutex::new(0),
             stmt_ordinal_at: std::sync::atomic::AtomicUsize::new(0),
+            mod_ann_sites: std::sync::OnceLock::new(),
             exc_classes: Mutex::new(HashMap::new()),
             user_subclasses: Mutex::new(Vec::new()),
             user_class_values: Mutex::new(HashMap::new()),

@@ -112,6 +112,7 @@ fn try_except_finally(body: Vec<Stmt>, handler: Vec<Stmt>, fin: Vec<Stmt>) -> St
 /// without ap-run's class machinery.
 fn host() -> HostCallbacks {
     HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |ctx, _slot, name_idx, dst| {
             let name = ctx
                 .names
@@ -136,6 +137,7 @@ fn host() -> HostCallbacks {
 /// the same arm in the real runtime (h_binop parks ZeroDivisionError).
 fn host_failing_call() -> HostCallbacks {
     HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |ctx, _slot, name_idx, dst| {
             let name = ctx
                 .names
@@ -900,6 +902,7 @@ fn trace() -> Vec<String> {
 /// irrelevant to the region discipline under test.
 fn host_traced() -> HostCallbacks {
     HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |ctx, _slot, name_idx, dst| {
             let name = ctx
                 .names
@@ -1353,6 +1356,7 @@ const FAILING_CALLEE: &str = "fail";
 /// helper failure.
 fn host_traced_raising() -> HostCallbacks {
     HostCallbacks {
+        store_global: |_ctx, _nidx, _vslot| Ok(()),
         load_global: |ctx, _slot, name_idx, dst| {
             let name = ctx
                 .names

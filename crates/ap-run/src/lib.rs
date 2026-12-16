@@ -16,9 +16,12 @@
 //! The tier-0 tree-walking executor (leaf 02.02).
 
 pub mod aot_runtime;
+// gh #348 deep band: PEP 649 __annotate__ marker faces (kind/repr/attr rows).
+pub mod annotate_marker;
 // Issue #97: the _abc C accelerator face (registry in Rust state, NOT the
 // hand-pokeable _py_abc class attribute).
 pub mod abc_mod;
+pub mod opcode_face;
 // gh #240: base64 legacy CLI-helper faces (encode/decode/main) — the
 // verbatim CPython 3.14 def-band installer.
 pub mod ast_bridge;
@@ -39,6 +42,16 @@ pub mod classes;
 // the opt-in `crypto-ffi` feature (macOS CommonCrypto / native OpenSSL);
 // default + wasm keep pure-Rust sha2/md-5.
 pub mod crypto_backend;
+/// gh #365 W8: runtime-dlopen OpenSSL EVP backend (macOS native only; pure-
+/// Rust stub on wasm/other targets). Owned-approved dep class: dynamic-load,
+/// no build-time link, no vendored OpenSSL code.
+pub mod evp_backend;
+// gh #365 F2 (W5): incremental EVP-style hasher cores riding the PyObject
+// native_state payload (compress-at-ctor/update; O(1) digest reads).
+pub mod hasher_core;
+// gh #365 F1 (W5): next-block schedule-lookahead SHA-256 aarch64 kernel
+// (FEAT_SHA256 runtime-gated; pure-Rust sha2 fallback lives in callers).
+pub mod sha256_lookahead;
 // SHA256H-KERNEL leaf: direct FEAT_SHA256 NEON sha256 kernel (opt-in via
 // AP_SHA256_KERNEL=1; CommonCrypto binding stays the default — measured
 // verdict is NO-WIN, see the module doc).
@@ -81,6 +94,10 @@ pub mod locale_face;
 pub mod lxml;
 pub mod mbc;
 pub mod methods;
+/// gh #332: the pyexpat XML parser engine over quick-xml (ElementTree/
+/// minidom parse paths; the C-extension face the vendored pyexpat.py
+/// raise-shim stood in for).
+pub mod pyexpat_mod;
 pub mod rss_guard;
 pub mod runtime_state;
 pub mod scheduler;
@@ -88,6 +105,10 @@ pub mod send_value;
 pub mod simd_encode;
 pub mod simd_split;
 pub mod sortcmp;
+/// gh #334: the sqlite3 DB-API face over rusqlite (native-only; wasm keeps
+/// the v0 shim — the bundled libsqlite3 cc build does not compile there).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sqlite3_mod;
 pub mod sre;
 pub mod sre_tables;
 pub mod structmod;
@@ -159,6 +180,24 @@ pub mod tier_flag {
     /// run_module consumes it once; None = env fallback in jit_hook.
     pub fn take() -> Option<&'static str> {
         TIER.with(|t| t.replace(None))
+    }
+}
+
+/// Amendment A-4 (gh #352): the bins' `--perf` flag rides this one-shot
+/// cell into init_tier's perf-mode resolution (same shape as tier_flag;
+/// a static because run_module's signature is a pinned public seam).
+pub mod perf_flag {
+    use std::cell::Cell;
+    thread_local! {
+        static PERF: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Bins call this before run_module when --perf was passed.
+    pub fn set() {
+        PERF.with(|p| p.set(true));
+    }
+    /// init_tier consumes it once; false = env fallback.
+    pub fn take() -> bool {
+        PERF.with(|p| p.replace(false))
     }
 }
 

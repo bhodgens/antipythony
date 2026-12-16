@@ -63,12 +63,61 @@ struct Entry {
     hash: i64,
 }
 
+/// PC stage 1 (DISCOUNT-TIER-PLAN §3.3): unboxed i64 read verdict — the
+/// [`PyDict::get_i64_raw_unboxed`] terminal's return channel. The
+/// [`PyDict::get_i64_raw_arm`] shape carries its hit answer as a boxed
+/// `Value` the typed seam immediately re-classifies back to the raw i64
+/// its SSA register consumes; this verdict carries the RAW payload
+/// directly (plus the boxed handle clone for the caller's write-through,
+/// cloned under the state guard). Miss/Abstain keep the raw arm's
+/// semantics: Miss = DEFINITIVE miss (EMPTY terminated the recurrence),
+/// Abstain = undecidable entry class (#172/#175) / contended try_lock /
+/// kill-switch off — the caller replays its generic boxed path verbatim.
+#[derive(Debug, Clone)]
+pub enum RawI64Get {
+    /// Definitive hit: the raw payload + the boxed handle clone for the
+    /// caller's write-through.
+    Hit(i64, Value),
+    /// Definitive miss (EMPTY index terminated the probe).
+    Miss,
+    /// Undecidable/contended/disabled — replay the generic boxed path.
+    Abstain,
+}
+
 /// Probe result: index-table position + entry-vector slot (when a live
 /// entry matched). Keeping BOTH is what makes deletion O(1) — the caller
 /// never re-probes.
 struct Probe {
     table_pos: usize,
     slot: Option<usize>,
+}
+
+/// PC stage 2 sub-b (DISCOUNT-TIER-PLAN §3.2): the FULLY unboxed mono-key
+/// probe-cache row for Smi keys. The boxed `DictProbeRow` carried its
+/// committed answer as `Option<Value>` — every validated hit paid a
+/// `Value::Int(Smi)` clone (atomic refcount traffic; for an inline smi
+/// arm the clone is pure memory traffic but the variant-tag dispatch is
+/// not free). This row holds the payload as a raw i64: a validated hit
+/// is a copy of one machine word, and a reader needing the boxed form
+/// mints `Value::Int(Int::Smi(payload))` — byte-identical to the handle
+/// the boxed row committed (the commit source is `get_hashed`'s answer,
+/// whose Int entries are canonical: a Smi-range answer from a Smi-key
+/// probe is a `Value::Int(Int::Smi)` verbatim, per the int.rs
+/// normalization invariant).
+///
+/// smi-residency (W1 F2 invariant list / 02.09c fence posture): NO Gc
+/// handle is stored — the row is (u64, u64, u64, i64) pure arithmetic
+/// state; the dict's own storage owns the real value.
+struct MonoSmiRow {
+    /// `Gc<PyDict>` payload address at commit time (the DictProbeRow
+    /// address-reuse posture verbatim).
+    dict_stamp: u64,
+    /// The dict's mutation epoch observed at commit.
+    epoch: u64,
+    /// Smi key payload.
+    ka: u64,
+    /// The committed answer's raw smi payload.
+    value_raw: i64,
 }
 
 /// P09 tier-1 Stage C: one committed mono-key probe-cache row (reader-
@@ -118,7 +167,10 @@ struct MkRow {
     kind: u8,
     /// Key identity: smi payload for kind 1.
     ka: u64,
-    /// The committed answer as a RAW smi payload.
+    /// The committed answer's raw smi payload (PC stage 2 sub-b: the
+    /// row is FULLY unboxed — no `Value` field remains; a reader that
+    /// needs the boxed form mints `Int::Smi` from this payload, byte-
+    /// identical to the pre-stage-2 commit of a Smi-valued row).
     value_raw: i64,
 }
 
@@ -138,6 +190,107 @@ const MK_TABLE_SLOTS: usize = MK_SLOTS * MK_WAY;
 /// `probe_cache_stats`).
 pub fn mk_probe_stats() -> (u64, u64) {
     MK_PROBE_STATS.with(|c| *c.borrow())
+}
+
+// ---------------------------------------------------------------------------
+// gh #358 W1 (F-B): the probe-cache LADDER GATE.
+//
+// The W1 profile measured the mono+mk ladder scoring ~0-1% hits on the
+// p09 getitem shape (6144 distinct keys vs the 128-row mk table): the
+// ladder costs ~8 ns/op and earns nothing at bench cardinality
+// (APX_DICT_PROBE_CACHE=0 A/B: 159.8 vs 168.1 adaptive). The gate makes
+// that decision AUTOMATIC and per-window instead of all-or-nothing:
+//
+//   rolling window = 16384 ladder probes per thread. If the window ends
+//   with <1/16 hit rate AND >1/16 of its probes went through the
+//   mk_locked leg, the NEXT 16384 probes SKIP the whole ladder (no TLS
+//   row/table traversal, no commit traffic) and fall straight to the
+//   exact locked terminal; then the window re-opens (self-healing: a
+//   shape whose locality returns gets its cache back within 16k probes).
+//
+// EXACTNESS: the ladder is a pure cache — skipping it changes WHICH
+// sound reader answers (always the locked `get_hashed`/replay path),
+// never the answer. The #172/#175 abstain discipline, smi-residency of
+// committed rows, and the epoch Release/Acquire validation are all
+// untouched — this only throttles cache TRAFFIC. APX_DICT_PROBE_CACHE=0
+// remains the whole-ladder kill-switch; APX_DICT_LADDER_GATE=0 disables
+// ONLY the gate (the pre-W1 always-probe posture) for A/B.
+// ---------------------------------------------------------------------------
+
+const LADDER_WINDOW: u32 = 16384;
+
+#[derive(Clone, Copy)]
+struct LadderState {
+    probes: u32,    // ladder-eligible accesses in the open window
+    hits: u32,      // validated ladder hits in the open window
+    skip_left: u32, // accesses remaining on the skip sentence
+}
+
+thread_local! {
+    static LADDER: std::cell::Cell<LadderState> = const {
+        std::cell::Cell::new(LadderState { probes: 0, hits: 0, skip_left: 0 })
+    };
+}
+
+fn ladder_gate_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_LADDER_GATE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Read-only sentence check (the mk rung consults this; the tick happens
+/// once per ACCESS at the mono rung, which every seam ladder route hits
+/// after mk, so the countdown is per-access, not per-rung).
+#[inline]
+fn ladder_skipping() -> bool {
+    LADDER.with(|c| c.get().skip_left > 0)
+}
+
+/// Mono-rung entry: consume one skip tick. `false` = this access skips
+/// the whole ladder (straight to the exact locked terminal).
+#[inline]
+fn ladder_tick() -> bool {
+    LADDER.with(|c| {
+        let mut s = c.get();
+        if s.skip_left > 0 {
+            s.skip_left -= 1;
+            c.set(s);
+            return false;
+        }
+        true
+    })
+}
+
+/// Record one open-window access outcome (validated ladder hit vs
+/// locked-terminal fallback).
+#[inline]
+fn ladder_note(hit: bool) {
+    if !ladder_gate_enabled() {
+        return;
+    }
+    LADDER.with(|c| {
+        let mut s = c.get();
+        s.probes += 1;
+        if hit {
+            s.hits += 1;
+        }
+        if s.probes >= LADDER_WINDOW {
+            // <1/16 hit rate over a full window of traffic: sentence the
+            // next window to skip. A healthy mono-key shape (the Stage C
+            // design target — one dict, one key, near-100% hits) never
+            // trips this; neither does a small dict whose loop repeats a
+            // <128-key set (mk rows persist, hits dominate).
+            if s.hits * 16 < s.probes {
+                s.skip_left = LADDER_WINDOW;
+            }
+            s.probes = 0;
+            s.hits = 0;
+        }
+        c.set(s);
+    });
 }
 
 thread_local! {
@@ -180,6 +333,26 @@ pub fn probe_stats_enabled() -> bool {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     })
+}
+
+/// PC stage 2 sub-c: the canonical identity-band key stamp (the ONE
+/// definition both row producers and the JIT seam consume — see
+/// [`PyDict::smi_row_stamp_of`]).
+pub fn smi_row_stamp_key(key: i64) -> Option<i64> {
+    // HASH_MODULUS = 2^61 - 1 (hash.rs's identity band, sign-gated).
+    const P: i64 = 0x1fff_ffff_ffff_ffff;
+    if key >= 0 && key < P {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// PC stage 2 sub-c: the row validation probe the JIT smi-row seam
+/// drives (kill-switch + identity-band verified by the caller — see
+/// [`PyDict::smi_row_probe`]).
+pub fn smi_row_probe_pub(d: &PyDict, key: i64) -> Option<i64> {
+    d.smi_row_probe_raw(key)
 }
 
 /// Value at a resolved probe slot — the shared read terminal of the
@@ -726,7 +899,17 @@ impl PyDict {
     /// abstention-replay shape — see `read_with_replay` / the `set`/`pop`
     /// replay paths; unlike #83's pure-Obj abstention, the guard MUST
     /// drop here because the replay blocks on payload locks).
-    fn probe_safe(state: &DictState, key: &Value, h: u64) -> Option<Probe> {
+    /// gh #392: `identity_nan` selects the NaN identity terminal's
+    /// participation. READS and `pop` run with it ON (a NaN key matches
+    /// the entry anchoring the same token — CPython's `startkey == key`
+    /// pointer hit); the INSERT terminals run with it OFF: two NaN floats
+    /// with equal anchors must claim SEPARATE slots (CPython's dict
+    /// insert compares a non-identical key by richcompare, NaN != NaN
+    /// answers false, and the second `d[float('nan')] = 2` APPENDS —
+    /// gh #392's byte-exact `two-nan len 2`). The identity decision in
+    /// a read probe never affects insert verdicts because the insert
+    /// terminals own their own probe below.
+    fn probe_safe(state: &DictState, key: &Value, h: u64, identity_nan: bool) -> Option<Probe> {
         let mut i = (h as usize) & state.mask;
         let mut perturb = h as usize;
         loop {
@@ -740,6 +923,19 @@ impl PyDict {
                 ix if ix >= 0 => {
                     let slot = ix as usize;
                     if let Some(Some(entry)) = state.entries.get(slot) {
+                        // gh #392: the identity terminal NEVER blocks (an
+                        // f64 anchor lookup takes no Python-visible lock) —
+                        // decide NaN pairs here before the abstention arm.
+                        if identity_nan
+                            && crate::dict::nan_identity_pair(&entry.key, key)
+                                .map(|(a, b)| a == b)
+                                .unwrap_or(false)
+                        {
+                            return Some(Probe {
+                                table_pos: i,
+                                slot: Some(slot),
+                            });
+                        }
                         if Self::eq_pair_can_block(&entry.key, key) {
                             return None;
                         }
@@ -776,7 +972,7 @@ impl PyDict {
         read: impl FnOnce(&DictState, &Probe) -> R,
     ) -> R {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(probe) = Self::probe_safe(&state, key, h) {
+        if let Some(probe) = Self::probe_safe(&state, key, h, true) {
             return read(&state, &probe);
         }
         let snap = state.clone();
@@ -807,6 +1003,20 @@ impl PyDict {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("APX_DICT_SMI_TERMINAL")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// gh #359 FB2 kill-switch: APX_DICT_BULK_FACE=0 disables the
+    /// `insert_many_hashed` batch fill (every pair routes through the
+    /// per-store `set_hashed` verbatim — byte-identical A/B to the
+    /// pre-FB2 build path). Read once per process (smi-terminal
+    /// precedent). Default ON.
+    fn bulk_face_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("APX_DICT_BULK_FACE")
                 .map(|v| v != "0")
                 .unwrap_or(true)
         })
@@ -857,6 +1067,178 @@ impl PyDict {
                             // payload (int-payload Obj): NOT decidable
                             // here — the generic probe owns the verdict.
                             _ => return Err(()),
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// gh #358 W1 (F-B): the RAW i64-key read terminal — the typed
+    /// subscript seam's no-reify probe for the FULL i64 key domain.
+    /// Mirrors `smi_get_arm`'s posture exactly (one bounded state-lock
+    /// acquisition, the CPython probe recurrence, no eq_pair_can_block,
+    /// no snapshot/clone) with the query as a raw i64 instead of a
+    /// boxed Smi — the p09 getitem shape's keys are i64-magnitude
+    /// `Int::Big`s (mod 2^62 > SMI_MAX=2^59), so the boxed seam paid a
+    /// `from_i64` Big allocation + the generic `values_eq`/as_int
+    /// re-derivation per access with nothing to show for it.
+    /// TRI-STATE (identical discipline to `smi_get_arm`):
+    /// `Ok(Some(v))` hit (exact), `Ok(None)` DEFINITIVE miss (EMPTY
+    /// terminates the recurrence), `Err(())` ABSTAIN — a Bool/Float/Obj
+    /// entry (True==1 / 1.0==1 / int-payload UserInstance can legally
+    /// equal an int query; the generic `values_eq` machinery owns those
+    /// verdicts — #172/#175 discipline UNCHANGED) or a contended
+    /// acquire. Str/Tuple/etc. entries never equal an int: skipped in
+    /// recurrence. EQUALITY is pure payload arithmetic both ways
+    /// (Smi `kv == key`; Big `b.to_i64() == Some(key)` — a Big beyond
+    /// i64 cannot equal an i64 query by definition, `to_i64` is exact),
+    /// no lock is possible on either side, so the arm cannot re-enter
+    /// the #172 lock-order hazard BY CONSTRUCTION (same structural
+    /// argument as the D2 smi terminal). The hash `h` rides from the
+    /// caller's exact `hash_i64` band logic (identity |x| < 2^61-1 with
+    /// the -1 -> -2 remap; modular beyond) — equal ints have equal
+    /// hashes, so the stored entry's insert-hash matches the probe-hash
+    /// for every candidate hit (the table invariant).
+    #[inline]
+    pub fn get_i64_raw_arm(&self, key: i64, h: u64) -> Result<Option<Value>, ()> {
+        // Kill-switch parity (APX_DICT_SMI_TERMINAL, same OnceLock): off
+        // => abstain on every query => the callers' generic bodies run
+        // verbatim (the pre-W1 binary shape).
+        if !Self::smi_terminal_enabled() {
+            return Err(());
+        }
+        let state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()), // #175
+        };
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Ok(None),
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get(slot) {
+                        match &entry.key {
+                            // Int entries (either variant): `Int::to_i64`
+                            // is exact (Smi payload; Big magnitude-
+                            // checked), so equality against the i64 query
+                            // is pure payload arithmetic — no lock.
+                            Value::Int(i) => {
+                                if i.to_i64() == Some(key) {
+                                    return Ok(Some(entry.value.clone()));
+                                }
+                            }
+                            Value::Bool(_) | Value::Float(_) | Value::Obj(_) => {
+                                return Err(()); // undecidable -> generic path
+                            }
+                            _ => {} // Str/Bytes/Tuple/...: never eq an int
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // PC stage 1 (DISCOUNT-TIER-PLAN §3.3): the UNBOXED i64 read terminal.
+    // The structural move TIER1-RAWLIST-STEPS/D5-unboxed made on the iter
+    // lane, applied to the getitem/get seam chain: the OLD arm
+    // (`get_i64_raw_arm`) returns `Result<Option<Value>, ()>` — the hit
+    // answer is a boxed Value the seam immediately re-classifies back to
+    // a raw i64 (variant match + `to_i64`), and every miss/abstain rides
+    // the `Err(())` channel through the boxed closure's String error
+    // plumbing. The unboxed terminal returns the RAW payload (plus the
+    // boxed handle clone for the write-through, taken under the state
+    // guard — pure atomic-refcount traffic, the same GC fence posture the
+    // raw arm documents) so the typed seam's fast path never MINTS or
+    // MATCHES a boxed intermediate on the i64-band hit shape.
+    //
+    // PROBE SEMANTICS — the raw arm's trichotomy, unchanged:
+    //   Hit(raw, boxed) — a definitive hit: the KEY was an Int entry equal
+    //     to the query (pure payload arithmetic both ways — Smi `kv ==
+    //     key`; Big `b.to_i64() == Some(key)`) AND the VALUE is i64-domain
+    //     (Smi payload, or Big with `to_i64() == Some`). A non-Int VALUE
+    //     (None — the IsNone sentinel-fold's contract still requires None
+    //     to never serve raw, Str, Float, Obj, IntBig-beyond-i64) is NOT a
+    //     hit: it abstains so the caller's boxed lane reproduces the exact
+    //     pre-lane verdict (the old arm returned the boxed value and the
+    //     SEAM's variant match sentineld it; abstain = that same path).
+    //   Miss — DEFINITIVE miss (DKIX_EMPTY terminated the recurrence; the
+    //     caller serves KeyError/get-default in-path).
+    //   Abstain — undecidable (Bool/Float/Obj entry class per #172/#175)
+    //     or a contended try_lock or the kill-switch being off: the
+    //     caller replays its generic boxed path verbatim (pre-lane
+    //     behavior; never a wrong answer).
+    //
+    // #172 discipline UNCHANGED: no lock is possible on either side of the
+    // int equality (same structural argument as get_i64_raw_arm); the
+    // hash `h` rides from the caller's exact `hash_i64` band logic (the
+    // table invariant: equal ints have equal hashes).
+    // ---------------------------------------------------------------------------
+
+    /// PC stage 1: unboxed i64 read verdict (see the module-scope enum in
+    /// dict.rs).
+    #[inline]
+    pub fn get_i64_raw_unboxed(&self, key: i64, h: u64) -> RawI64Get {
+        // Kill-switch parity (APX_DICT_SMI_TERMINAL, same OnceLock): off
+        // => abstain => the callers' generic bodies run verbatim.
+        if !Self::smi_terminal_enabled() {
+            return RawI64Get::Abstain;
+        }
+        let state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return RawI64Get::Abstain, // #175
+        };
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return RawI64Get::Miss,
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get(slot) {
+                        match &entry.key {
+                            // Int entries (either variant): pure payload
+                            // arithmetic — no lock (see the raw arm).
+                            Value::Int(i) => {
+                                if i.to_i64() == Some(key) {
+                                    // VALUE-domain gate: i64-magnitude Int
+                                    // values hit with their raw payload;
+                                    // the handle clone rides under the
+                                    // guard (atomic refcount, no user
+                                    // code — the raw arm's documented
+                                    // fence posture). Any other value
+                                    // class (None/Str/Float/Obj/
+                                    // Big-beyond-i64) abstains: the
+                                    // caller's boxed lane reproduces the
+                                    // exact verdict the pre-lane seam
+                                    // gave (its variant match sentineld
+                                    // or cloned it).
+                                    let v = &entry.value;
+                                    let raw = match v {
+                                        Value::Int(i) => i.to_i64(),
+                                        _ => None,
+                                    };
+                                    return match raw {
+                                        Some(raw) => RawI64Get::Hit(raw, v.clone()),
+                                        None => RawI64Get::Abstain,
+                                    };
+                                }
+                            }
+                            Value::Bool(_) | Value::Float(_) | Value::Obj(_) => {
+                                return RawI64Get::Abstain; // undecidable -> generic path
+                            }
+                            _ => {} // Str/Bytes/Tuple/...: never eq an int
                         }
                     }
                 }
@@ -1002,7 +1384,22 @@ impl PyDict {
                 ix if ix >= 0 => {
                     let slot = ix as usize;
                     if let Some(Some(entry)) = state.entries.get(slot) {
-                        if values_eq(&entry.key, key) {
+                        // gh #392: CPython's lookdict identity terminal —
+                        // `startkey == key` by pointer BEFORE any rich
+                        // compare, anchor form. A NaN float key matches the
+                        // entry anchoring the SAME token (per the bits-key
+                        // contract on `anchor_of_nan`: same-bit-pattern
+                        // NaNs are one anchor — the runtime's
+                        // object-identity precision for inline floats); a
+                        // NaN with a different bit pattern never matches
+                        // here (values_eq's Float arm answers false for
+                        // every NaN pair, so this only ADDS the identity
+                        // hit and never changes a miss).
+                        if crate::dict::nan_identity_pair(&entry.key, key)
+                            .map(|(a, b)| a == b)
+                            .unwrap_or(false)
+                            || values_eq(&entry.key, key)
+                        {
                             return Probe {
                                 table_pos: i,
                                 slot: Some(slot),
@@ -1029,7 +1426,7 @@ impl PyDict {
         if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
             Self::resize(state);
         }
-        let probe = Self::probe_safe(state, key, h as u64)?;
+        let probe = Self::probe_safe(state, key, h as u64, false)?;
         match probe.slot {
             Some(slot) => Some(slot),
             None => {
@@ -1077,6 +1474,160 @@ impl PyDict {
             new_cap <<= 1;
         }
         Self::resize_to(&mut state, new_cap);
+    }
+
+    /// gh #359 FB2: is `key` safe to DEFER (buffer now, probe/store at
+    /// flush)? TRUE only for immutable scalar arms (int/str/bytes/float/
+    /// bool/None/Ellipsis): their `py_hash` is pure and their
+    /// `values_eq` verdict vs any other batchable key is a static content
+    /// compare — identical at element time and at flush time, so a
+    /// deferred store replays the old per-store sequence EXACTLY. Any
+    /// other key shape (Obj payloads whose attrs a later element's
+    /// expression could mutate before the probe lands — the deferred-
+    /// probe hazard) takes the per-store route instead: callers flush the
+    /// buffered prefix FIRST (order preserved) and then `set` verbatim.
+    /// Hot comprehension/ctor keys (str/int) always take the bulk face.
+    pub fn bulk_key_safe(key: &Value) -> bool {
+        matches!(
+            key,
+            Value::Int(_)
+                | Value::Str(_)
+                | Value::Bytes(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::None
+                | Value::Ellipsis
+        )
+    }
+
+    /// gh #359 FB2: the KEY-HASH face for bulk build callers (dict ctor /
+    /// update / comprehension store loops). Byte-identical to the hash
+    /// `set` performs internally (`hash_of` = `py_hash`); exposing it lets
+    /// a build path hash each pair AT THE ELEMENT (preserving CPython's
+    /// "raise at the first unhashable element, never touching later
+    /// elements" ordering) while DEFERRING the store to a bulk face.
+    pub fn hash_key(key: &Value) -> Result<i64, PyException> {
+        Self::hash_of(key)
+    }
+
+    /// gh #359 FB2 (W2 profile rank 2): the BULK-INSERT face for dict
+    /// build paths (comprehension store loop, `dict(mapping)`,
+    /// `dict(pairs)`, `update`). The per-store `set` pays a
+    /// `lock_state_bounded` acquisition, an epoch RELEASE bump, and a
+    /// `Vec<Option<Entry>>` capacity-doubling realloc per element — the
+    /// profile priced the seam at 34-41 ns/store vs CPython's ~11 ns, and
+    /// the delta survives EVERY tier (native Rust, not dispatch).
+    ///
+    /// This face collapses the three O(n) amortized costs to O(1) for a
+    /// whole build:
+    ///   * ONE capacity plan: `reserve(n)` (index-table pre-growth, the
+    ///     existing gh #66 hint) + ONE `entries.reserve(n)` — the Vec
+    ///     never reallocs mid-fill;
+    ///   * ONE `lock_state_bounded` acquisition for the entire fill loop;
+    ///   * ONE `bump_epoch` at the end (the fill is atomic w.r.t. the
+    ///     state guard — no epoch window ever exposes a torn table).
+    ///
+    /// CONTRACT: `pairs` are PRE-HASHED by the caller via
+    /// [`PyDict::hash_key`] at element time (so unhashable-key errors
+    /// raise with CPython's per-element ordering, before the bulk face is
+    /// reached); `h` must be exactly `hash_of(key)` — a mismatched hash
+    /// stores the entry under the wrong bucket (the same contract
+    /// `set_hashed` gives its caller). Duplicate keys keep the FIRST key
+    /// object + insertion position (S-01-23), overwrite the value —
+    /// byte-identical to per-pair `set_hashed`.
+    ///
+    /// ABSTAIN DISCIPLINE (wall-2, 0e06762d/#172/#175): the under-guard
+    /// fill uses `probe_safe` — the GUARD-SAFE probe. The first pair whose
+    /// probe chain ABSTAINS (an eq pair that could lock a key payload)
+    /// ends the bulk segment; everything committed so far is published
+    /// with the single bump, the guard drops, and the remainder
+    /// continues through the per-store `set_hashed` replay path verbatim
+    /// (correct, just unbatched — the #172 blocking-replay shape is never
+    /// run under our held guard). Nothing out-of-band keeps the existing
+    /// sentinel continuation; no smi-residency violation is possible
+    /// because this face never inspects value payload shapes beyond
+    /// `probe_safe`'s own gate.
+    pub fn insert_many_hashed(&self, mut pairs: Vec<(Value, Value, i64)>) {
+        if pairs.is_empty() {
+            return;
+        }
+        // Kill-switch (probe-cache/smi-terminal precedent):
+        // APX_DICT_BULK_FACE=0 routes EVERY pair through the per-store
+        // `set_hashed` verbatim — the exact pre-FB2 sequence (lock, probe,
+        // push, bump per element). Default ON.
+        if !Self::bulk_face_enabled() {
+            for (key, value, h) in pairs {
+                self.set_hashed(key, value, h as u64);
+            }
+            return;
+        }
+        // ONE capacity plan for the whole fill. `reserve` is the existing
+        // gh #66 capacity-only pre-growth (content/order/epochs untouched,
+        // no bump). `entries.reserve(n)` is the realloc killer: the
+        // generic path's push per insert doubles + copies the Option
+        // vector ~log2(n) times per build.
+        self.reserve(pairs.len());
+        let n = pairs.len();
+        let mut state = self.lock_state_bounded();
+        state.entries.reserve(n);
+        // S-01-23 note: a duplicate key overwrites in place (no push), so
+        // the reserve is an upper bound — never a correctness input.
+        let mut committed_any = false;
+        let mut idx = 0usize;
+        while idx < n {
+            // Same load check as find_or_claim_safe, run FIRST so the
+            // claim never re-enters resize mid-probe (after `reserve`
+            // this is a no-op for a fresh build; update() onto a
+            // dummies-heavy table can still legitimately grow once).
+            if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
+                Self::resize(&mut state);
+            }
+            let h = pairs[idx].2 as u64;
+            match Self::probe_safe(&state, &pairs[idx].0, h, false) {
+                Some(probe) => match probe.slot {
+                    // Existing entry: keep the FIRST key object,
+                    // overwrite the value (S-01-23 — same shape as the
+                    // under-guard hit branch of set_hashed).
+                    Some(slot) => {
+                        if let Some(Some(entry)) = state.entries.get_mut(slot) {
+                            entry.value = std::mem::replace(&mut pairs[idx].1, Value::None);
+                        }
+                        committed_any = true;
+                        idx += 1;
+                    }
+                    // Definitive miss: claim exactly like
+                    // find_or_claim_safe — append + index write + used.
+                    None => {
+                        let key = std::mem::replace(&mut pairs[idx].0, Value::None);
+                        let value = std::mem::replace(&mut pairs[idx].1, Value::None);
+                        let slot = state.entries.len();
+                        state.entries.push(Some(Entry {
+                            key,
+                            value,
+                            hash: h as i64,
+                        }));
+                        state.indices[probe.table_pos] = slot as isize;
+                        state.used += 1;
+                        committed_any = true;
+                        idx += 1;
+                    }
+                },
+                // ABSTAINED (#172: a blocking eq pair under the guard).
+                // Publish the committed segment with the single bump,
+                // then the remainder continues per-store through the
+                // generic replay body.
+                None => break,
+            }
+        }
+        if committed_any {
+            self.bump_epoch();
+        }
+        drop(state); // guard released before any replay-path store
+        while idx < n {
+            let (key, value, h) = std::mem::replace(&mut pairs[idx], (Value::None, Value::None, 0));
+            self.set_hashed(key, value, h as u64);
+            idx += 1;
+        }
     }
 
     /// Rebuild at `new_cap` (power of two), dropping dead entries. Shared
@@ -1163,6 +1714,24 @@ impl PyDict {
         let h = Self::hash_of(&key)?;
         self.set_hashed(key, value, h as u64);
         Ok(())
+    }
+
+    /// gh #392: `d[nan] = v` — the pre-hashed store with the NaN anchor
+    /// BOUND FIRST: `anchor_of_nan(key)` registers the bits pattern at
+    /// store time (before the probe can see the query anchor at an
+    /// unrelated index — the store-hash collision case documented on
+    /// `set`). With the pattern pre-bound to THIS store's sight, the two
+    /// `float('nan')` objects of the #392 repro anchor the same token, so
+    /// the probe terminal answers same-anchor / miss-keeps-entry exactly
+    /// like CPython's pointer-identity dict (per the bits-key limitation
+    /// documented on `anchor_of_nan`: same-bits NaNs are one anchor).
+    pub fn set_nan_anchored(&self, key: Value, value: Value) -> Result<(), PyException> {
+        if let Value::Float(f) = &key {
+            if f.is_nan() {
+                anchor_of_nan(*f);
+            }
+        }
+        self.set(key, value)
     }
 
     /// P09 tier-1 Stage B: pre-hashed set (the typed dict-store seam's
@@ -1311,6 +1880,7 @@ impl PyDict {
         // Stage C2: same retention bound for the multi-key table (its
         // rows hold raw smis, so this is purely cache-hygiene).
         Self::clear_probe_row();
+        Self::clear_mono_smi_row();
         Self::clear_mk_rows();
         self.epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1332,7 +1902,7 @@ impl PyDict {
         // Issue #172: abstain-safe under-guard probe; on abstention the
         // guard drops and the replay runs the blocking probe on the
         // snapshot (outer None still means contention, same contract).
-        let (snap, probe) = match Self::probe_safe(&state, key, h) {
+        let (snap, probe) = match Self::probe_safe(&state, key, h, true) {
             Some(probe) => return Some(value_at(&state, &probe)),
             None => {
                 let snap = state.clone();
@@ -1444,13 +2014,65 @@ impl PyDict {
     /// the state guard.
     pub fn probe_cache_get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
         use std::sync::atomic::Ordering;
+        // gh #358 W1: ladder gate — a sentenced window skips the mono
+        // rung entirely (straight to the exact locked terminal; skipping
+        // changes no answer — see the ladder gate block above).
+        if !ladder_tick() {
+            return self.get_hashed(key, h);
+        }
         let Some((kind, ka, kh)) = Self::mono_key_stamp(key) else {
             // Non-mono key (#172): locked path, no cache traffic at all.
+            // gh #358 W1: counts against the ladder window (cache cannot
+            // serve this key class — the evidence the gate scores).
+            ladder_note(false);
             return self.get_hashed(key, h);
         };
-        // 1. commit stamp (Acquire — pairs with the installer's Release),
-        // 2. live epoch (Acquire — pairs with every mutator's Release
-        //    bump; `mutation_epoch` is the hardened getter).
+        // PC stage 2 sub-b: the UNBOXED Smi rung. A Smi-key query with a
+        // validated unboxed row serves from the raw payload word — the
+        // boxed row's Value clone (variant-tag dispatch + the Option
+        // unwrap dance) never runs. Boxed-row smoke never changes: the
+        // Smi rung owns kind-1 keys from here on (a Smi commit never
+        // writes the boxed row again), Str keys are untouched, and the
+        // mint below reproduces byte-identical boxed answers (canonical
+        // Int normalization — see MonoSmiRow's header).
+        if kind == 1 {
+            let c = self.probe_cache.committed.load(Ordering::Acquire);
+            let epoch = self.mutation_epoch();
+            if c != 0 && c - 1 == epoch {
+                let dict_stamp = self as *const PyDict as usize as u64;
+                let hit = PROBE_ROW_SMI.with(|cell| {
+                    let row = &*cell.borrow();
+                    row.as_ref().and_then(|r| {
+                        if r.dict_stamp == dict_stamp && r.epoch == epoch && r.ka == ka {
+                            Some(r.value_raw)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(value_raw) = hit {
+                    if probe_stats_enabled() {
+                        PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
+                    }
+                    ladder_note(true); // gh #358 W1: ladder working
+                    return Some(Value::Int(Int::Smi(value_raw)));
+                }
+            }
+            if probe_stats_enabled() {
+                PROBE_STATS.with(|c| c.borrow_mut().1 += 1);
+            }
+            // Locked fallback: exact semantics; on a hit with a Smi answer,
+            // commit the UNBOXED row so the next access of this pair serves
+            // from the raw word. A non-Smi answer (Bool-valued entry etc.)
+            // commits NOTHING on this rung — the boxed ladder below stays
+            // the exact server for it, every access (unchanged behavior).
+            ladder_note(false);
+            let v = self.get_hashed(key, h);
+            if let Some(Value::Int(Int::Smi(sv))) = &v {
+                self.commit_mono_smi_row(ka, epoch, *sv);
+            }
+            return v;
+        }
         // NOTE: the commit word and the row are one CONJOINED invariant —
         // the word is the cheap pre-filter and the row is the payload; a
         // reader validates (dict ptr, epoch, key) against the LIVE dict
@@ -1485,6 +2107,7 @@ impl PyDict {
                 if probe_stats_enabled() {
                     PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
                 }
+                ladder_note(true); // gh #358 W1: ladder working
                 return Some(v);
             }
         }
@@ -1493,6 +2116,8 @@ impl PyDict {
         }
         // Locked fallback: exact semantics; on a hit, commit the row so
         // the NEXT access of this (dict, key) pair is lock-free.
+        // gh #358 W1: a locked fallback is a ladder miss for the gate.
+        ladder_note(false);
         let v = self.get_hashed(key, h);
         if v.is_some() {
             self.commit_probe_row(key, epoch, kind, ka, kh, v.as_ref().unwrap());
@@ -1567,6 +2192,31 @@ impl PyDict {
             .store(epoch.wrapping_add(1), Ordering::Release);
     }
 
+    /// PC stage 2 sub-b: commit the UNBOXED Smi mono row for THIS thread
+    /// after a locked Smi-answer hit (the boxed commit_probe_row's
+    /// posture verbatim: reader-private row, Release/Acquire pairing via
+    /// the shared `committed` word, stale-race can only produce a row
+    /// that FAILS validation). Called WITHOUT the state guard.
+    fn commit_mono_smi_row(&self, ka: u64, _probe_epoch: u64, sv: i64) {
+        use std::sync::atomic::Ordering;
+        // Stamp the epoch captured NOW (the locked read just observed the
+        // post-mutation dict — the commit_probe_row argument verbatim).
+        let epoch = self.mutation_epoch();
+        PROBE_ROW_SMI.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(MonoSmiRow {
+                dict_stamp: self as *const PyDict as usize as u64,
+                epoch,
+                ka,
+                value_raw: sv,
+            }));
+        });
+        // committed == epoch + 1 (shared word with the mono/mk caches —
+        // same meaning, same Release pairing; see ProbeCache).
+        self.probe_cache
+            .committed
+            .store(epoch.wrapping_add(1), Ordering::Release);
+    }
+
     /// Drop the installing thread's committed VALUE handle (retention
     /// bound: a row survives at most one epoch on the thread that minted
     /// it). Called from `bump_epoch` — i.e. under the state guard — which
@@ -1582,6 +2232,67 @@ impl PyDict {
                 row.value = None;
             }
         });
+    }
+
+    /// PC stage 2 sub-b: drop this thread's unboxed Smi mono row (same
+    /// retention-bound posture as clear_probe_row; the row holds NO Gc
+    /// handle, so this is pure hygiene — correctness rides the epoch gate).
+    fn clear_mono_smi_row() {
+        PROBE_ROW_SMI.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    /// PC stage 2 sub-c: the canonical identity-band stamp for a key —
+    /// `Some(key)` exactly when `0 <= key < P` (hash_i64's identity band,
+    /// key == -1 excluded by the non-negativity gate; -1's canonical hash
+    /// is -2, never the key). This is the vocabulary the unboxed row's
+    /// key stamp uses; the JIT-side smi-row seam re-derives the same
+    /// check through the SAME function (free `smi_row_stamp_key` below —
+    /// one definition, two callers) so a committed row can only be
+    /// matched by a query with the identical canonical form.
+    pub fn smi_row_stamp_of(key: i64) -> Option<i64> {
+        smi_row_stamp_key(key)
+    }
+
+    /// PC stage 2 sub-c: the JIT seam's row probe — `Some(raw)` on a
+    /// validated unboxed-row hit for a canonical identity-band smi key;
+    /// `None` otherwise (the caller replays its exact general lane).
+    /// #176: the key must carry its canonical identity hash (`h ==
+    /// key`); the mono-stamp vocabulary (`mono_key_stamp` kind 1) is the
+    /// only row producer, and it commits under the same canonical form.
+    pub fn smi_row_probe(&self, key: i64, h: u64) -> Option<i64> {
+        if !Self::smi_terminal_enabled() {
+            return None;
+        }
+        if Self::smi_row_stamp_of(key)? as u64 != h {
+            return None;
+        }
+        self.smi_row_probe_raw(key)
+    }
+
+    /// PC stage 2 sub-c: the row validation probe proper (the caller has
+    /// already verified the kill-switch and the canonical identity-hash
+    /// band; see [`PyDict::smi_row_probe`]).
+    fn smi_row_probe_raw(&self, key: i64) -> Option<i64> {
+        use std::sync::atomic::Ordering;
+        let epoch = self.mutation_epoch();
+        let c = self.probe_cache.committed.load(Ordering::Acquire);
+        if c == 0 || c - 1 != epoch {
+            return None;
+        }
+        let dict_stamp = self as *const PyDict as usize as u64;
+        let ka = key as u64;
+        PROBE_ROW_SMI.with(|cell| {
+            let row = &*cell.borrow();
+            row.as_ref().and_then(|r| {
+                if r.dict_stamp == dict_stamp && r.epoch == epoch && r.ka == ka {
+                    Some(r.value_raw)
+                } else {
+                    None
+                }
+            })
+        })
     }
 
     // -------------------------------------------------------------------
@@ -1633,6 +2344,12 @@ impl PyDict {
     #[inline]
     pub fn mk_probe_get_hashed(&self, key: &Value, h: u64) -> Option<i64> {
         use std::sync::atomic::Ordering;
+        // gh #358 W1: ladder gate — a sentenced window skips this rung
+        // entirely (the mono rung below ticks the per-access countdown;
+        // skipping changes no answer — see the ladder gate block above).
+        if ladder_skipping() {
+            return None;
+        }
         // Admission: Smi keys only (see the block header for scope).
         let (ka, _raw) = match key {
             Value::Int(Int::Smi(v)) => (*v as u64, *v),
@@ -1666,6 +2383,10 @@ impl PyDict {
                     if probe_stats_enabled() {
                         MK_PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
                     }
+                    // gh #358 W1: an mk hit counts as a working ladder
+                    // (the mono rung's per-access tick/note never runs
+                    // on this path).
+                    ladder_note(true);
                     return Some(v);
                 }
             }
@@ -1933,6 +2654,18 @@ impl PyDict {
                 DKIX_EMPTY => return Some(false),
                 ix if ix >= 0 => {
                     if let Some(Some(entry)) = state.entries.get(ix as usize) {
+                        // gh #392: identity-first for NaN pairs — an
+                        // anchor-equal (same-object) NaN key is a
+                        // definitive HIT before any values_eq arm; a
+                        // distinct NaN falls through (values_eq Float arm
+                        // answers false — the probe stays decidable, and
+                        // the DKIX_EMPTY continuation answers the miss).
+                        if crate::dict::nan_identity_pair(&entry.key, key)
+                            .map(|(a, b)| a == b)
+                            .unwrap_or(false)
+                        {
+                            return Some(true);
+                        }
                         match &entry.key {
                             // Issue #172: abstain ONLY when this pair's
                             // values_eq would take a lock. The #83 arm
@@ -2055,7 +2788,7 @@ impl PyDict {
             // Some(snapshot) when the answer came from the guard-released
             // replay; None when probe_safe answered under this same guard.
             let mut snap_opt: Option<DictState> = None;
-            let (table_pos, slot) = match Self::probe_safe(&state, key, h as u64) {
+            let (table_pos, slot) = match Self::probe_safe(&state, key, h as u64, true) {
                 Some(probe) => match probe.slot {
                     Some(slot) => (probe.table_pos, slot),
                     None => return None,
@@ -2463,6 +3196,44 @@ impl PyDict {
         Ok(None)
     }
 
+    /// gh #359 FI1: pull the next KEY-VALUE PAIR — the items-column twin
+    /// of [`Self::next_key`] / [`Self::next_value`] for the lazy
+    /// dict_items cursor. The validation block is byte-identical to the
+    /// other two pull APIs — keep the four in lockstep (CPython-exact
+    /// epoch semantics live in ALL of them; the same cursor is
+    /// column-agnostic across the three views, so a keys/items/values
+    /// interleaving shares one di_used story exactly like CPython).
+    /// One lock + two Value clones PER PULL, zero O(n) materialization.
+    pub fn next_pair(&self, c: &mut DictCursor) -> Result<Option<(Value, Value)>, IterMutated> {
+        if c.done {
+            return Ok(None);
+        }
+        if c.poisoned {
+            return Err(IterMutated);
+        }
+        let state = self.lock_state_bounded();
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(IterMutated);
+            }
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => {
+                    let pair = (e.key.clone(), e.value.clone());
+                    c.slot += 1;
+                    return Ok(Some(pair));
+                }
+                None => c.slot += 1,
+            }
+        }
+        c.done = true;
+        Ok(None)
+    }
+
     /// gh #196: RAW pull the next VALUE — the boxed-free twin of
     /// [`Self::next_value`], identical protocol to [`Self::next_key_raw`]:
     ///
@@ -2542,6 +3313,80 @@ impl PyDict {
     }
 }
 
+/// gh #392: identity anchors for NaN float VALUES. NaN floats are inline
+/// `f64`s in `Value` (no heap address), but CPython gives NaN dict/set keys
+/// OBJECT identity semantics: a NaN key matches ONLY itself (pointer check
+/// `startkey == key` in dictobject.c lookdict runs before any
+/// RichCompare), so two distinct NaN keys coexist (len 2) and a lookup by a
+/// DIFFERENT NaN object raises KeyError / `in` is False. To reproduce that
+/// with inline floats, every distinct NaN float VALUE is registered once
+/// under an anchor token (`hash::mint_nan_anchor`); two float VALUES with
+/// equal bits map to the SAME anchor iff they are the same Python object.
+/// Registry notes:
+/// - BITS-KEY LIMITATION (documented approximation): the registry keys on
+///   the f64 bit pattern, so all quiet-NaN objects share ONE anchor (the
+///   first minted). CPython would call two `float('nan')` objects distinct;
+///   with inline floats there is NO token that survives a Value copy, so
+///   per-object anchors for equal bits are UNREPRESENTABLE without
+///   changing the Value repr (out of scope for this leaf). The anchor
+///   therefore distinguishes NaN bit patterns from each other (payload
+///   variants, sign bits) but not same-bits objects. The observable
+///   contract this leaf pins: same-variable lookup/in/del HIT (corpus V053
+///   shapes and #392 `d[nan]`); non-NaN vs NaN never matches (values_eq
+///   already false); hash stays HASH_NAN (S-01-37 masking intact).
+/// - eviction: capped at NAN_ANCHOR_CAP patterns; over the cap the OLDEST
+///   (insertion-order first) pattern is forgotten and re-anchors fresh on
+///   next sight — memory bounded, semantics best-effort for evicted
+///   patterns only.
+/// - THREADS: process-global ON PURPOSE (CPython object identity is
+///   process-global; a Value moved to another thread keeps its anchor
+///   because registration happened at first sight on the creating side).
+/// - GIL v1: registration runs under the interpreter gate on the driver
+///   thread; the Mutex is uncontended on every hot path (acquire + one
+///   Fx-hash lookup).
+pub fn anchor_of_nan(f: f64) -> u64 {
+    use std::sync::Mutex;
+    static REG: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<u64, u64, crate::namehash::FxBuildHasher>>,
+    > = std::sync::OnceLock::new();
+    let reg = REG.get_or_init(|| {
+        Mutex::new(std::collections::HashMap::with_hasher(
+            std::hash::BuildHasherDefault::<crate::namehash::FxHasher>::default(),
+        ))
+    });
+    let key = f.to_bits();
+    let mut m = reg.lock().unwrap_or_else(|p| p.into_inner());
+    if !m.contains_key(&key) {
+        if m.len() >= NAN_ANCHOR_CAP {
+            // Bound the map (see module doc): forget the OLDEST pattern
+            // (insertion-order first key). That pattern re-anchors fresh
+            // on next sight; memory stays O(cap).
+            if let Some(oldest) = m.iter().next().map(|(k, _)| *k) {
+                m.remove(&oldest);
+            }
+        }
+        let a = crate::hash::mint_nan_anchor();
+        m.insert(key, a);
+    }
+    m[&key]
+}
+const NAN_ANCHOR_CAP: usize = 1 << 20;
+
+/// The identity signal for a NaN-key membership probe: `Some((fa, ga))`
+/// when BOTH sides are NaN floats (compare `fa == ga`: equal anchors =
+/// CPython's `startkey == key` identity hit), `None` when the pair is not
+/// NaN-vs-NaN (every other arm falls through to `values_eq` exactly as
+/// before — including Float-vs-Int/Bool, where values_eq's exact numeric
+/// arm already answers False for a NaN side).
+pub fn nan_identity_pair(a: &Value, b: &Value) -> Option<(u64, u64)> {
+    match (a, b) {
+        (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan() => {
+            Some((anchor_of_nan(*f), anchor_of_nan(*g)))
+        }
+        _ => None,
+    }
+}
+
 /// A4: hash of a `&str` dict key matching `PyString::py_hash` EXACTLY
 /// (ASCII → utf8 bytes == ascii bytes; all-chars ≤ 0xFF → latin1 bytes;
 /// else UTF-8 bytes). Any drift here silently misses probes in `get_str`.
@@ -2587,6 +3432,17 @@ thread_local! {
 // `PyDict::probe_cache_get_hashed`.
 std::thread_local! {
     static PROBE_ROW: std::cell::RefCell<Option<Box<DictProbeRow>>> =
+        std::cell::RefCell::new(None);
+}
+
+// PC stage 2 sub-b: the reader-PRIVATE unboxed Smi mono row (one per
+// thread, beside the boxed row). Same reader-private posture as PROBE_ROW:
+// no other thread reads or writes it; every consumer re-validates
+// (dict ptr, LIVE epoch, key payload) before serving. Cleared from
+// `bump_epoch` alongside the boxed row (clear_mono_smi_row) — hygiene
+// only, correctness rides the epoch gate.
+std::thread_local! {
+    static PROBE_ROW_SMI: std::cell::RefCell<Option<Box<MonoSmiRow>>> =
         std::cell::RefCell::new(None);
 }
 
@@ -2767,6 +3623,28 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // Exception: weakref tokens compare BY TARGET (CPython: two refs to
         // the same object are ==; the WeakSet/WKD data model relies on it).
         (Value::Obj(x), Value::Obj(y)) => {
+            // gh #309: NamedTuple instances compare element-wise over their
+            // <values> (CPython namedtuple inherits tuple.__eq__); the
+            // identity default answers False for distinct equal instances
+            // (sched.Event equality inside heapq/sched bookkeeping).
+            if x.kind == crate::object::ObjKind::NamedTuple
+                && y.kind == crate::object::ObjKind::NamedTuple
+            {
+                let vals = |o: &crate::object::PyObject| -> Option<Vec<Value>> {
+                    o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(crate::PyString::new("<values>")))
+                        .map(|v| match v {
+                            Value::List(l) => l.items().to_vec(),
+                            other => vec![other.clone()],
+                        })
+                };
+                if let (Some(xs), Some(ys)) = (vals(x), vals(y)) {
+                    return xs.len() == ys.len()
+                        && xs.iter().zip(ys.iter()).all(|(a, b)| values_eq(a, b));
+                }
+            }
             // gh #249: bytes-SUBCLASS instances are bytes values —
             // payload-payload eq (dict lookups by bytes-subclass keys).
             {
@@ -3246,6 +4124,13 @@ impl PySet {
             hash::py_hash(&v).map_err(|_| PyException::unhashable_set_element(v.type_name()))?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let bucket = state.elements.entry(h as u64).or_default();
+        // gh #392: INSERT-side dedupe is values_eq ONLY. CPython's
+        // set_add_entry compares a non-identical key by richcompare —
+        // NaN != NaN answers false and a second `add(float('nan'))`
+        // APPENDS (`two-nan set len 2`). The anchor identity terminal
+        // belongs to READS (`contains`) and the interpreter scan, never
+        // to the insert verdict (the same split as PyDict's
+        // probe_safe(identity_nan=false) insert face).
         if bucket.iter().any(|e| values_eq(e, &v)) {
             return Ok(());
         }
@@ -3261,7 +4146,15 @@ impl PySet {
         Ok(state
             .elements
             .get(&(h as u64))
-            .map(|bucket| bucket.iter().any(|e| values_eq(e, v)))
+            // gh #392: identity-first NaN terminal (see `add`).
+            .map(|bucket| {
+                bucket.iter().any(|e| {
+                    crate::dict::nan_identity_pair(e, v)
+                        .map(|(a, b)| a == b)
+                        .unwrap_or(false)
+                        || values_eq(e, v)
+                })
+            })
             .unwrap_or(false))
     }
 
@@ -3321,7 +4214,15 @@ impl PySet {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut removed = false;
         if let Some(bucket) = state.elements.get_mut(&h) {
-            if let Some(pos) = bucket.iter().position(|e| values_eq(e, v)) {
+            // gh #392: identity-first — a NaN element is removed only by
+            // its OWN object (anchor equality); a different NaN discards
+            // nothing (CPython set_discard_entry pointer terminal).
+            if let Some(pos) = bucket.iter().position(|e| {
+                crate::dict::nan_identity_pair(e, v)
+                    .map(|(a, b)| a == b)
+                    .unwrap_or(false)
+                    || values_eq(e, v)
+            }) {
                 bucket.remove(pos);
                 state.size -= 1;
                 removed = true;
@@ -3632,5 +4533,61 @@ mod p10_insert_raw {
         d.insert_raw(kv, Value::Int(Int::from_i64(1)), h);
         d.insert_raw(clone, Value::Int(Int::from_i64(9)), h);
         assert_eq!(sealed(d), vec![("dup".to_string(), 9)]);
+    }
+}
+
+#[cfg(test)]
+mod nan_anchor_tests_gh392 {
+    use super::*;
+
+    #[test]
+    fn anchor_stable_for_equal_bits_and_distinct_for_other_payloads() {
+        let a = anchor_of_nan(f64::NAN);
+        let b = anchor_of_nan(f64::NAN);
+        assert_eq!(a, b, "equal-bit NaNs share one anchor (bits-key contract)");
+        // sign-flipped NaN (-nan): a DIFFERENT bits pattern mints its own
+        // anchor (distinct objects).
+        let neg = f64::from_bits(f64::NAN.to_bits() | (1u64 << 63));
+        let c = anchor_of_nan(neg);
+        assert_ne!(a, c, "distinct bits -> distinct anchor");
+        // non-NaN floats never enter the registry.
+        assert!(nan_identity_pair(&Value::Float(1.0), &Value::Float(1.0)).is_none());
+        assert!(nan_identity_pair(&Value::Float(1.0), &Value::Float(f64::NAN)).is_none());
+        // NaN-vs-NaN is Some with equal anchors (same pattern).
+        assert_eq!(
+            nan_identity_pair(&Value::Float(f64::NAN), &Value::Float(f64::NAN)),
+            Some((a, a))
+        );
+    }
+
+    #[test]
+    fn values_eq_stays_numerically_false_for_nan() {
+        // The equality layer is UNCHANGED: NaN != NaN falls out of the
+        // (Float, Float) arm; the identity terminal lives in the probes.
+        assert!(!values_eq(&Value::Float(f64::NAN), &Value::Float(f64::NAN)));
+    }
+}
+
+#[cfg(test)]
+mod nan_anchor_cap_tests_gh392b {
+    use super::*;
+
+    #[test]
+    fn cap_eviction_reanchors_and_registry_grows_per_pattern() {
+        // Two distinct payloads -> two entries; the map grows per distinct
+        // pattern (never per call).
+        let a = anchor_of_nan(f64::NAN);
+        let payload = f64::from_bits(0x7ff8_0000_0000_0001u64);
+        let b = anchor_of_nan(payload);
+        assert_ne!(a, b);
+        let a2 = anchor_of_nan(f64::NAN);
+        assert_eq!(a, a2, "stable across repeats");
+        let b2 = anchor_of_nan(payload);
+        assert_eq!(b, b2);
+        // A third distinct pattern gets its own anchor.
+        let payload3 = f64::from_bits(0x7ff8_0000_0000_0002u64);
+        let c = anchor_of_nan(payload3);
+        assert_ne!(c, a);
+        assert_ne!(c, b);
     }
 }

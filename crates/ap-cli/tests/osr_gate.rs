@@ -87,9 +87,13 @@ print(hot(10))
 print(hot(0))
 "#;
 
-/// The ineligible probe: > OSR_MAX_LIVE (16) locals at the loop header —
+/// The ineligible probe: > OSR_MAX_LIVE locals at the loop header —
 /// the eligibility gate must refuse the OSR compile; correctness flows
 /// purely through poll-based tier-0 (and tier-1 at the boundary).
+/// fused-loop leaf 8 raised OSR_MAX_LIVE 16 -> 64 (the dict-get loop
+/// shape carries 24 live slots and was wrongly excluded), so this probe
+/// carries 72 locals to stay over the new cap and keep exercising the
+/// refusal arm.
 const INELIGIBLE_LOOP: &str = r#"
 def wide(n):
     a0 = 1
@@ -110,13 +114,70 @@ def wide(n):
     a15 = 1
     a16 = 1
     a17 = 1
+    a18 = 1
+    a19 = 1
+    a20 = 1
+    a21 = 1
+    a22 = 1
+    a23 = 1
+    a24 = 1
+    a25 = 1
+    a26 = 1
+    a27 = 1
+    a28 = 1
+    a29 = 1
+    a30 = 1
+    a31 = 1
+    a32 = 1
+    a33 = 1
+    a34 = 1
+    a35 = 1
+    a36 = 1
+    a37 = 1
+    a38 = 1
+    a39 = 1
+    a40 = 1
+    a41 = 1
+    a42 = 1
+    a43 = 1
+    a44 = 1
+    a45 = 1
+    a46 = 1
+    a47 = 1
+    a48 = 1
+    a49 = 1
+    a50 = 1
+    a51 = 1
+    a52 = 1
+    a53 = 1
+    a54 = 1
+    a55 = 1
+    a56 = 1
+    a57 = 1
+    a58 = 1
+    a59 = 1
+    a60 = 1
+    a61 = 1
+    a62 = 1
+    a63 = 1
+    a64 = 1
+    a65 = 1
+    a66 = 1
+    a67 = 1
+    a68 = 1
+    a69 = 1
     i = 0
     acc = 0
     while i < n:
         acc = acc + i * 2
         i = i + 1
     return acc + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 \
-        + a11 + a12 + a13 + a14 + a15 + a16 + a17
+        + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19 + a20 \
+        + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30 \
+        + a31 + a32 + a33 + a34 + a35 + a36 + a37 + a38 + a39 + a40 \
+        + a41 + a42 + a43 + a44 + a45 + a46 + a47 + a48 + a49 + a50 \
+        + a51 + a52 + a53 + a54 + a55 + a56 + a57 + a58 + a59 + a60 \
+        + a61 + a62 + a63 + a64 + a65 + a66 + a67 + a68 + a69
 
 print(wide(50000))
 "#;

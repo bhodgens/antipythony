@@ -1756,6 +1756,15 @@ def _get_dunder_dict_of_class(klass):
         return klass.__dict__
     except AttributeError:
         return {}
+# gh #292 face: CPython's _static_getmro/_get_dunder_dict_of_class are
+# `type.__dict__[name].__get__` — slot-wrapper `__get__` bindings, whose
+# kind is method-wrapper. The runtime reads this marker attr for the
+# type-kind faces (same fleet posture as __ap_cfunc__).
+try:
+    _static_getmro.__ap_mwrapper__ = None
+    _get_dunder_dict_of_class.__ap_mwrapper__ = None
+except Exception:
+    pass
 
 
 def _check_instance(obj, attr):

@@ -1455,6 +1455,23 @@ pub fn enumerate_values() -> Vec<Value> {
     addrs.into_iter().filter_map(mirror_get).collect()
 }
 
+/// gh #340: the ident stamped on the entry registered for a Thread object
+/// address (start_new_thread must answer the NEW thread's id like CPython).
+pub fn ident_for_addr(addr: usize) -> Option<i64> {
+    let t = THREADS.lock().unwrap();
+    let idxs = t.by_addr.get(&addr)?.clone();
+    for i in idxs {
+        if let Some(slot) = t.entries.get(i) {
+            if let Ok(b) = slot.entry.try_lock() {
+                if b.obj_addr == addr {
+                    return b.ident;
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn get_ident_value() -> i64 {
     entry_for_current()
         .and_then(|e| e.lock().unwrap_or_else(|p| p.into_inner()).ident)

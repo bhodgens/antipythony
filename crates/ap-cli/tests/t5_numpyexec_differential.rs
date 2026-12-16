@@ -31,16 +31,20 @@
 
 mod common;
 
+#[path = "common/probe_bin.rs"]
+mod probe_bin;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn antipythony() -> String {
-    let p = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("release").join("antipythony"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/release")
-            .join("antipythony"),
-    };
+    // config-redirect ladder (shared helper): CARGO_TARGET_DIR first, else the
+    // workspace .cargo/config.toml target-dir (probe_bin.rs::target_root).
+    let p = std::env::var("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| probe_bin::target_root())
+        .join("release")
+        .join("antipythony");
     p.to_string_lossy().into_owned()
 }
 
@@ -141,7 +145,16 @@ fn numpyexec_capsule_import_datetime_capi() {
     std::fs::write(&c, CAPSULE_C).expect("write C");
     let so = dir.join("npexmod.so");
     let st = Command::new("cc")
-        .args(["-shared", "-fPIC", "-undefined", "dynamic_lookup", "-o"])
+        .args({
+            let mut a = vec!["-shared".to_string(), "-fPIC".to_string()];
+            // -undefined dynamic_lookup is darwin-cc-only (gh #116 G10 form).
+            if cfg!(target_os = "macos") {
+                a.push("-undefined".to_string());
+                a.push("dynamic_lookup".to_string());
+            }
+            a.push("-o".to_string());
+            a
+        })
         .arg(&so)
         .arg(&c)
         .arg(&inc)
@@ -261,7 +274,10 @@ except AttributeError:
 
     let mine = common::fenced_output(Command::new(&bin).arg(&tmp));
     let mine_out = String::from_utf8_lossy(&mine.stdout).to_string();
-    let cpy = Command::new("/opt/homebrew/bin/python3.14")
+    let Some(py_ref) = common::reference_or_skip() else {
+        return;
+    };
+    let cpy = Command::new(py_ref)
         .arg(&tmp)
         .output()
         .expect("cpython spawn");

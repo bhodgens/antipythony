@@ -9,6 +9,11 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+# F0402-2 (gh #405): shortest-round-trip digit selection with CPython's
+# half-even midpoint tie rule — Rust's `{v:?}` breaks the same tie UP.
+# ryu is already resolved in the workspace graph (serde_json dep, 1.0.23);
+# MIT OR Apache-2.0 (deny.toml allow-list covers it).
+ryu = "1"
 # Arbitrary-precision integers (C-12/C-13): limb-based, battle-tested; gives
 # `<< >> & | ^ pow` with CPython's floor/arithmetic semantics for negatives
 # out of the box. num-bigint 0.4.6 is vendored in the local registry cache.

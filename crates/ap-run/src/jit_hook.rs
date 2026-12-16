@@ -34,6 +34,7 @@ use ap_codegen_native::cfg;
 use ap_codegen_native::clif::{compile_tier1, JitFunc};
 use ap_codegen_native::runtime::{ExecCtx, HostCallbacks};
 use ap_codegen_native::tierup;
+use ap_obj::dict::RawI64Get;
 use ap_obj::exc::PyException;
 use ap_obj::value::Value;
 
@@ -369,6 +370,28 @@ struct JitEntry {
 /// Resolve the tier mode from an explicit flag, falling back to APX_TIER,
 /// then Tree. Called once from run_module (the init seam).
 pub fn init_tier(explicit: Option<&str>) {
+    // gh #358 PA-lite: pin the auto-promote policy + explicit-mode
+    // suppression BEFORE the mode resolves (a rejected APX_AUTO_PROMOTE
+    // value aborts the run loudly, APX_DICT_BULK_FACE-validation
+    // precedent). Explicit = --tier CLI flag or APX_TIER env, including
+    // an explicit tree/0 — an opt-in knob keeps its literal meaning.
+    init_auto_promote(explicit.is_some() || std::env::var_os("APX_TIER").is_some());
+    // Amendment A-4 (gh #352): resolve the opt-in perf-mode profile.
+    // CLI --perf (perf_flag seam) wins over APX_PERF_MODE=1; both default
+    // OFF — byte-exact strict mode stays the DEFAULT and the gate. A
+    // malformed env value aborts loudly (opt-in knobs keep their literal
+    // meaning — the APX_AUTO_PROMOTE precedent).
+    let perf_cli = crate::perf_flag::take();
+    let perf_env = match std::env::var("APX_PERF_MODE") {
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Ok(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false") => false,
+        Ok(v) => {
+            eprintln!("antipythony: error: invalid APX_PERF_MODE value {v:?} (expected 1 or 0)");
+            std::process::exit(2);
+        }
+        Err(_) => false,
+    };
+    ap_codegen_native::perf_mode_flags::init(perf_cli || perf_env);
     let mode = match explicit {
         Some(m) => parse_tier(m).unwrap_or(TierMode::Tree),
         None => std::env::var("APX_TIER")
@@ -377,6 +400,17 @@ pub fn init_tier(explicit: Option<&str>) {
             .unwrap_or(TierMode::Tree),
     };
     TIER_MODE.with(|t| t.set(mode));
+    // PC stage 3 (plans/pc-stage3-region-loop) C4 kill-switch init seam
+    // (leaf 03 owns the wiring; the env read lives HERE — the
+    // APX_NO_RAW_GETITEM precedent: APX_ knobs are read ONCE at tier
+    // init, surfaced to codegen through its own API surface, never
+    // re-read at compile/emit time). APX_NO_FUSED_FORLOOP=1 forces
+    // call_eligible_in_fused_loop -> false everywhere: the region.rs
+    // :554 Call/DictGet blanket governs byte-identically and no fused
+    // for-loop region forms (the kill-switch A/B is a merge gate).
+    ap_codegen_native::region::set_fused_forloop_kill_switch(
+        std::env::var("APX_NO_FUSED_FORLOOP").as_deref() == Ok("1"),
+    );
     // 02.05g (gate-run finding): the baseline JIT's subscript read was a
     // fail-closed stub — any JIT-routed body reading info["..."] /
     // seq[i] SystemError'd. Route it through the exact tree-walker
@@ -435,12 +469,16 @@ pub fn init_tier(explicit: Option<&str>) {
                 ));
             }
         };
-        // V053: identity-before-equality for NaN keys (floats are inline
-        // copies in the Value repr — any stored NaN key answers a NaN
-        // lookup). Same documented approximation as subscript_get.
+        // gh #392: identity-before-equality for NaN keys — CPython's
+        // lookdict pointer terminal, anchor form (see methods::subscript_get,
+        // the same scan the tree-walker runs before get_hashed).
         if matches!(k, Value::Float(f) if f.is_nan()) {
             for (kk, v) in d.items() {
-                if matches!(kk, Value::Float(f) if f.is_nan()) {
+                if let Some((ka, qa)) = ap_obj::dict::nan_identity_pair(&kk, k) {
+                    if ka == qa {
+                        return Ok(v);
+                    }
+                } else if crate::interp::value_is_pub(&kk, k) {
                     return Ok(v);
                 }
             }
@@ -452,6 +490,31 @@ pub fn init_tier(explicit: Option<&str>) {
         // and then the locked helper run EXACTLY as before, so KeyError
         // and every non-smi class keep their byte-exact rendering below.
         // APX_DICT_PROBE_CACHE=0 disables the whole ladder (A/B+gates).
+        // gh #358 W1 (F-B): Int keys whose magnitude fits i64 route
+        // through the RAW terminal first (the p09 shape's Big keys are
+        // OUTSIDE the Smi/Str cache admission entirely — the ladder
+        // cannot serve them, only re-derive the verdict through the
+        // boxed replay machinery). Abstain (undecidable entry class /
+        // contention / kill-switch) falls through UNCHANGED to the
+        // ladder + locked path below.
+        if let Value::Int(i) = k {
+            if let Some(raw) = i.to_i64() {
+                if raw < (ap_obj::int::SMI_MIN as i64) || raw > (ap_obj::int::SMI_MAX as i64) {
+                    match d.get_i64_raw_arm(raw, h) {
+                        Ok(Some(v)) => return Ok(v),
+                        Ok(None) => {
+                            let probe =
+                                crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
+                            return Err(format!(
+                                "KeyError: {}",
+                                probe.py_str().unwrap_or_default()
+                            ));
+                        }
+                        Err(()) => {}
+                    }
+                }
+            }
+        }
         if probe_cache_enabled() {
             if let Some(smi_v) = d.mk_probe_get_hashed(k, h) {
                 return Ok(Value::Int(ap_obj::Int::Smi(smi_v)));
@@ -650,15 +713,50 @@ pub fn init_tier(explicit: Option<&str>) {
                 };
                 // hash_i64 inline fast case: |x| < 2^61-1 the Python hash of
                 // an int is the identity (−1 → −2) — no Int reify needed.
-                let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-                    (if key == -1 { -2 } else { key }) as u64
-                } else {
-                    match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key)))
-                    {
-                        Ok(v) => v as u64,
-                        Err(_) => return Err(()),
+                // gh #358 W1: whole-domain hash_i64 (the exact hash_int
+                // terminal for any i64-magnitude int — replaces the
+                // Big-reify + ops::hash round-trip beyond the band).
+                let h = ap_obj::hash::hash_i64(key) as u64;
+                // gh #358 W1 (F-B): raw i64 terminal for the Big band
+                // (same tri-state posture as the subscript seam: hit =
+                // stored value verbatim; definitive miss = serve the
+                // default IN-PATH exactly like the boxed miss below;
+                // abstain = fall through unchanged to the boxed ladder).
+                // PC stage 1 (unboxed dict lane): the probe is the
+                // UNBOXED terminal — the hit answer is (raw, boxed)
+                // in one return (the handle cloned under the state
+                // guard), no Result<Value,String> marshalling; the bit
+                // derives from the raw payload's VALUE CLASS (None
+                // never hits — the terminal abstains on non-Int
+                // values — so a Hit is always a real not-None value
+                // → bit 1).
+                if key < ap_obj::int::SMI_MIN || key > ap_obj::int::SMI_MAX {
+                    match d.get_i64_raw_unboxed(key, h) {
+                        RawI64Get::Hit(_raw, v) => {
+                            ctx.slots[dst_slot as usize] = v;
+                            return Ok(1);
+                        }
+                        RawI64Get::Miss => {
+                            // get miss: the default in-path (bit
+                            // semantics identical to the boxed miss
+                            // arm below).
+                            if has_dv != 0 {
+                                let dv = ctx.slots[dv_slot as usize].clone();
+                                let bit = if matches!(dv, ap_obj::value::Value::None) {
+                                    0
+                                } else {
+                                    1
+                                };
+                                ctx.slots[dst_slot as usize] = dv;
+                                return Ok(bit);
+                            } else {
+                                ctx.slots[dst_slot as usize] = ap_obj::value::Value::None;
+                                return Ok(0);
+                            }
+                        }
+                        RawI64Get::Abstain => {}
                     }
-                };
+                }
                 let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
                 // gh #196 getseam (spec open question 1, resolved): the
                 // MONO-key probe cache serves 0% on the distinct-key bench
@@ -711,6 +809,31 @@ pub fn init_tier(explicit: Option<&str>) {
                 }
             },
         ));
+        // PC stage 3 leaf 03-b: the BARE-get VALUE body (h_dict_get_val_t's
+        // callee). The raw i64 terminal ONLY: hit with an i64-magnitude
+        // int value → Ok(raw) + write-through the stored boxed handle;
+        // every miss/None/non-int value → Err(()) → the caller's sentinel
+        // → the twin (get semantics: None/default are legal answers the
+        // unboxed register cannot carry — the twin recomputes the block
+        // boxed-exact and the value flows). The probe rides the same
+        // get_i64_raw_unboxed terminal the subscript seam uses (the #176
+        // identity band + the whole-domain hash_i64 fallback inside).
+        ap_codegen_native::runtime::set_host_dict_get_val(Some(|o, key, dst_slot, ctx| {
+            let ap_obj::value::Value::Dict(d) = o else {
+                return Err(());
+            };
+            let h = ap_obj::hash::hash_i64(key) as u64;
+            match d.get_i64_raw_unboxed(key, h) {
+                ap_obj::dict::RawI64Get::Hit(raw, boxed) => {
+                    ctx.slots[dst_slot as usize] = boxed;
+                    Ok(raw)
+                }
+                // Miss (get: None is the legal answer — twin serves it
+                // boxed) / abstain (undecidable entry class, #172/#175 —
+                // twin owns the exact verdict).
+                _ => Err(()),
+            }
+        }));
     }
     // P09 tier-1 Stage B: the GUARDED smi-key dict read/write (the typed
     // region's dict-subscript members). Both bodies run the #172-safe
@@ -734,14 +857,46 @@ pub fn init_tier(explicit: Option<&str>) {
             // hash_i64 inline fast case: for |x| < 2^61-1 the Python hash of
             // an int is the identity (except -1 -> -2) — the exact hash the
             // tree-walker's py_hash would produce, no Int reify needed.
-            let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-                (if key == -1 { -2 } else { key }) as u64
-            } else {
-                match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
-                    Ok(v) => v as u64,
-                    Err(_) => return Err("TypeError: unhashable".to_string()),
+            // gh #358 W1: the whole i64 domain routes through hash_i64 —
+            // beyond the identity band it IS the exact hash_int terminal
+            // for any i64-magnitude int (`unsigned_abs % (2^61-1)`, sign,
+            // -1 remap; the Big-magnitude path below SMI is the same
+            // modulus math), which replaces the old `Int::from_i64` Big
+            // ALLOCATION + ops::hash round-trip for the p09 2^62 keys.
+            let h = ap_obj::hash::hash_i64(key) as u64;
+            // gh #358 W1 (F-B): the RAW i64 terminal — the exact probe
+            // over the raw register, NO key reify. The p09 getitem
+            // shape's keys are i64-magnitude `Int::Big`s (mod 2^62 >
+            // SMI_MAX=2^59): the old body paid `Int::from_i64(key)` — a
+            // heap Big ALLOCATION per access — then the generic boxed
+            // reader re-derived the same verdict. The mono/mk ladder
+            // CANNOT serve that domain (both admit Smi/Str only), so the
+            // Big band routes straight to the raw terminal; the Smi band
+            // keeps the boxed ladder FIRST (the Stage C lock-free
+            // terminal's design-target shape — one dict, one hot smi
+            // key — must not regress behind a per-access lock).
+            // Abstain (Bool/Float/Obj entry, contended acquire, kill-
+            // switch off) => fall through UNCHANGED to the exact boxed
+            // path (#172/#175 machinery owns the verdict, pre-W1
+            // behavior verbatim). A definitive miss returns the same
+            // sentinel the boxed miss returns (the twin raises the
+            // exact KeyError text; the seam never renders it).
+            //
+            // PC stage 1 (unboxed dict lane): the probe is the UNBOXED
+            // terminal (`get_i64_raw_unboxed`) — the hit answer comes
+            // back as the raw payload + the write-through handle (the
+            // handle cloned under the state guard, the raw arm's fence
+            // posture), so the closure's per-access cost drops the boxed
+            // Result<Value,String> marshalling and the receiver's
+            // Value::Dict re-mint on the claimed shape. Miss/abstain
+            // replay the EXACT boxed ladder below (verdicts identical).
+            if key < ap_obj::int::SMI_MIN || key > ap_obj::int::SMI_MAX {
+                match d.get_i64_raw_unboxed(key, h) {
+                    RawI64Get::Hit(_raw, v) => return Ok(v),
+                    RawI64Get::Miss => return Err("KeyError: (miss)".to_string()),
+                    RawI64Get::Abstain => {}
                 }
-            };
+            }
             let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
             match d.probe_cache_get_hashed(&kv, h) {
                 Some(v) => Ok(v),
@@ -778,6 +933,26 @@ pub fn init_tier(explicit: Option<&str>) {
             d.set_hashed(kv, v.clone(), h);
             Ok(())
         }));
+    }
+    // PC stage 2 sub-c: the unboxed smi-row probe surface (the typed
+    // region's INLINE first-probe member). The row only ever exists when
+    // the dict smi terminal is on (the row producers all ride the
+    // smi_terminal_enabled gate), so the kill-switch story is structural:
+    // an off-switch process never installs rows and the seam abstains on
+    // every call — the pre-stage-2 lane verbatim. APX_NO_RAW_GETITEM=1
+    // (the Stage-B' A/B lever) skips THIS install too: the seam reads the
+    // unwired pointer, abstains per access, and the full seam serves
+    // everything (the counter-parity contract stays one-claim-per-access,
+    // now owned entirely by the full seam).
+    if std::env::var("APX_NO_RAW_GETITEM").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_smirow_probe(Some(std::sync::Arc::new(
+            ap_codegen_native::runtime::SmiRowProbe {
+                // The probe proper (row validation, kill-switch included);
+                // the identity-band guard lives in the helper over dict.rs's
+                // own smi_row_stamp_key (one definition — see dict.rs).
+                probe: |d, key| ap_obj::dict::smi_row_probe_pub(d, key),
+            },
+        )));
     }
     // pp2-tier1 (s023 finding): the FULL compare protocol seam — the
     // JIT'd h_compare routes ordering ops through compare_values_pub
@@ -897,12 +1072,36 @@ pub fn init_tier(explicit: Option<&str>) {
 /// next_key_raw, true = values / next_value_raw) — a claim only
 /// survives while the state stays in that exact arm; the other arm
 /// invalidates (boxed owns it).
+/// gh #268 wall 4: `arm` generalizes the flag to a discriminant over the
+/// whole claimed-shape set (dict-keys / dict-values / list / tuple /
+/// range / set). The hit path re-verifies state-shape == claimed arm on
+/// EVERY pull exactly as the bool flag did; any mismatch invalidates
+/// (boxed owns the iterator). The address fingerprints are the container
+/// the claim was captured on (the list/tuple/set/range object's Arc).
 struct SmiCursorCacheEntry {
     id: u64,
-    dict_addr: usize,
+    addr: usize,
     it: Arc<crate::iter::PyIterator>,
-    /// gh #196: the captured claim's column (keys vs values).
+    /// gh #196: the captured claim's column (keys vs values) — the dict
+    /// families' two-value view of [`RawArm`].
     values: bool,
+    /// gh #268 wall 4: the captured claim's arm discriminant. Kept
+    /// alongside `values` (dict arms still select on the bool) so the
+    /// dict hit-path code is untouched; the new families match on `arm`.
+    arm: RawArm,
+}
+
+/// gh #268 wall 4: the claimed-arm discriminant (see
+/// [`SmiCursorCacheEntry`]). DictKeys/DictValues preserve the D7/gh#196
+/// two-arm story; List/Tuple/Range/Set are the wall-4 families.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawArm {
+    DictKeys,
+    DictValues,
+    List,
+    Tuple,
+    Range,
+    Set,
 }
 
 thread_local! {
@@ -949,9 +1148,13 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
     // through DictCursor/next_key_raw, a values claim through
     // DictValuesCursor/next_value_raw; the OTHER arm invalidates
     // (the boxed path owns that iterator, byte-identical fallback).
+    // gh #268 wall 4: the four non-dict family arms join the same
+    // protocol (see `next_nondict_raw` for the pull contract and the
+    // per-pull refusal rules).
     enum RawPull {
         Keys(Result<Option<i64>, ap_obj::dict::RawKeyPull>),
         Values(Result<Option<i64>, ap_obj::dict::RawValuePull>),
+        NonDict(crate::iter::RawNondictPull),
     }
     let hit: Result<Option<RawPull>, ()> = SMI_CURSOR.with(|c| {
         let mut slot = c.borrow_mut();
@@ -962,8 +1165,8 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
             return Ok(None);
         }
         let mut st = e.it.state.lock().unwrap_or_else(|p| p.into_inner());
-        match (&mut *st, e.values) {
-            (crate::iter::IterState::DictCursor(d, cur), false) => {
+        match (&mut *st, e.values, e.arm) {
+            (crate::iter::IterState::DictCursor(d, cur), false, RawArm::DictKeys) => {
                 // LIVE and still our dict: pull through the shared
                 // cursor IN PLACE (the cursor lives in the shared
                 // state — interleaved user next() pulls and the
@@ -971,11 +1174,32 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                 // boxed path's shared-state story).
                 Ok(Some(RawPull::Keys(d.next_key_raw(cur))))
             }
-            (crate::iter::IterState::DictValuesCursor(d, cur), true) => {
+            (crate::iter::IterState::DictValuesCursor(d, cur), true, RawArm::DictValues) => {
                 // gh #196: the values claim — same shared-cursor
                 // story, over the entry VALUE column.
                 Ok(Some(RawPull::Values(d.next_value_raw(cur))))
             }
+            (crate::iter::IterState::SharedList(l, cur), _, RawArm::List) => {
+                // gh #268 wall 4: the list claim — reads the SHARED
+                // container in place (Fix-C semantics: current
+                // contents exactly like the boxed arm).
+                Ok(Some(RawPull::NonDict(crate::iter::next_list_raw(l, cur))))
+            }
+            (crate::iter::IterState::SharedTuple(t, cur), _, RawArm::Tuple) => {
+                Ok(Some(RawPull::NonDict(crate::iter::next_tuple_raw(t, cur))))
+            }
+            (crate::iter::IterState::Range { .. }, _, RawArm::Range) => {
+                // The T121 lock-free cursor is the LIVE range cursor
+                // (next() answers from it, not the state Mutex copy).
+                // The raw pull rides the same atomic so interleaved
+                // boxed pulls and raw pulls share one cursor.
+                let it2 = e.it.clone();
+                drop(st);
+                Ok(Some(RawPull::NonDict(it2.next_range_raw())))
+            }
+            (crate::iter::IterState::SetCursor(s, elems, cur), _, RawArm::Set) => Ok(Some(
+                RawPull::NonDict(crate::iter::next_set_raw(s, elems, cur)),
+            )),
             _ => {
                 // State swapped away from the claimed arm: invalidate —
                 // the boxed path owns this iterator now.
@@ -988,6 +1212,29 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
     match hit {
         Err(()) => return RawSmiStep::Boxed,
         Ok(None) => {} // miss -> capture below
+        Ok(Some(RawPull::NonDict(r))) => {
+            // gh #268 wall 4: the family pull answer — one protocol for
+            // all four families. Refused (NonSmiElement, the lazy
+            // i64::MIN / non-Smi / non-positive gate) invalidates the
+            // cache WITHOUT advancing the cursor (the boxed pull takes
+            // exactly that element — the NonSmiKey precedent); Ok(None)
+            // is clean exhaustion (already disarmed for set/tuple-style
+            // state where a disarm exists; list/range have no Mutated
+            // channel — stable views, pinned invariant).
+            return match r {
+                crate::iter::RawNondictPull::Yield(k) => match k {
+                    crate::iter::RawYield::List(v) => RawSmiStep::SmiList(v),
+                    crate::iter::RawYield::Tuple(v) => RawSmiStep::SmiTuple(v),
+                    crate::iter::RawYield::Range(v) => RawSmiStep::SmiRange(v),
+                    crate::iter::RawYield::Set(v) => RawSmiStep::SmiSet(v),
+                },
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Exhausted,
+                crate::iter::RawNondictPull::NonSmiElement => {
+                    SMI_CURSOR.with(|c| *c.borrow_mut() = None);
+                    RawSmiStep::Boxed
+                }
+            };
+        }
         Ok(Some(RawPull::Keys(r))) => {
             return match r {
                 Ok(Some(k)) => RawSmiStep::Smi(k),
@@ -1061,6 +1308,8 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
     // ---- miss path: probe + capture, one raw pull ----
     // gh #196: EITHER cursor arm is claimable; the captured column
     // rides the cache entry (the hit path re-verifies the exact arm).
+    // gh #268 wall 4: the four non-dict families join (see the Capture
+    // arms for the per-family claim gates).
     enum Capture {
         Keys(
             Arc<crate::iter::PyIterator>,
@@ -1072,6 +1321,74 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
             Arc<ap_obj::dict::PyDict>,
             ap_obj::dict::DictCursor,
         ),
+        List(
+            Arc<crate::iter::PyIterator>,
+            ap_obj::Gc<ap_obj::value::PyList>,
+            usize,
+        ),
+        Tuple(
+            Arc<crate::iter::PyIterator>,
+            ap_obj::Gc<ap_obj::value::Tuple>,
+            usize,
+        ),
+        Range(Arc<crate::iter::PyIterator>),
+        Set(
+            Arc<crate::iter::PyIterator>,
+            ap_obj::Gc<ap_obj::dict::PySet>,
+        ),
+    }
+    // OQ-1 / wall-4 claim gates, applied at CAPTURE time:
+    //   * range — the yield domain is the arithmetic window; if the
+    //     window can produce a non-encodable yield (any bound outside
+    //     the positive-smi band: i64::MIN collision per OQ-1 AND the
+    //     >= 2^60 status-bit collision — one invariant, "every raw yield
+    //     survives the emitter's return-channel classification"), the
+    //     claim is REFUSED for the whole iterator (byte-exact Boxed).
+    //     A live in-band window can still go out of band mid-loop? No:
+    //     stop/step are immutable after construction (iter.rs Range
+    //     contract), so the window check is exhaustive.
+    //   * list/tuple/set — lazy per-pull check inside the pull fns
+    //     (element not a positive smi, including i64::MIN, refuses that
+    //     pull; the cursor is parked ON the element, cache cleared, the
+    //     boxed pull takes exactly it — NonSmiKey precedent).
+    fn range_window_raw_encodable(cur: i64, stop: i64, step: i64) -> bool {
+        // Every value the loop can deliver must be a positive smi
+        // (1..=SMI_MAX): negatives collide with the emitter's sign-bit
+        // slow-classification channel, zero would be a legal-but-
+        // non-positive yield (kept boxed for one uniform per-family
+        // rule), > SMI_MAX collides with the status bits. The FIRST
+        // delivered value is `cur` itself and the delivered domain is
+        // {cur + k*step : cont-check passes}, so the extremes of the
+        // walk are min(cur, last) .. max(cur, last) in the delivered
+        // order. Computing the exact last element: floor-divide the
+        // (stop - cur) span; overflow-proof via i128.
+        if !(1..=ap_obj::int::SMI_MAX).contains(&cur) {
+            return false;
+        }
+        if step == 0 {
+            return false; // unreachable (range() rejects), defensive
+        }
+        // The largest magnitude the walk can DELIVER is bounded by the
+        // largest in-window value; the window is [min, max] of
+        // (cur, last-delivered). last = cur + k*step where k = the
+        // largest integer with cont(last) true. For step > 0:
+        // k = ceil((stop - cur) / step) - 1; step < 0 symmetric.
+        let span = (stop as i128) - (cur as i128);
+        let st = step as i128;
+        let last = if st > 0 {
+            // smallest v >= stop: cur + ceil(span/st)*st; last = that - st
+            let q = span.div_euclid(st) + i128::from(span.rem_euclid(st) != 0);
+            cur as i128 + (q - 1) * st
+        } else {
+            // smallest v <= stop: cur + ceil(span/st)*st (span <= 0, st < 0)
+            let q = if span % st == 0 {
+                span / st
+            } else {
+                span / st + 1
+            };
+            cur as i128 + (q - 1) * st
+        };
+        (1..=ap_obj::int::SMI_MAX as i128).contains(&last)
     }
     let interp = crate::interp::current_interp_for_bindings_pub();
     let capture: Option<Capture> = (|| {
@@ -1085,11 +1402,79 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
             crate::iter::IterState::DictValuesCursor(d, cur) => {
                 Some(Capture::Values(it.clone(), Arc::clone(d), *cur))
             }
+            crate::iter::IterState::SharedList(l, cur) => {
+                Some(Capture::List(it.clone(), l.clone(), *cur))
+            }
+            crate::iter::IterState::SharedTuple(t, cur) => {
+                Some(Capture::Tuple(it.clone(), t.clone(), *cur))
+            }
+            crate::iter::IterState::Range {
+                cur,
+                stop,
+                step,
+                big,
+            } => {
+                // big is the DORMANT bigint escape hatch (zero writers);
+                // a Some(big) window is unbounded i64-wise → refuse.
+                if big.is_some() || !range_window_raw_encodable(*cur, *stop, *step) {
+                    return None;
+                }
+                Some(Capture::Range(it.clone()))
+            }
+            crate::iter::IterState::SetCursor(s, _elems, _cur) => {
+                // The snapshot rides the SHARED state (the boxed arm's
+                // own snapshot slot) — captured lazily at first pull by
+                // next_set_raw, byte-identical order/content.
+                Some(Capture::Set(it.clone(), s.clone()))
+            }
             _ => None,
         }
     })();
     match capture {
         None => return RawSmiStep::Boxed,
+        Some(Capture::List(it, l, cur)) => {
+            // gh #268 wall 4: the first family pull runs IN PLACE against
+            // the SHARED state (one lock, cursor advanced inside it) —
+            // the same shared-state story the dict captures keep. On a
+            // yielded smi, claim (seed the cache); on refusal, the
+            // cursor is already parked ON the element inside the state
+            // (the boxed pull takes exactly it); on exhaustion at the
+            // first pull, do NOT claim (byte-identical to the dict
+            // exhaustion-first-pull contract: the boxed path re-runs
+            // this pull + its bookkeeping).
+            let mut cur = cur;
+            let r = {
+                let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                match &mut *st {
+                    crate::iter::IterState::SharedList(_, back) => {
+                        let r = crate::iter::next_list_raw(&l, back);
+                        cur = *back;
+                        r
+                    }
+                    _ => unreachable!("List capture against a swapped state"),
+                }
+            };
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::List(v) => v,
+                        _ => unreachable!("next_list_raw yields only RawYield::List"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&l),
+                            it,
+                            values: false,
+                            arm: RawArm::List,
+                        });
+                    });
+                    RawSmiStep::SmiList(v)
+                }
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => RawSmiStep::Boxed,
+            }
+        }
         Some(Capture::Keys(it, d, mut cur)) => {
             let r = d.next_key_raw(&mut cur);
             match r {
@@ -1107,9 +1492,10 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                     SMI_CURSOR.with(|c| {
                         *c.borrow_mut() = Some(SmiCursorCacheEntry {
                             id,
-                            dict_addr,
+                            addr: dict_addr,
                             it,
                             values: false,
+                            arm: RawArm::DictKeys,
                         });
                     });
                     RawSmiStep::Smi(k)
@@ -1162,9 +1548,10 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                     SMI_CURSOR.with(|c| {
                         *c.borrow_mut() = Some(SmiCursorCacheEntry {
                             id,
-                            dict_addr,
+                            addr: dict_addr,
                             it,
                             values: true,
+                            arm: RawArm::DictValues,
                         });
                     });
                     RawSmiStep::SmiVal(v)
@@ -1189,6 +1576,112 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                     // cursor parked on the entry.
                     RawSmiStep::Boxed
                 }
+            }
+        }
+        Some(Capture::Tuple(it, t, cur)) => {
+            // gh #268 wall 4: the tuple first-pull mirror (immutable
+            // container: no Mutated channel — pinned stable-view
+            // invariant).
+            let mut cur = cur;
+            let r = {
+                let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                match &mut *st {
+                    crate::iter::IterState::SharedTuple(_, back) => {
+                        let r = crate::iter::next_tuple_raw(&t, back);
+                        cur = *back;
+                        r
+                    }
+                    _ => unreachable!("Tuple capture against a swapped state"),
+                }
+            };
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::Tuple(v) => v,
+                        _ => unreachable!("next_tuple_raw yields only RawYield::Tuple"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&t),
+                            it,
+                            values: false,
+                            arm: RawArm::Tuple,
+                        });
+                    });
+                    RawSmiStep::SmiTuple(v)
+                }
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => RawSmiStep::Boxed,
+            }
+        }
+        Some(Capture::Range(it)) => {
+            // gh #268 wall 4: the range first pull through the SAME
+            // lock-free cursor the boxed next() uses (the T121 atomic —
+            // interleaved boxed/raw pulls share one cursor). The window
+            // gate already ran at capture (exhaustive — stop/step
+            // immutable), so the pull cannot refuse.
+            let r = it.next_range_raw();
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::Range(v) => v,
+                        _ => unreachable!("next_range_raw yields only RawYield::Range"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&it),
+                            it,
+                            values: false,
+                            arm: RawArm::Range,
+                        });
+                    });
+                    RawSmiStep::SmiRange(v)
+                }
+                // Range exhaustion through the raw seam STILL does not
+                // claim (boxed re-runs the pull + its bookkeeping — the
+                // same exhaustion-first-pull contract as dict).
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => {
+                    unreachable!("in-band range windows never refuse")
+                }
+            }
+        }
+        Some(Capture::Set(it, s)) => {
+            // gh #268 wall 4: the set first pull. The snapshot rides the
+            // SHARED state's Option<Vec<Value>> slot — next_set_raw
+            // populates it on first pull with the boxed arm's exact
+            // elements_snapshot order/content, and the lazy-snapshot
+            // window (issue #169) is shared by construction.
+            let r = {
+                let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                match &mut *st {
+                    crate::iter::IterState::SetCursor(sh, elems, back) => {
+                        crate::iter::next_set_raw(&s, elems, back)
+                    }
+                    _ => unreachable!("Set capture against a swapped state"),
+                }
+            };
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::Set(v) => v,
+                        _ => unreachable!("next_set_raw yields only RawYield::Set"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&s),
+                            it,
+                            values: false,
+                            arm: RawArm::Set,
+                        });
+                    });
+                    RawSmiStep::SmiSet(v)
+                }
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => RawSmiStep::Boxed,
             }
         }
     }
@@ -1300,10 +1793,62 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
             .unwrap_or(&std::ptr::null())
     });
     if !installed.is_null() {
+        // Leaf 4 (fused-loop) + stage-3 C2 (per-header keying): the
+        // thrash gate. A typed OSR body that guard-fails on every
+        // transfer accumulates h_deopt_note notes into the deopt.rs
+        // machine; once that site pins Disabled the entry stops being
+        // handed out — the shape stays boxed instead of paying
+        // transfer+guard per re-entry. KEY SYMMETRY: this poll IS a
+        // loop-header site, so it pins/consumes under
+        // DeoptKey::Header(fn_key, header) — a guard-failing loop pins
+        // only its own header, not the whole function. Fail-open on
+        // BOTH levels: (a) any state except Disabled keeps the entry
+        // (a Deferred site still OSRs; only the final pin cuts it off
+        // — same finality as the tier-1 dispatch gate), (b) the Fn
+        // fallback keeps a legacy fn-level pin (pre-stage-3 note
+        // traffic, or any fn with no header keying) effective too.
+        let header_pinned = ap_codegen_native::deopt::state_of_keyed(
+            &ap_codegen_native::deopt::DeoptKey::Header(fn_key, header),
+        ) == ap_codegen_native::deopt::TierState::Disabled;
+        let fn_pinned = ap_codegen_native::deopt::state_of(fn_key)
+            == ap_codegen_native::deopt::TierState::Disabled;
+        if header_pinned || fn_pinned {
+            return std::ptr::null();
+        }
         return installed;
     }
     let requested = OSR_REQUESTED.with(|s| s.borrow().contains(&(fn_key, header)));
     if requested {
+        // fused-loop leaf 12 (first-poll install): the compile may have
+        // finished AFTER the requesting poll's same-poll drain — a cold
+        // single-call fn has no later call boundary whose osr_poll_installs
+        // would drain it. EVERY subsequent back-edge poll retries the
+        // install for its own key (one driver probe per poll — the same
+        // cost class as the null return it replaces; the installed-entry
+        // fast path at the top takes over once the handle lands).
+        if let Some(driver) = tierup::try_global() {
+            if !driver.sync_mode() {
+                if let Some(done) = driver.poll_osr(fn_key, header) {
+                    match done {
+                        Ok(h) => {
+                            OSR_ENTRIES.with(|m| m.borrow_mut().insert((fn_key, header), h.ptr));
+                            return h.ptr;
+                        }
+                        Err(()) => {
+                            OSR_ENTRIES.with(|m| {
+                                m.borrow_mut().insert((fn_key, header), std::ptr::null())
+                            });
+                            if tier_debug() {
+                                eprintln!(
+                                    "[OSR] fn_key={fn_key} header={header} compile FAILED at poll (blacklisted)"
+                                );
+                            }
+                            return std::ptr::null();
+                        }
+                    }
+                }
+            }
+        }
         return std::ptr::null();
     }
     // Route the compile through the driver (process-global only). A
@@ -1347,10 +1892,55 @@ fn osr_registry_lookup(fn_key: u64, header: u32) -> *const u8 {
     // The driver requires an Arc'd completion consumer; enqueue with a
     // fresh in-flight set seeded from our requested keys.
     let mut in_flight = OSR_REQUESTED.with(|s| s.borrow().clone());
-    let sent = driver.request_osr(fn_key, &je.cfg.name, header, je.cfg.clone(), &mut in_flight);
+    // fused-loop leaf 19 (the D4 snapshot-at-enqueue discipline): FREEZE
+    // the feedback cells on THIS (mutator/enqueueing) thread — the compiler
+    // thread never reads live cells, and compile_osr_entry_typed's typed
+    // admission probes (mono_dict_int_site / the infer DictGet typing arm)
+    // consume exactly this slice. The snapshot rides the same
+    // CompileRequest the tier-1 route uses (`snapshots`), zero new
+    // surfaces. Byte-exact: the entries the typed admission refuses
+    // (no hot dict site) compile identically to the pre-leaf boxed
+    // fallback.
+    let osr_snapshots: Vec<ap_codegen_native::feedback::CellSnapshot> =
+        je.jit.feedback_cells.iter().map(|c| c.snapshot()).collect();
+    let sent = driver.request_osr(
+        fn_key,
+        &je.cfg.name,
+        header,
+        je.cfg.clone(),
+        osr_snapshots,
+        &mut in_flight,
+    );
     OSR_REQUESTED.with(|s| *s.borrow_mut() = in_flight);
     let _ = sent;
-    std::ptr::null() // install happens at the next call boundary (below)
+    // fused-loop leaf 12 (FIRST-POLL INSTALL, cold shape): the A-4 harness's
+    // 36.3x row is a SINGLE-call function — the loop's back-edge polls fire
+    // before any later jit_call_body boundary exists to drain the finished
+    // compile, so the old install-at-call-boundary discipline left the whole
+    // 3M-iteration loop running boxed. The enqueue above is an async-send;
+    // this same-poll drain (only for THIS key) installs the entry on the
+    // very next back-edge poll after the compile lands. Later polls find the
+    // installed entry via the installed fast path at the top. Byte-exact:
+    // identical to draining at a call boundary, just earlier; APX_SYNC_TIERUP
+    // is untouched (sync mode never reaches the async enqueue).
+    if !driver.sync_mode() {
+        if let Some(done) = driver.poll_osr(fn_key, header) {
+            match done {
+                Ok(h) => {
+                    OSR_ENTRIES.with(|m| m.borrow_mut().insert((fn_key, header), h.ptr));
+                }
+                Err(()) => {
+                    OSR_ENTRIES.with(|m| m.borrow_mut().insert((fn_key, header), std::ptr::null()));
+                    if tier_debug() {
+                        eprintln!(
+                            "[OSR] fn_key={fn_key} header={header} compile FAILED at first poll (blacklisted)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    std::ptr::null() // install happens at the next call boundary or first-poll drain (above)
 }
 
 /// Drain finished OSR compiles for every requested-but-unanswered key
@@ -1415,6 +2005,19 @@ pub fn effective_tier(entry: &crate::frame::FnEntry) -> EffectiveTier {
         Some(SeamTier::Adaptive) => EffectiveTier::Adaptive,
         None => {
             let mode = tier_mode();
+            // gh #358 PA-lite: a previously auto-promoted code object stays
+            // promoted (one-promotion-per-code-object cache; the pinned
+            // state also stops the counting — no repeated hot-path tax).
+            // PROMO_ANY short-circuits the map probe until the first trip
+            // fires anywhere, so cold/kill-switched runs never touch it.
+            if mode == TierMode::Tree
+                && PROMO_ANY.load(Ordering::Relaxed) != 0
+                && auto_promote_gate()
+            {
+                if let Some(t) = promo_pinned_tier(&entry.def) {
+                    return t;
+                }
+            }
             if mode.bytecode_enabled() {
                 EffectiveTier::Bytecode
             } else if mode.jit_enabled() {
@@ -1424,6 +2027,294 @@ pub fn effective_tier(entry: &crate::frame::FnEntry) -> EffectiveTier {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// gh #358 PA-lite: hotness-triggered tree→bytecode auto-promotion.
+// ---------------------------------------------------------------------------
+//
+// The primitive-perf campaign (#358 W1) established that the static Tree
+// default makes the shipping dict-loop rows tree-dispatch-bound (280 ns/op
+// vs 83 ns/op on the bytecode route — a 3.4x gap inside one binary). PA-lite
+// closes the tier floor on the DEFAULT path: two trip points (call entry +
+// tree-walker loop back-edge) count per code object; at threshold the entry
+// pins to EffectiveTier::Bytecode and every SUBSEQUENT call rides the
+// EXISTING bytecode dispatch arm (interp.rs call_function). The rung is
+// semantics-preserving dispatch, not speculation: `call_body_bytecode`
+// returning Ok(None) falls back to the tree-walker byte-identically (the
+// lowerer-fallback contract), so there is NO deopt surface, no guards, no
+// epoch discipline (the 02.05d backoff stays untouched). Tier-1 stays
+// strictly opt-in (the bytecode→tier-1 rung is deliberately NOT wired here;
+// the gh #359 background-install anomaly is unpinned and the tier-1 route
+// still loses to bytecode on the target shape — DISCOUNT-TIER-PLAN §1.3).
+//
+// Kill-switch policy (APX_DICT_BULK_FACE OnceLock precedent):
+// - `APX_AUTO_PROMOTE=0` pins the pure tree tier for the whole run — cold
+//   runs behave byte-exactly like the pre-change build (zero counters, zero
+//   table touches, zero output-channel footprint).
+// - an explicit `APX_TIER=<mode>` (or a CLI `--tier`) suppresses
+//   auto-promotion entirely (explicit mode wins; the counters never bump).
+// - `APX_AUTO_PROMOTE=tier1` is REJECTED loudly: the tier-1 rung stays
+//   adaptive-only until the #359 pin lands.
+// - `APX_AUTO_PROMOTE_TRIPS=<n>` overrides the threshold (gate/tuning hook);
+//   `APX_AUTO_PROMOTE_STATS=1` prints the [AUTO-PROMO] exercise line.
+//
+// CONCURRENCY (PA-3 race-stress note): ALL promotion state is thread-local
+// (no Cell/RefCell ever crosses a thread boundary and no shared Arc<FnEntry>
+// carries counters). The table key is the code-object identity
+// (Arc::as_ptr(&def)) — the exact key `tier_override` and the bytecode
+// BC_CACHE already use, so a second worker thread simply re-counts and
+// re-promotes against its own BC_CACHE. Promotion only CHANGES DISPATCH;
+// every tier resolves through the same lowerer-fallback contract, so no
+// thread can observe a semantic difference from another's promotion state.
+
+/// Calls on one code object that trip promotion (call-entry counter).
+/// Tuned against the committed bench's call pattern (each timed workload
+/// runs warmup + best-of-5 = 6 calls): trip 4 promotes calls 4-6 (the
+/// timed majority) while keeping the first calls cold, and any def called
+/// from a hot loop body trips within a few iterations (the counter bumps
+/// at the dispatch site regardless of the CALLER's tier — a promoted
+/// emit() calling str_join still counts str_join's own entries).
+const AUTO_PROMOTE_CALL_TRIP: u32 = 4;
+/// Loop back-edges on one code object that trip promotion (the p09 shape:
+/// ~6 calls never fire the call counter; the 6144-step back-edge fires
+/// inside the FIRST (warmup) call, so every timed run rides bytecode.
+/// Harness-level clocks: the bench emit() wrapper's 5-step timing loop
+/// crosses the threshold on its second call, which is what lifts the p06
+/// join/split windows onto the bytecode route).
+const AUTO_PROMOTE_LOOP_TRIP: u32 = 8;
+
+/// One code object's promotion state (thread-local table cell).
+#[derive(Default)]
+struct PromoCell {
+    calls: u32,
+    steps: u32,
+    /// Some(tier) once the trip fired (one-promotion-per-code-object:
+    /// never un-pins, never thrashes).
+    tier: Option<EffectiveTier>,
+}
+
+/// The promotion cache: code-object identity (`Arc<FnDef>` pointer — the
+/// same key `tier_override`, the bytecode BC_CACHE, and the JIT cache
+/// already use) → pinned tier + counters. Thread-local by construction
+/// (see the CONCURRENCY note above). Address recycling of a dropped
+/// Arc<FnDef> (nested defs are deduped per defining frame, so entries
+/// live for the run) would only re-promote a NEW body of the same age —
+/// the BC_CACHE key carries the identical, accepted risk, and the rung is
+/// dispatch-only, so no semantic difference follows.
+thread_local! {
+    static PROMO_TABLE: RefCell<HashMap<usize, PromoCell>> = RefCell::new(HashMap::new());
+}
+
+/// Process-global exercise counters (relaxed; printed under
+/// APX_AUTO_PROMOTE_STATS=1).
+static PROMO_COUNT: AtomicU64 = AtomicU64::new(0);
+static PROMO_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-pinned policy read (OnceLock; `set_var` mid-run is not supported
+/// — the APX_DICT_BULK_FACE precedent). A rejected value is LOUD (aborts
+/// the run via `init_auto_promote` at the init seam) instead of silently
+/// disabling the feature. Value = kill-switch ON (APX_AUTO_PROMOTE!=0).
+fn auto_promote_killswitch() -> Result<bool, String> {
+    static POLICY: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+    POLICY
+        .get_or_init(|| match std::env::var("APX_AUTO_PROMOTE") {
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => Ok(false),
+            Ok(v) if v.eq_ignore_ascii_case("tier1") => Err(
+                "APX_AUTO_PROMOTE=tier1 rejected: the bytecode→tier-1 rung is \
+                 adaptive-only until the gh #359 background-install anomaly is \
+                 pinned (DISCOUNT-TIER-PLAN §1)"
+                    .to_string(),
+            ),
+            Ok(_) => Ok(true),
+            Err(_) => Ok(true),
+        })
+        .clone()
+}
+
+thread_local! {
+    /// Per-thread dispatch gate, pinned at the init seam (`init_tier` →
+    /// `init_auto_promote`): 0 = unresolved, 1 = promotion OFF this run
+    /// (kill-switch, explicit `--tier`/`APX_TIER`, or never-init),
+    /// 2 = promotion live. ONE Cell read per call / per back-edge — the
+    /// cold default path pays a predicted branch, no env lookups.
+    /// Scheduler worker threads (spawned without `init_tier`) resolve 0
+    /// against the process-pinned policy once, then cache locally.
+    static PROMO_GATE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Process-pinned gate value (1/2), set by the FIRST `init_auto_promote`.
+/// Unset (never-init embedder) resolves to 1 = historical behavior.
+static PROMO_PROC: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+/// Set once the FIRST promotion pins anywhere (one relaxed load in
+/// `effective_tier`; a run that never promotes never touches the map).
+static PROMO_ANY: AtomicU64 = AtomicU64::new(0);
+
+/// Validate/pin the policy + resolve this thread's gate at the init seam
+/// (called FIRST from `init_tier`, before TIER_MODE is written, so a
+/// rejected value aborts the run and no call can observe an unresolved
+/// gate). `explicit` = a tier was NAMED this run (`--tier` CLI via
+/// tier_flag, or `APX_TIER` env — including an explicit `--tier 0`/`tree`):
+/// an explicit mode wins and suppresses auto-promotion entirely
+/// (DISCOUNT-TIER-PLAN §1.4 — the opt-in knobs keep their meaning).
+pub fn init_auto_promote(explicit: bool) {
+    if let Err(msg) = auto_promote_killswitch() {
+        eprintln!("antipythony: error: {msg}");
+        std::process::exit(2);
+    }
+    let on = !explicit && auto_promote_killswitch().unwrap_or(false);
+    let v = if on { 2 } else { 1 };
+    let _ = PROMO_PROC.set(v);
+    PROMO_GATE.with(|g| g.set(v));
+}
+
+fn trip_thresholds() -> (u32, u32) {
+    static TH: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *TH.get_or_init(|| {
+        let t = std::env::var("APX_AUTO_PROMOTE_TRIPS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(0);
+        if t > 0 {
+            (t, t)
+        } else {
+            (AUTO_PROMOTE_CALL_TRIP, AUTO_PROMOTE_LOOP_TRIP)
+        }
+    })
+}
+
+/// The dispatch gate: promotion fires ONLY when the run-wide mode resolves
+/// to plain Tree via the DEFAULT (no explicit `--tier`/`APX_TIER`) and the
+/// kill-switch is ON — all three conditions collapsed into the one
+/// init-seam-pinned byte above. An explicit APX_TIER mode keeps today's
+/// opt-in-knob meaning and suppresses auto-promotion entirely
+/// (DISCOUNT-TIER-PLAN §1.4). An unresolved gate (0 — a never-init
+/// embedder driving call bodies directly) stays OFF: historical behavior.
+#[inline]
+fn auto_promote_gate() -> bool {
+    let v = PROMO_GATE.with(|g| g.get());
+    if v != 0 {
+        return v == 2;
+    }
+    // Unresolved on this thread (a scheduler worker: threads spawn without
+    // init_tier). Answer from the process-pinned value; until it exists,
+    // stay OFF (historical behavior) WITHOUT caching, so the first init on
+    // the main thread still reaches later worker calls.
+    match PROMO_PROC.get() {
+        Some(&p) => {
+            PROMO_GATE.with(|g| g.set(p));
+            p == 2
+        }
+        None => false,
+    }
+}
+
+fn promo_key(def: &Arc<ap_ir::item::FnDef>) -> usize {
+    Arc::as_ptr(def) as usize
+}
+
+/// The pinned tier for a code object, if this thread already promoted it.
+fn promo_pinned_tier(def: &Arc<ap_ir::item::FnDef>) -> Option<EffectiveTier> {
+    PROMO_TABLE.with(|t| t.borrow().get(&promo_key(def)).and_then(|c| c.tier))
+}
+
+/// Call-entry trip point. Bumps the per-code-object call counter AFTER the
+/// tier for THIS call resolved (the trip promotes SUBSEQUENT calls — the
+/// plan's "set the entry's resolved tier for subsequent calls"). No-op —
+/// not even a table touch — when the gate is off: the cold-run path stays
+/// byte-identical to the pre-change build.
+pub fn auto_promote_note_call(def: &Arc<ap_ir::item::FnDef>) {
+    if !auto_promote_gate() {
+        return;
+    }
+    let (call_trip, _) = trip_thresholds();
+    let key = promo_key(def);
+    PROMO_TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        let cell = t.entry(key).or_default();
+        if cell.tier.is_some() {
+            return; // pinned: counting stopped (no repeat tax, no thrash)
+        }
+        cell.calls = cell.calls.saturating_add(1);
+        if cell.calls >= call_trip {
+            cell.tier = Some(EffectiveTier::Bytecode);
+            PROMO_COUNT.fetch_add(1, Ordering::Relaxed);
+            PROMO_ANY.store(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Loop back-edge trip point (tree-walker `Stmt::For`): bumps the shared
+/// per-code-object step counter; at threshold the enclosing function body
+/// pins to Bytecode for subsequent calls. Frame-keyed (a zero key — module
+/// frames, comprehension pseudo-frames — never counts: the module frame
+/// runs once and comp pseudo-frames have no FnEntry dispatch, which is
+/// exactly why dict.build is UNAFFECTED, gh #362).
+pub fn auto_promote_note_loop(fn_key: usize) {
+    if fn_key == 0 || !auto_promote_gate() {
+        return;
+    }
+    let (_, loop_trip) = trip_thresholds();
+    PROMO_TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        let cell = t.entry(fn_key).or_insert(PromoCell {
+            calls: 0,
+            steps: 0,
+            tier: None,
+        });
+        if cell.tier.is_some() {
+            return;
+        }
+        cell.steps = cell.steps.saturating_add(1);
+        if cell.steps >= loop_trip {
+            cell.tier = Some(EffectiveTier::Bytecode);
+            PROMO_COUNT.fetch_add(1, Ordering::Relaxed);
+            PROMO_ANY.store(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Record a promoted body whose lowerer REJECTED the shape (the
+/// `Ok(None)` tree fallback rode — semantically byte-identical, but the
+/// promotion delivered nothing for this body; observable in the
+/// [AUTO-PROMO] line).
+pub fn auto_promote_note_lower_fallback(def: &Arc<ap_ir::item::FnDef>) {
+    if !auto_promote_gate() {
+        return;
+    }
+    if promo_pinned_tier(def) == Some(EffectiveTier::Bytecode) {
+        PROMO_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn auto_promote_stats() -> bool {
+    std::env::var("APX_AUTO_PROMOTE_STATS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// One-line exercise report (called from `report_line`). Zero footprint
+/// unless the knob is on AND promotion machinery actually ran — a
+/// kill-switch-off or cold run prints nothing (own APX_AUTO_PROMOTE_STATS
+/// knob, mirroring the [FUSED-CLOCK]/[TIER1-GET-STEPS] convention so no
+/// existing [TIER-STATS] byte contract moves).
+pub fn auto_promo_stats_line() -> Option<String> {
+    if !auto_promote_stats() {
+        return None;
+    }
+    let promos = PROMO_COUNT.load(Ordering::Relaxed);
+    let fallbacks = PROMO_FALLBACKS.load(Ordering::Relaxed);
+    if promos == 0 && fallbacks == 0 {
+        return None;
+    }
+    Some(format!(
+        "[AUTO-PROMO] promos={promos} lower_fallbacks={fallbacks} \
+         call_trip={} loop_trip={}",
+        trip_thresholds().0,
+        trip_thresholds().1
+    ))
 }
 
 /// Count one call by its effective tier (no-op unless the override table
@@ -1495,6 +2386,13 @@ pub fn report_line() {
     if let Some(line) = seam_stats_line() {
         eprintln!("{line}");
     }
+    // gh #358 PA-lite: the auto-promotion exercise line — emitted BEFORE
+    // the APX_TIER_STATS early-return (own APX_AUTO_PROMOTE_STATS knob:
+    // zero footprint otherwise, and [BC-STATS] proof needs no extra opt-in
+    // beyond what already gates it).
+    if let Some(line) = auto_promo_stats_line() {
+        eprintln!("{line}");
+    }
     if !tier_stats() && !ap_obj::dict::probe_stats_enabled() {
         return;
     }
@@ -1532,6 +2430,26 @@ pub fn report_line() {
     let raw_val_steps = ap_codegen_native::runtime::tier1_raw_val_steps();
     if raw_val_steps > 0 {
         eprintln!("[TIER1-RAWVAL-STEPS] steps={raw_val_steps}");
+    }
+    // gh #268 wall 4: the per-family raw-pull selection counters (the
+    // RAW/RAWVAL split generalized — one counter per claimed non-dict
+    // family). Same A/B contract: flat under APX_NO_RAW_ITER=1 while
+    // ELEM-STEPS advances. Nonzero-only (line-set stability).
+    let raw_list_steps = ap_codegen_native::runtime::tier1_raw_list_steps();
+    if raw_list_steps > 0 {
+        eprintln!("[TIER1-RAWLIST-STEPS] steps={raw_list_steps}");
+    }
+    let raw_tuple_steps = ap_codegen_native::runtime::tier1_raw_tuple_steps();
+    if raw_tuple_steps > 0 {
+        eprintln!("[TIER1-RAWTUPLE-STEPS] steps={raw_tuple_steps}");
+    }
+    let raw_range_steps = ap_codegen_native::runtime::tier1_raw_range_steps();
+    if raw_range_steps > 0 {
+        eprintln!("[TIER1-RAWRANGE-STEPS] steps={raw_range_steps}");
+    }
+    let raw_set_steps = ap_codegen_native::runtime::tier1_raw_set_steps();
+    if raw_set_steps > 0 {
+        eprintln!("[TIER1-RAWSET-STEPS] steps={raw_set_steps}");
     }
     // Stage B' (gh #196): the raw-getitem path-selection counter (advances
     // once per subscript h_subscript_dict_t CLAIMED on the widened i64
@@ -1872,10 +2790,27 @@ fn jit_store_attr(
 fn host_callbacks() -> HostCallbacks {
     HostCallbacks {
         load_global: jit_lookup_global,
+        store_global: jit_store_global,
         call: jit_call,
         load_attr: jit_load_attr,
         store_attr: jit_store_attr,
     }
+}
+
+/// gh #359: global-declared store — run the tree-walker's exact store_name
+/// chain against the EXECUTING function's frame. The cfg stage emits this
+/// only for names the body declared `global`, so store_name's
+/// declared-globals arm routes the value into frame.globals at the store
+/// point (byte-identical with the tree-walker; the fn-exit slot sync's
+/// re-store of the same value is a no-op).
+fn jit_store_global(ctx: &mut ExecCtx, name_idx: u32, v_slot: u32) -> Result<(), PyException> {
+    let name = host(ctx).names[name_idx as usize].clone();
+    let v = ctx.slots[v_slot as usize].clone();
+    let h = host(ctx);
+    let interp = h.interp.clone();
+    let frame = h.frame.clone();
+    let reg = crate::interp::current_registry_pub();
+    crate::interp::store_name(&interp, &frame, &name, v, &reg).map_err(flow_to_py)
 }
 
 // ===========================================================================
