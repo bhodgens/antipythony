@@ -389,7 +389,10 @@ fn issue187_n2_fin_return_swallows_pending() {
     );
     // Our own side must still be exception-clean (no crash, no stray report).
     let tail = last_line(&String::from_utf8_lossy(&err));
-    assert_eq!(tail, "", "issue187 n2_fin_return: unexpected stderr tail {tail:?}");
+    assert_eq!(
+        tail, "",
+        "issue187 n2_fin_return: unexpected stderr tail {tail:?}"
+    );
 }
 
 #[test]

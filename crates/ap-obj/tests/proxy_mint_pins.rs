@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ap_obj::int::Gc;
 use ap_obj::object::ObjKind;
 use ap_obj::value::{PyList, PyString, Value};
-use ap_obj::{PyObject};
+use ap_obj::PyObject;
 
 fn addr_of(v: &Value) -> usize {
     match v {

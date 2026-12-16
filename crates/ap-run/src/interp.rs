@@ -25794,7 +25794,6 @@ pub fn retire_module_frame_cells(frame_id: u64) {
     drop(taken);
 }
 
-
 /// hp-nursery round 2 (APX_NURSERY=1): map a family-gated method name to
 /// its 'static slice for the proxy mint. The attr_get fast arm only
 /// answers these names (the dict_only/set_only/list_only tables), so a
@@ -25803,12 +25802,33 @@ pub fn retire_module_frame_cells(frame_id: u64) {
 pub(crate) fn static_method_name(name: &str) -> Option<&'static str> {
     const NAMES: &[&str] = &[
         // dict
-        "keys", "values", "items", "update", "setdefault", "popitem", "get", "fromkeys", "pop",
+        "keys",
+        "values",
+        "items",
+        "update",
+        "setdefault",
+        "popitem",
+        "get",
+        "fromkeys",
+        "pop",
         // set / frozenset
-        "difference", "difference_update", "intersection", "intersection_update", "union",
-        "issubset", "issuperset", "symmetric_difference", "symmetric_difference_update", "add",
+        "difference",
+        "difference_update",
+        "intersection",
+        "intersection_update",
+        "union",
+        "issubset",
+        "issuperset",
+        "symmetric_difference",
+        "symmetric_difference_update",
+        "add",
         // list
-        "append", "insert", "sort", "reverse", "extend", "remove",
+        "append",
+        "insert",
+        "sort",
+        "reverse",
+        "extend",
+        "remove",
     ];
     NAMES.iter().find(|n| **n == name).copied()
 }
