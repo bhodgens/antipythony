@@ -970,3 +970,114 @@ zero behavioral gain; the smaller sound change is the one already
 landed. This leaf lands docs + re-recorded bench rows only.
 
 Docs-only change. Never pushed (parent lands).
+
+## 15. Leaf 18 verdict (2026-12-16, branch fl-leaf18, base 543ca3b8 — the
+leaf-19 merge; worktree /Volumes/tmp/apwt/fl-leaf18, release binary
+CARGO_TARGET_DIR=/Users/caimlas/tmp-target/fl-leaf18; oracle python3.14.7;
+APX_SYNC_TIERUP unset; host load 3-7)
+
+LEAF 18 — mono-call admission + emitter for call-in-loop bodies:
+**LANDED, sound, byte-exact cold+warm; the lift is the dispatch-shortcut
+floor (~1-2% on the def-wrapped row), honestly priced below.**
+
+Mechanism (four seams):
+1. FEEDBACK (feedback.rs + jit_hook.rs): `TypeTag::Func` (8) — a RECORD
+   marker the leaf-9 IterVal precedent (never produced by TypeTag::of);
+   h_call records it at every def-shaped callee (ObjKind::Function or
+   BuiltinFn-with-fn_id) instead of the coarse `Other`. Non-def callees
+   keep the exact pre-leaf-18 record. Nothing else writes the tag, so the
+   (Func, _) Mono pair unambiguously means "this call site's warmup
+   traffic was all def-shaped callees".
+2. ADMISSION (region.rs `mono_call_site`): the extended-route Call site's
+   snapshot must read Mono(Func, _) — fail-closed on Empty/Poly/Mega and
+   every non-Func pair. ADMISSION EVIDENCE, not a guard (the lane
+   re-checks per call).
+3. EMITTER (clif.rs extended-route Inst::Call arm): the admitted site
+   emits `apjit_h_call_mono` — SAME operand shape as h_call (slot,
+   callee, arg_start, argc, dst), a pure face swap. Unwired (codegen
+   unit tests / AOT pre-init) the mono face's body IS the h_call body
+   verbatim — byte-invisible fallback. Kill switch `APX_OSR_MONO_CALL=0`
+   refuses the admission (the plain face is emitted verbatim; the
+   compile itself is unaffected — pinned).
+4. HOST LANE (ap-run `jit_call_mono`, installed via
+   `set_host_call_mono` at JIT init): per-call def-shape guard (any
+   other callee value bails to the EXACT jit_call body — byte-identical
+   to the plain route), the SAME feedback record (cell freshness — poly
+   drift flips the cell and the next compile refuses), then ONE
+   enter_call/exit_call pair + direct `call_function` dispatch. Skipping
+   ONLY call_value's inner match walk + CALLTRACE flag reads; every
+   observable surface (bind_params errors, frame/py_frames/super_stack
+   pushes, recursion accounting, tracebacks, the callee's own JIT route)
+   rides VERBATIM inside call_function.
+5. THE EVIDENCE GATE (jit_hook.rs osr_registry_lookup +
+   region.rs `region_has_empty_call_site`): the OSR enqueue fires on the
+   FIRST back-edge poll — before the baseline body's first h_call has
+   recorded — and OSR_REQUESTED is one-shot, so admitting then would
+   one-shot-compile the whole loop's typed body with mono=false at the
+   call site. When the candidate region carries a Call site whose cell
+   is still Empty, the enqueue DELAYS one poll (null return, NOT marked
+   requested); the next poll enqueues with Mono(Func, _) evidence.
+   Pure-arith regions have no Call sites and never delay (byte-identical
+   with the leaf-12 first-poll install). Starvation bound: 8 delayed
+   polls, then the enqueue proceeds on whatever the cells hold.
+
+Soundness of the leaf-10 constraint: the mono call is a NORMAL nested
+call — one C frame per CALL, popped at return — never a per-back-edge
+re-entry. The loop cycle itself still has zero host re-entry (the poll
+stays the no-op arm). The deep-2M probe runs byte-exact at 2,000,000
+iterations (the WIP's unsound poll re-entry overflowed at ~4k).
+
+Byte-exactness: probes/leaf18_mono_callloop.py 5/5 (callloop 60k+600k,
+poly-drift mid-loop, callee-raise propagation, deep-2M) — stdout + rc
+exact vs CPython 3.14 AND kill-switch A/B identical on every probe. The
+committed consolidated battery ran ZERO skips (every shape byte-exact
+cold AND warm incl. the warm legs): the committed smi_calls/widened_calls
+rows are unchanged within noise (ON 0.1190/0.1660 vs OFF 0.1186/0.1713)
+— by construction: those loops sit at MODULE level, module frames never
+promote (the PA-lite rule), they never OSR, and the mono emitter is
+never consulted. Geomean cold-typed on this leaf: 0.691x vs CPython
+(was 0.682-0.705x on the parents) — the 7 AHEAD shapes stay AHEAD
+(intsum 0.222x, intmul 0.223x, divmod 0.144x, aug 0.158x, cmp_lt 0.165x,
+cmp_ne 0.170x, truthy_exit 0.148x).
+
+THE HONEST LIFT (paired interleaved A/B legs, medians, def-wrapped
+callloop the extended route serves):
+
+| shape | mono ON | mono OFF (kill switch) | ratio | CPython |
+| --- | --- | --- | --- | --- |
+| callloop 60k | 0.0934 | 0.0936 | 0.997 | 0.0276 |
+| callloop 600k | 0.8492 | 0.8657 | 0.981 | 0.1171 |
+| smi_calls (committed, module-level) | 0.1190 | 0.1186 | 1.00 | 0.0294 |
+
+**The win is ~1-2%, the dispatch-shortcut floor.** The row is
+call-boundary bound (leaf-17's TIER-1 call-boundary finding), and the
+boundary's cost is the OBSERVABLE frame machinery inside call_function —
+bind_params, the Arc<Frame> mint, the frame_stack/py_frames/super_stack
+lock pushes, and jit_call_body's ExecCtx/HostState allocations +
+slot marshalling. Those ARE the semantics: tracebacks name those frames,
+sys._getframe sees them, recursion accounting counts them, super()
+resolves through the stack. A mono lane that bypassed them would break
+byte-exactness on every traceback; the lane that keeps them exact can
+only shave the dispatch preamble — which is what the numbers show.
+
+Verdict for VERDICT remaining-work item 4: the mechanism lands COMPLETE
+(admission + emitter + host lane + evidence gate + pins), byte-exact
+cold+warm, sound under post-compile polymorphism — but it does NOT close
+the 4.8x rows. Two named successor levers, both priced:
+(a) the committed rows need the loop in a JIT-routable frame (the
+    leaf-10 verdict's owner-call: a def-wrapped bench shape or a
+    module-frame promotion decision) — no OSR work can move them until
+    then;
+(b) closing the def-wrapped row needs the DEEPER lane: a per-fn_id
+    cached call plan (entry essentials + JitEntry + tier1 pointer +
+    precomputed names Vec) that replaces jit_call_body's per-call
+    cache walk + tier probes + ExecCtx/HostState allocs — an estimated
+    2-4x on the boundary from leaf-17's decomposition, and a much
+    larger byte-exactness surface (the probes + pins this leaf landed
+    are its skeleton).
+
+Gates on this branch: ap-codegen-native 248/248 (39 suites incl. the 7
+new osr_leaf18_pins), ap-run lib 36/36, stdlib_modules_differential
+60/60, classes_differential 37/37, osr_gate 2/2, gc_differential 10/10,
+values corpus 53/53 (AP_VALUES_BIN at this target dir). Never pushed
+(parent lands).

@@ -595,7 +595,7 @@ pub fn find_boxed_call_region(func: &Func, header: u32) -> Option<TypedRegion> {
 /// finder consults the SNAPSHOTTED cell for that slot (the compile runs
 /// on the enqueueing thread — the snapshot-at-enqueue discipline, never
 /// a live-cell read).
-fn subscript_site_index(func: &Func, target: &crate::cfg::Inst) -> usize {
+pub(crate) fn subscript_site_index(func: &Func, target: &crate::cfg::Inst) -> usize {
     use crate::clif::specializable;
     let mut idx = 0usize;
     for b in &func.blocks {
@@ -746,6 +746,80 @@ pub fn set_region_snapshots(snaps: std::vec::Vec<crate::feedback::CellSnapshot>)
 /// reading of these opcodes is value-exact for every admitted pair.
 pub fn typed_augop(code: i64) -> bool {
     typed_binop(code)
+}
+
+/// fused-loop leaf 18: the env kill switch for the mono-call emitter arm
+/// (default ON; `APX_OSR_MONO_CALL=0` forces every extended-route Call
+/// arm back onto the plain boxed `h_call` face verbatim — the pre-leaf-18
+/// behavior, pinned by the A/B pin).
+pub fn mono_call_enabled() -> bool {
+    std::env::var("APX_OSR_MONO_CALL")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true)
+}
+
+/// fused-loop leaf 18: whether any Call site inside `region` still has an
+/// EMPTY feedback cell in `snaps`. The mono-call admission needs the
+/// site's warmup evidence (Mono(Func, _)); the OSR enqueue fires on the
+/// FIRST back-edge poll — one loop iteration, before the baseline body's
+/// h_call has recorded anything. Admitting then would compile the whole
+/// loop's typed body with mono=false at the call site and pin it for the
+/// run (OSR_REQUESTED is one-shot). The poll-side gate instead DELAYS the
+/// enqueue while call cells are still Empty: the loop runs that iteration
+/// tier-0, the next poll enqueues WITH evidence. Pure-arith regions (no
+/// Call sites) never delay. Starvation-free by construction — h_call
+/// records on every call through the JIT host seam — and the caller adds
+/// a hard poll-count bound on top.
+pub fn region_has_empty_call_site(
+    func: &Func,
+    region: &crate::region::TypedRegion,
+    snaps: &[crate::feedback::CellSnapshot],
+) -> bool {
+    use crate::clif::specializable;
+    use crate::feedback::FeedbackState;
+    for &b in &region.blocks {
+        for i in &func.blocks[b as usize].insts {
+            if matches!(i, Inst::Call(..)) && specializable(i).is_some() {
+                let slot = crate::region::subscript_site_index(func, i);
+                let empty = match snaps.get(slot) {
+                    Some(s) => s.state == FeedbackState::Empty,
+                    // A slice too short for this slot: treat as evidence
+                    // missing (delay) — fail-closed, same posture as the
+                    // admission probe's `None` arm.
+                    None => true,
+                };
+                if empty {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// fused-loop leaf 18: mono-call ADMISSION for one Call site in an
+/// extended-route body. The site's feedback snapshot (the SAME
+/// deterministic `specializable` walk every slot id uses) must record
+/// `Mono(Func, _)` — h_call wrote the `Func` marker on every warmup
+/// observation, i.e. every observed callee at this site was a def-shaped
+/// function object. Fail-closed on everything else (Empty/Poly/Mega, any
+/// non-Func tag pair, a snapshot slice too short).
+///
+/// This is ADMISSION EVIDENCE, not a runtime guard: the emitter's mono
+/// helper re-checks the callee's kind per call, so a site that goes
+/// polymorphic AFTER the compile still runs byte-exact (the mono helper's
+/// bail arm is the exact `h_call` route).
+pub fn mono_call_site(func: &Func, inst: &crate::cfg::Inst) -> bool {
+    use crate::feedback::{FeedbackState, TypeTag};
+    if !mono_call_enabled() {
+        return false;
+    }
+    let snaps = region_snapshots();
+    let slot = subscript_site_index(func, inst);
+    let Some(s) = snaps.get(slot) else {
+        return false;
+    };
+    s.state == FeedbackState::Mono && matches!(s.tags, Some((TypeTag::Func, _)))
 }
 
 /// Whether a block may be a REGION MEMBER given the inferred temp types.

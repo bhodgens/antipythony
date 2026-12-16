@@ -139,7 +139,13 @@ the warm-widen shape (the repro script is ready to become one).
 3. Multi-loop re-OSR: a sound in-typed-body poll design (the leaf-6/9/10
    salvage's stack-growth proof is the constraint any design must beat).
 4. Mono-call admission + emitter for call-in-loop bodies (leaf-10 redo
-   WITH the emitter this time).
+   WITH the emitter this time) — LANDED by leaf-18 (CAMPAIGN.md section
+   15): mechanism complete, byte-exact cold+warm, sound; the lift is the
+   dispatch-shortcut floor (~1-2% on the def-wrapped row) because the
+   call-boundary cost IS the observable frame machinery (tracebacks,
+   sys._getframe, recursion accounting). The committed module-level rows
+   are untouched by construction (module frames never OSR); the two
+   priced successor levers live in the leaf-18 section.
 5. Cold vs warm install semantics: both the cold first-poll install
    (leaf 12) and the warm call-boundary drain work; the warm geomean
    (0.869x) sits below cold (0.661x) mostly on loop3d's warm row
