@@ -3817,9 +3817,43 @@ pub fn attr_get_opt(
                     // numpy's own try/except) kept the band byte-identical;
                     // and switching it off segfaults with the other faces
                     // live). Restore the parent-exact early return.
+                    //
+                    // T5-R48B (the R46-priced residual, NAMED): the
+                    // derailment consumer is the __name__ fetch on the
+                    // dtypes meta class tokens — 25 tokens x 2 fetches
+                    // (trace: APX_CE_R48B_CLASSPROTO + APX_CE_R48B_TRACE,
+                    // dtband probe, 50/50 FOREIGN-CLASSPROTOCOL-FETCH
+                    // name=__name__, ZERO __base__/getset-family traffic),
+                    // and answering it DOTTED (via a synthesized TypeRef
+                    // named 'numpy.dtypes.BoolDType') derails the band
+                    // 17 -> 8 deterministic 2/2 while answering the SHORT
+                    // tail (CPython __name__ semantics: 'BoolDType')
+                    // PRESERVES it 17==17 2/2 at the identical stop. The
+                    // transient-TypeRef recreation itself also reproduced
+                    // the R46 'reverting the population alone SIGSEGV'd'
+                    // entanglement (nondeterministic ~1/5 dbg SIGSEGV with
+                    // the synth arm live, gate-off clean 10/10) — signal-
+                    // exit rule: the TypeRef-synth recreation is STRIPPED;
+                    // only the direct short-tail __name__ answer (trace-
+                    // gated, zero persistent state) is kept. Priced shape
+                    // for the R49 slot-wrapper face: the __name__ arm must
+                    // answer CPython-SHORT or not at all.
+                    if std::env::var_os("APX_CE_R48B_CLASSPROTO").is_some()
+                        && name == "__name__"
+                        && ap_ce::state::is_foreign_type_class_value(o)
+                    {
+                        let short = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
+                        if std::env::var_os("APX_CE_R48B_TRACE").is_some() {
+                            eprintln!(
+                                "[r48b] FOREIGN-CLASSPROTOCOL-SHORTNAME t={} -> {}",
+                                o.name, short
+                            );
+                        }
+                        return Ok(Some(Value::Str(PyString::new(short.as_str()))));
+                    }
                     let _ = interp;
                     return Ok(None);
-                },
+                }
             };
             class_attr_get(interp, obj, &t, name).map(Some)
         }
@@ -5026,7 +5060,8 @@ fn class_attr_get(
     // the parent build raises there is swallowed by numpy's own try/except,
     // so parent-exact behavior for foreign classes is the safe posture
     // (those walls are priced to the R47 round doc).
-    if getset_face_on && cls_is_ufunc
+    if getset_face_on
+        && cls_is_ufunc
         && matches!(
             name,
             "T" | "mT" | "base" | "ctypes" | "data" | "dtype" | "flags" | "flat" | "imag"
@@ -5061,10 +5096,7 @@ fn class_attr_get(
         // crashed 3/3 SIGSEGV, while the BuiltinFn-marker receivers (the 26
         // function/method docstring attaches earlier in the same band) pass.
         // The dotted marker name rides the same dispatch shape.
-        let w = ap_obj::PyObject::new(
-            ap_obj::ObjKind::BuiltinFn,
-            format!("numpy.getset.{name}"),
-        );
+        let w = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("numpy.getset.{name}"));
         return Ok(Value::Obj(w));
     }
     // T5-R46 — THE UFUNC-AS-OBJECT TOKEN FACE (live-named via the
@@ -5082,8 +5114,10 @@ fn class_attr_get(
             .unwrap_or_else(|p| p.into_inner())
             .get("object")
             .map(|iv| match iv {
-                Value::Obj(ivo) => std::sync::Arc::as_ptr(ivo) as *const u8 as usize
-                    == std::sync::Arc::as_ptr(cvo) as *const u8 as usize,
+                Value::Obj(ivo) => {
+                    std::sync::Arc::as_ptr(ivo) as *const u8 as usize
+                        == std::sync::Arc::as_ptr(cvo) as *const u8 as usize
+                }
                 _ => false,
             })
             .unwrap_or(false),
@@ -5091,7 +5125,26 @@ fn class_attr_get(
     };
     let impostor_face_on = std::env::var_os("APX_CE_R46_IMPOSTOR_OFF").is_none();
     if impostor_face_on
-        && t.name == "object" && !is_interned_object && matches!(name, "identity" | "nargs" | "nin" | "nout" | "ntypes" | "types" | "signature" | "reduce" | "accumulate" | "reduceat" | "outer" | "at" | "resolve_dtypes" | "_resolve_dtypes_and_context" | "_get_strided_loop")
+        && t.name == "object"
+        && !is_interned_object
+        && matches!(
+            name,
+            "identity"
+                | "nargs"
+                | "nin"
+                | "nout"
+                | "ntypes"
+                | "types"
+                | "signature"
+                | "reduce"
+                | "accumulate"
+                | "reduceat"
+                | "outer"
+                | "at"
+                | "resolve_dtypes"
+                | "_resolve_dtypes_and_context"
+                | "_get_strided_loop"
+        )
     {
         let w = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("numpy.ufunc.{name}"));
         return Ok(Value::Obj(w));
@@ -6186,7 +6239,9 @@ pub fn instantiate(
                         camel.push_str(chars.as_str());
                         // numpy's own convention: longdouble -> LongDouble,
                         // clongdouble -> CLongDouble (the interior cap).
-                        for (lo, hi) in [("longdouble", "LongDouble"), ("clongdouble", "CLongDouble")] {
+                        for (lo, hi) in
+                            [("longdouble", "LongDouble"), ("clongdouble", "CLongDouble")]
+                        {
                             if camel.eq_ignore_ascii_case(lo.replace("long", "").as_str()) {
                                 // handled by the generic push below
                             }
@@ -6231,9 +6286,7 @@ pub fn instantiate(
                         // real Complex64 class never crossed to_value; its
                         // exec-band descr singleton did).
                         if let Some(s) = ap_ce::state::validated_singleton_for_spelling(last)
-                            .or_else(|| {
-                                ap_ce::state::validated_singleton_from_descr_cluster(last)
-                            })
+                            .or_else(|| ap_ce::state::validated_singleton_from_descr_cluster(last))
                         {
                             singleton = s;
                         }
@@ -6245,13 +6298,9 @@ pub fn instantiate(
                         Value::Str(s2) => format!("Str({})", s2.as_str()),
                         other => format!("{:?}", other.type_name()),
                     };
-                    eprintln!(
-                        "[r43] dtype-ctor arm: singleton={singleton:#x} arg={dbg_name}"
-                    );
+                    eprintln!("[r43] dtype-ctor arm: singleton={singleton:#x} arg={dbg_name}");
                 }
-                if singleton > 0x1000
-                    && ap_ce::state::descr_singleton_plausible(singleton)
-                {
+                if singleton > 0x1000 && ap_ce::state::descr_singleton_plausible(singleton) {
                     let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                         Value::Str(PyString::new("__ap_descr_block__")),
                         Value::Int(ap_obj::Int::from_i64(singleton as i64)),

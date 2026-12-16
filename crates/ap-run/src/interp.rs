@@ -7044,13 +7044,11 @@ fn call_value_inner_impl(
                                 match arg0 {
                                     Value::Obj(ao) => eprintln!(
                                         "[r46] type-call recv kind={:?} name={}",
-                                        ao.kind,
-                                        ao.name
+                                        ao.kind, ao.name
                                     ),
-                                    other => eprintln!(
-                                        "[r46] type-call recv {:?}",
-                                        other.type_name()
-                                    ),
+                                    other => {
+                                        eprintln!("[r46] type-call recv {:?}", other.type_name())
+                                    }
                                 }
                             }
                         }
@@ -18548,11 +18546,13 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             // tokens (`numpy.walk_descr_<addr>`) share the C-field face —
             // both name a live descr block whose address the token text
             // embeds.
-            ap_ce::state::descr_instance_block_for_token(&o.name.clone()).or_else(|| {
-                o.name
-                    .strip_prefix("numpy.walk_descr_")
-                    .and_then(|rest| usize::from_str_radix(rest.trim_start_matches("0x"), 16).ok())
-            }).map(|b| (b, is_shell))
+            ap_ce::state::descr_instance_block_for_token(&o.name.clone())
+                .or_else(|| {
+                    o.name.strip_prefix("numpy.walk_descr_").and_then(|rest| {
+                        usize::from_str_radix(rest.trim_start_matches("0x"), 16).ok()
+                    })
+                })
+                .map(|b| (b, is_shell))
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance && o.name == "numpy.dtype" => {
             if r44_trace {
@@ -18591,9 +18591,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // class never crossed to_value; its exec-band descr
                     // singleton DID — resolve through the cluster).
                     return ap_ce::state::validated_singleton_for_spelling(&last)
-                        .or_else(|| {
-                            ap_ce::state::validated_singleton_from_descr_cluster(&last)
-                        });
+                        .or_else(|| ap_ce::state::validated_singleton_from_descr_cluster(&last));
                 }
                 None
             };
@@ -18604,9 +18602,13 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .map(|v| format!("{:?}", v.type_name()))
                 .unwrap_or_default();
             let resolved = match hit {
-                Some(Value::Int(n)) => n
-                    .to_i64()
-                    .map(|v| if v > 0x1000 { (v as usize, false) } else { (0, false) }),
+                Some(Value::Int(n)) => n.to_i64().map(|v| {
+                    if v > 0x1000 {
+                        (v as usize, false)
+                    } else {
+                        (0, false)
+                    }
+                }),
                 // R43 lazy arm: a dtype() product whose ctor-time singleton
                 // resolution missed (the scalar metaclass not yet classified
                 // — numpy.str_ et al) still carries the scalar-class token
@@ -18655,114 +18657,104 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             false
         } else {
-        let block_ob_type =
-            unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
-        let inner = if r43_descr_shell {
-            // The walk-shell descr: its ob_type IS the walk_meta shell whose
-            // +0x18 tp_name word is 0 BY DESIGN (the R17 ground truth) — the
-            // typeobj probe would wrongly decline. These shells were built
-            // for C walks; the C-field reads stay in bounds.
-            true
-        } else {
-            // t5-scalar R44: the shared validator — the tp_name probe PLUS
-            // the wrap-copy postures (word0 code-pointer/refcnt-class).
-            // The R43-era tp_name-only probe declined Complex64's descr
-            // (its ob_type is the legacy-wrap heap COPY whose word0 is the
-            // discover fn — a dt_slots-shaped block, not a type).
-            let ok = block_ob_type > 0x10000
-                && ap_ce::state::descr_singleton_plausible(block);
-            if std::env::var_os("APX_CE_R44_TRACE").is_some() {
-                let w0 = if block_ob_type > 0x10000 {
-                    unsafe { std::ptr::read_unaligned(block_ob_type as *const usize) }
-                } else {
-                    0
-                };
-                let w1 = if block_ob_type > 0x10000 {
-                    unsafe { std::ptr::read_unaligned((block_ob_type + 0x8) as *const usize) }
-                } else {
-                    0
-                };
-                eprintln!(
+            let block_ob_type = unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
+            let inner = if r43_descr_shell {
+                // The walk-shell descr: its ob_type IS the walk_meta shell whose
+                // +0x18 tp_name word is 0 BY DESIGN (the R17 ground truth) — the
+                // typeobj probe would wrongly decline. These shells were built
+                // for C walks; the C-field reads stay in bounds.
+                true
+            } else {
+                // t5-scalar R44: the shared validator — the tp_name probe PLUS
+                // the wrap-copy postures (word0 code-pointer/refcnt-class).
+                // The R43-era tp_name-only probe declined Complex64's descr
+                // (its ob_type is the legacy-wrap heap COPY whose word0 is the
+                // discover fn — a dt_slots-shaped block, not a type).
+                let ok = block_ob_type > 0x10000 && ap_ce::state::descr_singleton_plausible(block);
+                if std::env::var_os("APX_CE_R44_TRACE").is_some() {
+                    let w0 = if block_ob_type > 0x10000 {
+                        unsafe { std::ptr::read_unaligned(block_ob_type as *const usize) }
+                    } else {
+                        0
+                    };
+                    let w1 = if block_ob_type > 0x10000 {
+                        unsafe { std::ptr::read_unaligned((block_ob_type + 0x8) as *const usize) }
+                    } else {
+                        0
+                    };
+                    eprintln!(
                     "[r44] plausibility block={:#x} ob_type={:#x} ok={} ob_w0={w0:#x} ob_w1={w1:#x}",
                     block, block_ob_type, ok
                 );
-            }
-            ok
-        };
-        inner
+                }
+                ok
+            };
+            inner
         };
         if plausible {
-        {
-            let r: Result<Option<Value>, Flow> = (|| {
-                let block = block;
-                let rd = |off: usize| -> u64 {
-                    // SAFETY: descr head words (+0x10..+0x60) are
-                    // mapped static/heap bytes of the singleton.
-                    unsafe { std::ptr::read_unaligned((block + off) as *const u64) }
-                };
-                        match name {
-                            "fields" | "subdtype" => return Ok(Some(Value::None)),
-                            "names" => return Ok(Some(Value::None)),
-                            "type" => {
-                                // .type -> the SCALAR class (typeobj word).
-                                let typeobj = rd(0x10) as usize;
-                                if typeobj > 0x10000 {
-                                    if let Some(v) = ap_ce::value_conv::to_value(
-                                        typeobj as ap_ce::state::CeHandle,
-                                    ) {
-                                        return Ok(Some(v));
-                                    }
+            {
+                let r: Result<Option<Value>, Flow> = (|| {
+                    let block = block;
+                    let rd = |off: usize| -> u64 {
+                        // SAFETY: descr head words (+0x10..+0x60) are
+                        // mapped static/heap bytes of the singleton.
+                        unsafe { std::ptr::read_unaligned((block + off) as *const u64) }
+                    };
+                    match name {
+                        "fields" | "subdtype" => return Ok(Some(Value::None)),
+                        "names" => return Ok(Some(Value::None)),
+                        "type" => {
+                            // .type -> the SCALAR class (typeobj word).
+                            let typeobj = rd(0x10) as usize;
+                            if typeobj > 0x10000 {
+                                if let Some(v) =
+                                    ap_ce::value_conv::to_value(typeobj as ap_ce::state::CeHandle)
+                                {
+                                    return Ok(Some(v));
                                 }
-                                return Ok(Some(Value::None));
                             }
-                            "kind" => {
-                                let k = (rd(0x18) & 0xff) as u8;
-                                return Ok(Some(Value::Str(PyString::new(
-                                    (k as char).to_string(),
-                                ))));
-                            }
-                            "byteorder" => {
-                                let b = (rd(0x1a) & 0xff) as u8;
-                                return Ok(Some(Value::Str(PyString::new(
-                                    (b as char).to_string(),
-                                ))));
-                            }
-                            "itemsize" => {
-                                return Ok(Some(Value::Int(
-                                    ap_obj::Int::from_i64(rd(0x38) as i64),
-                                )));
-                            }
-                            "alignment" => {
-                                return Ok(Some(Value::Int(
-                                    ap_obj::Int::from_i64(rd(0x3c) as i64),
-                                )));
-                            }
-                            "isnative" => {
-                                // NPY_NATIVE: flags bit 0x0a? — the C
-                                // byteorder char '=' means native; numpy's
-                                // NPY_ISNATIVE walks the byteorder char.
-                                let b = (rd(0x1a) & 0xff) as u8 as char;
-                                return Ok(Some(Value::Bool(b == '=' || b == '|')));
-                            }
-                            "isbuiltin" => {
-                                return Ok(Some(Value::Int(ap_obj::Int::from_i64(1))));
-                            }
-                            "shape" => {
-                                return Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new())))));
-                            }
-                            "ndim" => {
-                                return Ok(Some(Value::Int(ap_obj::Int::from_i64(0))));
-                            }
-                            _ => {}
+                            return Ok(Some(Value::None));
                         }
-                        Ok(None)
-                    })();
-                    match r {
-                        Ok(Some(v)) => return Ok(Some(v)),
-                        Ok(None) => {}
-                        Err(f) => return Err(f),
+                        "kind" => {
+                            let k = (rd(0x18) & 0xff) as u8;
+                            return Ok(Some(Value::Str(PyString::new((k as char).to_string()))));
+                        }
+                        "byteorder" => {
+                            let b = (rd(0x1a) & 0xff) as u8;
+                            return Ok(Some(Value::Str(PyString::new((b as char).to_string()))));
+                        }
+                        "itemsize" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(rd(0x38) as i64))));
+                        }
+                        "alignment" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(rd(0x3c) as i64))));
+                        }
+                        "isnative" => {
+                            // NPY_NATIVE: flags bit 0x0a? — the C
+                            // byteorder char '=' means native; numpy's
+                            // NPY_ISNATIVE walks the byteorder char.
+                            let b = (rd(0x1a) & 0xff) as u8 as char;
+                            return Ok(Some(Value::Bool(b == '=' || b == '|')));
+                        }
+                        "isbuiltin" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(1))));
+                        }
+                        "shape" => {
+                            return Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new())))));
+                        }
+                        "ndim" => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(0))));
+                        }
+                        _ => {}
                     }
-        }
+                    Ok(None)
+                })();
+                match r {
+                    Ok(Some(v)) => return Ok(Some(v)),
+                    Ok(None) => {}
+                    Err(f) => return Err(f),
+                }
+            }
         }
     }
     // 02.08-c: range exposes start/stop/step (scrapy.utils.datatypes and
@@ -20200,10 +20192,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // ce_objproto class-token arm mints for foreign tp_methods
                     // rows — so a later call can dispatch
                     // find_method_foreign("numpy", <name>).
-                    "reduce" | "accumulate" | "reduceat" | "outer" | "at"
-                    | "resolve_dtypes" | "_resolve_dtypes_and_context"
-                    | "_get_strided_loop" =>
-                    {
+                    "reduce"
+                    | "accumulate"
+                    | "reduceat"
+                    | "outer"
+                    | "at"
+                    | "resolve_dtypes"
+                    | "_resolve_dtypes_and_context"
+                    | "_get_strided_loop" => {
                         let m = ap_obj::PyObject::new(
                             ap_obj::ObjKind::BuiltinFn,
                             format!("numpy.ufunc.{name}"),
@@ -21991,7 +21987,11 @@ pub fn attr_get_public(
                 };
                 eprintln!(
                     "[r46] .base recv kind={:?} name={} foreign_class={} class_ref={:?} r={}",
-                    o.kind, o.name, ap_ce::state::is_foreign_type_class_value(o), cref, rtxt,
+                    o.kind,
+                    o.name,
+                    ap_ce::state::is_foreign_type_class_value(o),
+                    cref,
+                    rtxt,
                 );
             }
             other => eprintln!("[r46] .base recv {:?}", other.type_name()),
