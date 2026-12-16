@@ -181,6 +181,20 @@ pub struct PyIterator {
     /// for an independent per-step cursor (stop/step are immutable after
     /// construction). Non-Range iterators keep the Mutex path.
     pub range_cursor: std::sync::atomic::AtomicI64,
+    /// gh #403: the Range bounds ride the same lock-free protocol —
+    /// write-once at construction (the exact values the state was built
+    /// with), read-only after. `next()`/`next_range_raw()` used to take the
+    /// state Mutex on EVERY pull just to READ stop/step (the cont-check's
+    /// operands): one lock/unlock round-trip per loop step per worker on
+    /// the T121 shape, ~750k pulls x 4 workers on the sized leg. stop/step
+    /// have NO writers anywhere (verified: the only IterState::Range
+    /// constructors pass immutable bounds; next_slow mutates `cur` only,
+    /// and the `big` bigint escape hatch has zero producers per the #176
+    /// domain note), so a Relaxed load returns exactly the bytes the Mutex
+    /// read returned. Non-Range iterators leave these at 0 (unreachable
+    /// behind `range_active` = false).
+    pub range_stop: std::sync::atomic::AtomicI64,
+    pub range_step: std::sync::atomic::AtomicI64,
     /// T121-perf: true when `range_cursor` is a live Range cursor.
     pub range_active: std::sync::atomic::AtomicBool,
     /// G1/F5 (oom-bughunt 2026-11-06): the registered table id this
@@ -340,16 +354,12 @@ impl PyIterator {
             return RawNondictPull::Exhausted;
         }
         let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
-        let (stop, step) = {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            match &*st {
-                IterState::Range { stop, step, .. } => (*stop, *step),
-                _ => {
-                    drop(st);
-                    return RawNondictPull::Exhausted;
-                }
-            }
-        };
+        // gh #403: the bounds mirror replaces the per-pull state-Mutex read
+        // (write-once construction values; no writers — see next()).
+        let (stop, step) = (
+            self.range_stop.load(std::sync::atomic::Ordering::Relaxed),
+            self.range_step.load(std::sync::atomic::Ordering::Relaxed),
+        );
         let cont = if step >= 0 { cur < stop } else { cur > stop };
         if !cont {
             return RawNondictPull::Exhausted;
@@ -412,10 +422,19 @@ impl PyIterator {
             IterState::Range { cur, .. } => *cur,
             _ => 0,
         };
+        // gh #403: seed the bounds mirror at the same write-once point (the
+        // exact values the state carries; zero for non-Range, unreachable
+        // behind range_active).
+        let (stop, step) = match &state {
+            IterState::Range { stop, step, .. } => (*stop, *step),
+            _ => (0, 0),
+        };
         let active = matches!(&state, IterState::Range { .. });
         Gc::new(PyIterator {
             state: Mutex::new(state),
             range_cursor: std::sync::atomic::AtomicI64::new(cur),
+            range_stop: std::sync::atomic::AtomicI64::new(stop),
+            range_step: std::sync::atomic::AtomicI64::new(step),
             range_active: std::sync::atomic::AtomicBool::new(active),
             table_id: std::cell::Cell::new(None),
             dict_error: std::cell::Cell::new(false),
@@ -549,18 +568,13 @@ impl PyIterator {
             return self.next_slow();
         }
         let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
-        let (stop, step) = {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            match &*st {
-                IterState::Range { stop, step, .. } => (*stop, *step),
-                // State was swapped away from Range (nobody does this
-                // today); revert to the Mutex path.
-                _ => {
-                    drop(st);
-                    return self.next_slow();
-                }
-            }
-        };
+        // gh #403: stop/step come from the write-once bounds mirror (same
+        // values the state Mutex held; no writers exist) — the per-pull
+        // lock/unlock round-trip that only READ them is gone.
+        let (stop, step) = (
+            self.range_stop.load(std::sync::atomic::Ordering::Relaxed),
+            self.range_step.load(std::sync::atomic::Ordering::Relaxed),
+        );
         let cont = if step >= 0 { cur < stop } else { cur > stop };
         if !cont {
             return None;
