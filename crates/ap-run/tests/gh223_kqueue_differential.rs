@@ -3,6 +3,12 @@
 //! host (darwin: kqueue(2) EXISTS here, so every control() round-trip is
 //! probed LIVE on real pipe fds on BOTH interpreters).
 //!
+//! PLATFORM GATE (gh #338/gh #212 class): every test here is
+//! #[cfg(target_os = "macos")] - kqueue(2) is BSD/darwin-only (linux has
+//! epoll), the recorded PIPE_BUF/POLL* band is the darwin values, and the
+//! linux reference serves its own band (PIPE_BUF 4096, POLLMSG/POLLRDHUP).
+//! Run 49732564652 exposed the suite on the ubuntu runner.
+//!
 //! Gates:
 //!   1. constant values — every KQ_*/POLL*/PIPE_BUF name present on
 //!      CPython-darwin exists with the identical int value;
@@ -144,6 +150,7 @@ fn assert_differential_mask_addr(src: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(target_os = "macos")]
 fn gh223_constants_byte_exact() {
     assert_differential(
         r#"
@@ -161,6 +168,7 @@ for n in names:
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(target_os = "macos")]
 fn gh223_kevent_construction() {
     assert_differential(
         r#"
@@ -218,6 +226,7 @@ except TypeError as e:
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(target_os = "macos")]
 fn gh223_control_roundtrip() {
     assert_differential(
         r#"
@@ -256,6 +265,7 @@ print("closed_attr:", kq.closed)
 /// control() timeout/error paths — same probing shape, ValueError/
 /// OverflowError/TypeError texts byte-identical.
 #[test]
+#[cfg(target_os = "macos")]
 fn gh223_control_errors() {
     assert_differential(
         r#"
@@ -309,6 +319,7 @@ print("closed_after:", kq.closed)
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(target_os = "macos")]
 fn gh223_kqueue_object_face() {
     assert_differential_mask_addr(
         r#"
@@ -338,6 +349,7 @@ except TypeError as e:
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(target_os = "macos")]
 fn gh223_selectors_default_kqueue() {
     assert_differential(
         r#"
