@@ -545,6 +545,41 @@ pub fn find_boxed_call_region(func: &Func, header: u32) -> Option<TypedRegion> {
     while hi + 1 < n && eligible[hi + 1] {
         hi += 1;
     }
+    // gh #415 (Class-S): a FOR-HEAD header whose forward successors are
+    // NOT all region members is UNSOUND on the OSR route — refuse. The
+    // leaf-5 split For-head's typed IterNext fast edge writes the pulled
+    // value ONLY to the SSA home (the raw seam's no-boxed-mint
+    // contract); the loop body must therefore consume temps through the
+    // SAME emitter pass. When a successor (the body block — the
+    // produced edge) is NOT a member, that Branch edge lands in the
+    // IN-MODULE BASELINE copy of the block, whose boxed arms read the
+    // CTX SLOTS the raw fast edge never wrote: the freshly pulled
+    // element is consumed without its store — the ADAPTIVE re-OSR
+    // off-by-one (reloop_after_exit printed 2999 vs 3000; the lost key
+    // is exactly the first element the OSR body pulled, fill_v + 1;
+    // region shape: [head, else] with the body excluded — the empty
+    // else block is whitelist-eligible and grows the stretch PAST the
+    // refused body). While-heads are immune (their head values ride the
+    // ctx slots through h_store_smi, so a baseline continuation is
+    // exact); the guard keys on the split-For-head shape itself. The
+    // tier-1 for_head_chain admission (find_regions) already holds this
+    // line for the tier-1 route; the OSR route now holds it too.
+    // Fail-closed to the boxed OSR entry (byte-exact baseline lowering)
+    // — the same refusal class as every other unsupported shape,
+    // reported under APX_TIER_DEBUG at the tierup seam.
+    if block_is_for_head(func, header as usize) && header + 1 < n as u32 {
+        let succs: Vec<u32> = match &func.blocks[header as usize].term {
+            Some(Terminator::Goto(t)) => vec![t.0],
+            Some(Terminator::Branch(_, t, f)) => vec![t.0, f.0],
+            _ => Vec::new(),
+        };
+        for s in succs {
+            let su = s as usize;
+            if su > header as usize && !(su < n && eligible[su]) {
+                return None;
+            }
+        }
+    }
     // Single-entry: every predecessor of an interior member must itself be
     // a member (or the header's own back-edge tolerance).
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -736,6 +771,14 @@ thread_local! {
 /// thread (compile_tier1 calls this immediately before plan_function).
 pub fn set_region_snapshots(snaps: std::vec::Vec<crate::feedback::CellSnapshot>) {
     SUBSCRIPT_SNAPSHOTS.with(|s| *s.borrow_mut() = snaps);
+}
+
+/// Clear the published snapshot slice (compile_tier1 / compile_osr_entry_typed
+/// scope exit): a stale slice parked on the compiler thread would serve a
+/// LATER emission's admission probes with dead feedback (the region shaped
+/// against the wrong site — the leaf-19 re-entry hazard).
+pub fn clear_region_snapshots() {
+    SUBSCRIPT_SNAPSHOTS.with(|s| s.borrow_mut().clear());
 }
 
 /// Whether one BinOp opcode has i64-native AUGMENTED semantics (P09

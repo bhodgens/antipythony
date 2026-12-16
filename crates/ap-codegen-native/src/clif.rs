@@ -2098,6 +2098,7 @@ pub fn compile_tier1(
         crate::region::set_region_snapshots(snapshots.to_vec());
         crate::optimizing::plan_function(func, info, twin, false)
     };
+    crate::region::clear_region_snapshots();
     if !crate::optimizing::has_typed_regions(&plan) {
         return Ok(None);
     }
@@ -3855,15 +3856,17 @@ pub fn compile_osr_entry_typed(
     // a second code blob for nothing).
     let _twin_disposable = compile_baseline(func)?;
     let info2 = info.clone();
-    let plan = {
-        // fused-loop leaf 19: publish the snapshot slice to the region
-        // finder — the SAME carriage compile_tier1 uses (mono_dict_int_site
-        // / mono_dict_global_site read the thread-local; without this the
-        // dict-op body admission fails closed and the OSR header falls
-        // back to the boxed entry, the pre-leaf-19 behavior).
-        crate::region::set_region_snapshots(snapshots.to_vec());
-        plan_function(func, info, _twin_disposable, true)
-    };
+    // fused-loop leaf 19: publish the snapshot slice to the region
+    // finder — the SAME carriage compile_tier1 uses (mono_dict_int_site
+    // / mono_dict_global_site read the thread-local; without this the
+    // dict-op body admission fails closed and the OSR header falls
+    // back to the boxed entry, the pre-leaf-19 behavior). SCOPED (the
+    // gh#404 flush-contract discipline): the thread-local is consumed
+    // during plan_function only and re-armed per publish — never left
+    // parked on stale slices across interleaved emissions.
+    crate::region::set_region_snapshots(snapshots.to_vec());
+    let plan = plan_function(func, info, _twin_disposable, true);
+    crate::region::clear_region_snapshots();
     // fused-loop leaf 12 (per-header region selection): pick the region
     // CONTAINING the OSR request's header — a multi-loop function gets one
     // typed entry PER LOOP HEADER (the tierup keyspace is (fn_key, header)),
@@ -4063,6 +4066,15 @@ pub fn compile_osr_entry_typed(
         // Cranelift's fill check fires on a pristine-unterminated
         // current block otherwise).
         fb.ins().jump(typed_entry, &[]);
+        // The per-EMIT SSA temp map guard (the 02.05d discipline
+        // emit_typed_fastpath runs at its top): compile_osr_entry_typed
+        // runs on the COMPILER THREAD interleaved with tier-1 fast-path
+        // emissions — a stale entry from another function's in-progress
+        // or completed fast-path emit would be read by THIS body's
+        // typed member arms (same temp id = silent WRONG VALUE; the
+        // load panics "undefined SSA temp" when the ids do not
+        // collide). Clear at the top of the OSR body emit too.
+        ssa_temps::clear();
         emit_typed_osr_body(
             &mut fb,
             typed_entry,
