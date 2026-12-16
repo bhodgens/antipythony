@@ -673,13 +673,37 @@ pub fn mint_pycfunc_block_for(module: &str, name: &str) -> CeHandle {
     block as CeHandle
 }
 
-/// The doc readback face: the ml_doc behind the (module, name) foreign-fn
-/// block, as written by a C add_docstring. None when no block / doc unset.
+/// The doc readback face: the ml_doc behind the (module, name) fn block,
+/// as written by a C add_docstring. None when no block / doc unset.
+/// gh #402: the face answers from BOTH PyCFunctionObject mint paths —
+/// (a) the (module, name) FOREIGN-FN identity cache (the gh #185 map for
+/// pybind per-def PyCFunction_NewEx foreign fns whose fn is NOT a
+/// method-registry row), and (b) the METHOD-REGISTRY mint path
+/// (PyModule_Create2 -> module_add_function parks a dotted marker in the
+/// module ns; to_value resolves it through block_for_payload, never
+/// minting into the foreign cache). A CPython-arm-built extension's
+/// module functions take path (b): the C add_docstring writes ml_doc into
+/// the def minted by mint_layout_pycfunc on the REGISTRY-path block, and
+/// a readback keyed only on the foreign cache misses (the ubuntu
+/// t5_docstr red: POST_FN_DOC doc_eq=1 but the Python __doc__ face None).
+/// Path (b) resolves the row's block through the SAME identity route
+/// to_value took, then reads its def's ml_doc through the block_registry
+/// def map — both paths converge on the same def word, so the face is
+/// layout-independent by construction.
 pub fn pycfunc_doc_for(module: &str, name: &str) -> Option<String> {
-    let block = *foreign_fn_blocks()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&(module.to_string(), name.to_string()))?;
+    let block = {
+        let mut hit = foreign_fn_blocks()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(module.to_string(), name.to_string()))
+            .copied();
+        if hit.is_none() {
+            // gh #402 path (b): the registry-row marker route.
+            hit = crate::exports_pyfunc::block_for_payload(module, name, usize::MAX)
+                .map(|b| b as usize);
+        }
+        hit?
+    };
     let reg = block_registry().lock().unwrap_or_else(|p| p.into_inner());
     let def_addr = reg.iter().find(|(_, b)| **b == block).map(|(d, _)| *d)?;
     drop(reg);
