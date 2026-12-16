@@ -4818,7 +4818,12 @@ fn re_op_form(
     let _ = flags;
     match op {
         "match" | "fullmatch" | "search" => {
-            let text = re_str_arg(required(rest, op)?, op)?;
+            let subj = required(rest, op)?;
+            // gh #416: bytes subjects surface Match group text as bytes
+            // (CPython semantics — vendored platform.libc_ver decodes the
+            // groups with .decode('latin1')).
+            let is_bytes = matches!(subj, Value::Bytes(_));
+            let text = re_str_arg(subj, op)?;
             let pos = rest
                 .get(1)
                 .and_then(|v| v.as_int())
@@ -4829,8 +4834,14 @@ fn re_op_form(
                 .and_then(|v| v.as_int())
                 .and_then(|i| i.to_i64())
                 .unwrap_or(crate::sre::cp_len(&text) as i64);
-            let mv =
-                crate::sre::pat_exec(pat, op, &text, pos.max(0) as usize, endpos.max(0) as usize)?;
+            let mv = crate::sre::pat_exec(
+                pat,
+                op,
+                &text,
+                pos.max(0) as usize,
+                endpos.max(0) as usize,
+                is_bytes,
+            )?;
             Ok(mv.unwrap_or(Value::None))
         }
         "findall" => {
@@ -4840,6 +4851,7 @@ fn re_op_form(
         }
         "finditer" => {
             // eager list-backed iterator of Match objects
+            let is_bytes = matches!(required(rest, op)?, Value::Bytes(_));
             let text = re_str_arg(required(rest, op)?, op)?;
             let chars: Vec<u32> = crate::sre::code_points(&text);
             let _c = &pat.compiled;
@@ -4858,6 +4870,7 @@ fn re_op_form(
                     pos: 0,
                     endpos: chars.len(),
                     result: res.clone(),
+                    is_bytes,
                 });
                 out.push(crate::sre::match_object(mb));
                 pos = if res.end == res.start {

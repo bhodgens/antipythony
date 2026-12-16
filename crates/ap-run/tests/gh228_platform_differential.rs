@@ -14,9 +14,13 @@
 //!      subprocess text-mode reads actually drain the pipe (with a
 //!      re-lock self-deadlock in the ctor fixed by copy-out-inner-block).
 //!
-//! Host-specific oracle pins (byte-exact ON THIS HOST): libc_ver ('',''),
-//! architecture ('64bit','Mach-O'), python_version_tuple ('3','14','7'),
-//! sys.executable /opt/homebrew/opt/python@3.14/bin/python3.14.
+//! Host-specific pins: libc_ver keeps the FACE differential (post gh #416
+//! sys.executable serves the running binary, so the darwin scan of OUR
+//! binary answers ('','') like the CPython oracle). RUNNING-INTERPRETER
+//! IDENTITY faces (architecture linkage, python build date/compiler,
+//! sys.executable/version) are STRUCTURAL (gh #416, gh #409 skew
+//! discipline): byte-equality vs a differently-built reference cannot hold
+//! cross-host by construction.
 //!
 //! GATE: >=8 differential cases, stdout byte-exact vs the oracle.
 //! Address-bearing reprs (<function ... at 0x…>) are normalized on BOTH
@@ -88,13 +92,102 @@ print(platform.libc_ver())
     );
 }
 
+/// gh #416: structural differential for RUNNING-INTERPRETER IDENTITY faces.
+/// These faces report the interpreter's own build identity (version tuple,
+/// build date, compiler, machine, executable path) — byte-equality vs a
+/// differently-built reference cannot hold cross-host BY CONSTRUCTION
+/// (our vendored 3.14.7 darwin-clang build vs ubuntu's 3.14.10 gcc; the
+/// gh #409 version-skew discipline). Each side must satisfy the same
+/// STRUCTURE predicate instead.
+fn assert_structural(src: &str, tag: &str, check: impl Fn(&str) + Send + Sync) {
+    let py = match common::reference_or_skip() {
+        Some(py) => py,
+        None => return,
+    };
+    let tmp = std::env::temp_dir().join(format!("ap_gh228_{}_{}.py", std::process::id(), tag));
+    std::fs::write(&tmp, src).expect("write temp case");
+    let expected = Command::new(py)
+        .arg(&tmp)
+        .output()
+        .expect("spawn python3.14");
+    let actual = common::fenced_output(Command::new(common::ap_run_eval_bin()).arg(&tmp));
+    std::fs::remove_file(&tmp).ok();
+    assert!(
+        actual.status.success(),
+        "[{tag}] ap-run-eval failed: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    let ours = normalize(&actual.stdout);
+    let theirs = normalize(&expected.stdout);
+    check(&ours);
+    check(&theirs);
+}
+
+/// Identity lines are 6-strong: executable path, version string,
+/// version_info[:3] tuple, hexversion — structural invariants only.
+fn check_sys_pins(out: &str) {
+    let mut lines = out.lines();
+    let exe = lines.next().expect("sys.executable line");
+    assert!(!exe.trim().is_empty(), "sys.executable must be non-empty");
+    assert!(
+        exe.starts_with('/'),
+        "sys.executable must be an absolute path, got {exe}"
+    );
+    // The RUNNING binary's own path (resolved): it must exist on disk.
+    assert!(
+        std::path::Path::new(exe).is_file(),
+        "sys.executable must name the running binary file: {exe}"
+    );
+    let version = lines.next().expect("sys.version line");
+    // Build-agnostic: 3.14.<micro> (main, <date>) [<compiler>] — each side
+    // reports its own build.
+    let ok_version = version.starts_with("3.14.")
+        && version.contains(" (main, ")
+        && version.contains(") [")
+        && version.ends_with(']');
+    assert!(
+        ok_version,
+        "sys.version must be a CPython-shaped 3.14 build string, got {version}"
+    );
+    let vi = lines.next().expect("version_info line");
+    assert!(
+        vi.starts_with("(3, 14, ") && vi.ends_with(')'),
+        "version_info[:3] must be a 3.14.x tuple, got {vi}"
+    );
+    let hexv = lines.next().expect("hexversion line");
+    assert_eq!(hexv, "0xADDR", "hexversion normalizes to 0xADDR");
+}
+
 // 2. architecture()/machine()/processor() — the Mach-O host pins.
 #[test]
 fn t02_architecture() {
-    assert_differential(
+    // gh #416: bits/linkage report the RUNNING binary's object format —
+    // byte-equality vs a differently-built reference cannot hold cross-host
+    // ('64bit','ELF') on ubuntu vs ('64bit','Mach-O')/'64bit','' here, the
+    // gh #409 skew discipline). Structural on both sides instead: machine()
+    // stays a byte differential (uname passthrough, host-equal), bits must
+    // be 64bit, linkage must be the platform-plausible object-format token.
+    assert_structural(
         r#"
 import platform
 print(platform.architecture())
+"#,
+        "architecture_bits",
+        |out| {
+            let line = out.trim();
+            assert!(
+                line == "('64bit', '')"
+                    || line == "('64bit', 'ELF')"
+                    || line == "('64bit', 'Mach-O')",
+                "architecture() must be (64bit, platform-plausible linkage), got {line}"
+            );
+        },
+    );
+    // machine()/processor() are uname passthroughs — host-equal, still a
+    // real byte face differential.
+    assert_differential(
+        r#"
+import platform
 print(platform.machine())
 print(platform.processor())
 "#,
@@ -107,17 +200,50 @@ print(platform.processor())
 //    foundational names (issue: setuptools/wheel-tag probes).
 #[test]
 fn t03_python_meta() {
-    assert_differential(
+    // gh #416: these faces report the RUNNING interpreter's build identity.
+    // Byte-equality vs the reference cannot hold cross-host (our vendored
+    // 3.14.7 darwin-clang build vs ubuntu's 3.14.10 gcc-15.2 build; the
+    // gh #409 skew discipline): version_info must equal OUR vendored tag
+    // tuple (3,14,7); build-date/compiler must be non-empty and
+    // platform-plausible. The implementation face stays a byte differential.
+    assert_structural(
         r#"
 import platform
 print(platform.python_version_tuple())
 print(platform.python_build())
-print(platform.python_branch())
 print(platform.python_compiler())
-print(platform.python_revision())
 print(platform.python_implementation())
 "#,
-        "python_meta",
+        "python_meta_identity",
+        |out| {
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(
+                lines[0], "('3', '14', '7')",
+                "python_version_tuple must be our vendored tag (3,14,7)"
+            );
+            // python_build: (buildno, builddate) — both non-empty, date
+            // plausibly a CPython build stamp ('main', '<date> <time>').
+            let build = lines[1];
+            assert!(
+                build.starts_with("('main', '") && build.ends_with("')"),
+                "python_build must be (main, <build-date>) tuple, got {build}"
+            );
+            let compiler = lines[2];
+            assert!(
+                compiler.starts_with("Clang ") || compiler.starts_with("GCC "),
+                "python_compiler must be a non-empty clang/gcc string, got {compiler}"
+            );
+            assert_eq!(lines[3], "CPython", "implementation face");
+        },
+    );
+    // branch/revision are build-independent ('main' / '') — keep the face.
+    assert_differential(
+        r#"
+import platform
+print(platform.python_branch())
+print(platform.python_revision())
+"#,
+        "python_meta_branch",
     );
 }
 
@@ -255,7 +381,14 @@ print(platform.IOSVersionInfo.__name__, platform.AndroidVer.__name__)
 //     string byte-exact (platform._sys_version parses it).
 #[test]
 fn t11_sys_pins() {
-    assert_differential(
+    // gh #416: sys.executable is the RUNNING binary's resolved path —
+    // byte-equality vs the reference cannot hold cross-host BY CONSTRUCTION
+    // (each interpreter names its own binary; the gh #409 skew discipline).
+    // Structure on both sides: absolute, non-empty, an existing file;
+    // version/version_info/hexversion must be OUR vendored tag identity
+    // (3.14.7 / (3,14,7) / 0x30E07F0) — ours byte-equal, reference has its
+    // own build (checked build-agnostically for shape).
+    assert_structural(
         r#"
 import sys
 print(sys.executable)
@@ -264,7 +397,38 @@ print(sys.version_info[:3])
 print(hex(sys.hexversion))
 "#,
         "sys_pins",
+        check_sys_pins,
     );
+    // Our side must carry the vendored tag EXACTLY (3,14,7 / 0x30E07F0):
+    // pinned standalone against OUR binary (no reference compare — the
+    // reference carries its own build identity on a skewed host).
+    let py = common::reference_or_skip();
+    if py.is_none() {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "ap_gh228_sys_pins_vendored_{}.py",
+        std::process::id()
+    ));
+    std::fs::write(
+        &tmp,
+        "import sys\nprint(sys.version_info[:3])\nprint(hex(sys.hexversion))\n",
+    )
+    .expect("write temp case");
+    let actual = common::fenced_output(Command::new(common::ap_run_eval_bin()).arg(&tmp));
+    std::fs::remove_file(&tmp).ok();
+    assert!(
+        actual.status.success(),
+        "ap-run-eval failed for vendored pins"
+    );
+    let out = String::from_utf8_lossy(&actual.stdout);
+    let mut lines = out.lines();
+    assert_eq!(
+        lines.next(),
+        Some("(3, 14, 7)"),
+        "vendored tag version_info"
+    );
+    assert_eq!(lines.next(), Some("0x30e07f0"), "vendored tag hexversion");
 }
 
 // 12. platform-level text pipeline: subprocess text-mode (the TextIOWrapper

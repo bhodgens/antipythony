@@ -4838,6 +4838,23 @@ pub(crate) const SYS_DOC: &str = "This module provides access to some objects us
 /// legacy OS-X-10.3 DEFAULT_MODE arm on linux (uname release "6.x" < 8 =>
 /// RTLD_GLOBAL) and mis-keyed every sys.platform-gated vendored branch on
 /// non-darwin hosts. Fallback to std::env::consts::OS when uname(2) fails.
+/// gh #416: the resolved path of the RUNNING binary (CPython sys.executable
+/// semantics — resolve the program name / Py_GetProgramFullPath). Order:
+/// 1. std::env::current_exe() — the OS-reported absolute path of the running
+///    executable (procfs/proc_pidpath/argv[0]-resolved by std);
+/// 2. argv[0] when absolute (current_exe can fail on exotic platforms);
+/// 3. the empty string — CPython documents sys.executable as possibly empty
+///    when the program name cannot be resolved, and vendored platform.py
+///    treats '' as "not set" and bails from libc_ver() cleanly.
+fn sys_executable_value() -> Value {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| std::env::args().next().filter(|a| a.starts_with('/')))
+        .unwrap_or_default();
+    Value::Str(PyString::new(exe.as_str()))
+}
+
 fn sys_platform_value() -> Value {
     // SAFETY: std::mem::zeroed() on the plain-old-data libc::utsname struct
     // (fixed byte arrays) — all-zero is valid per the C API; uname(2) writes
@@ -4929,15 +4946,13 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         ("platlibdir", "lib"),
         ("implementation", "cpython"),
         ("dont_write_bytecode", "True"),
-        // gh #228: platform.libc_ver/architecture open sys.executable — the
-        // pin must name a REAL interpreter on this host (the oracle's real
-        // prefix path, which platform._syscmd_file / _sys_version resolve),
-        // not the nonexistent python.org convention path.
-        (
-            "_base_executable",
-            "/opt/homebrew/opt/python@3.14/bin/python3.14",
-        ),
-        ("executable", "/opt/homebrew/opt/python@3.14/bin/python3.14"),
+        // gh #416: sys.executable / sys._base_executable serve the RUNNING
+        // binary's resolved path (std::env::current_exe semantics — CPython's
+        // argv[0]-resolution / Py_GetProgramFullPath) on EVERY platform. The
+        // gh #228 pin was a compile-time darwin Homebrew path, so a linux
+        // build served /opt/homebrew/... and vendored platform.libc_ver()
+        // hit FileNotFoundError opening it (ubuntu CI run 49892882222).
+        // CPython keeps _base_executable == executable outside a venv.
     ] {
         let val = match v {
             "True" => Value::Bool(true),
@@ -4945,6 +4960,12 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         };
         let _ = ns.set(Value::Str(PyString::new(k)), val);
     }
+    let exe_val = sys_executable_value();
+    let _ = ns.set(
+        Value::Str(PyString::new("_base_executable")),
+        exe_val.clone(),
+    );
+    let _ = ns.set(Value::Str(PyString::new("executable")), exe_val);
     // T1 (sysconfig darwin): sys._framework — framework-name mapping;
     // an empty mapping keeps sysconfig's probe inert on this runtime.
     {
