@@ -635,36 +635,33 @@ def test_scaling_gate_3x_on_4cores_antipythony():
         ds = _measure_sized("serial", dbg)
         dp = _measure_sized("parallel", dbg)
         print(f"T-10 debug-profile ratio (NOT the gate): {ds / dp:.2f}x")
-    # OWNER BASELINE (2026-12-02, issue #19 ruling): the floor is >=1.33x —
-    # the measured post-lock-free-bookkeeping number — and the gate is a
-    # REGRESSION FENCE for initial development: a quiet-window result below
-    # 1.33x is a regression (fix or explicit owner waiver). The measured
-    # band straddles the floor (1.30-1.36x across runs), so the assert
-    # carries a documented noise tolerance: hard-fail below 1.25x, warn
-    # 1.25-1.33x (re-run in a quiet window before shipping), pass >=1.33x.
-    # The >=2x push remains a recorded post-release target (NEXT-T121FIX).
-    # INTERIM CORRECTION (2026-12-03, gh #190 final verdict): the 1.33x floor
-    # was calibrated on wall-clock numbers that the harness cannot reproduce.
-    # Like-for-like harness-graded quiet-window measurement: anchor 7137978e
-    # = 1.1696x, HEAD d2d1d465 = 1.1442x (delta 2.3%, inside noise) — the
-    # original "regression" was a measurement-context artifact. Interim
-    # floor 1.10x (hard-fail) keeps a genuine-contention tripwire while the
-    # owner rules on the harness-vs-wallclock calibration (gh #191 item).
-    # 1.33x remains the aspirational target, unchanged.
-    T121_FLOOR = 1.33
-    T121_HARD_FAIL = 1.10  # interim: harness-graded quiet floor + noise margin
-    if speedup < T121_HARD_FAIL:
-        assert False, (
-            f"GIL-free scaling REGRESSION (release, sized leg): floor "
-            f">=1.33x per the issue-#19 baseline, hard-fail <1.25x; got "
-            f"{speedup:.2f}x (serial {serial:.3f}s / parallel {parallel:.3f}s)"
+    # OWNER RULING (2026-12-15, relayed verbatim): the gate floor is >=1.0x on
+    # the RELEASE build, measured only in a QUIET WINDOW (1-min load < 4);
+    # >=3x remains the recorded GOAL attached to the lock-free per-frame
+    # line-tracking lever (T121c Amdahl projection ~3.9x), not a gate.
+    # Basis: the 2026-11-20 release re-baseline (T121-REBASELINE.md) measured
+    # 1.05x on the release sized leg — the old >=3x shape was a debug-profile
+    # artifact (the debug serial leg runs ~9x slower per statement), and
+    # ~75% of the parallel leg is a per-statement line-bookkeeping
+    # serializer. A noisy-window number must not decide the gate, so the
+    # test SKIPS (not fails) when the host is busy: the quiet-window
+    # re-measure is owed, and the gate edit deliberately does not depend on
+    # a noisy number.
+    T121_FLOOR = 1.0
+    load1 = os.getloadavg()[0]
+    if load1 >= 4.0:
+        pytest.skip(
+            f"T121 scaling gate requires a quiet window (1-min load < 4.0; "
+            f"got {load1:.2f}) per the 2026-12-15 owner ruling — the "
+            f"re-measure is owed in a quiet window"
         )
     if speedup < T121_FLOOR:
-        print(
-            f"T-10 scaling WARNING: {speedup:.2f}x is inside the noise band "
-            f"below the 1.33x baseline (serial {serial:.3f}s / parallel "
-            f"{parallel:.3f}s). Re-run in a quiet window (1-min load < 2.0) "
-            f"before treating as a regression."
+        assert False, (
+            f"GIL-free scaling REGRESSION (release, sized leg): floor "
+            f">=1.0x per the 2026-12-15 owner ruling (release gate, quiet "
+            f"window); got {speedup:.2f}x (serial {serial:.3f}s / parallel "
+            f"{parallel:.3f}s)"
         )
-    else:
-        print(f"T-10 scaling gate: {speedup:.2f}x >= 1.33x baseline GREEN")
+    goal = " (>=3x remains the recorded goal on the lock-free line-tracking lever, not this gate)"
+    print(f"T-10 scaling gate: {speedup:.2f}x >= 1.0x (release, quiet window "
+          f"load {load1:.2f}) GREEN{goal}")
