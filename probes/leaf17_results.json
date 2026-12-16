@@ -1,0 +1,348 @@
+{
+ "ts": "2026-12-16 02:29:25",
+ "commit": "6d884786c698c48b2494973009bf9dfc7a7517b3",
+ "binary": "/Users/caimlas/tmp-target/fl-leaf17/release/antipythony",
+ "python": "Python 3.14.7",
+ "method": {
+  "cold": "single cold call, fresh process, median of 3 subprocess legs",
+  "warm": "10 cheap warmup calls (n=10) + the timed call, one process (regenerated warm files: every int literal shrinks to 10 - fixes the leaf-14 generator that only shrank single bare-int args)",
+  "warmup_only": "the 10 warmup calls ONLY, no timed call (isolates one-time install cost)",
+  "warmN3": "loop3d single-call fresh-process control",
+  "getitemonly": "dictget getitem row only, single print",
+  "A/B": "APX_OSR_TYPED, APX_OSR_OFF=1 (no OSR/tier1 compile ever), APX_TIER=tree"
+ },
+ "rows": {
+  "intsum": {
+   "times": {
+    "cold-typed": 0.023963083047419786,
+    "cold-boxed": 0.46964645804837346,
+    "cold-noosr": 0.7619601669721305,
+    "warm-typed": 0.023111750138923526,
+    "warm-boxed": 0.46604879084043205,
+    "warm-noinst": 0.7725728747900575,
+    "tier0": 0.8355843331664801
+   },
+   "warmup_only": {
+    "typed": 0.01590649993158877,
+    "noinst": 0.013387707993388176,
+    "tier0": 0.00873683299869299
+   },
+   "cpython_cold": 0.09910483402200043,
+   "ratio_vs_cpython": {
+    "cold": 0.242,
+    "warm": 0.233
+   },
+   "warm_over_cold": 0.964,
+   "install_delta_warmup_only_s": 0.0025
+  },
+  "intmul": {
+   "times": {
+    "cold-typed": 0.026669542072340846,
+    "cold-boxed": 0.5455868749413639,
+    "cold-noosr": 0.8379803330171853,
+    "warm-typed": 0.026368957944214344,
+    "warm-boxed": 0.5397977919783443,
+    "warm-noinst": 0.8296278750058264,
+    "tier0": 0.8939019581303
+   },
+   "warmup_only": {
+    "typed": 0.014929416822269559,
+    "noinst": 0.014289540937170386,
+    "tier0": 0.008627000031992793
+   },
+   "cpython_cold": 0.11881533288396895,
+   "ratio_vs_cpython": {
+    "cold": 0.224,
+    "warm": 0.222
+   },
+   "warm_over_cold": 0.989,
+   "install_delta_warmup_only_s": 0.0006
+  },
+  "divmod": {
+   "times": {
+    "cold-typed": 0.03162233321927488,
+    "cold-boxed": 0.7638331248890609,
+    "cold-noosr": 1.0462787908036262,
+    "warm-typed": 0.032848416827619076,
+    "warm-boxed": 0.7639522079844028,
+    "warm-noinst": 1.0551290409639478,
+    "tier0": 1.2574655408971012
+   },
+   "warmup_only": {
+    "typed": 0.015513292048126459,
+    "noinst": 0.014410167001187801,
+    "tier0": 0.009305750019848347
+   },
+   "cpython_cold": 0.2170490410644561,
+   "ratio_vs_cpython": {
+    "cold": 0.146,
+    "warm": 0.151
+   },
+   "warm_over_cold": 1.039,
+   "install_delta_warmup_only_s": 0.0011
+  },
+  "forsum": {
+   "times": {
+    "cold-typed": 0.1875239999499172,
+    "cold-boxed": 0.2960593339521438,
+    "cold-noosr": 0.5937231660354882,
+    "warm-typed": 0.1872359998524189,
+    "warm-boxed": 0.2964551670011133,
+    "warm-noinst": 0.5915537090040743,
+    "tier0": 0.34259341610595584
+   },
+   "warmup_only": {
+    "typed": 0.012160707963630557,
+    "noinst": 0.010908208088949323,
+    "tier0": 0.00896866712719202
+   },
+   "cpython_cold": 0.08275670907460153,
+   "ratio_vs_cpython": {
+    "cold": 2.266,
+    "warm": 2.262
+   },
+   "warm_over_cold": 0.998,
+   "install_delta_warmup_only_s": 0.0013
+  },
+  "twoloop": {
+   "times": {
+    "cold-typed": 0.2391682080924511,
+    "cold-boxed": 0.298019457841292,
+    "cold-noosr": 0.5898209579754621,
+    "warm-typed": 0.24150837492197752,
+    "warm-boxed": 0.2972385829780251,
+    "warm-noinst": 0.5815453329123557,
+    "tier0": 0.3384529580362141
+   },
+   "warmup_only": {
+    "typed": 0.013771249912679195,
+    "noinst": 0.011636541923508048,
+    "tier0": 0.011595375137403607
+   },
+   "cpython_cold": 0.08149491692893207,
+   "ratio_vs_cpython": {
+    "cold": 2.935,
+    "warm": 2.963
+   },
+   "warm_over_cold": 1.01,
+   "install_delta_warmup_only_s": 0.0021
+  },
+  "aug": {
+   "times": {
+    "cold-typed": 0.015295082936063409,
+    "cold-boxed": 0.4543464579619467,
+    "cold-noosr": 0.7437393330037594,
+    "warm-typed": 0.015403375029563904,
+    "warm-boxed": 0.44742591702379286,
+    "warm-noinst": 0.7513902089558542,
+    "tier0": 0.8228631250094622
+   },
+   "warmup_only": {
+    "typed": 0.009980167029425502,
+    "noinst": 0.008700125152245164,
+    "tier0": 0.0073138331063091755
+   },
+   "cpython_cold": 0.0972937080077827,
+   "ratio_vs_cpython": {
+    "cold": 0.157,
+    "warm": 0.158
+   },
+   "warm_over_cold": 1.007,
+   "install_delta_warmup_only_s": 0.0013
+  },
+  "cmp_lt": {
+   "times": {
+    "cold-typed": 0.015644999919459224,
+    "cold-boxed": 0.4557227911427617,
+    "cold-noosr": 0.7535976250655949,
+    "warm-typed": 0.017661582911387086,
+    "warm-boxed": 0.4547284170985222,
+    "warm-noinst": 0.7537057921290398,
+    "tier0": 0.8189442078582942
+   },
+   "warmup_only": {
+    "typed": 0.009671040810644627,
+    "noinst": 0.008934209123253822,
+    "tier0": 0.007151041878387332
+   },
+   "cpython_cold": 0.09810445900075138,
+   "ratio_vs_cpython": {
+    "cold": 0.159,
+    "warm": 0.18
+   },
+   "warm_over_cold": 1.129,
+   "install_delta_warmup_only_s": 0.0007
+  },
+  "cmp_ne": {
+   "times": {
+    "cold-typed": 0.01580987498164177,
+    "cold-boxed": 0.33463516598567367,
+    "cold-noosr": 0.6367713329382241,
+    "warm-typed": 0.01688566687516868,
+    "warm-boxed": 0.33954075002111495,
+    "warm-noinst": 0.6420521249528974,
+    "tier0": 0.8953022079076618
+   },
+   "warmup_only": {
+    "typed": 0.009775874903425574,
+    "noinst": 0.008797832997515798,
+    "tier0": 0.007324374979361892
+   },
+   "cpython_cold": 0.09963445807807148,
+   "ratio_vs_cpython": {
+    "cold": 0.159,
+    "warm": 0.169
+   },
+   "warm_over_cold": 1.068,
+   "install_delta_warmup_only_s": 0.001
+  },
+  "truthy_exit": {
+   "times": {
+    "cold-typed": 0.0171208749525249,
+    "cold-boxed": 0.36717225005850196,
+    "cold-noosr": 0.6618676248472184,
+    "warm-typed": 0.018442082917317748,
+    "warm-boxed": 0.3664297501090914,
+    "warm-noinst": 0.6502317499835044,
+    "tier0": 0.6890397919341922
+   },
+   "warmup_only": {
+    "typed": 0.01017920789308846,
+    "noinst": 0.008535124827176332,
+    "tier0": 0.007108292076736689
+   },
+   "cpython_cold": 0.11655666586011648,
+   "ratio_vs_cpython": {
+    "cold": 0.147,
+    "warm": 0.158
+   },
+   "warm_over_cold": 1.077,
+   "install_delta_warmup_only_s": 0.0016
+  },
+  "loop3d": {
+   "times": {
+    "cold-typed": 0.021314249839633703,
+    "cold-boxed": 0.09430033410899341,
+    "cold-noosr": 0.13548299996182323,
+    "warm-typed": 0.16051666694693267,
+    "warm-boxed": 0.16792312497273088,
+    "warm-noinst": 0.2495947501156479,
+    "tier0": 0.1428844160400331
+   },
+   "warmup_only": {
+    "typed": 0.0825729169882834,
+    "noinst": 0.1284937090240419,
+    "tier0": 0.13058925000950694
+   },
+   "cpython_cold": 0.024319374933838844,
+   "ratio_vs_cpython": {
+    "cold": 0.876,
+    "warm": 6.6
+   },
+   "warm_over_cold": 7.531,
+   "install_delta_warmup_only_s": -0.0459
+  },
+  "widen": {
+   "times": {
+    "cold-typed": 0.6073167498689145,
+    "cold-boxed": 0.6006969579029828,
+    "cold-noosr": 0.89640570897609,
+    "warm-typed": 0.6112569579854608,
+    "warm-boxed": 0.6031193751841784,
+    "warm-noinst": 0.8960898329969496,
+    "tier0": 0.897275083931163
+   },
+   "warmup_only": {
+    "typed": 0.015661041950806975,
+    "noinst": 0.014214416034519672,
+    "tier0": 0.009461707901209593
+   },
+   "cpython_cold": 0.09947254206053913,
+   "ratio_vs_cpython": {
+    "cold": 6.105,
+    "warm": 6.145
+   },
+   "warm_over_cold": 1.006,
+   "install_delta_warmup_only_s": 0.0014
+  },
+  "smi_calls": {
+   "times": {
+    "cold-typed": 0.12194629106670618,
+    "cold-boxed": 0.1229892079718411,
+    "cold-noosr": 0.12060262495651841,
+    "warm-typed": 0.12172933295369148,
+    "warm-boxed": 0.12121941708028316,
+    "warm-noinst": 0.11898695910349488,
+    "tier0": 0.1147710420191288
+   },
+   "warmup_only": {
+    "typed": 0.12230562511831522,
+    "noinst": 0.1226437499281019,
+    "tier0": 0.11802958301268518
+   },
+   "cpython_cold": 0.02548341709189117,
+   "ratio_vs_cpython": {
+    "cold": 4.785,
+    "warm": 4.777
+   },
+   "warm_over_cold": 0.998,
+   "install_delta_warmup_only_s": -0.0003
+  },
+  "widened_calls": {
+   "times": {
+    "cold-typed": 0.16360850003547966,
+    "cold-boxed": 0.16528575005941093,
+    "cold-noosr": 0.16415650001727045,
+    "warm-typed": 0.1663949170615524,
+    "warm-boxed": 0.16390666691586375,
+    "warm-noinst": 0.16334437509067357,
+    "tier0": 0.1488246249500662
+   },
+   "warmup_only": {
+    "typed": 0.16621395805850625,
+    "noinst": 0.1620595830027014,
+    "tier0": 0.1509109588805586
+   },
+   "cpython_cold": 0.03610829194076359,
+   "ratio_vs_cpython": {
+    "cold": 4.531,
+    "warm": 4.608
+   },
+   "warm_over_cold": 1.017,
+   "install_delta_warmup_only_s": 0.0042
+  },
+  "dictget": {
+   "times": {
+    "cold-typed": 0.10341016598977149,
+    "cold-boxed": 0.10452762502245605,
+    "cold-noosr": 0.1603158339858055,
+    "warm-typed": 0.10343287512660027,
+    "warm-boxed": 0.10123033286072314,
+    "warm-noinst": 0.15988579206168652,
+    "tier0": 0.11758650001138449
+   },
+   "warmup_only": {
+    "typed": 0.07807387481443584,
+    "noinst": 0.11448908294551075,
+    "tier0": 0.08123854198493063
+   },
+   "cpython_cold": 0.04501762497238815,
+   "ratio_vs_cpython": {
+    "cold": 2.297,
+    "warm": 2.298
+   },
+   "warm_over_cold": 1.0,
+   "install_delta_warmup_only_s": -0.0364
+  }
+ },
+ "geomean_vs_cpython": {
+  "cold-typed": 0.709,
+  "warm-typed": 0.837
+ },
+ "controls": {
+  "loop3d_single_fresh_call_typed": 0.02021949994377792,
+  "loop3d_single_fresh_call_noosr": 0.13456591707654297,
+  "dictget_getitemonly_typed": 0.07443841616623104,
+  "dictget_getitemonly_noosr": 0.11378645896911621
+ }
+}
