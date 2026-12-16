@@ -90,7 +90,7 @@ Six shapes stay behind, each with a NAMED blocker (never silent):
    body at 2^59 and never re-arms; that is the leaf-3 design row still
    unlanded on the tier-1 route). WARM: diverges — the regression below.
 
-## REGRESSION FOUND BY THIS BENCH: the warm-widen break (filed, unfixed)
+## REGRESSION FOUND BY THIS BENCH: the warm-widen break (filed; FIXED upstream by f4a07d2e, verified by leaf-15)
 
 The consolidated harness's WARM config caught what every prior leaf's
 cold-single-call battery missed: on any binary carrying leaf 9 (18c66440),
@@ -131,7 +131,10 @@ the warm-widen shape (the repro script is ready to become one).
 
 ## Remaining work (the honest map)
 
-1. Warm-widen strict tier-1 fix + pin (leaf-15 sized; repro committed).
+1. Warm-widen strict tier-1 fix + pin (leaf-15 sized; repro committed) —
+   RESOLVED before leaf-15 ran: f4a07d2e (fix/gh#404, entry-guard fail-edge
+   empty flush) landed upstream; leaf-15's verification pass (CAMPAIGN.md
+   section 14) found the pin already green and the mid-loop side-exit sound.
 2. loop3d BitAnd typed arm + admission.
 3. Multi-loop re-OSR: a sound in-typed-body poll design (the leaf-6/9/10
    salvage's stack-growth proof is the constraint any design must beat).
