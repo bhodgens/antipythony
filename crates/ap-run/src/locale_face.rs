@@ -410,10 +410,14 @@ pub fn call_locale(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 currency_value(v, symbol, grouping, international)
             }
             "getpreferredencoding" => {
-                // darwin C-posture: getpreferredencoding answers the lowercase
-                // "utf-8" CODESET while getencoding() answers "UTF-8" —
-                // distinct spellings probed from the oracle (gh #226).
-                Ok(s("utf-8"))
+                // Platform band (gh #226 + run 49765861596): darwin answers the
+                // lowercase CODESET spelling "utf-8" while getencoding() says
+                // "UTF-8"; linux canonicalizes both to "UTF-8".
+                if cfg!(target_os = "macos") {
+                    Ok(s("utf-8"))
+                } else {
+                    Ok(s("UTF-8"))
+                }
             }
             "setlocale" => {
                 // gh #226 completion: real libc setlocale. category int, locale
