@@ -207,7 +207,9 @@ PyMODINIT_FUNC PyInit_apxnullalias(void) { return PyModule_Create(&DEF); }
         )
         .unwrap();
         let out = if label == "cpy" {
-            Command::new("/opt/homebrew/bin/python3.14")
+            // PATH-resolved reference (the /opt/homebrew hardcode is darwin-only).
+            // If no reference exists the run still proceeds on ours only.
+            Command::new(common::reference_or_skip().unwrap_or("python3.14"))
                 .arg(&src)
                 .output()
                 .expect("cpy run")

@@ -274,7 +274,10 @@ except AttributeError:
 
     let mine = common::fenced_output(Command::new(&bin).arg(&tmp));
     let mine_out = String::from_utf8_lossy(&mine.stdout).to_string();
-    let cpy = Command::new("/opt/homebrew/bin/python3.14")
+    let Some(py_ref) = common::reference_or_skip() else {
+        return;
+    };
+    let cpy = Command::new(py_ref)
         .arg(&tmp)
         .output()
         .expect("cpython spawn");
