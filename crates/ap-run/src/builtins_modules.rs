@@ -14082,7 +14082,18 @@ fn w_stopsig(st: i64) -> i64 {
     st >> 8
 }
 fn w_if_continued(st: i64) -> bool {
-    w_status(st) == 0x7f && w_stopsig(st) == 0x13
+    // Platform band: darwin <sys/wait.h> _WSTATUS==_WSTOPPED && stopsig==SIGCONT
+    // (probed 3.14.7 darwin: WIFCONTINUED(0x177f)=true via 0x7f/0x13); linux
+    // glibc waitstatus.h: WIFCONTINUED(status) == ((status) == 0xffff) - the
+    // whole word (run 49677537884 ubuntu red: ref True vs ours False at 0xffff).
+    #[cfg(target_os = "macos")]
+    {
+        w_status(st) == 0x7f && w_stopsig(st) == 0x13
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        st == 0xffff
+    }
 }
 fn w_core_dump(st: i64) -> bool {
     (st & 0x80) != 0
