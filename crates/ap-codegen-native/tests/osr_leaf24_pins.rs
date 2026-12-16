@@ -313,7 +313,7 @@ fn leaf2_typed_osr_compiles_mul_divmod_loop3d() {
     // intmul + divmod: the same single-while admission as intsum — MUST compile.
     for (name, body) in [("intmul", intmul_body()), ("divmod", divmod_body())] {
         let s = shape_of(body, 100, 1);
-        let entry = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05)
+        let entry = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05, &[])
             .unwrap_or_else(|e| panic!("{name}: typed OSR must compile, got {e:?}"));
         assert!(!entry.ptr.is_null());
         assert_eq!(entry.header, s.header);
@@ -329,14 +329,14 @@ fn leaf2_typed_osr_compiles_mul_divmod_loop3d() {
     let headers = ap_codegen_native::osr::loop_headers(&cfg);
     println!("loop3d headers: {headers:?} (blocks: {})", cfg.blocks.len());
     for h in &headers {
-        match compile_osr_entry_typed(&cfg, *h, 0xA11_06) {
+        match compile_osr_entry_typed(&cfg, *h, 0xA11_06, &[]) {
             Ok(entry) => println!("  header {} -> TYPED ok", h.0),
             Err(e) => println!("  header {} -> refused: {e:?}", h.0),
         }
     }
     // At least the pin: whichever header the tier-0 poll targets first
     // (headers[0]) answers; refusal is allowed ONLY with a named reason.
-    let r = compile_osr_entry_typed(&cfg, headers[0], 0xA11_07);
+    let r = compile_osr_entry_typed(&cfg, headers[0], 0xA11_07, &[]);
     if let Err(e) = &r {
         let msg = match &e {
             ap_codegen_native::CodegenError::Unsupported(m) => (*m).to_string(),
@@ -358,7 +358,7 @@ fn leaf2_intmul_byte_exact_typed_boxed_baseline() {
     );
 
     let boxed = compile_osr_entry(&s.cfg, s.header).expect("boxed OSR");
-    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05).expect("typed OSR");
+    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05, &[]).expect("typed OSR");
 
     // Mid-loop transfer at i == 57.
     let at_i = 57i64;
@@ -389,7 +389,7 @@ fn leaf2_divmod_byte_exact_typed_boxed_baseline() {
     );
 
     let boxed = compile_osr_entry(&s.cfg, s.header).expect("boxed OSR");
-    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05).expect("typed OSR");
+    let typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05, &[]).expect("typed OSR");
 
     // Mid-loop transfer at i == 57 (the floor-div fixup edges: 57//3 exact,
     // 58//3 rounds, 57%7 = 1 — both signs positive, plus the k//3 round-
@@ -441,7 +441,7 @@ fn leaf4_osr_tail_notes_drive_thrash_and_intsum_stays_clean() {
     //     thrash table).
     let s = shape_of(intmul_body(), 100, 1);
     let (_before_drops, _before_pins, notes_before) = ap_codegen_native::deopt::thrash_counters();
-    let _typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05).expect("typed compiles");
+    let _typed = compile_osr_entry_typed(&s.cfg, s.header, 0xA11_05, &[]).expect("typed compiles");
     let buf = transfer_buf(&s.plan, s.header, |l| intmul_fill(l, 10));
     let ret = run_osr_transfer(_typed.ptr, &buf, s.num_slots);
     let want = 3 * (0..100).sum::<i64>();

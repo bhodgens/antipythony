@@ -2178,10 +2178,20 @@ mod fused_call_shape_pins {
             .flat_map(|b| b.insts.iter())
             .filter(|i| specializable(i).is_some())
             .map(|i| match specializable(i) {
-                Some(SiteKind::Subscript | SiteKind::LoadAttr) => CellSnapshot {
-                    state: FeedbackState::Mono,
-                    tags: Some((TypeTag::Dict, TypeTag::IntI64)),
-                },
+                // fused-loop leaf 19: the DictGet site is its own
+                // specializable kind (the leaf-01 desugar deviation) — the
+                // bare `d.get(k)` pin's ONLY site must record the
+                // (Dict, IntI64) pair the receiver-family probe reads.
+                // Without this arm the pin's hotness snapshot misclassifies
+                // its own DictGet site as a binop site and the admit pin
+                // flakes (thread-local snapshot ordering under parallel
+                // test threads).
+                Some(SiteKind::Subscript | SiteKind::LoadAttr | SiteKind::DictGet) => {
+                    CellSnapshot {
+                        state: FeedbackState::Mono,
+                        tags: Some((TypeTag::Dict, TypeTag::IntI64)),
+                    }
+                }
                 _ => CellSnapshot {
                     state: FeedbackState::Mono,
                     tags: Some((TypeTag::IntI64, TypeTag::IntI64)),
