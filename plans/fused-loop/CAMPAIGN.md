@@ -786,3 +786,96 @@ shapes) as the measuring instrument, file module-frame promotion as its
 own owner-gated policy leaf, and route the actual smi_calls/widened_calls
 perf work to the boxed-call-cost lever (inlined callees), NOT to OSR
 admission.
+
+## 13. Leaf 6 verdict (2026-12-15, branch perf/osr-leaf6, release binary at
+1b105d77, cold single-call + warm disciplines, APX_SYNC_TIERUP unset, host
+load 5.8-7.2)
+
+LEAF 6 — generator OSR (typed loop segments between yields): **HONEST
+NOT_ATTEMPTED — the route is UNREACHABLE from generator bodies at this
+tip; the sound slice as briefed cannot be exercised, and every gate that
+would price it measures nothing. No code landed.**
+
+THE SUBSTRATE FACT (code-reading, verified live): generator bodies never
+reach ANY compiled tier, so there is no OSR request to admit:
+
+1. Dispatch bypass: `interp.rs::call_function` routes
+   `def.is_generator && !def.is_async` to `start_generator(...)` and
+   RETURNS (line ~13391) — BEFORE `effective_tier` is consulted
+   (line ~13615). The tier dispatch arms (bytecode / Adaptive / tree)
+   sit below the generator early-return and are dead code for generator
+   bodies. Yield-bodied lambdas take the same route.
+2. Fiber body: `generators.rs::gen_fiber_body` runs
+   `interp::exec_block` (the tree walker) directly — not
+   `jit_call_body`, not `call_body_bytecode`. Generators never appear in
+   the JIT cache.
+3. Lowering refuses: `cfg.rs::lower_expr` has no Yield arm — a generator
+   body reaches the catch-all `Unsupported("expression form")`. The
+   `[TIER-WARM] fn gen lower-reject` line confirms this live (see below).
+   The state-machine machinery that exists (`Terminator::Suspend`,
+   `Inst::SuspendMarker`, `transform_generator`'s dense-state numbering,
+   the boxed `h_suspend` helper, the emit_cfg Suspend arm at clif.rs:1815)
+   is scaffolding with NO PRODUCER: nothing in the lowerer mints a
+   Suspend terminator from a `yield` today.
+
+Live counter-proof (release binary, APX_TIER=adaptive — the config where
+the JIT/OSR machinery arms at all):
+
+- gen shape (probes/gen.py, 1M-iter yield loop; /tmp warm variant,
+  300k): `[TIER-STATS] compiles=0 fallbacks=1 execs=0; [OSR-STATS]
+  transfers=0` — one lower-reject fallback, ZERO tier-1 compiles, ZERO
+  OSR transfers. The generator's 300k-iteration loop is a
+  tier-0-priority... actually a TREE-walk loop inside its fiber: no poll
+  site ever executes, so nothing can request a typed OSR entry, and a
+  "typed segment between yields" would need the tier-1 arm machinery
+  (D5 residency / typed binops) to lower a body that the lowerer
+  refuses outright.
+- intsum control, same config: `compiles=1 execs=11 transfers=1` — the
+  control proves the counters see OSR when a def (non-generator) loop
+  runs, so the generator zeros are the route being unreachable, not a
+  stats bug.
+
+THE SOUND-SLICE DESIGN ASSESSED AGAINST THIS TIP: the campaign's
+leaf-10 salvage proved the constraint (no per-back-edge C-frame
+re-entry; the sound shape = typed loop control + boxed body calls). For
+generators the analogous shape is: yield as a region EXIT (like the
+leaf-10 Call treatment), typed loop control between resumes. Two
+preconditions are missing, and both are OUTSIDE leaf-6 scope:
+
+(a) Generator bodies must lower through cfg at all (the yield arm +
+    transform_generator's real frame spill/reload — the module doc
+    itself marks the spill pass "lands with boxed OSR sharing, leaf
+    phase 5");
+(b) The generator dispatch route must reach a compiled body (fiber body
+    calling a jit/bytecode entry instead of exec_block, with the
+    suspend/resume round-trip riding that boundary).
+
+With (a)+(b) absent, any leaf-6 "implementation" would be admission
+code for a region finder over functions that never lower — exactly the
+leaf-10-salvage failure mode (admission without an emitter/executor is
+dead code that poisons bisection). NOT LANDED, deliberately.
+
+The precise successor work, in order: (1) the cfg Yield-lowering +
+state-machine spill pass (the transform's fail-closed scan is already
+written to receive it); (2) the fiber-body dispatch seam
+(gen_fiber_body → jit_call_body-equivalent with the GenInput/GenOutput
+round-trip at the helper boundary — h_suspend's `state` argument is
+already parked for this); (3) THEN leaf 6's region admission (Suspend
+as region exit) becomes exercisable and measurable. Each is its own
+leaf-sized piece; (1)+(2) are prerequisite infrastructure leaves, not
+OSR admission work.
+
+Measured (release binary, paired interleaved legs, median of 3, load
+5.8-7.2 — the no-lift rows are the point):
+
+- gen 300k warm: ours adaptive 0.228s / CPython 3.14.7 0.046s (0.20x —
+  the campaign's gen row unchanged: no lift, blocker stands);
+- intsum control 3M: ours adaptive 0.021s / CPython 0.116s (5.5x ahead
+  — the slice-1 mechanism intact on this branch's base).
+
+BYTE-EXACTNESS on every probe and config (CPython == typed == boxed ==
+perf on gen + intsum + gen-warm + intsum-warm; stdout + rc identical;
+kill-switch A/B included). Gates on this branch (= origin/main tip
+1b105d77, zero source changes): ap-codegen-native 241/241 (39 suites),
+stdlib_modules 60/60, facenames_tiny 15/15, gc corpus 20/20 (gc001-020
+full family), values corpus 53/53. Never pushed.
