@@ -216,11 +216,21 @@ fn facenames_small_combined_surface() {
     assert_bytes_exact(
         r#"
 import json
+# tempfile's dir-fd rmtree machinery (_nofollow_mode, _resetflags, _resetperms_at,
+# _resetperms_fd, _rmtree_use_dir_fd, _stat) landed upstream AFTER the 3.14.7 tag our
+# vendored stdlib freezes (gh #409): a newer reference python exposes them, ours cannot.
+# Filter them so the differential compares faces our tag can carry, per the gh #398
+# oracle-matched-version discipline.
+import tempfile as _tf
+_TEMPFILE_PATCH_ADDS = {"_nofollow_mode", "_resetflags", "_resetperms_at",
+                        "_resetperms_fd", "_rmtree_use_dir_fd", "_stat"}
 mods = ["tokenize", "timeit", "tempfile", "queue", "zipfile", "inspect"]
 out = {}
 for mn in mods:
     m = __import__(mn, fromlist=["*"])
-    out[mn] = {n: type(getattr(m, n)).__name__ for n in dir(m) if not n.startswith("__")}
+    skip = _TEMPFILE_PATCH_ADDS if mn == "tempfile" else set()
+    out[mn] = {n: type(getattr(m, n)).__name__ for n in dir(m)
+               if not n.startswith("__") and n not in skip}
 import importlib.metadata as md
 out["importlib.metadata"] = {n: type(getattr(md, n)).__name__ for n in dir(md) if not n.startswith("__")}
 print(json.dumps(out, sort_keys=True))
