@@ -105,6 +105,11 @@ static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Pin 1a: the mono pair admits.
 #[test]
 fn leaf18_mono_pair_admits() {
+    // The kill-switch pins set the PROCESS-GLOBAL APX_OSR_MONO_CALL env var
+    // under ENV_LOCK; this pin's mono_call_enabled() read must serialize
+    // against them (run 49887643948: a parallel kill-switch set raced this
+    // read on the ubuntu runner and the admission wrongly refused).
+    let _g = ENV_LOCK.lock().unwrap();
     let func = lowered("bench_calls", CALLLOOP);
     let call = call_inst(&func);
     region::set_region_snapshots(snaps_with_call(
@@ -120,6 +125,7 @@ fn leaf18_mono_pair_admits() {
 /// Pin 1b: Empty / Poly / non-Func tag pairs refuse (fail-closed).
 #[test]
 fn leaf18_non_mono_pairs_refuse() {
+    let _g = ENV_LOCK.lock().unwrap();
     let func = lowered("bench_calls", CALLLOOP);
     let call = call_inst(&func);
     let cases = [
