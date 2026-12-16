@@ -218,7 +218,9 @@ PyMODINIT_FUNC PyInit_apxnullalias(void) { return PyModule_Create(&DEF); }
         };
         String::from_utf8_lossy(&out.stdout).to_string()
     };
-    let cpy_out = both("/opt/homebrew/bin/python3.14", "cpy");
+    // The bin arg is ignored for "cpy" — the closure resolves the reference
+    // itself via common::reference_or_skip (gh #406: no darwin hardcode).
+    let cpy_out = both("", "cpy");
     let apx_out = both(&bin, "apx");
     assert_eq!(
         cpy_out.trim(),

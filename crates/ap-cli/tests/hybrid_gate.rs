@@ -570,6 +570,16 @@ fn require_reference_or_skip(case: &str) {
 }
 
 fn which_python() -> Option<PathBuf> {
+    // gh #406: env override first (CI sets AP_CONFORM_REFERENCE_PYTHON),
+    // then the darwin dev path, then PATH python3.14 — mirrors
+    // tests/common/mod.rs's discovery ladder minus the --version check
+    // (the corpus runner verifies behavior on the resolved interpreter).
+    if let Ok(p) = std::env::var("AP_CONFORM_REFERENCE_PYTHON") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
     for cand in ["/opt/homebrew/bin/python3.14"] {
         let p = PathBuf::from(cand);
         if p.exists() {

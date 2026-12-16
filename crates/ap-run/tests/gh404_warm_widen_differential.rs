@@ -15,7 +15,31 @@
 //! binary is absent — the gate builds it explicitly.
 use std::process::Command;
 
-const PY: &str = "/opt/homebrew/bin/python3.14";
+// Reference-oracle resolution (gh #406): env override first (CI's
+// AP_CONFORM_REFERENCE_PYTHON), then PATH python3.14, then the darwin-only
+// /opt/homebrew dev path as the local fallback — the bare hardcode spawned
+// NotFound on ubuntu (same class as the numpyexec fix in 1b105d77).
+fn reference_py() -> String {
+    if let Ok(p) = std::env::var("AP_CONFORM_REFERENCE_PYTHON") {
+        if !p.trim().is_empty() {
+            return p;
+        }
+    }
+    for cand in ["python3.14", "/opt/homebrew/bin/python3.14"] {
+        if Command::new(cand)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return cand.to_string();
+        }
+    }
+    panic!(
+        "no reference python3.14 resolved (tried AP_CONFORM_REFERENCE_PYTHON, \
+         PATH python3.14, /opt/homebrew/bin/python3.14)"
+    );
+}
 
 const WIDEN: &str = r#"def bench_widen(n):
     acc = 576460752303423488
@@ -103,7 +127,7 @@ fn bin() -> Option<std::path::PathBuf> {
 }
 
 fn reference(work: &std::path::Path, script: &str) -> String {
-    let out = Command::new(PY)
+    let out = Command::new(reference_py())
         .arg("-S")
         .arg(work.join(script))
         .output()
