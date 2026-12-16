@@ -4344,7 +4344,11 @@ pub(crate) fn eval_expr(
             // Path proof: APX_FUSED_SPLIT=1 prints one [FUSED-SPLIT] line per
             // fused-arm hit to stderr (env-gated, zero cost off — the
             // APX_FUSED_HASHLIB idiom).
-            let fused_split_trace = std::env::var_os("APX_FUSED_SPLIT").is_some();
+            // gh #358 dispatch-floor: same per-Call-eval var_os tax as the
+            // hashlib arm above — cached OnceLock (clock-arm precedent).
+            static FUSED_SPLIT_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fused_split_trace =
+                *FUSED_SPLIT_TRACE.get_or_init(|| std::env::var_os("APX_FUSED_SPLIT").is_some());
             // perf-p06 (fp-split-ascii tier 2): fused `str.split([sep[, maxsplit]])`
             // / `str.rsplit(...)` on a side-effect-free receiver expression.
             // Same disease the #39 `d.get` and fp-join-fast `str.join` arms
@@ -4457,7 +4461,14 @@ pub(crate) fn eval_expr(
             //
             // Path proof: APX_FUSED_HASHLIB=1 prints one [FUSED-HASHLIB]
             // line per fused-arm hit to stderr (env-gated, zero cost off).
-            let fused_hashlib_trace = std::env::var_os("APX_FUSED_HASHLIB").is_some();
+            // gh #358 dispatch-floor: this sits on EVERY Expr::Call eval —
+            // the per-call var_os was the exact tax the clock arm's
+            // OnceLock comment names (interp.rs [FUSED-CLOCK] block). The
+            // snapshot discipline is identical (env never toggles mid-run;
+            // debug_flags::snapshot precedent) — hoist to a cached static.
+            static FUSED_HASHLIB_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fused_hashlib_trace = *FUSED_HASHLIB_TRACE
+                .get_or_init(|| std::env::var_os("APX_FUSED_HASHLIB").is_some());
             // ---- arm 1: `hashlib.<alg>(<arg>)` ctor call ----------------
             if matches!(
                 f.as_ref(),
@@ -13898,6 +13909,53 @@ fn bind_params(
         locals.insert(name.to_string(), Loc::Slot(Arc::new(RefCell::new(Some(v)))));
     };
 
+    // gh #358 dispatch-floor: the zero-param + zero-arg shape (a `lambda: expr`
+    // body — every fused-call probe, timers, thunks) binds nothing. The two
+    // `named`/`pos_consumable` Vec collects below allocate per call even when
+    // params is empty. Early-out with the same three empty maps the collect
+    // path would produce — GATED on the closure classification being known
+    // (entry.scope pre-resolved) and cell-free: the generic tail below wires
+    // my_cells/free_cells from scope.cells/scope.frees, so an early-out with a
+    // scope that owns cells or frees would drop closure wiring (the
+    // lambda-captures-enclosing-local NameError regression this gate exists
+    // for). An unclassified entry (scope None) keeps the generic path — its
+    // per-call scope_of_in scan stays exact. Arity for empty params + extra
+    // args/kwargs raises the same texts the generic machinery raises.
+    if def.params.is_empty() && !args.is_empty() {
+        let display_name = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(PyString::new("__qualname__")))
+            .and_then(|v| match v {
+                Value::Str(sv) => Some(sv.as_str().to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| entry.qualname.clone());
+        return Err(raise(
+            "TypeError",
+            format!(
+                "{}() takes 0 positional arguments but {} {} given",
+                display_name,
+                args.len(),
+                if args.len() == 1 { "was" } else { "were" }
+            ),
+        ));
+    }
+    if def.params.is_empty()
+        && args.is_empty()
+        && kwargs.is_empty()
+        && entry
+            .scope
+            .as_ref()
+            .is_some_and(|s| s.cells.is_empty() && s.frees.is_empty() && s.nonlocals.is_empty())
+    {
+        return Ok((
+            crate::frame::NameMap::default(),
+            crate::frame::NameMap::default(),
+            crate::frame::NameMap::default(),
+        ));
+    }
     let named: Vec<&Param> = def
         .params
         .iter()
