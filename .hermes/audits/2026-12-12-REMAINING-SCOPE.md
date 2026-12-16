@@ -143,6 +143,29 @@ cf179b0b 4a1df66d 29dbbdae (+fleet commits). Post-handoff priced:
 PC stage 2 (inlined probe), gh222 entry_points leaf, gh #381 CT pass
 for the last two tips.
 
+## LINUX-PORT CAMPAIGN COMPLETE (2026-12-16)
+
+The iterate-until-green loop from the handoff closed every first-exposure red,
+each landing fixing exactly one class. Final lineage on main: fb0ddc24 ->
+1041d106 -> 4efc3988 -> ... -> 588c6c48 -> a601d367 (full list in git log).
+Closed with ubuntu-verified evidence: #402 (FromSpec MRO rooting + ml_doc
+readback), #405 (ryu float repr, toolchain-independent ties), #408 (os-face
+surrogate fence + fsencode band), #409 (tempfile version-skew gate),
+#414 (glibc nl_langinfo/LC_* band), #415 (re-OSR off-by-one, composing
+fixes 11d73d09+588c6c48). Also landed in the loop: kqueue/posix/locale/
+addtype suite platform gates, the va_list O!/O& by-value fix (c21b1287),
+the leaf-18 env-race serialization (a601d367). #404 (UFORMAT %d) fixed by
+the fleet (46f8bdbd). OPEN: #416 (sys.executable darwin constant + gh228
+identity-pin skew) - fixer in flight (fix-416). Wave-7 leaves all closed:
+leaf-15 verified (fleet fixed f4a07d2e), leaf-16 verified-negative
+(c95863cb closed loop3d), leaf-17 measurement (warm deficit was harness
+artifact; the one real deficit = loop3d warm tier-1 call-boundary path,
+priced), leaf-18 mono-call landed (disclosed ~1-2% = dispatch-shortcut
+floor), leaf-19 dictget arm landed (row stays dispatch-floor bound by
+design), ecosys-t3 zero-diff (F-STRUCT-1 already fixed; pydantic S2 GREEN).
+The T5-stack merge (R40-R48B) landed via the fleet. Owner rulings executed:
+T121 re-baseline GO recorded.
+
 ## OWNER GO RULING (2026-12-15 ~23:00 MST)
 
 'completion of all scoped work' - this doubles as the GO ruling for every
