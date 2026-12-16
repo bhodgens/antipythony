@@ -8,17 +8,20 @@
 
 use std::process::{Command, Stdio};
 
+mod common;
+
 /// Run `code` through the freshly built antipythony binary and CPython 3.14;
 /// assert stdout bytes are identical.
+///
+/// gh #409 follow-up: the binary path used to be HARDCODED to the
+/// workspace-relative `target-r20/release/antipythony` — invisible to
+/// `CARGO_TARGET_DIR` lanes (local worktrees build elsewhere) and to the
+/// gh #71 freshness contract, so a stale or absent binary read as 8/8
+/// phantom failures. Route through the canonical resolver
+/// (`helper_bin::antipythony_release`, target-root ladder + staleness fence)
+/// and the shared fence runner, like every other differential suite.
 fn assert_bytes_exact(code: &str) {
-    let manifest = env!("CARGO_MANIFEST_DIR");
-    let bin = format!("{}/../../target-r20/release/antipythony", manifest);
-    let bin = if std::path::Path::new(&bin).exists() {
-        bin
-    } else {
-        // workspace-relative fallback (cargo test runs from crate dir)
-        format!("{}/../target-r20/release/antipythony", manifest)
-    };
+    let bin = common::antipythony_release_bin();
     let probe = std::env::temp_dir().join(format!(
         "facenames_small_probe_{}_{}.py",
         std::process::id(),
