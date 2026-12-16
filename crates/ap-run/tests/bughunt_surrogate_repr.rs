@@ -537,6 +537,13 @@ try:
     open('\x00')
 except ValueError as e:
     print('nul', str(e))
+# gh #408 follow-up: the OS codec is utf-8/SURROGATEESCAPE — the DC80..DCFF
+# band encodes to bytes 0x80..0xFF and back (roundtrip), never '?'-mangled;
+# fsdecode of raw band bytes re-mints the escape surrogates.
+print(repr(os.fsencode('a\udc80b')))
+print(repr(os.fsdecode(b'a\x80b')))
+print(repr(os.fsdecode(os.fsencode('a\udc80b'))))
+print(repr(os.fsdecode('a\udc80b')))
 "#,
     );
 }

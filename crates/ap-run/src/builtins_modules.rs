@@ -15376,13 +15376,28 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(Value::Bool(std::path::Path::new(&path).exists()))
             }
             "fspath" => Ok(required(args, "fspath")?.clone()),
+            // gh #408 follow-up: fsencode/fsdecode are the OS-codec pair, so a
+            // lone surrogate must ride the utf-8/surrogateescape codec like
+            // CPython's posixmodule — DC80..DCFF encodes to bytes 0x80..0xFF
+            // (roundtrip preserved), anything else raises the strict
+            // UnicodeEncodeError. The old strict-only conversion mangled the
+            // escape band (fsencode('\udc80') raised where CPython returns
+            // b'\x80') and fsdecode lossy-'?'-replaced raw band bytes.
             "fsencode" => {
-                let p = str_arg(required(args, "fsencode")?, "fsencode")?;
-                Ok(Value::Bytes(Gc::new(p.into_bytes())))
+                let b = str_arg_wtf8(required(args, "fsencode")?, "fsencode")?;
+                Ok(Value::Bytes(Gc::new(crate::surr_codec::encode_bytes(
+                    &b,
+                    "utf-8",
+                    "surrogateescape",
+                )?)))
             }
             "fsdecode" => match required(args, "fsdecode")? {
-                Value::Bytes(b) => Ok(s(String::from_utf8_lossy(b).to_string())),
-                Value::Str(x) => Ok(s(x.as_str().to_string())),
+                Value::Bytes(b) => Ok(s_wtf8(
+                    crate::surr_codec::decode_utf8(b, "surrogateescape")?
+                        .into_boxed()
+                        .into_vec(),
+                )),
+                Value::Str(x) => Ok(s_wtf8(x.as_bytes().to_vec())),
                 other => Err(raise(
                     "TypeError",
                     format!("expected str or bytes, not {}", other.type_name()),
