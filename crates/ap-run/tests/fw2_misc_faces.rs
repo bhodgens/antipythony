@@ -163,6 +163,14 @@ fn run_reference(src: &str) -> Option<(String, i32)> {
 fn fw2_misc_pins_vs_cpython_314() {
     common::interpreter_gate();
     for (name, src, want_out, want_rc) in PROBES {
+        // The posix pin records darwin-only content (_fcopyfile/_COPYFILE_DATA +
+        // the darwin 3.14.7 posix surface, 256 names): on linux CPython the posix
+        // module exposes a different (larger, 353-name) surface and lacks
+        // _fcopyfile entirely - gh #338/gh #212 platform-gate precedent.
+        if *name == "posix_ospath_faces" && !cfg!(target_os = "macos") {
+            eprintln!("SKIP: {name} records darwin-only posix content");
+            continue;
+        }
         if let Some((ref_out, ref_rc)) = run_reference(src) {
             assert_eq!(
                 ref_out, *want_out,
