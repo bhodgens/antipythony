@@ -942,7 +942,7 @@ static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
             /* O!/O& unit: parse the ONE item, consume both fmt chars. */
             PyObject *item = PyTuple_GetItem(args, i);
             if (!item) return 0;
-            if (!apx_parse_one('O', item, &ap)) return 0;
+            if (!apx_parse_one('O', item, ap)) return 0;
             i++; /* skip the trailing !/& */
             continue;
         }
