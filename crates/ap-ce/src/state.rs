@@ -804,16 +804,12 @@ pub fn wire_dtypemeta_static_tail(block: usize) {
     // it, and `dtype(np.complex64).kind` died 'numpy.dtype' object has
     // no attribute 'kind' (the R43 stop's producer). Fall through to the
     // harmless-stores arm instead.
-    if singleton < 0x10000
-        || (singleton & 0x7) != 0
-        || (singleton & 0xffff000000000000) != 0
-    {
+    if singleton < 0x10000 || (singleton & 0x7) != 0 || (singleton & 0xffff000000000000) != 0 {
         return;
     }
     let dt_slots = unsafe { std::ptr::read_unaligned((block + 0x3c8) as *const usize) };
-    let dt_slots_plausible = dt_slots >= 0x10000
-        && (dt_slots & 0x7) == 0
-        && (dt_slots & 0xffff000000000000) == 0;
+    let dt_slots_plausible =
+        dt_slots >= 0x10000 && (dt_slots & 0x7) == 0 && (dt_slots & 0xffff000000000000) == 0;
     if !dt_slots_plausible {
         // The harmless stores (self-singleton + ob_type), then out.
         unsafe {
@@ -1632,7 +1628,8 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
             // face's seed above): Pack's second hop reads [dt_slots+0x30]
             // off EVERY repaired band block.
             let slots_static = base + 0x2ffd78;
-            let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
+            let setitem =
+                unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
             if setitem > 0x10000 && setitem & 0x7 == 0 {
                 // SAFETY: blk+0x30 inside the same repaired heap block (the
                 // 0x3e8-byte dt_slots copy; +0x30 is Pack's setitem slot).
@@ -2099,10 +2096,7 @@ pub fn descr_singleton_plausible(singleton: usize) -> bool {
     // when w0 is a plausible CODE pointer (the R13 slots0 gate inverted:
     // image-band, aligned, not a tag) — the walk-copy posture.
     let w0 = unsafe { std::ptr::read_unaligned(ob_type as *const usize) };
-    let code_class = w0 > 0x10000
-        && w0 < 0x1000000000000
-        && (w0 & 0x3) == 0
-        && (w0 >> 56) != 0x5;
+    let code_class = w0 > 0x10000 && w0 < 0x1000000000000 && (w0 & 0x3) == 0 && (w0 >> 56) != 0x5;
     if code_class {
         return true;
     }
@@ -2156,7 +2150,10 @@ pub fn validated_singleton_for_spelling(last: &str) -> Option<usize> {
         for k in &keys {
             let &b = m.get(*k).expect("key from iter");
             if !registry_block_is_dtypemeta(b) {
-                eprintln!("[r44] registry key={} block={:#x} NOT-DTYPEMETA (skip)", k, b);
+                eprintln!(
+                    "[r44] registry key={} block={:#x} NOT-DTYPEMETA (skip)",
+                    k, b
+                );
                 continue;
             }
             let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
@@ -2479,7 +2476,10 @@ pub fn foreign_class_has_getset(
             "[r47] has_getset blocks={:?} name={} reg-hits={:?} hit={}",
             blocks,
             name,
-            blocks.iter().map(|b| reg.get(b).map(|ns| ns.len()).unwrap_or(0)).collect::<Vec<_>>(),
+            blocks
+                .iter()
+                .map(|b| reg.get(b).map(|ns| ns.len()).unwrap_or(0))
+                .collect::<Vec<_>>(),
             hit
         );
     }
@@ -2799,7 +2799,8 @@ pub fn from_value(v: &Value) -> CeHandle {
         }
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Opaque
-                && o.name.starts_with(crate::state::DESCR_INSTANCE_TOKEN_PREFIX) =>
+                && o.name
+                    .starts_with(crate::state::DESCR_INSTANCE_TOKEN_PREFIX) =>
         {
             // t5-scalar R43 — THE DESCR-INSTANCE IDENTITY BRIDGE (the
             // _dtype.py `__str__` wall): the token to_value minted for an

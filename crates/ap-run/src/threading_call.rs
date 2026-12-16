@@ -2176,7 +2176,6 @@ pub fn build_queue_module(interp: &crate::frame::Interpreter) -> Value {
                 }
             }
         }
-
     }
     let _ = ns.set(
         s("__all__"),

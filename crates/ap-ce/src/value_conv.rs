@@ -310,20 +310,14 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         };
         let tok_name = cell_type_name()
             .map(|s| s.to_string())
-            .or_else(|| {
-                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
-            })
+            .or_else(|| crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle))
             .unwrap_or_else(|| "object".to_string());
         if std::env::var_os("APX_CE_R46_TRACE").is_some() {
             eprintln!("[r46] instance-token mint {} {:#x}", tok_name, h as usize);
         }
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,
-            format!(
-                "<apx.instance of {} at {:#x}>",
-                tok_name,
-                h as usize
-            ),
+            format!("<apx.instance of {} at {:#x}>", tok_name, h as usize),
         )));
     }
     // T5-R42: the CPython-LAYOUT PyCapsuleObject BLOCK face. The block

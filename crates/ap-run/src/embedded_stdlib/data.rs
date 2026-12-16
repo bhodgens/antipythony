@@ -61,7 +61,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "_ast",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -188,7 +187,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "_string_errors",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -224,7 +222,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "_weakrefset",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -267,7 +264,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "argparse",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -534,7 +530,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "base64_cli_face",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -577,7 +572,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "calendar",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -683,7 +677,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "codecs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -761,7 +754,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "compression.zstd",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1105,7 +1097,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "ctypes.util",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1148,7 +1139,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "dataclasses",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1177,7 +1167,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "decimal",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1283,7 +1272,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "email",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2383,7 +2371,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "fnmatch",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2433,7 +2420,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "gettext",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2455,7 +2441,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "gzip",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2540,7 +2525,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "importlib",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2786,7 +2770,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "mimetypes",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2801,7 +2784,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "ntpath",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2837,7 +2819,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "parsel",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2929,7 +2910,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "posixpath",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2965,7 +2945,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "pydoc",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3043,7 +3022,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "sched",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3107,7 +3085,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "shlex",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3143,7 +3120,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "socket",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3186,7 +3162,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "string",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3208,7 +3183,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "sysconfig",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3244,7 +3218,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "textwrap",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3259,7 +3232,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "threading",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3302,7 +3274,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "traceback",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3478,7 +3449,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "types",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3647,7 +3617,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "weakref",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3711,7 +3680,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "xml",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3894,7 +3862,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-
         "zipfile",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

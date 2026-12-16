@@ -4902,7 +4902,6 @@ fn class_attr_get(
     t: &Arc<TypeRef>,
     name: &str,
 ) -> EResult {
-
     if std::env::var_os("APX_CE_R46_TRACE").is_some() && name == "identity" {
         let recv = match cls_v {
             Value::Obj(cvo) => format!("kind={:?} name={}", cvo.kind, cvo.name),
@@ -4926,7 +4925,6 @@ fn class_attr_get(
             let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "ctypes.from_param");
             return Ok(Value::Obj(m));
         }
-
     }
     // type's own slots resolve FIRST (S-03-12: __name__, __bases__,
     // __mro__, __qualname__, __dict__ ...).

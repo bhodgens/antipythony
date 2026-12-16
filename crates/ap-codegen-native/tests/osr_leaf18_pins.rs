@@ -129,10 +129,7 @@ fn leaf18_non_mono_pairs_refuse() {
             FeedbackState::Mono,
             Some((TypeTag::IntI64, TypeTag::IntI64)),
         ),
-        (
-            FeedbackState::Mono,
-            Some((TypeTag::Dict, TypeTag::IntI64)),
-        ),
+        (FeedbackState::Mono, Some((TypeTag::Dict, TypeTag::IntI64))),
         (FeedbackState::Poly, Some((TypeTag::Func, TypeTag::Other))),
         (FeedbackState::Mega, Some((TypeTag::Func, TypeTag::Other))),
     ];
@@ -158,10 +155,7 @@ fn leaf18_kill_switch_refuses() {
     std::env::set_var("APX_OSR_MONO_CALL", "0");
     let refused = !region::mono_call_site(&func, &call);
     std::env::remove_var("APX_OSR_MONO_CALL");
-    assert!(
-        refused,
-        "APX_OSR_MONO_CALL=0 must refuse the mono-call arm"
-    );
+    assert!(refused, "APX_OSR_MONO_CALL=0 must refuse the mono-call arm");
     // restored default admits again
     assert!(
         region::mono_call_site(&func, &call),

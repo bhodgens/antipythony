@@ -1286,7 +1286,6 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // pwd/grp registry entries, so the branch side is the union.
         ("pwd", build_pwd),
         ("grp", build_grp),
-
         // T5 forkexec (gh #62): the REAL fork/exec + waitpid face; the
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
@@ -13386,7 +13385,6 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
                 "stat", "statvfs", "chown", "chmod", "rename", "replace", "remove", "unlink",
                 "mkdir", "mkfifo", "mknod", "symlink", "link", "truncate", "utime", "chdir",
                 "lchmod", "chroot",
-
             ]),
         );
         let _ = ns.set(s("supports_fd"), mk_frozen(&["open", "listdir", "scandir"]));
@@ -13419,7 +13417,6 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         );
 
         let _ = ns.set(s("_readlink_flags"), i(0));
-
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity

@@ -1437,7 +1437,6 @@ pub unsafe extern "C" fn apx_BytesData(o: PyObjPtr) -> *const std::ffi::c_char {
             std::ptr::null()
         }
     }
-
 }
 
 /// PyUnicode_GetLength: len(str) (code points).
