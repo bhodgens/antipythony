@@ -346,6 +346,15 @@ struct JitEntry {
     /// 02.05c: the lowered cfg's per-slot name table (local_names) — the
     /// slot bridge needs it to sync body locals (params only before).
     local_names: Vec<String>,
+    /// JIT-CALLSITE-SEAM feasibility spike (env-gated, APX_CALL_PLAN=1):
+    /// the slot bridge's name table precomputed ONCE at compile time —
+    /// `slot_names_for(entry, &local_names)` is a per-call O(params+locals)
+    /// Vec<String> rebuild with one heap alloc per name (the def-call floor's
+    /// allocation share). Built lazily on the first spike-gated call after
+    /// compile (entry.def.params is immutable from then on). When absent
+    /// (kill switch off, or the first call) the plain route rebuilds —
+    /// byte-identical to pre-spike behavior by construction.
+    call_plan_names: std::cell::RefCell<Option<std::sync::Arc<Vec<String>>>>,
     /// 02.05e: the installed tier-1 fast-path entry (None until the
     /// background driver's compile completes and a call boundary installs
     /// it). The twin for the call is THIS entry's own `jit` baseline (the
@@ -2432,6 +2441,14 @@ fn tier_debug() -> bool {
         .unwrap_or(false)
 }
 
+/// JIT-CALLSITE-SEAM feasibility spike kill switch (read ONCE at the first
+/// call — the F1 OnceLock discipline, never a per-call env lookup). Default
+/// OFF: every spike face is byte-invisible until APX_CALL_PLAN=1.
+fn call_plan_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("APX_CALL_PLAN").as_deref() == Ok("1"))
+}
+
 // ---------------------------------------------------------------------------
 // 02.05a-residual: JIT-exercise counters. The t08 byte-identity suite proves
 // TRANSPARENCY, not EXERCISE — the dispatch arm could silently fall back to
@@ -3223,7 +3240,17 @@ pub fn jit_call_body(
     // transfers).
     osr_poll_installs();
     let tier1_fast = je.tier1_fast.get();
-    if std::env::var("APX_CALLDBG").is_ok() {
+    if call_plan_enabled() {
+        if std::env::var("APX_CALLDBG").is_ok() {
+            let st = ap_codegen_native::deopt::deopt_stats(fn_key);
+            eprintln!(
+                "[DISPATCH-DBG] fast_null={} failed={} deopt={:?}",
+                tier1_fast.is_null(),
+                je.tier1_failed.get(),
+                st
+            );
+        }
+    } else if std::env::var("APX_CALLDBG").is_ok() {
         let st = ap_codegen_native::deopt::deopt_stats(fn_key);
         eprintln!(
             "[DISPATCH-DBG] fast_null={} failed={} deopt={:?}",
@@ -3233,7 +3260,24 @@ pub fn jit_call_body(
         );
     }
 
-    let names = slot_names_for(entry, &je.local_names);
+    // JIT-CALLSITE-SEAM feasibility spike (APX_CALL_PLAN=1): the precomputed
+    // call-plan name table (one Arc refcount bump per call; the plain route
+    // pays a Vec<String> rebuild with one heap alloc per name). Kill switch
+    // OFF (default) → the plain per-call `slot_names_for` rebuild verbatim —
+    // byte-identical to the pre-spike route by construction.
+    let names_arc;
+    let names_owned;
+    let names: &[String] = if call_plan_enabled() {
+        let mut slot = je.call_plan_names.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(std::sync::Arc::new(slot_names_for(entry, &je.local_names)));
+        }
+        names_arc = slot.as_ref().expect("just built").clone();
+        names_arc.as_slice()
+    } else {
+        names_owned = Some(slot_names_for(entry, &je.local_names));
+        names_owned.as_ref().expect("just built")
+    };
     let mut host_state = Box::new(HostState {
         interp: interp.clone(),
         frame: frame.clone(),
@@ -3538,6 +3582,7 @@ fn compile_for(entry: &FnEntry) -> Option<JitEntry> {
         jit,
         num_slots,
         local_names: func.local_names.clone(),
+        call_plan_names: std::cell::RefCell::new(None),
         tier1_fast: std::cell::Cell::new(std::ptr::null()),
         tier1_failed: std::cell::Cell::new(false),
         cfg: func,
