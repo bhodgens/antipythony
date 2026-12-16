@@ -143,6 +143,26 @@ cf179b0b 4a1df66d 29dbbdae (+fleet commits). Post-handoff priced:
 PC stage 2 (inlined probe), gh222 entry_points leaf, gh #381 CT pass
 for the last two tips.
 
+## OWNER GO RULING (2026-12-15 ~23:00 MST)
+
+'completion of all scoped work' - this doubles as the GO ruling for every
+owner-gated item in scope per the fleet rule: T121 gate re-baseline adoption
+(re-baseline to >=1.0x RELEASE + sized leg), any dispatch-ready priced steps
+in the fused-loop/eco trees. Recorded here so later turns do not re-ask.
+
+## WAVE 7 DISPATCHED (2026-12-15 ~23:07 MST, deleg_da72417e)
+
+6 parallel leaves, own worktrees under /Volumes/tmp/apwt/, root-disk targets:
+- fl-leaf15: warm-widen strict tier-1 fix (VERDICT item 1; RED pin flip)
+- fl-leaf16: loop3d BitAnd - VERIFY-FIRST (fleet leaf (a) c95863cb may have closed it)
+- fl-leaf17: warm-vs-cold install-cost decomposition (VERDICT item 5, measurement-only)
+- ecosys-t3: F-STRUCT-1 from-import ordering (T3 S2 wall, sys.modules-before-__getattr__)
+- fl-leaf18: mono-call admission + emitter (VERDICT item 4; leaf-10 unsoundness binding)
+- fl-leaf19: dictget typed dict arm (VERDICT item 6; D4 advance discipline binding)
+Landing parent-side as each completes; disposal per campaign rules after landing.
+Also in flight: CI 49731076762 on 6d884786 (CLOCK band split) awaiting green to close
+#402/#405/#408/#409.
+
 ## POST-CLOSE-OUT ADDENDUM (2026-12-15 late)
 
 - gh #402 root-caused + landed 1041d106 (slots.rs FromSpec empty-base rooting in the
