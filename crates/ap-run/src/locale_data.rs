@@ -99,6 +99,86 @@ pub const C_LANGINFO: &[(i64, &str)] = &[
     (56, ""),                    // CRNCYSTR
 ];
 
+/// Linux/glibc `nl_langinfo` item code -> C-locale value (gh #414).
+/// glibc numbers langinfo items with the category-offset encoding
+/// `(category << 16) | index` (langinfo.h), unlike darwin's sequential
+/// enum — so the codes AND the C-locale CRNCYSTR value differ from
+/// C_LANGINFO above. Values live-probed glibc 2.39 (ubuntu 24.04,
+/// LC_ALL=C): every C-locale string matches the darwin table EXCEPT
+/// CRNCYSTR, which glibc renders "-" (the "-" prefix convention with an
+/// empty symbol) where darwin renders "".
+pub const C_LANGINFO_GLIBC: &[(i64, &str)] = &[
+    (14, "ANSI_X3.4-1968"),           // CODESET
+    (131112, "%a %b %e %H:%M:%S %Y"), // D_T_FMT
+    (131113, "%m/%d/%y"),             // D_FMT
+    (131114, "%H:%M:%S"),             // T_FMT
+    (131115, "%I:%M:%S %p"),          // T_FMT_AMPM
+    (131110, "AM"),                   // AM_STR
+    (131111, "PM"),                   // PM_STR
+    (131079, "Sunday"),               // DAY_1
+    (131080, "Monday"),               // DAY_2
+    (131081, "Tuesday"),              // DAY_3
+    (131082, "Wednesday"),            // DAY_4
+    (131083, "Thursday"),             // DAY_5
+    (131084, "Friday"),               // DAY_6
+    (131085, "Saturday"),             // DAY_7
+    (131072, "Sun"),                  // ABDAY_1
+    (131073, "Mon"),                  // ABDAY_2
+    (131074, "Tue"),                  // ABDAY_3
+    (131075, "Wed"),                  // ABDAY_4
+    (131076, "Thu"),                  // ABDAY_5
+    (131077, "Fri"),                  // ABDAY_6
+    (131078, "Sat"),                  // ABDAY_7
+    (131098, "January"),              // MON_1
+    (131099, "February"),             // MON_2
+    (131100, "March"),                // MON_3
+    (131101, "April"),                // MON_4
+    (131102, "May"),                  // MON_5
+    (131103, "June"),                 // MON_6
+    (131104, "July"),                 // MON_7
+    (131105, "August"),               // MON_8
+    (131106, "September"),            // MON_9
+    (131107, "October"),              // MON_10
+    (131108, "November"),             // MON_11
+    (131109, "December"),             // MON_12
+    (131086, "Jan"),                  // ABMON_1
+    (131087, "Feb"),                  // ABMON_2
+    (131088, "Mar"),                  // ABMON_3
+    (131089, "Apr"),                  // ABMON_4
+    (131090, "May"),                  // ABMON_5
+    (131091, "Jun"),                  // ABMON_6
+    (131092, "Jul"),                  // ABMON_7
+    (131093, "Aug"),                  // ABMON_8
+    (131094, "Sep"),                  // ABMON_9
+    (131095, "Oct"),                  // ABMON_10
+    (131096, "Nov"),                  // ABMON_11
+    (131097, "Dec"),                  // ABMON_12
+    (131116, ""),                     // ERA
+    (131118, ""),                     // ERA_D_FMT
+    (131120, ""),                     // ERA_D_T_FMT
+    (131121, ""),                     // ERA_T_FMT
+    (131119, ""),                     // ALT_DIGITS
+    (65536, "."),                     // RADIXCHAR
+    (65537, ""),                      // THOUSEP
+    (327680, "^[yY]"),                // YESEXPR
+    (327681, "^[nN]"),                // NOEXPR
+    (262159, ""), // CRNCYSTR (the '-' prefix glibc renders is the live-answer face, not this constant's table row)
+];
+
+/// The active langinfo band for this platform (gh #414): darwin serves the
+/// sequential C_LANGINFO table (matches the darwin oracle), linux serves
+/// the glibc category-offset C_LANGINFO_GLIBC table (matches the ubuntu
+/// oracle). Every consumer — the locale-module constant mint, the
+/// nl_langinfo(code) value lookup, and the constant-name reverse mapping —
+/// reads THIS table so the three faces can never drift apart.
+pub fn langinfo_band() -> &'static [(i64, &'static str)] {
+    if cfg!(target_os = "macos") {
+        C_LANGINFO
+    } else {
+        C_LANGINFO_GLIBC
+    }
+}
+
 /// CPython's `locale.locale_alias` (601 entries on 3.14) is a 700-line
 /// data literal of the X11 locale.alias database. Full-table fidelity is
 /// gh #225's scope; this leaf ships the normalize() hits the corpus and
