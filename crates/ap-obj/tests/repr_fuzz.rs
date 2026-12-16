@@ -44,15 +44,15 @@
 //! higher, e.g. 1200). Each proptest case consumes CHUNK values per
 //! reference subprocess.
 //!
-//! Routed findings: the default lane routes TWO real, byte-verified
-//! divergences of float_repr.rs (see compare_float_bytes below) to
-//! plans/robustness-ci/04-fuzz/PROGRESS.md + FUZZ_SEEDS_0402.txt instead of
-//! failing — product code is owned by Plan 02, this leaf must not touch it.
-//! AP_FUZZ_STRICT=1 disables routing (everything goes red): run that lane
-//! after the Plan 02 fix to prove the bugs are gone. The pin test
-//! `routed_findings_pins_currently_reproduce` flips red ON PURPOSE when the
-//! fix lands, forcing router removal — the routing can never outlive the bug
-//! it hides.
+//! Routed findings: BOTH routed divergences are now FIXED in the product.
+//! F0402-1 (negative 1e15..1e16 layout window) was fixed 2026-10-21 (wave-4
+//! bughunt); F0402-2 (shortest-digit midpoint tie breaking half-up instead of
+//! half-to-even) was fixed 2026-12-16 (gh #405: float_repr digit selection
+//! moved to ryu, half-even ties) in ap-obj + ap-ir + ap-codegen-wasm
+//! together. The F0402-2 router, its pins, the AP_FUZZ_STRICT gate and the
+//! FUZZ_SEEDS_0402 entry are deleted per the pin-flip protocol (the pin test
+//! `routed_findings_pins_currently_reproduce` went red on the fix exactly as
+//! designed). Every mismatch now hard-fails.
 
 use ap_obj::float_repr::py_float_repr;
 use ap_obj::int::Int;
@@ -82,8 +82,10 @@ fn fuzz_cases() -> u32 {
 }
 
 /// The pure comparator, isolated so a self-test can prove it detects
-/// divergence (harness-can-fail guard; see comparator_rejects_synthetic_mismatch
-/// plus the permanent AP_FUZZ_STRICT red-lane proof documented in PROGRESS).
+/// divergence (harness-can-fail guard; see
+/// comparator_rejects_synthetic_mismatch). Every byte mismatch is a finding:
+/// both routed divergences (F0402-1 layout, F0402-2 tie-break) are FIXED in
+/// the product and their router was deleted per the pin-flip protocol.
 fn check_pair(label: &str, impl_bytes: &str, ref_bytes: &str) -> Option<String> {
     if impl_bytes == ref_bytes {
         None
@@ -94,128 +96,23 @@ fn check_pair(label: &str, impl_bytes: &str, ref_bytes: &str) -> Option<String> 
     }
 }
 
-// -- routed findings (real divergences found by this leaf; Plan 02 owns
-// float_repr.rs, so they route to PROGRESS instead of a silent whitelist) ---
+// -- routed findings: RETIRED ------------------------------------------------
 //
-// F0402-1 (layout): py_float_repr computes the decimal exponent from the
+// F0402-1 (layout): py_float_repr computed the decimal exponent from the
 // integer-part LENGTH of Rust's `{v:?}` without stripping the `-` sign, so
 // every NEGATIVE value with 1e15 <= |v| < 1e16 whose shortest digits are
-// integral gets exp10 = len("-1234567890123456") - 1 = 16 and is re-laid
-// into exponential form: impl `-<16 digits>e+16` where the reference prints
-// fixed `-<16 digits>.0`. Root cause localized by read of
-// float_repr.rs:55-67 (the `s.len()` branch counts the sign).
+// integral got re-laid into exponential form. FIXED 2026-10-21 (wave-4
+// bughunt, float_repr.rs sign-stripping); router arm deleted then.
 //
 // F0402-2 (tie-break): when the exact binary value sits at the decimal
-// midpoint between two adjacent shortest-length candidates, CPython's
-// David Gay repr (mode "r") breaks the tie to the EVEN last digit; the impl
-// (Rust `{v:?}` digit selection, half-up) emits the ODD-last-digit
-// candidate. Bytes differ in exactly the final digit (odd vs even, delta 1);
-// both candidates round-trip to the same f64 (that round-trip check is part
-// of the signature — it cannot swallow a wrong-digit bug).
-//
-// Routing matches the EXACT structural signature of the tie-break class
-// above, never "close". Any other mismatch hard-fails.
-//
-// gh #407 note: the F0402-2 signature is checked parity-INDEPENDENTLY
-// (odd/even in either order) because Rust's {v:?} tie-break direction is
-// toolchain-dependent (half-up pre-1.87, half-to-even on >=1.87) while
-// CPython is always half-to-even — see is_tie_signature below. The strict
-// lane (AP_FUZZ_STRICT=1) routes nothing and reds every tie on any host.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Finding {
-    F0402_2,
-}
-
-fn strict_mode() -> bool {
-    match std::env::var("AP_FUZZ_STRICT") {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(_) => false,
-    }
-}
-
-/// F0402-2 signature: equal length, equal prefix, final digit differs by 1
-/// with ODD (impl) vs EVEN (reference) parity in either order, and BOTH byte
-/// strings round-trip to v's bits — the decimal midpoint tie-break, provably
-/// not a wrong-digit-count bug.
-///
-/// Why BOTH parities (platform-independent recognition, gh #407): the impl
-/// formats via Rust `{v:?}`, whose digit selection is TOOLCHAIN-dependent at
-/// an exact decimal midpoint — Rust core formatting switched to a
-/// half-to-even (round-half-even) Dragon4 backend in 1.87 (rust-lang/rust
-/// #135298, deprecating the Grisu3/fallback pair). Older toolchains break
-/// ties half-UP (odd last digit), so the impl prints the odd candidate on
-/// pre-1.87 hosts and the even candidate on >=1.87 hosts. CPython (David
-/// Gay / mode-0 shortest) is half-to-even everywhere. The tie-break bug is
-/// therefore visible only where impl and reference parities differ — a
-/// platform/toolchain property, not a code property. Recognizing either
-/// order keeps the signature EXACT (both sides round-trip to v's bits, so a
-/// wrong-digit-count bug still cannot match it) while the gate stays
-/// meaningful on every host. Under AP_FUZZ_STRICT=1 no tie is ever routed.
-fn is_tie_signature(impl_s: &str, ref_s: &str, v: f64) -> bool {
-    let ib = impl_s.as_bytes();
-    let rb = ref_s.as_bytes();
-    if ib.len() != rb.len() || ib.is_empty() || ib[..ib.len() - 1] != rb[..rb.len() - 1] {
-        return false;
-    }
-    let (li, lr) = (ib[ib.len() - 1], rb[rb.len() - 1]);
-    li.is_ascii_digit()
-        && lr.is_ascii_digit()
-        && (li % 2 == 1) != (lr % 2 == 1)
-        && (li as i32 - lr as i32).abs() == 1
-        && impl_s
-            .parse::<f64>()
-            .is_ok_and(|p| p.to_bits() == v.to_bits())
-        && ref_s
-            .parse::<f64>()
-            .is_ok_and(|p| p.to_bits() == v.to_bits())
-}
-
-fn route_known_divergence(v: f64, impl_s: &str, ref_s: &str) -> Option<Finding> {
-    if strict_mode() {
-        return None;
-    }
-    if is_tie_signature(impl_s, ref_s, v) {
-        return Some(Finding::F0402_2);
-    }
-    // F0402-1 (negative 1e15..1e16 layout window) was FIXED 2026-10-21
-    // (float_repr.rs sign-stripping in the exp10 computation, wave-4
-    // bughunt); its router arm was deleted per the pin-flip protocol.
-    let _ = v;
-    None
-}
-
-// F0402-1 shape check WITHOUT a reference string (the C-17 round-trip test
-// has none). FIXED 2026-10-21 (wave-4 bughunt): the window no longer
-// produces the layout bug, so the router arm and this shape check are
-// deleted per the pin-flip protocol; the round-trip test now covers these
-// values like any other.
-
-static ROUTED_2: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn report_routed(test: &str) {
-    let b = ROUTED_2.load(std::sync::atomic::Ordering::Relaxed);
-    if b > 0 {
-        eprintln!(
-            "ROUTED FINDINGS ({test}): F0402-2 tie={b} \u{2014} see \
-             plans/robustness-ci/04-fuzz/PROGRESS.md; AP_FUZZ_STRICT=1 runs these red"
-        );
-    }
-}
-
-/// Compare one (v, impl, ref) triple: hard-fail on any byte mismatch that is
-/// not an EXACT match to a routed finding signature.
-fn compare_float_bytes(label: &str, v: f64, impl_s: &str, ref_s: &str) -> Result<(), String> {
-    if impl_s == ref_s {
-        return Ok(());
-    }
-    match route_known_divergence(v, impl_s, ref_s) {
-        Some(Finding::F0402_2) => {
-            ROUTED_2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
-        }
-        None => Err(check_pair(label, impl_s, ref_s).unwrap_or_default()),
-    }
-}
+// midpoint between two adjacent shortest-length candidates (x = odd/4, e.g.
+// -15614122725348.3125), CPython's David Gay repr breaks the tie to the EVEN
+// last digit while Rust `{v:?}` (half-up) emitted the ODD candidate. FIXED
+// 2026-12-16 (gh #405): digit selection moved to ryu `format_finite`
+// (half-even) in ap-obj::float_repr, with ap-ir::verify and
+// ap-codegen-wasm::float_repr updated in lockstep. The router, its pins and
+// the FUZZ_SEEDS_0402 entry are deleted per the pin-flip protocol — a
+// recurrence now hard-fails through check_pair with no whitelist in between.
 
 /// One batched reference run: `script` reads whitespace-separated tokens from
 /// stdin and prints exactly `tokens.len() * lines_per_token` lines.
@@ -411,43 +308,35 @@ proptest! {
             let ref_str = &lines[i * 2 + 1];
             // formatter under test (the classic bug farm):
             let fmt = py_float_repr(v);
-            compare_float_bytes(
+            if let Some(msg) = check_pair(
                 &format!("float repr {bits:016x} ({v:?})"),
-                v,
                 &fmt,
                 ref_repr,
-            )
-            .map_err(TestCaseError::fail)?;
+            ) {
+                return Err(TestCaseError::fail(msg));
+            }
             // engine dispatch surface (Value::Float -> fmt_repr -> py_float_repr):
             let val = Value::Float(v);
             let eng_repr = ops_repr(&val).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            compare_float_bytes(
-                &format!("ops::repr float {bits:016x}"),
-                v,
-                &eng_repr,
-                ref_repr,
-            )
-            .map_err(TestCaseError::fail)?;
+            if let Some(msg) = check_pair(&format!("ops::repr float {bits:016x}"), &eng_repr, ref_repr)
+            {
+                return Err(TestCaseError::fail(msg));
+            }
             // S-01-41: str(float) == repr(float) on BOTH sides.
             let eng_str = ops_to_str(&val).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            compare_float_bytes(
-                &format!("ops::to_str float {bits:016x}"),
-                v,
-                &eng_str,
-                ref_str,
-            )
-            .map_err(TestCaseError::fail)?;
+            if let Some(msg) = check_pair(&format!("ops::to_str float {bits:016x}"), &eng_str, ref_str)
+            {
+                return Err(TestCaseError::fail(msg));
+            }
             prop_assert_eq!(ref_repr, ref_str, "reference itself violated str==repr");
         }
-        report_routed("float_bit_repr_matches_cpython");
     }
 
     /// C-17 (round-trip companion, impl-side only — no reference spawn): for
     /// every non-NaN bit pattern, `float(impl_repr(v))` must return the
     /// identical bits (shortest-round-trip promise) and repr must be
     /// idempotent through it. Guards digit selection independent of the
-    /// reference. F0402-1 breaks round-trip too ("-<d>e+16" parses elsewhere)
-    /// — routed by the SAME window signature, red under AP_FUZZ_STRICT=1.
+    /// reference. (F0402-1 broke round-trip too — fixed 2026-10-21.)
     #[test]
     fn float_repr_roundtrips(bits in float_strategy()) {
         let v = f64::from_bits(bits);
@@ -506,8 +395,8 @@ proptest! {
 
 /// Deterministic boundary sweep (C-15 "Verify" list + S-01-40/41 named
 /// bytes): one batched reference run, no proptest. Also pins the classic
-/// regression table. Routed findings are reported but do not fail this
-/// (except under strict); anything else does.
+/// regression table. Any mismatch hard-fails (both routed divergence
+/// classes are FIXED; the router is gone).
 #[test]
 fn float_boundary_table_matches_reference() {
     let Some(py) = common::reference_or_skip() else {
@@ -520,7 +409,7 @@ fn float_boundary_table_matches_reference() {
     for (i, b) in bits.iter().enumerate() {
         let v = f64::from_bits(*b);
         let got = py_float_repr(v);
-        if got != lines[i * 2] && route_known_divergence(v, &got, &lines[i * 2]).is_none() {
+        if got != lines[i * 2] {
             fails.push(format!(
                 "{b:016x} ({v:?}): impl={got:?} reference={:?}",
                 lines[i * 2]
@@ -576,16 +465,9 @@ fn int_boundary_table_matches_reference() {
 /// comparator every differential assertion routes through — REJECTS a
 /// synthetic one-byte divergence and produces a finding-shaped message with
 /// both byte strings. If this ever passes the wrong way, the gate is
-/// decorative, not real.
-///
-/// PLATFORM NOTE (gh #407): the synthetic F0402-2 pairs below are round-trip
-/// pairs whose bytes differ only at the final digit. Which SIDE carries the
-/// odd digit is host-dependent (Rust {v:?} tie-break: half-up pre-1.87,
-/// half-to-even on >=1.87; CPython always half-to-even), so the router is
-/// asserted against the tie shape in BOTH parity orders — exactly the
-/// recognition contract `is_tie_signature` implements. The comparator's
-/// rejection of a NON-tie divergence (1e+15 vs 1e+16: different exponent
-/// layout) is platform-independent and must stay red everywhere.
+/// decorative, not real. With the router retired, EVERY mismatch must be
+/// rejected: a recurrence of either fixed divergence class can no longer be
+/// silently routed (the former F0402 shapes below assert exactly that).
 #[test]
 fn comparator_rejects_synthetic_mismatch() {
     let ok = check_pair("probe", "1e+16", "1e+16");
@@ -595,97 +477,55 @@ fn comparator_rejects_synthetic_mismatch() {
         bad.contains("impl=") && bad.contains("reference="),
         "finding message lost both byte strings: {bad}"
     );
-    // the router must NOT swallow a mismatch that lacks both signatures:
-    assert_eq!(route_known_divergence(1e15, "1e+15", "1e+16"), None);
-    // F0402-1's router arm was deleted when the bug was fixed (wave-4);
-    // the same shape must now route as NOTHING (hard-fail if it recurs):
-    assert_eq!(
-        route_known_divergence(-1e15, "-1000000000000000e+16", "-1000000000000000.0"),
-        None,
-        "F0402-1 layout bug recurred and would be silently routed"
+    // F0402-1's shape (fixed wave-4) must never be accepted again:
+    assert!(
+        check_pair("probe", "-1000000000000000e+16", "-1000000000000000.0").is_some(),
+        "F0402-1 layout shape accepted — router regression"
     );
-    // The router must recognize the F0402-2 tie shape in BOTH parity orders
-    // (odd-impl/even-ref and even-impl/odd-ref): which side is odd depends on
-    // the host's Rust toolchain (see is_tie_signature / gh #407). Both pairs
-    // round-trip to the same bits, so each is a genuine midpoint tie.
-    let v = -15_614_122_725_348.313_f64;
-    let odd_bytes = "-15614122725348.313";
-    let even_bytes = "-15614122725348.312";
-    assert_eq!(odd_bytes.parse::<f64>().unwrap().to_bits(), v.to_bits());
-    assert_eq!(even_bytes.parse::<f64>().unwrap().to_bits(), v.to_bits());
-    assert_eq!(
-        route_known_divergence(v, odd_bytes, even_bytes),
-        Some(Finding::F0402_2),
-        "router lost F0402-2 recognition (odd impl side)"
-    );
-    assert_eq!(
-        route_known_divergence(v, even_bytes, odd_bytes),
-        Some(Finding::F0402_2),
-        "router lost F0402-2 recognition (even impl side, >=1.87 toolchain)"
+    // F0402-2's shape (fixed gh #405) must never be accepted again — this is
+    // the exact byte pair the deleted router used to swallow:
+    assert!(
+        check_pair("probe", "-15614122725348.313", "-15614122725348.312").is_some(),
+        "F0402-2 tie shape accepted — router regression"
     );
 }
 
-/// Provenance pins for the two routed findings (leaf 04.02, routed to Plan
-/// 02 — see plans/robustness-ci/04-fuzz/PROGRESS.md + FUZZ_SEEDS_0402.txt).
-/// Asserts the CURRENT (buggy) impl bytes against REFERENCE bytes live-probed
-/// through the same batched seam. When Plan 02 fixes float_repr.rs these
-/// flip red ON PURPOSE: delete the router, the pins, and the finding
-/// entries then. They exist so the routing is provably against real,
-/// byte-verified divergences — not an untested guess.
+/// Provenance pins for the FIXED divergences (leaf 04.02; formerly the
+/// routed-findings pins, flipped to fix-pins per the pin-flip protocol).
+/// The F0402-2 router + pins existed to prove the routing hid real,
+/// byte-verified divergences; both are now FIXED (F0402-1 wave-4 2026-10-21,
+/// F0402-2 gh #405 2026-12-16), so this test asserts the CURRENT impl bytes
+/// MATCH the reference bytes live-probed through the same batched seam. A
+/// regression of either class goes red HERE and in the proptest — there is
+/// no router left to swallow it.
 #[test]
-fn routed_findings_pins_currently_reproduce() {
+fn fixed_divergence_classes_still_match_reference() {
     let Some(py) = common::reference_or_skip() else {
         return;
     };
     let tokens = [
-        format!("{:016x}", (-1e15f64).to_bits()), // F0402-1 minimal window (FIXED)
-        format!("{:016x}", (-15_614_122_725_348.313_f64).to_bits()), // F0402-2 scan-shrunk
+        format!("{:016x}", (-1e15f64).to_bits()), // F0402-1 minimal window (FIXED wave-4)
+        format!("{:016x}", (-15_614_122_725_348.313_f64).to_bits()), // F0402-2 (FIXED gh #405)
     ];
     let lines = ref_batch(py, FLOAT_SCRIPT, &tokens, 2);
     // Reference bytes as live-probed (sanity that the seam matches the
-    // recorded finding; FUZZ_SEEDS_0402.txt carries the same pairs):
+    // recorded findings; FUZZ_SEEDS_0402.txt's F0402-2 entry was deleted
+    // with the router):
     assert_eq!(lines[0], "-1000000000000000.0");
     assert_eq!(lines[2], "-15614122725348.312");
-    // F0402-1 FIXED (wave-4 2026-10-21): impl must now MATCH the reference
-    // exactly for the former divergent window value.
+    // F0402-1 (fixed wave-4 2026-10-21): the negative fixed-window value.
     let got1 = py_float_repr(-1e15);
     assert_eq!(
         got1, lines[0],
         "F0402-1 regressed: impl {got1:?} vs reference {:?}",
         lines[0]
     );
-    // Impl still diverges on the tie-break (F0402-2, unfixed): the impl's
-    // bytes come from Rust `{v:?}`, whose midpoint tie-break is
-    // TOOLCHAIN-dependent — half-up (odd last digit) pre-1.87, half-to-even
-    // (even last digit, == the reference bytes) on >=1.87 (rust-lang/rust
-    // #135298). On a >=1.87 host the impl bytes MATCH the reference and
-    // there is nothing to route; on an older host they differ by the final
-    // digit and the router must recognize the tie in EITHER parity order
-    // (gh #407: the CI red was this pin asserting the odd side on an
-    // ubuntu/toolchain combination where the impl prints the even side).
-    let probe_v = -15_614_122_725_348.313_f64;
-    let got2 = py_float_repr(probe_v);
-    assert!(
-        got2.parse::<f64>()
-            .is_ok_and(|p| p.to_bits() == probe_v.to_bits()),
-        "impl bytes for the F0402-2 probe no longer round-trip: {got2:?}"
+    // F0402-2 (fixed gh #405): the midpoint tie now resolves to the EVEN
+    // last digit through the impl's own formatter, byte-exact.
+    let got2 = py_float_repr(-15_614_122_725_348.313);
+    assert_eq!(
+        got2, lines[2],
+        "F0402-2 regressed: impl {got2:?} vs reference {:?}",
+        lines[2]
     );
-    let routed2 = route_known_divergence(probe_v, &got2, &lines[2]);
-    if got2 == lines[2] {
-        // >=1.87 toolchain: impl digits == reference digits (both
-        // half-to-even). Nothing to route today, but the value must stay
-        // watched: Plan 02's fix must keep matching the reference here.
-        assert_eq!(
-            routed2, None,
-            "impl bytes match the reference yet something was routed: {got2:?}"
-        );
-    } else {
-        assert_eq!(
-            routed2,
-            Some(Finding::F0402_2),
-            "impl produced UNRECOGNIZED bytes: {got2:?} vs {:?} \u{2014} if Plan 02 \
-             fixed the tie-break, delete the router + this pin + the PROGRESS entry",
-            lines[2]
-        );
-    }
 }

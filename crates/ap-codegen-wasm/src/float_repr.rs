@@ -11,13 +11,17 @@
 //! two implementations must never diverge; if the native one changes, this
 //! table goes RED.
 //!
-//! Algorithm: Rust's `{:?}` for f64 gives the shortest round-trip digits
-//! (Grisu/Ryu, same digit selection as CPython's David Gay repr); the
-//! exponent-form thresholds are re-laid-out to CPython's rules:
+//! Algorithm: ryu's `Buffer::format_finite` (d2s) gives the shortest
+//! round-trip digits with CPython's half-even midpoint tie selection
+//! (F0402-2, gh #405: Rust's `{v:?}` breaks the same tie UP, rendering the
+//! odd candidate where CPython/David Gay/ryu render the even one). The
+//! exponent-form thresholds are re-laid-out to CPython's rules. Unlike
+//! Rust's `{:?}`, ryu keeps plain decimal notation far outside the CPython
+//! fixed window, so the fixed/exponent decision is computed arithmetically
+//! from (digits, decpt) — see ap-obj/src/float_repr.rs for the derivation.
 //! - fixed notation for `1e-4 <= |x| < 1e16`;
 //! - exponential `Xe±NN` (>= 2 exponent digits) otherwise;
 //! - integral non-exponent values get a trailing `.0`;
-//! - exponent-form mantissa drops a trailing `.0`;
 //! - specials: `inf` / `-inf` / `nan`; `-0.0` keeps its sign.
 
 /// Python `repr(float)` / `str(float)` (identical in 3.x), byte-exact vs
@@ -36,39 +40,84 @@ pub fn py_float_repr(v: f64) -> String {
             "0.0".to_string()
         };
     }
-    let rust = format!("{v:?}"); // shortest round-trip digits
+    let mut buf = ryu::Buffer::new();
+    let rust = buf.format_finite(v);
     let (mant, exp) = match rust.split_once('e') {
-        Some((m, e)) => (m.to_string(), Some(e.parse::<i32>().unwrap())),
+        Some((m, e)) => (
+            m,
+            Some(e.parse::<i32>().expect("ryu exponent is a valid i32")),
+        ),
         None => (rust, None),
     };
-    // Decimal exponent under Python's layout convention: exponent form iff
-    // e < -4 or e >= 16 (computed on the ROUND-TRIPPED value's exponent —
-    // repr(10000000000000001.0) -> "1e+16").
-    let exp10 = match exp {
-        Some(e) => e,
+    let neg = mant.starts_with('-');
+    let body = if neg { &mant[1..] } else { mant };
+    let (digits, decpt) = match exp {
+        Some(e) => {
+            let d: String = body.chars().filter(|c| *c != '.').collect();
+            let pt = body.find('.').unwrap_or(body.len()) as i32;
+            (d, pt + e)
+        }
         None => {
-            let int_part = mant.split('.').next().unwrap_or("0");
-            let digits = int_part.strip_prefix('-').unwrap_or(int_part);
-            if digits == "0" {
-                let frac = mant.split('.').nth(1).unwrap_or("");
-                -((frac.len() - frac.trim_start_matches('0').len()) as i32) - 1
-            } else {
-                (digits.len() as i32) - 1
-            }
+            let pt = body.find('.').unwrap_or(body.len()) as i32;
+            let d: String = body.chars().filter(|c| *c != '.').collect();
+            (d, pt)
         }
     };
+    // Strip leading zeros from the digit string (ryu's plain form can open
+    // with "0."), then recompute n AFTER the strip so exp10 = decpt - 1 is
+    // the exponent of the first SIGNIFICANT digit (see
+    // ap-obj/src/float_repr.rs for the derivation).
+    let lead = digits.len() - digits.trim_start_matches('0').len();
+    let digits = digits[lead..].to_string();
+    let decpt = decpt - lead as i32;
+    let n = digits.len() as i32;
+    let exp10 = decpt - 1;
+    let sign = if neg { "-" } else { "" };
     if !(-4..16).contains(&exp10) {
-        let m = mant.strip_suffix(".0").unwrap_or(&mant);
-        let (sign, mag) = if exp10 < 0 {
-            ("-", -exp10)
-        } else {
-            ("+", exp10)
-        };
-        format!("{m}e{sign}{mag:02}")
-    } else if mant.contains('.') {
-        mant
+        // exponent form: d[.ddd]e±NN (>= 2 exponent digits)
+        let mut out = String::with_capacity(sign.len() + n as usize + 6);
+        out.push_str(sign);
+        out.push_str(&digits[..1]);
+        if n > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        let mag = if exp10 < 0 { -exp10 } else { exp10 };
+        out.push(if exp10 < 0 { '-' } else { '+' });
+        if mag < 10 {
+            out.push('0');
+        }
+        out.push_str(&mag.to_string());
+        out
+    } else if decpt <= 0 {
+        // 0.00ddd
+        let mut out = String::with_capacity(sign.len() + 2 + (-decpt).max(0) as usize + n as usize);
+        out.push_str(sign);
+        out.push_str("0.");
+        for _ in 0..(-decpt) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        out
+    } else if decpt >= n {
+        // ddd000.0: integral within the fixed window
+        let mut out = String::with_capacity(sign.len() + decpt as usize + 2);
+        out.push_str(sign);
+        out.push_str(&digits);
+        for _ in 0..(decpt - n) {
+            out.push('0');
+        }
+        out.push_str(".0");
+        out
     } else {
-        format!("{mant}.0")
+        // dd.ddd
+        let mut out = String::with_capacity(sign.len() + n as usize + 1);
+        out.push_str(sign);
+        out.push_str(&digits[..decpt as usize]);
+        out.push('.');
+        out.push_str(&digits[decpt as usize..]);
+        out
     }
 }
 
@@ -115,5 +164,15 @@ mod tests {
         assert_eq!(r(0.1 + 0.2), "0.30000000000000004");
         assert_eq!(r(2.0), "2.0");
         assert_eq!(r(-3.25), "-3.25");
+    }
+
+    /// F0402-2 (gh #405): midpoint ties resolve to the EVEN last digit,
+    /// matching ap-obj and CPython (bytes probed against python3.14 3.14.7).
+    #[test]
+    fn midpoint_ties_go_even() {
+        assert_eq!(r(f64::from_bits(0xc319bdb127cf7715)), "-1811360748133829.2");
+        assert_eq!(r(-15_614_122_725_348.313), "-15614122725348.312");
+        // even-exact midpoints stay exact (no tie): 0.25 -> 0.25
+        assert_eq!(r(0.25), "0.25");
     }
 }

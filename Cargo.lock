@@ -183,6 +183,7 @@ dependencies = [
  "ap-host",
  "ap-ir",
  "ap-parse",
+ "ryu",
  "wasm-encoder 0.263.0",
  "wasmparser 0.263.0",
  "wasmprinter 0.263.0",
@@ -228,6 +229,7 @@ name = "ap-ir"
 version = "0.1.0"
 dependencies = [
  "ap-parse",
+ "ryu",
 ]
 
 [[package]]
@@ -239,6 +241,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "proptest",
+ "ryu",
 ]
 
 [[package]]

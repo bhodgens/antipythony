@@ -12,6 +12,10 @@ path = "src/lib.rs"
 workspace = true  # robustness-ci 02.01 - see root Cargo.toml [workspace.lints]
 
 [dependencies]
+# F0402-2 (gh #405): float_repr.rs's digit selection (the constant-path
+# interned repr + aprt.float_repr host import) must match the runtime's
+# half-even tie rule byte-for-byte.
+ryu = "1"
 ap-ir = { path = "../ap-ir" }
 wasm-encoder = "0.263.0"
 
