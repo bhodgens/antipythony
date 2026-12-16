@@ -879,3 +879,94 @@ kill-switch A/B included). Gates on this branch (= origin/main tip
 1b105d77, zero source changes): ap-codegen-native 241/241 (39 suites),
 stdlib_modules 60/60, facenames_tiny 15/15, gc corpus 20/20 (gc001-020
 full family), values corpus 53/53. Never pushed.
+
+## 14. Leaf 15 verdict (2026-12-16, branch fl-leaf15, base 6d884786, release
+binary at /Users/caimlas/tmp-target/fl-leaf15, cold + warm disciplines,
+APX_SYNC_TIERUP unset, host load 4.2-8.6)
+
+LEAF 15 — the warm-widen strict tier-1 fix: **ALREADY FIXED UPSTREAM —
+the fix commit landed before this leaf's base; this leaf's work is the
+verification pass + the honest record. No code change was needed or
+made.**
+
+THE STATE FACT: the brief pointed at `check_smi_range_or_tail`'s strict
+tier-1 side-exit (clif.rs:4880 + call sites ~2671/2843/2889) as the
+live bug. On this base (6d884786) the regression is already closed by
+f4a07d2e (fix(gh#404), `fix/widen-regression`, merged before the
+fused-loop leaf-(a)/6 verdicts): the tier-1 fast path's ENTRY GUARD
+CHAIN was flushing the full D5 flush_ctx on its fail edge — resident
+CLIF stack homes are UNINITIALIZED at chain-fail time (a resident slot
+is parked only after its guard passes) — so the fail edge wrote stack
+garbage over the ctx slots and handed the twin a mid-function start.
+That entry-guard fix is upstream; the MID-LOOP side-exit the brief
+traced was audited and found SOUND on this base:
+
+1. `check_smi_range_or_tail` (clif.rs:5111) compares the typed result
+   against SMI_MIN/SMI_MAX and on out-of-band calls guard_or_cont,
+   which flushes every resident register home through `h_store_smi`
+   and sets twin_start = the failing block before the status-2
+   hand-off.
+2. `h_store_smi` (runtime.rs:888) boxes via `Int::from_i64`, which
+   promotes out-of-band i64 to `Int::Big` EXACTLY (int.rs:143) — the
+   "h_store_smi is smi-by-construction" comment is stale but the code
+   is exact for the full i64 domain.
+3. The twin resumes at the FAILING BLOCK and recomputes the op
+   boxed-exact (bigint promote) — the value computed in the typed
+   register before the side-exit is discarded, never re-read stale.
+4. Strict mode does NOT need the P1 overflow-op adoption here: strict
+   ops are value-preserving by construction (Add/Sub on ≤2^59 operands
+   cannot wrap i64; Mul rides the exact checked helper h_mul_smi;
+   bitwise ops are closed on i64; FloorDiv/Mod guard the sdiv trap).
+   The smi-range gate on every op result catches the band exit and
+   side-exits BEFORE any wrong value can be stored or returned.
+
+REPRODUCTION (the mandated step 1): probes/leaf14_warm_widen_repro.py
+against this base's release binary (AP_FUSED_BIN) prints EXACT — the
+warmup-then-big warm discipline reproduces the correct accumulator
+(576460762303423488 / 576460762303423488 / 576463752303423488) on both
+strict and perf adaptive. Additional mid-loop corners probed and exact
+(strict adaptive): in-band start crossing out mid-loop; warmup-in-band
+/ big-call-crossing; i64-overflowing mul chains mid-loop (10^30, 3^40);
+negative underflow crossing SMI_MIN then i64::MIN. All byte-exact vs
+CPython 3.14.7.
+
+THE PINS (mandated step 4): both gh404 suites pass on this base —
+crates/ap-codegen-native/tests/gh404_warm_widen_pins.rs (2/2: the
+strict entry gate sentinels the banded-out value; the widen region
+plans entry guards before any resident-home park) and
+crates/ap-run/tests/gh404_warm_widen_differential.rs (1/1, driven with
+AP_GH404_BIN at this target dir: the real-binary warm-widen repro is
+byte-exact on every route — tree, bytecode, adaptive-strict,
+adaptive-perf, adaptive-osr-off — for while, for-range, and sub-band
+variants). RED pin = GREEN, nothing flipped: it was already green here.
+
+BYTE-EXACTNESS cold+warm (mandated step 5): the leaf-14 consolidated
+harness (tests/bench/fusedloop/run_consolidated.py, 14 shapes x 5
+configs, byte-exact precheck incl. the warm-typed/warm-boxed legs,
+SKIP-on-diverge) ran clean on this binary: ZERO shapes skipped, all 14
+shapes byte-exact vs CPython 3.14.7 in cold AND warm disciplines.
+Results re-recorded at this commit (results.tsv / results.json).
+
+NO NEW REGRESSIONS (mandated step 6): ap-codegen-native 241/241
+passed, 0 failed (39 suites, release). ap-run lib 36/36.
+stdlib_modules 60/60, facenames_tiny 15/15, osr_gate 2/2, gc corpus
+10/10, leaf13 dict-route differential 10/10 (debug helper built at
+this target dir), values corpus 53/53. The 7 AHEAD shapes stay AHEAD
+(cold-typed vs CPython: intsum 0.218x, intmul 0.208x, divmod 0.136x,
+aug 0.169x, cmp_lt 0.166x, cmp_ne 0.171x, truthy_exit 0.145x) and the
+APX_OSR_TYPED A/B holds the lift (typed vs boxed cold: 19.4x-26.7x
+across the seven — the smi-range machinery's lift survives intact).
+Consolidated geomeans on this base: cold-typed 0.682x vs CPython,
+cold-boxed 3.798x, tier0 5.555x (consistent with the leaf-14 verdict
+rows; loop3d/dictget still behind with their named blockers).
+
+FIX CHOSEN (disclosure): NEITHER new mechanism was needed — the P1
+overflow-op adoption is already the PERF-mode behavior, and strict
+mode's soundness is guaranteed by the existing entry-guard fix
+(upstream f4a07d2e) plus the exact-promote side-exit chain audited
+above. Choosing either the P1 adoption or a once-only deopt-and-stay
+for strict tier-1 would change strict-mode lowering on every shape for
+zero behavioral gain; the smaller sound change is the one already
+landed. This leaf lands docs + re-recorded bench rows only.
+
+Docs-only change. Never pushed (parent lands).
