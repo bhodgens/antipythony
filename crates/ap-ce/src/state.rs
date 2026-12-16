@@ -3617,3 +3617,30 @@ mod high1_immortal_block_refcnt {
         );
     }
 }
+
+/// T5-R48: foreign blocks whose +0x108 word is NOT a plausible dict
+/// (the arr_add_docstring tp_dict read would fault on them - the .ips
+/// KERN_PROTECTION/SIGBUS family). Registered by the to_value
+/// foreign-type face; the ce_bridge add_docstring face answers
+/// CPython-plausibly (doc attach skipped - numpy's own
+/// _add_docstring try/except makes the skip parent-exact) instead of
+/// calling the C with a faulting receiver.
+pub fn note_junk_tp_dict_block(block: usize) {
+    junk_tp_dict_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(block);
+}
+
+pub fn is_junk_tp_dict_block(block: usize) -> bool {
+    junk_tp_dict_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&block)
+}
+
+fn junk_tp_dict_blocks() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
