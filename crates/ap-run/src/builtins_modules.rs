@@ -15179,11 +15179,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                         list(files.iter().map(|x| s(x.clone())).collect()),
                     ]));
                 }
-                let p_b = match args.first() {
-                    Some(v) => path_bytes_arg(v, name)?,
-                    None => b".".to_vec(),
+                let top = match args.first() {
+                    Some(v) => fs_path_arg(v, name)?,
+                    None => ".".to_string(),
                 };
-                let top = String::from_utf8_lossy(&p_b).to_string();
                 let onerror = kw(_kwargs, "onerror").cloned();
                 let _ = kw(_kwargs, "followlinks").cloned();
                 let interp =
@@ -15196,8 +15195,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(list(results))
             }
             "statvfs" => {
-                let p_b = path_bytes_arg(required(args, name)?, name)?;
-                let p = String::from_utf8_lossy(&p_b).to_string();
+                // gh #408: strict surrogate fence before the statvfs(2) call.
+                let p = fs_path_arg(required(args, name)?, name)?;
                 let c = std::ffi::CString::new(p.clone())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
                 // SAFETY: statvfs(2) with a NUL-terminated CString alive at
@@ -15539,11 +15538,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // A-2 item 3: dir_fd=/follow_symlinks= via fstatat(2) with
             // AT_FDCWD (donor vm/stdlib/os.rs stat_inner, MIT).
             "stat" | "lstat" => {
-                // gh #230: path_bytes_arg (not bare str_arg) — vendored
-                // shutil's _stat passes os.DirEntry objects; coerce via
-                // the entry's `path` attr like CPython's path-like faces.
-                let p_bytes = path_bytes_arg(required(args, name)?, name)?;
-                let p = String::from_utf8_lossy(&p_bytes).to_string();
+                // gh #230: path-likes coerce via the entry's `path` attr like
+                // CPython's path-like faces.
+                // gh #408: fs_path_arg (strict) — a str path carrying a lone
+                // surrogate raises UnicodeEncodeError BEFORE the fstatat(2)
+                // syscall; the old from_utf8_lossy mangled it to '?' and
+                // statted garbage (FileNotFoundError with '???' in the
+                // message). Bytes paths keep the verbatim CPython behavior.
+                let p = fs_path_arg(required(args, name)?, name)?;
                 let follow = kw(_kwargs, "follow_symlinks").map(truthy).unwrap_or(true);
                 let dir_fd = kw(_kwargs, "dir_fd");
                 if name == "lstat" && kw(_kwargs, "follow_symlinks").is_some() {
@@ -16368,8 +16370,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // re-raise ENOSYS on linux.)
             #[cfg(target_os = "macos")]
             "chflags" => {
-                let p_b = path_bytes_arg(required(args, name)?, name)?;
-                let p = String::from_utf8_lossy(&p_b).to_string();
+                // gh #408: strict surrogate fence before the chflags(2) call.
+                let p = fs_path_arg(required(args, name)?, name)?;
                 let flags =
                     as_int_i64(args.get(1).ok_or_else(|| {
                         raise("TypeError", "chflags() missing required argument")
@@ -17053,20 +17055,18 @@ pub fn call_posixpath(
             }
             "samefile" => {
                 use std::os::unix::fs::MetadataExt;
-                // gh #230: path_bytes_arg (not bare str_arg) — vendored
-                // shutil's _samefile passes os.DirEntry objects through;
-                // path_bytes_arg coerces them via the `path` attr.
-                let a = path_bytes_arg(required(args, "samefile")?, "samefile")?;
-                let b = path_bytes_arg(
+                // gh #230: path-likes coerce via the `path` attr — vendored
+                // shutil's _samefile passes os.DirEntry objects through.
+                // gh #408: strict surrogate fence before the stat(2) pair.
+                let a = fs_path_arg(required(args, "samefile")?, "samefile")?;
+                let b = fs_path_arg(
                     args.get(1).ok_or_else(|| {
                         raise("TypeError", "samefile() missing required argument")
                     })?,
                     "samefile",
                 )?;
-                let ma =
-                    std::fs::metadata(std::path::Path::new(std::str::from_utf8(&a).unwrap_or("")));
-                let mb =
-                    std::fs::metadata(std::path::Path::new(std::str::from_utf8(&b).unwrap_or("")));
+                let ma = std::fs::metadata(std::path::Path::new(&a));
+                let mb = std::fs::metadata(std::path::Path::new(&b));
                 Ok(Value::Bool(match (ma, mb) {
                     (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                     _ => false,
@@ -17191,6 +17191,40 @@ fn path_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
             }
             Err(e)
         }
+    }
+}
+
+/// gh #408: a path argument's WTF-8 bytes, STRICTLY checked at the OS
+/// boundary. CPython encodes str paths with the filesystem codec
+/// (utf-8/surrogateescape) BEFORE the syscall; a lone surrogate OUTSIDE the
+/// DC80..DCFF escape band refuses to encode -> UnicodeEncodeError raised
+/// BEFORE any syscall (never a lossy '?' mangle that stats garbage). The
+/// bytes argument keeps its CPython freedom: a bytes path is passed to the
+/// OS verbatim (invalid UTF-8 allowed), so the fence applies ONLY to the
+/// str-derived (WTF-8) payloads. Pure-string consumers keep
+/// [`path_bytes_arg`] (the surrogate must SURVIVE `os.path.join` etc).
+fn fs_path_arg(v: &Value, fname: &str) -> Result<String, Flow> {
+    if matches!(v, Value::Bytes(_)) {
+        // bytes path: no str encoder involved; lossy view for the Rust-side
+        // error messages only (the syscall face uses the raw bytes below).
+        // This arm returns the lossy String ONLY for faces whose syscall
+        // takes a String today; bytes paths that reach here are valid-UTF-8
+        // or the syscall errors naturally — never a surrogate (surrogates
+        // ride str payloads, not bytes).
+        if let Value::Bytes(b) = v {
+            return Ok(String::from_utf8_lossy(b).into_owned());
+        }
+        unreachable!()
+    }
+    let b = path_bytes_arg(v, fname)?;
+    match String::from_utf8(b) {
+        Ok(p) => {
+            if p.contains('\0') {
+                return Err(raise("ValueError", "embedded null byte"));
+            }
+            Ok(p)
+        }
+        Err(e) => Err(fs_encode_error(e.as_bytes())),
     }
 }
 
@@ -29305,11 +29339,14 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         return io_open_with_opener(opener.clone(), args, kwargs);
                     }
                 }
-                // gh #230: path_bytes_arg (not bare str_arg) — vendored
-                // shutil passes os.DirEntry objects to open(); coerce via
-                // the `path` attr like CPython's path-like faces.
-                let p_b = path_bytes_arg(required(args, "open")?, "open")?;
-                let path = String::from_utf8_lossy(&p_b).to_string();
+                // gh #230: path-likes coerce via the `path` attr like
+                // CPython's path-like faces.
+                // gh #408: fs_path_arg (strict) — a str path carrying a lone
+                // surrogate raises UnicodeEncodeError BEFORE the open(2)
+                // syscall (CPython refuses the encode; the old lossy view
+                // opened garbage and raised FileNotFoundError '???'). Bytes
+                // paths pass through verbatim (invalid UTF-8 allowed).
+                let path = fs_path_arg(required(args, "open")?, "open")?;
                 let mode = match args.get(1) {
                     Some(v) => str_arg(v, "open")?,
                     None => "r".to_string(),
