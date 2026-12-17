@@ -609,7 +609,7 @@ fn set_first(set: &CharSet, flags: u32, out: &mut Vec<u32>) -> bool {
 /// on ANY case variant of its literal under IGNORECASE (uni_case_eq consults
 /// extra_cases both directions), so collect the closure. Folds under both
 /// flag regimes; called once at compile end.
-fn compute_first_set(root: &Node, flags: u32) -> Option<Vec<u32>> {
+fn compute_first_set(root: &Node, flags: u32, saw_inline_ignorecase: bool) -> Option<Vec<u32>> {
     // gh #431 soundness guard: under IGNORECASE the engine folds the SUBJECT
     // (lower_cp(t) compared against the lowered literal), so a match can
     // start on any case variant of a literal — enumerating that closure is
@@ -617,7 +617,12 @@ fn compute_first_set(root: &Node, flags: u32) -> Option<Vec<u32>> {
     // proved it: prefilter ['k'] skipped the subject 'K'). Patterns compiled
     // with re.I get NO prefilter; the libc_ver scan pattern is ASCII-only,
     // so the gh #431 shape keeps the full skip benefit.
-    if flags & F_IGNORECASE != 0 {
+    // gh #433: the INLINE forms (global (?i), scoped (?i:...)) never touch
+    // the compile flags (the scoped body even save/restores self.flags), so
+    // the flags check alone missed them and the first set came out UNfolded
+    // (findall(r"(?i)ABC","xAbCy") skipped 'AbC'). The parser latches any
+    // inline 'i' into saw_inline_ignorecase; disable the prefilter there too.
+    if flags & F_IGNORECASE != 0 || saw_inline_ignorecase {
         return None;
     }
     let mut out = Vec::new();
@@ -716,6 +721,15 @@ struct Parser {
     open_groups: Vec<usize>,
     pat_is_str: bool,
     pending_backrefs: Vec<(usize, usize)>,
+    // gh #433: set when an inline IGNORECASE flag was seen ANYWHERE in the
+    // pattern — the global (?i) form AND the scoped (?i:...) /
+    // (?i:...-flags) forms. compute_first_set must disable the prefilter for
+    // these: the compile-flags check alone misses them (the first set was
+    // computed from unfolded literal heads, so findall(r"(?i)ABC","xAbCy")
+    // skipped 'AbC'). Sticky-by-construction: the scoped forms save/restore
+    // self.flags around the body, so a flag derived from self.flags at
+    // compile end would miss them; a parser-level latch cannot.
+    saw_inline_ignorecase: bool,
 }
 
 impl Parser {
@@ -1187,7 +1201,13 @@ impl Parser {
         let mut global = false;
         loop {
             let bit = match pc(c) {
-                'i' => F_IGNORECASE,
+                'i' => {
+                    // gh #433: latch ANY inline IGNORECASE (global (?i) or
+                    // scoped (?i:...)) so compute_first_set drops the
+                    // prefilter regardless of compile flags.
+                    self.saw_inline_ignorecase = true;
+                    F_IGNORECASE
+                }
                 'L' => {
                     if self.pat_is_str {
                         return Err(self.err(
@@ -1229,15 +1249,16 @@ impl Parser {
                         }
                     }
                     // after -: expects ':'
-                    let body = self.parse_alternation()?;
+                    // gh #433 order fix (same as the plain ':' path below):
+                    // flags must be in effect while the body is PARSED.
+                    let saved = self.flags;
+                    self.flags = (self.flags | add) & !del;
+                    let scoped = self.parse_alternation()?;
                     if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
                     }
-                    let saved = self.flags;
-                    self.flags = (self.flags | add) & !del;
-                    let scoped = self.apply_verbose(body)?;
                     self.flags = saved;
                     return Ok(scoped);
                 }
@@ -1289,15 +1310,22 @@ impl Parser {
             let body = self.parse_alternation()?;
             return self.apply_verbose(body);
         }
+        // gh #433 order fix: the flags must be IN EFFECT while the body is
+        // PARSED (Literal/In→Ignore node choice, AnyChar vs AnyCharAll,
+        // anchors, VERBOSE skipping all read self.flags at parse time), not
+        // only around apply_verbose. The old order parsed the body with the
+        // OLD flags — (?i:abc) never lowered its literals, (?s:.) stayed a
+        // newline-excluding AnyChar, (?x: a b ) kept the spaces — and since
+        // the parse-time IGNORECASE shape was absent, the first-set
+        // prefilter computed an unfolded set for scoped-ic patterns too.
+        let saved = self.flags;
+        self.flags = (self.flags | add) & !del;
         let body = self.parse_alternation()?;
         if !self.eat(0x29) {
             return Err(self.err("missing ), unterminated subpattern", self.pos - start));
         }
-        let saved = self.flags;
-        self.flags = (self.flags | add) & !del;
-        let scoped = self.apply_verbose(body)?;
         self.flags = saved;
-        Ok(scoped)
+        Ok(body)
     }
 
     fn apply_verbose(&self, n: Node) -> Result<Node, crate::Flow> {
@@ -1696,6 +1724,7 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         open_groups: Vec::new(),
         pat_is_str: is_str,
         pending_backrefs: Vec::new(),
+        saw_inline_ignorecase: false,
     };
     // fix_flags (str patterns: UNICODE implied, LOCALE/ASCII+UNICODE errors)
     if flags & F_LOCALE != 0 {
@@ -1739,7 +1768,9 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         .collect();
     let (min_w, _) = width_of(&root);
     // gh #431: unanchored-search prefilter (see Compiled::first_set).
-    let first_set = compute_first_set(&root, flags);
+    // gh #433: the parser's inline-IGNORECASE latch joins the compile flags
+    // in the disable decision — inline (?i)/(?i:...) must also kill it.
+    let first_set = compute_first_set(&root, flags, p.saw_inline_ignorecase);
     Ok(Compiled {
         pattern: pattern.to_vec(),
         flags,
