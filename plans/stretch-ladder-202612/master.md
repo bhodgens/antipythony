@@ -1,0 +1,187 @@
+# Stretch-ladder 202612 - master orchestrator
+
+## Goal and architecture
+
+Close the gh #20 epic child set so the stretch targets move to their final
+gates: T3 hermes-agent chat-turn (t3chat S0-S5 green), T4 fastapi (import +
+GET-route driver green), and price+slice T5's Plan 10 S2 buffer tier.
+Epic: bhodgens/antipythony#20. Issues: #437 #438 #439 #440 #441 #442 #443.
+
+Scope register (binding for "what remains"):
+`.hermes/audits/2026-12-17-stretch-ladder-scope.md`.
+
+Anchor survey frozen at `ce85c1ef`; anchors from
+`.scratch/survey-anchors.md` (wave-0 lane sa-0). Every leaf re-fetches
+origin/main at dispatch and re-verifies its wall first (fleet rule: walls
+dissolve as side effects of unrelated merges - this tree already caught one
+stale premise, see Correction C1 below).
+
+### Correction C1 (premise audit, 2026-12-17, supersedes gh #437 body)
+
+NEXT-T3-S2.md (2026-11-26, commit 65051a1) proved the filed F-STRUCT-1
+mechanism (re-entrant PEP-562 lazy import) is NOT the wall: four
+stdlib-only repros pass byte-exact. The real S2 blockers were (a) probe .so
+str-markers (gh #438 class), (b) `_GenericAlias` re-subscription (FIXED),
+(c) MATCH_TABLE eviction (FIXED), (d) `type.__instancecheck__` slot wrappers
+(FIXED, NEXT-T3-S25.md DONE @ 4a270b5, through `from pydantic import
+BaseModel` + instantiate via the pure-py shim). gh #437 converts to a
+VERIFY-CLOSE leaf: if t3chat S2 is green on trunk, close with evidence;
+else the survivor wall gets a fresh issue with exact bytes.
+
+## Interface Contracts
+
+Shared across all leaves (violations fail review):
+
+- **GATE-SUITES** (run in your worktree, report exact counts):
+  `cargo test -p ap-run` (lib), `cargo test -p ap-cli --test
+  stdlib_modules_differential` (48 baseline), `cargo test -p ap-ce` (36
+  baseline), `cargo test -p ap-cli --test stdlib` (48), plus any suite your
+  files own. Zero new failures required.
+- **ORACLE**: `/opt/homebrew/bin/python3.14` (CPython 3.14.7, darwin).
+  All behavior claims are byte-exact stdout+stderr+rc diffs vs the oracle.
+- **CORPUS**: `tests/conform/` corpus only grows; never weaken a test to
+  pass a gate (master.md AGENTS rule).
+- **T3CHAT DRIVER**: `t3chat/t3chat.py` stages S0-S5; run
+  `APX_EXT_DIR=t3chat/deps <release-bin> run t3chat/t3chat.py` from the
+  worktree root. Stage verdicts are campaign evidence; do not edit the
+  driver except where a leaf owns it explicitly.
+- **PYDANTIC_CORE SURFACE** (gh #438 band): module attrs
+  `__version__="2.50.1"`, core_schema, SchemaValidator (REAL type, not
+  str), SchemaSerializer, ValidationError (real class with .errors()),
+  PydanticUndefined, PydanticUndefinedType, MISSING, Some,
+  to_jsonable_python, Url, MultiHostUrl, build_profile + the measured
+  getattr-loop names (NEXT-T3.md probe-extension section). Version string
+  MUST match pydantic 2.14.1's pinned compatible-core version or
+  pydantic/version.py raises SystemError.
+- **MACHINE POLICY** (binding): worktree
+  `/Volumes/tmp/apwt/stretch-ladder-<leaf>`, own `CARGO_TARGET_DIR=/Volumes/tmp/aptarget/<leaf>`,
+  `CARGO_BUILD_JOBS=4`, ONE heavy cargo lane at a time (poll `uptime`,
+  build only when 1-min load < 9; bench legs want < 6), scratch under the
+  worktree `.scratch/` only, never ~ or /tmp.
+
+## Child Index
+
+| ID | Leaf | Issue | Depends | Est. ctx |
+| --- | --- | --- | --- | --- |
+| 00-survey | (wave-0, DONE-when-lands) anchors | - | - | read-only |
+| 01-verify-s2 | verify/close #437 (C1 correction) | #437 | 00, 443-verdict | 40K |
+| 02-staging-pure | `add --pure` seam | #440 | 00 | 70K |
+| 03-pc-shim-import | pydantic_core real shim band 1 (import face) | #438 | 01 | 90K |
+| 04-pc-shim-validator | band 2 (SchemaValidator hot path) | #438 | 03 | 100K |
+| 05-t4-gate | fastapi import + GET-route driver green | #20 T4 | 03,04 | 80K |
+| 06-traceback-attr | frame attribution (library frames) | #441 | 00 | 90K |
+| 07-t5-prewalls | verify+fix typing hang / importlib | #442 | 00 | 80K |
+| 08-s2-buffer-core | Py_buffer + getbuffer/releasebuffer | #439 | 00 | 100K |
+| 09-s2-capsule-structseq | capsule + structseq faces | #439 | 08 | 90K |
+| 10-integration | t3chat full-green + T4 driver + gates + close issues | all | - | 60K |
+
+Concurrency groups (file-disjoint): G1={02}, G2={03,07,09*}, G3={06},
+G4={08}; 09* serializes after 08 (same ap-ce files). 01 is read-mostly and
+runs with any lane.
+
+## Dispatch Protocol
+
+Per hierarchical-plan-execution skill, in the campaign worktree
+`/Volumes/tmp/apwt/stretch-ladder`:
+
+1. Verify-first mandate in every brief: re-measure the wall against CURRENT
+   origin/main before coding; a measured verified-negative naming the
+   closing commit is a VALID deliverable.
+2. Do NOT commit / do NOT git add (orchestrator commits after in-session
+   review). Report Discovered issues (filed by orchestrator).
+3. Owner-gated commands (sudo, pushes, worktree add) are the PARENT's job -
+   child approvals auto-deny. Orchestrator pre-creates each leaf worktree
+   from current origin/main and names its path + base sha in the brief.
+4. Review checklist per leaf: gate counts match GATE-SUITES baseline or
+   grew; byte-exact oracle diff present; no vendored_stdlib edits unless the
+   leaf owns them; no weakened tests; unsafe delta zero unless tagged.
+5. Commit per leaf with explicit pathspec + [unsafe-ok] tag stating the
+   counted delta.
+6. Tracking table updates after every child transition.
+
+## Execution Budgets
+
+| Leaf | Wall | Tool calls | Tier | Gate exceptions |
+| --- | --- | --- | --- | --- |
+| 01 | 20m | 40 | low | t3chat run 120s cap |
+| 02 | 35m | 120 | full | cargo build (~10m cold) |
+| 03 | 45m | 150 | full | cargo build + probe .so rebuild |
+| 04 | 60m | 180 | full | cargo build + validator probes |
+| 05 | 40m | 120 | low | fastapi driver run |
+| 06 | 50m | 150 | full | differential battery |
+| 07 | 40m | 120 | full | hang probes 120s cap each |
+| 08 | 60m | 180 | full | cargo build |
+| 09 | 45m | 150 | full | cargo build |
+| 10 | 30m | 80 | low | full battery |
+
+Stall-steer at 1.5x, audit at 2x tool calls.
+
+## Test Gate
+
+This tree inherits trunk's differential battery as its test gate (the repo
+gates are byte-exact suites, not per-branch new suites): each impl leaf
+carries its own pins (tests/probes or tests/ce-* additions) authored
+BEFORE/in the same leaf as its fix, RED-first where the wall is live
+(disclosed-partial RED pin protocol from the fleet skill). No separate
+00T leaves: 1:1 pin-in-leaf ratio, justified by the repo's existing
+byte-exact battery covering regression.
+
+## Completion Tracking Table
+
+| Leaf | Status | Commit | Notes |
+| --- | --- | --- | --- |
+| 00-survey | IN_PROGRESS | - | wave-0 dispatch deleg_71f3d53c |
+| 443-verdict | IN_PROGRESS | - | wave-0 (feeds 01) |
+| 438-enum | IN_PROGRESS | - | wave-0 (feeds 03/04) |
+| 439-survey | IN_PROGRESS | - | wave-0 (feeds 08/09) |
+| 01-verify-s2 | PENDING | - | |
+| 02-staging-pure | PENDING | - | |
+| 03-pc-shim-import | PENDING | - | |
+| 04-pc-shim-validator | PENDING | - | |
+| 05-t4-gate | PENDING | - | |
+| 06-traceback-attr | PENDING | - | |
+| 07-t5-prewalls | PENDING | - | |
+| 08-s2-buffer-core | PENDING | - | |
+| 09-s2-capsule-structseq | PENDING | - | |
+| 10-integration | PENDING | - | |
+
+## Integration Test Plan
+
+At leaf 10, on the merged branch tip, in order:
+
+1. Fresh release build of ap-cli; t3chat driver S0-S5 all stages green
+   byte-comparable against the CPython arm (T3 gate).
+2. fastapi import + GET route driver to `{'msg':'pong'}`-equivalent output
+   (T4 gate; shape per NEXT-T4.md stage map).
+3. Full gate battery: cargo test -p ap-run, ap-cli --test stdlib, ap-ce,
+   stdlib_modules_differential, conform corpus via the committed runner.
+4. unsafe report delta zero; provenance/notices gates green.
+5. Issue closes with evidence comments: #437 (C1 close), #438, #440, #441,
+   #442, #443 (verdict), #439 (band-slice status comment; stays open if the
+   47-symbol delta outlives the tree per the register's envelope note).
+6. Worktree + aptarget disposal per the disposal rule; merge to main only at
+   top-level completion, orchestrator-side.
+
+## Coding Conventions
+
+- Rust edition/workspace style per crate roots; `cargo fmt` before report.
+- Exported C-API fns: CPython-spelled unprefixed `#[no_mangle] pub unsafe
+  extern "C" fn` (NEXT-1004 gotcha; never prefixed names).
+- Refcount contracts per CPython docs per function (borrow/steal documented
+  in the fn doc-comment); error text probed from CPython 3.14.7, never
+  synthesized.
+- No pydantic/torch special-casing in interp/engine fixes - general
+  mechanisms only (NEXT-T3 wrapper-class precedent).
+- vendored_stdlib is do-not-edit except leaves that own the file (provenance
+  gate).
+
+## Review Checklist
+
+Orchestrator runs per leaf before bumping to REVIEWED:
+
+- [ ] Diff-purity vs leaf base (git diff <base>..<tip> --stat = declared files only).
+- [ ] GATE-SUITES counts verified first-hand on the leaf's worktree, not trusted from report.
+- [ ] Byte-exact oracle diffs present for each behavior claim.
+- [ ] No weakened tests; corpus grew or held.
+- [ ] unsafe delta zero or tagged with justification.
+- [ ] Discovered issues reviewed by orchestrator; new problems filed same-turn.
