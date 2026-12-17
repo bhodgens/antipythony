@@ -2785,6 +2785,35 @@ pub fn install_inflight_chain() {
         c.set(true);
         ap_codegen_native::runtime::set_raise_with_context(Some(raise_with_context_impl));
         ap_codegen_native::clif::set_raise_helper_name("apjit_raise_with_context");
+        // gh #432: wire the interpreter-latch reader. A HELPER failure on
+        // the adaptive route (IndexError from `[][5]`, a dict.get KeyError,
+        // an attr protocol error, ...) parks a PyException on
+        // ctx.pending_exc and stages NO instance slot, so the staged-slot
+        // in-flight candidate is None when a finally-raise needs the chain.
+        // CPython holds the unwinding exception current through the
+        // finally (gh #99's latch on the tree route); the interpreter's
+        // own current_exception latch IS that record on every route — read
+        // it here and hand the converter its instance Value. Each call
+        // materializes fresh (one exception_instance hop per raise that
+        // chains; the instance carries __ap_tb__ so the render matches the
+        // tree route's catch-entry state).
+        ap_codegen_native::runtime::set_in_flight_exc_reader(Some(|| {
+            let interp = crate::interp::current_interp_handle();
+            let latched = interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            latched.map(|ev| crate::interp::exception_instance_pub(&ev))
+        }));
+        // gh #432: the pending-record converter — a HELPER failure's parked
+        // PyException is the in-flight exception a finally-raise must chain
+        // (and replace). rebuild() + exception_instance_pub give it the
+        // same instance face the tree route's dispatch latch would.
+        ap_codegen_native::runtime::set_pending_exc_value_reader(Some(|py| {
+            let ev = rebuild(py.clone());
+            Some(crate::interp::exception_instance_pub(&ev))
+        }));
     });
 }
 

@@ -1241,15 +1241,19 @@ fn emit_cfg_with_osr<M: Module>(
         // issue #69 — deriving this from the terminator made every
         // `try: x = 1/0` skip its handler and return status 1 out of the
         // frame). None → function exit (return 1). Computed once per block.
-        let raise_target: Option<Block> = match &block.term {
-            Some(Terminator::Raise(_, Some(t))) => Some(blocks[t.0 as usize]),
-            Some(Terminator::Raise(_, None)) => None,
-            Some(Terminator::Goto(next)) => match &func.blocks[next.0 as usize].term {
-                Some(Terminator::Raise(_, Some(t))) => Some(blocks[t.0 as usize]),
-                _ => block.raise_dispatch.map(|d| blocks[d.0 as usize]),
-            },
-            _ => block.raise_dispatch.map(|d| blocks[d.0 as usize]),
-        };
+        //
+        // gh #432: the stamped dispatch is the answer for EVERY helper call
+        // in the block — the terminator-based match below collapsed the
+        // edge to `None` (frame exit) whenever the protected body's last
+        // helper call shared its block with the unwind path lowered
+        // in-place (PopExcInfo + the finally body end in
+        // Terminator::Raise(_, None) after the region pop): a helper
+        // failure there exited the frame and the try's finally NEVER ran
+        // (`[][5]` in a try body + finally-raise). The stamp is the
+        // semantic answer (where the region stack stood when this block's
+        // FIRST instruction lowered); the terminator describes the RAISE
+        // edge, which carries its target explicitly — a different edge.
+        let raise_target: Option<Block> = block.raise_dispatch.map(|d| blocks[d.0 as usize]);
         for inst in &block.insts {
             match inst {
                 Inst::Const(c, dst) => {
