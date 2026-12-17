@@ -168,7 +168,7 @@ byte-exact battery covering regression.
 | NEW: 453-g10gate | QUEUED | - | g10_tp_new expected-vs-base parity (gate may be dead) |
 | NEW: 446/449/452 | IN_PROGRESS | - | sl-small combined lane (str-mixin, getargs, fw2 pin row) |
 | 09-s2-capsule-structseq | RESOPED | - | now slice B/C: N-D fills + memoryview-check/weakref legacy tokens |
-| NEW: 444-pyinit | IN_PROGRESS | - | sl-pyinit lane running on 1be28928 tip (exec ABI + validations; graft arm verify-first per 448's named pybind stop) |
+| NEW: 444-pyinit | COMPLETE (branch) | 710c06fe | landed; 10/0 + truth table; torch graft NOT needed (named pybind stop = T5 chain end-state this campaign, #455-adjacent) |
 | 10-integration | PENDING | - | |
 
 ## Integration Test Plan
