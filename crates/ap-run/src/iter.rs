@@ -1023,14 +1023,16 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
     // email.feedparser.BufferedSubFile) is the same interp-access class:
     // the inline iterator carries NO table id, so list(lex) answered [] via
     // the premature-exhaustion arm. Pull obj.__next__ per step here.
-    let state_kind = {
+    let (state_kind, gen_fiber) = {
         let s = it.state.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(&*s, IterState::CallFn { .. }) {
-            1
+            (1, None)
         } else if matches!(&*s, IterState::UserNext { .. }) {
-            2
+            (2, None)
+        } else if let IterState::Generator(id) = &*s {
+            (0, Some(*id))
         } else {
-            0
+            (0, None)
         }
     };
     if state_kind == 1 {
@@ -1078,6 +1080,17 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
     }
     while let Some(v) = it.next() {
         out.push(v);
+    }
+    // gh #459 (root cause 2): a generator-body raise stages a pending Flow
+    // (next_slow's Generator arm returns None and parks it, W112). For
+    // collectors this is NOT clean exhaustion — CPython propagates the body
+    // exception out of tuple(gen)/set(gen)/... The old silent truncation is
+    // what turned pydantic's _resolve_forward_ref AttributeError into the
+    // bogus "Expected two type arguments ... got 1" (len-1 collapsed tuple).
+    if let Some(id) = gen_fiber {
+        if let Some(f) = crate::interp::take_pending_generator_error_for_pub(id) {
+            return DrainOutcome::Failed(out, f);
+        }
     }
     DrainOutcome::Done(out)
 }

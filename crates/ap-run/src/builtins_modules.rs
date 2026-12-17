@@ -34861,7 +34861,7 @@ pub fn call_builtin_values(
                         };
                         let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
                         let it = crate::interp::iterable_of_public(&keys_v)?;
-                        for k in crate::iter::collect(&it) {
+                        for k in crate::iter::collect_result(&it)? {
                             let getitem =
                                 match crate::builtins::attr_get_pub(&interp, &other, "__getitem__")
                                 {
