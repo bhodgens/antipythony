@@ -771,6 +771,9 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // silent tree-walk fallback; in AoT builds it was a fail-closed
         // build error (found by the traceback-verify probe wave).
         "apjit_h_raise" => &[0],
+        // gh #428: the context-chaining converter — same ABI as h_raise
+        // (ctx + the raised-value temp).
+        "apjit_raise_with_context" => &[0],
         "apjit_h_suspend" => &[0, 0],
         "apjit_h_reraise" => &[],
         // hp-forloop: iter_new(ctx, obj, dst); iter_next(ctx, it, dst, st).
@@ -784,6 +787,25 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_line_note" => &[0],
         _ => &[],
     }
+}
+
+/// gh #428: the helper NAME explicit Raise terminators emit. Default is the
+/// baseline `apjit_h_raise`; the host (ap-run's install_inflight_chain)
+/// swaps it to `apjit_raise_with_context` so a JIT-routed raise chains the
+/// interpreter's in-flight exception exactly like the tree Raise arm. A
+/// name registered in helper_symbols() is mandatory (an unknown name is a
+/// compile-time helpers[] panic) — the override setter documents that
+/// contract.
+static RAISE_HELPER_NAME: std::sync::RwLock<&'static str> = std::sync::RwLock::new("apjit_h_raise");
+
+/// gh #428: override the explicit-raise helper name (see RAISE_HELPER_NAME).
+pub fn set_raise_helper_name(name: &'static str) {
+    *RAISE_HELPER_NAME.write().unwrap() = name;
+}
+
+/// The name to emit at Raise terminator call sites.
+fn raise_helper_name() -> &'static str {
+    *RAISE_HELPER_NAME.read().unwrap()
 }
 
 /// (symbol-name, fn-pointer) pairs declared into the JIT module.
@@ -876,6 +898,13 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_deopt_note", h_deopt_note as *const u8),
         ("apjit_h_return", h_return as *const u8),
         ("apjit_h_raise", h_raise as *const u8),
+        // gh #428: the context-chaining explicit-raise converter. Registered
+        // under BOTH names so every lookup shape resolves it; which name
+        // bodies USE is decided by raise_helper_name (the host override).
+        (
+            "apjit_raise_with_context",
+            crate::runtime::raise_with_context as *const u8,
+        ),
         ("apjit_h_suspend", h_suspend as *const u8),
         // 02.05f boxed OSR (poll/fill/load — osr.rs).
         ("apjit_h_osr_poll", h_osr_poll as *const u8),
@@ -1806,7 +1835,9 @@ fn emit_cfg_with_osr<M: Module>(
             Some(Terminator::Raise(v, target)) => {
                 // h_raise parks the exception value in ctx.pending_exc and
                 // returns 1; then jump to the raise edge (dispatch or exit).
-                let f = helpers["apjit_h_raise"];
+                // gh #428: the host override swaps in the context-chaining
+                // converter (same ABI); uninstalled = the baseline helper.
+                let f = helpers[raise_helper_name()];
                 let a1 = iconst!(fb, temp_slot(*v));
                 fb.ins().call(f, &[ctx_ptr, a1]);
                 match target {
@@ -3683,7 +3714,8 @@ fn emit_prefix_block(
             // the Raised outcome, so hand off to the twin AT THIS BLOCK:
             // the twin re-runs the (idempotent) block and its h_raise,
             // exiting with the exact Raised semantics + dispatch.
-            let f = pctx.helpers["apjit_h_raise"];
+            // gh #428: same host override as the baseline emitter above.
+            let f = pctx.helpers[raise_helper_name()];
             let a1 = fb.ins().iconst(types::I64, temp_slot(*v));
             fb.ins().call(f, &[ctx_ptr, a1]);
             let f2 = pctx.helpers["apjit_h_set_twin_start"];
