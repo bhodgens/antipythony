@@ -130,19 +130,20 @@ byte-exact battery covering regression.
 
 | Leaf | Status | Commit | Notes |
 | --- | --- | --- | --- |
-| 00-survey | IN_PROGRESS | - | wave-0 dispatch deleg_71f3d53c |
-| 443-verdict | IN_PROGRESS | - | wave-0 (feeds 01) |
-| 438-enum | IN_PROGRESS | - | wave-0 (feeds 03/04) |
-| 439-survey | IN_PROGRESS | - | wave-0 (feeds 08/09) |
-| 01-verify-s2 | PENDING | - | |
-| 02-staging-pure | PENDING | - | |
-| 03-pc-shim-import | PENDING | - | |
-| 04-pc-shim-validator | PENDING | - | |
-| 05-t4-gate | PENDING | - | |
-| 06-traceback-attr | PENDING | - | |
-| 07-t5-prewalls | PENDING | - | |
-| 08-s2-buffer-core | PENDING | - | |
-| 09-s2-capsule-structseq | PENDING | - | |
+| 00-survey | COMPLETE | 551dfe72 | anchors @ ce85c1ef; Q1 seam importer.rs:2764/2869; no re-entry marker exists |
+| 443-verdict | COMPLETE (closed #443) | 551dfe72 | S0/S1/S3/S4 GREEN; S2 live via probe path; S5 NEW wall -> #445; url-repr -> #446 |
+| 438-enum | COMPLETE | 551dfe72 | stage 0 = version pin 2.50.1->2.50.5 ONE LINE; stage 1 = pure-py restructure (donor uv cache JXc6fCfF7ZtcZdGp) |
+| 439-survey | COMPLETE (retitled #439) | 551dfe72 | S2-CORE BAND LANDED; residual slices A bf_getbuffer slots / B N-D / C tokens; real head wall -> #444 (PyInit multiphase) |
+| 01-verify-s2 | IN_PROGRESS | - | wave-1 lane B (deps_py path score on trunk) |
+| 02-staging-pure | QUEUED | - | needs exclusive cargo lane (wave 2) |
+| 03-pc-shim-import | IN_PROGRESS | - | wave-1 lane A = stages 0+1 only; stage 2 folds into leaf 04 |
+| 04-pc-shim-validator | PENDING | - | stage 2+3 per enum build order |
+| 05-t4-gate | PENDING | - | after 03/04 |
+| 06-traceback-attr | QUEUED | - | wave 2 (ap-run build lane) |
+| 07-t5-prewalls | IN_PROGRESS | - | wave-1 lane C (verify-first; probes committed at tests/t5-probe/) |
+| 08-s2-buffer-core | RESOPED | - | now slice A: bf_getbuffer/bf_releasebuffer SLOT plumbing via apx_shim.c spec-walker (:338-344) + exports_buffer.rs slot route; #439 retitled |
+| 09-s2-capsule-structseq | RESOPED | - | now slice B/C: N-D fills + memoryview-check/weakref legacy tokens |
+| NEW: 444-pyinit | PENDING | - | T5 head wall (multiphase init registration) - new leaf 09b, gates torch+numpy chains |
 | 10-integration | PENDING | - | |
 
 ## Integration Test Plan
