@@ -533,8 +533,13 @@ pub enum NativeIterState {
         binop: Option<String>,
     },
     Chain {
-        parts: std::vec::IntoIter<std::vec::IntoIter<Value>>,
-        cur: Option<std::vec::IntoIter<Value>>,
+        /// gh #425: parts stay LAZY (NativeIterState) — the old shape
+        /// snapshotted every argument at chain() call time, and an infinite
+        /// argument (itertools.repeat(3), the _group_lengths feed inside
+        /// vendored _pydecimal._insert_thousands_sep) materialized forever:
+        /// format(Decimal(...), '.2f') grew RSS unbounded (gh #425).
+        parts: std::vec::IntoIter<NativeIterState>,
+        cur: Option<Box<NativeIterState>>,
     },
     Compress {
         items: std::vec::IntoIter<Value>,
@@ -647,7 +652,7 @@ impl NativeIterState {
             NativeIterState::Chain { parts, cur } => loop {
                 match cur {
                     None => match parts.next() {
-                        Some(p) => *cur = Some(p),
+                        Some(p) => *cur = Some(Box::new(p)),
                         None => return None, // all parts exhausted
                     },
                     Some(ref mut p) => match p.next() {
@@ -1090,22 +1095,6 @@ pub fn dict_like_mapping(v: &Value) -> bool {
         crate::builtins::attr_get_pub(&interp, v, "keys"),
         Ok(Some(_))
     )
-}
-
-impl NativeIterState {
-    fn into_seq_or_snapshot(self) -> std::vec::IntoIter<Value> {
-        match self {
-            NativeIterState::Seq(it) => it,
-            other => {
-                let mut v = Vec::new();
-                let mut st = other;
-                while let Some(x) = st.next() {
-                    v.push(x);
-                }
-                v.into_iter()
-            }
-        }
-    }
 }
 
 /// Build a lazy NativeIterState for an iterable: iterator objects keep their
@@ -6192,7 +6181,7 @@ pub fn call_itertools(name: &str, args: &[Value], kwargs: &[(String, Value)]) ->
                     let itv = required(args, "chain.from_iterable")?;
                     let mut parts = Vec::new();
                     for sub in snapshot(itv)? {
-                        parts.push(lazy_iter(&sub)?.into_seq_or_snapshot());
+                        parts.push(lazy_iter(&sub)?);
                     }
                     Ok(make_iter(NativeIterState::Chain {
                         parts: parts.into_iter(),
@@ -6200,9 +6189,13 @@ pub fn call_itertools(name: &str, args: &[Value], kwargs: &[(String, Value)]) ->
                     }))
                 }
                 "chain" => {
+                    // gh #425: LAZY parts — chain(seq, repeat(3)) must not
+                    // materialize the infinite repeat at call time (vendored
+                    // _pydecimal._group_lengths feeds exactly that shape to
+                    // _insert_thousands_sep on every Decimal format).
                     let mut parts = Vec::new();
                     for a in args {
-                        parts.push(snapshot(a)?.into_iter());
+                        parts.push(lazy_iter(a)?);
                     }
                     Ok(make_iter(NativeIterState::Chain {
                         parts: parts.into_iter(),
