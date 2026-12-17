@@ -44,6 +44,7 @@ fn usage() -> i32 {
          verbs:\n\
          \x20 new <name>                  scaffold <name>/ with antipythony.toml + <name>.py\n\
          \x20 add <pkg>                   fetch a pure-Python package via uv + lock it\n\
+         \x20 add --pure <pkg>            same, but stage the pure members of a mixed resolve (gh #440)\n\
          \x20 run [--no-cache] <file.py>  execute (fetched deps join sys.path)\n\
          \x20 build <file.py> [-o out]    write the cached build artifact\n\
          \x20 build --wasm <file.py>       emit <stem>.wasm (Plan 03 backend)\n\
@@ -171,13 +172,31 @@ fn cmd_add(rest: &[&str]) -> Result<i32, String> {
     // contains platform wheels antipythony must refuse (e.g. scrapy ->
     // lxml/brotli/cryptography): the caller pins the pure subset. The purity
     // filter still runs — anything C-flavored still fails loud (C-11).
-    let (no_deps, rest) = match rest.first() {
-        Some(&"--no-deps") => (true, &rest[1..]),
-        _ => (false, rest),
-    };
-    let spec = rest
-        .first()
-        .ok_or("usage: antipythony add [--no-deps] <package | req-list | file:<path | .whl>>")?;
+    // `--pure` form (gh #440, F-STAGE): relax the C-11 *total refusal* to a
+    // *prune* — stage the pure-python members of the mixed resolve, name the
+    // refused native dists as `APX-PURE-SKIP: <dist> (<reason>)` on stderr,
+    // and leave the native part to the ce path. C-07 stays intact: native
+    // code never enters the cache, and un-partitionable trees still refuse
+    // whole. Without the flag, behavior is byte-identical to today.
+    let mut no_deps = false;
+    let mut pure_mode = false;
+    let mut rest = rest;
+    loop {
+        match rest.first() {
+            Some(&"--no-deps") if !no_deps => {
+                no_deps = true;
+                rest = &rest[1..];
+            }
+            Some(&"--pure") if !pure_mode => {
+                pure_mode = true;
+                rest = &rest[1..];
+            }
+            _ => break,
+        }
+    }
+    let spec = rest.first().ok_or(
+        "usage: antipythony add [--no-deps] [--pure] <package | req-list | file:<path | .whl>>",
+    )?;
     // File-path argument forms: a bare path to a wheel/dir, or `file:<path>`
     // (G-6: the offline form the test track assumes; uv's own convention).
     let uv_spec: String = normalize_spec(spec);
@@ -199,11 +218,48 @@ fn cmd_add(rest: &[&str]) -> Result<i32, String> {
     } else {
         ap_pack::uv::install_staged(&uv_spec, &staging)?
     };
+    // gh #440: with --pure a mixed resolve PRUNES (stage the pure subset,
+    // name the native dists on stderr); without it, C-11 total refusal is
+    // byte-identical to the pre-flag behavior.
+    let mut pruned_skips: Vec<(String, String)> = Vec::new();
     if let Err(diag) = ap_pack::purity::check_pure(&staged.dir) {
-        // C-11: total refusal — nothing enters the cache, lock, or manifest.
-        let _ = std::fs::remove_dir_all(&staged.dir);
-        return Err(diag);
+        if !pure_mode {
+            // C-11: total refusal — nothing enters the cache, lock, or manifest.
+            let _ = std::fs::remove_dir_all(&staged.dir);
+            return Err(diag);
+        }
+        match ap_pack::purity::partition_pure(&staged.dir) {
+            Ok(pruned) => {
+                pruned_skips = pruned.skipped;
+                for (dist, reason) in &pruned_skips {
+                    eprintln!("APX-PURE-SKIP: {dist} ({reason})");
+                }
+            }
+            Err(diag) => {
+                // Un-partitionable (zero pure members / unattributable
+                // native file): C-11 total refusal stands.
+                let _ = std::fs::remove_dir_all(&staged.dir);
+                return Err(diag);
+            }
+        }
     }
+    // The lock pins + summary must reflect what actually got staged: drop
+    // the pruned dists (skip stems are `{name}-{version}`, matching the
+    // METADATA Name via the `{name}-` prefix).
+    let staged_installed: Vec<(String, String)> = if pruned_skips.is_empty() {
+        staged.installed.clone()
+    } else {
+        staged
+            .installed
+            .iter()
+            .filter(|(name, _ver)| {
+                !pruned_skips
+                    .iter()
+                    .any(|(skip, _)| skip.starts_with(&format!("{name}-")))
+            })
+            .cloned()
+            .collect()
+    };
 
     // Promote into the live site-packages.
     let Some(sp) = ap_pack::cache::site_packages_dir() else {
@@ -231,7 +287,7 @@ fn cmd_add(rest: &[&str]) -> Result<i32, String> {
         created_by: "uv".to_string(),
         packages: Vec::new(),
     });
-    for (name, ver) in &staged.installed {
+    for (name, ver) in &staged_installed {
         match lock.packages.iter_mut().find(|p| &p.name == name) {
             Some(p) => p.version = ver.clone(),
             None => lock.packages.push(ap_pack::manifest::LockedPkg {
@@ -244,8 +300,7 @@ fn cmd_add(rest: &[&str]) -> Result<i32, String> {
 
     println!(
         "added {dep_name} ({})",
-        staged
-            .installed
+        staged_installed
             .iter()
             .map(|(n, v)| format!("{n}=={v}"))
             .collect::<Vec<_>>()
