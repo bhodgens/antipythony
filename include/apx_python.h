@@ -904,6 +904,34 @@ void PyStructSequence_SetItem(PyObject *o, Py_ssize_t i, PyObject *v);
 PyObject *PyStructSequence_GetItem(PyObject *o, Py_ssize_t i);
 PyObject *PyStructSequence_NewType(apx_PyStructSequence_Desc *desc);
 
+/* --- leaf slice-B/C (gh #439 residual) --- the buffer helper tier.
+   Slice B: PyBuffer_FillContiguousStrides/PyBuffer_IsContiguous now
+   implement the REAL multi-dimensional CPython loops (no signature
+   change — the decls above already cover them). Slice C: the
+   memoryview/weakref/structseq token helpers.
+
+   PyMemoryView_Check / PyMemoryView_GET_BUFFER: CPython spells these as
+   macros over &PyMemoryView_Type; the source-shim model cannot (no data
+   symbol), so they are exported FN faces (crates/ap-ce/src/
+   exports_buffer.rs) — GET_BUFFER answers a stable process-lifetime
+   Py_buffer snapshot block, refreshed on every call.
+   PyWeakref_GetObject: the LEGACY accessor (deprecated 3.13, still a
+   real symbol on 3.14) — live referent / Py_None for dead / NULL +
+   SystemError BadInternalCall for non-weakrefs (crates/ap-ce/src/
+   exports_weakdict.rs).
+   PyStructSequence_UnnamedField: CPython's `const char * const` data
+   symbol — accessor-fn pattern like every other data token here. */
+int PyMemoryView_Check(PyObject *op);
+apx_Py_buffer *PyMemoryView_GET_BUFFER(PyObject *op);
+PyObject *PyWeakref_GetObject(PyObject *ref);
+apx_PyObject *apx_PyStructSequence_UnnamedField(void);
+#define PyStructSequence_UnnamedField (apx_PyStructSequence_UnnamedField())
+/* The BufferError exception token (PyExc_ accessor pattern; the Rust
+   side is apx_exc!(apx_PyExc_BufferError, ...) in exports.rs — the
+   demand the FillInfo NULL-view/READ/WRITE dialect rows raise). */
+apx_PyObject *apx_PyExc_BufferError(void);
+#define PyExc_BufferError apx_PyExc_BufferError()
+
 /* --- leaf tier1-pydiff: arm-neutral aliases for the differential -----
    sources (tests/ce-s1/pydantic_diff.c). The CPython arm defines the
    SAME names in apx_cpython_compat.h so one source compiles both ways. */

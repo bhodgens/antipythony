@@ -78,6 +78,10 @@ pub const PyBUF_C_CONTIGUOUS: c_int = 0x0020 | PyBUF_STRIDES;
 pub const PyBUF_F_CONTIGUOUS: c_int = 0x0040 | PyBUF_STRIDES;
 pub const PyBUF_ANY_CONTIGUOUS: c_int = 0x0080 | PyBUF_STRIDES;
 pub const PyBUF_INDIRECT: c_int = 0x0100 | PyBUF_STRIDES;
+// --- leaf slice-B --- the memoryview-internal flags (pybuffer.h): FillInfo
+// rejects them with BadInternalCall.
+pub const PyBUF_READ: c_int = 0x100;
+pub const PyBUF_WRITE: c_int = 0x200;
 
 // --- leaf slice-A (gh #439 residual) --- the bf slot proc types. The shim
 // spec-walker carries the Py_bf_getbuffer/Py_bf_releasebuffer slot fns
@@ -300,13 +304,25 @@ fn fill_view(view: *mut ApxPyBuffer, exp: &BufExport, exporter: CeHandle, flags:
         (*view).itemsize = itemsize;
         (*view).readonly = if exp.readonly { 1 } else { 0 };
         (*view).ndim = 1;
-        if flags & (PyBUF_ND | PyBUF_STRIDES) != 0 {
+        // --- leaf slice-B (gh #439 residual) --- strict-mask dialect
+        // (slice-A verdict note #4): CPython fills shape ONLY when the
+        // full PyBUF_ND bit-set is present and strides ONLY for the full
+        // PyBUF_STRIDES set — the old loose test handed strides back for
+        // a bare PyBUF_ND demand (the FillInfo rewrite pinned this shape:
+        // ND-only = shape set, strides NULL). The payload model stays
+        // inherently 1-D (a bytes window has no dims); N-D fills arrive
+        // through the SLOT exporters, which fill the view themselves and
+        // ride the now-real FillContiguousStrides/IsContiguous helpers.
+        if (flags & PyBUF_ND) == PyBUF_ND {
             let shape: &'static mut [isize] = Box::leak(Box::new([len]));
             (*view).shape = shape.as_mut_ptr();
+        } else {
+            (*view).shape = std::ptr::null_mut();
+        }
+        if (flags & PyBUF_STRIDES) == PyBUF_STRIDES {
             let strides: &'static mut [isize] = Box::leak(Box::new([itemsize]));
             (*view).strides = strides.as_mut_ptr();
         } else {
-            (*view).shape = std::ptr::null_mut();
             (*view).strides = std::ptr::null_mut();
         }
         (*view).suboffsets = std::ptr::null_mut();
@@ -558,16 +574,35 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
     flags: c_int,
 ) -> c_int {
     if view.is_null() {
-        err_set("SystemError", "PyObject_GetBuffer: NULL view");
+        // --- leaf slice-B (gh #439 residual) --- probed 3.14.7 (nd.c
+        // oracle arm): BufferError with the "obsolete" text, NOT the
+        // GetBuffer-family SystemError the old row carried.
+        err_set(
+            "BufferError",
+            "PyBuffer_FillInfo: view==NULL argument is obsolete",
+        );
         return -1;
     }
     if buf.is_null() {
         err_set("SystemError", "pybuffer: NULL pointer in PyBuffer_FillInfo");
         return -1;
     }
-    if flags & PyBUF_WRITABLE != 0 && readonly != 0 {
-        err_set("BufferError", "Object is not writable.");
-        return -1;
+    // --- leaf slice-B --- the READ/WRITE rejection (abstract.c:775):
+    // PyBUF_READ/PyBUF_WRITE are memoryview-internal flags; passing them
+    // here is BadInternalCall (probed: SystemError with the file:line
+    // text). Checked inside the non-SIMPLE branch, CPython's exact order.
+    if flags != PyBUF_SIMPLE {
+        if flags == PyBUF_READ || flags == PyBUF_WRITE {
+            err_set(
+                "SystemError",
+                "Objects/abstract.c:775: bad argument to internal function",
+            );
+            return -1;
+        }
+        if flags & PyBUF_WRITABLE != 0 && readonly != 0 {
+            err_set("BufferError", "Object is not writable.");
+            return -1;
+        }
     }
     // --- leaf slice-A --- field dialect byte-pinned against the live
     // CPython 3.14.7 probe (bufferslot band): format rides "B" ONLY when
@@ -611,24 +646,51 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
 /// PyBuffer_FillContiguousStrides(ndims, shape, strides, itemsize, fort) —
 /// fill the strides array for a contiguous layout.
 ///
+/// --- leaf slice-B (gh #439 residual) --- the REAL CPython 3.14 loop
+/// (Objects/abstract.c:712): 'F' multiplies forward (strides[k] = sd;
+/// sd *= shape[k], k ascending), every OTHER order char — 'C', 'Q', NUL,
+/// anything — takes the backward loop (strides[k] = sd; sd *= shape[k],
+/// k descending from ndims-1). There are NO error paths and NO bounds or
+/// NULL checks: ndims<=0 writes nothing, NULL shape/strides is caller UB
+/// (probed: segfault on the oracle arm), non-'F' is C-style by
+/// construction (a bad fort silently answers C strides, no exception).
+/// The 1-D stub pre-fix ignored ndims and only wrote strides[0].
+///
 /// # Safety
 ///
 /// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBuffer_FillContiguousStrides`
 /// must uphold the CPython contract this symbol implements.
+/// shape/strides: caller-allocated arrays of at least ndims Py_ssize_t
+/// entries (the C contract; NULL/short is caller UB, unpinned on the
+/// oracle arm too).
 #[no_mangle]
 pub unsafe extern "C" fn PyBuffer_FillContiguousStrides(
-    _ndims: c_int,
+    ndims: c_int,
     shape: *mut isize,
     strides: *mut isize,
     itemsize: c_int,
-    _fort: c_char,
+    fort: c_char,
 ) {
-    if shape.is_null() || strides.is_null() {
+    let n = ndims as isize;
+    if n <= 0 || shape.is_null() || strides.is_null() {
+        // ndims<=0: the C loops run zero times (probed: sentinel tail
+        // untouched). NULL arrays are UB on CPython (segfault); ours
+        // no-ops — strictly safer, unreachable in correct programs.
         return;
     }
-    // 1-D face: strides[0] = itemsize (the landed export model is 1-D).
-    *strides = itemsize as isize;
-    let _ = shape;
+    let n = n as usize;
+    let mut sd = itemsize as isize;
+    if fort == b'F' as c_char {
+        for k in 0..n {
+            *strides.add(k) = sd;
+            sd *= *shape.add(k);
+        }
+    } else {
+        for k in (0..n).rev() {
+            *strides.add(k) = sd;
+            sd *= *shape.add(k);
+        }
+    }
 }
 
 /// PyMemoryView_GetContiguous(base, buffertype, order) — the contiguous
@@ -840,9 +902,20 @@ pub unsafe extern "C" fn PyMemoryView_FromBuffer(view: *mut ApxPyBuffer) -> PyOb
     from_value(&mv) as PyObjPtr
 }
 
-/// PyBuffer_IsContiguous(view, fort) — 1-D views are C-contiguous;
-/// 'F' answers 1 for ndim<=1 (CPython semantics), 'A' always 1 when
-/// non-NULL view with a buf.
+/// PyBuffer_IsContiguous(view, fort) — the FULL CPython 3.14 truth table
+/// (Objects/abstract.c `_IsCContiguous`/`_IsFortranContiguous`, landed by
+/// --- leaf slice-B (gh #439 residual) ---; pre-fix this answered 1-D
+/// semantics only: every 'C' demand returned 1, 'F' returned ndim<=1):
+/// - suboffsets != NULL vetoes EVERY order (0/0/0).
+/// - len == 0 is trivially contiguous both ways.
+/// - strides == NULL: C always 1; F is 1 when ndim<=1, else the view is
+///   "effectively 1-D" — at most ONE dim has shape>1.
+/// - otherwise: stride-walk against the running `itemsize * prod(shape)`
+///   (C backward from the last dim, F forward), with `dim > 1` slack —
+///   a stride value on a singleton dim is never checked.
+/// Any other order char answers 0. NULL view/NULL buf guard to 0 (CPython
+/// derefs a NULL view — UB there; the guard is the ce posture, identical
+/// for every correct consumer).
 ///
 /// # Safety
 ///
@@ -856,14 +929,250 @@ pub unsafe extern "C" fn PyBuffer_IsContiguous(view: *mut ApxPyBuffer, fort: c_c
     if view.is_null() || (*view).buf.is_null() {
         return 0;
     }
-    if (*view).ndim == 0 {
-        return 1;
+    if !(*view).suboffsets.is_null() {
+        return 0;
     }
+    let is_c = is_c_contiguous(&*view);
+    let is_f = is_fortran_contiguous(&*view);
     match fort as u8 {
-        b'C' | b'A' => 1,
-        b'F' => ((*view).ndim <= 1) as c_int,
+        b'C' => is_c as c_int,
+        b'F' => is_f as c_int,
+        b'A' => (is_c || is_f) as c_int,
         _ => 0,
     }
+}
+
+/// abstract.c _IsCContiguous (the exact loop).
+unsafe fn is_c_contiguous(view: &ApxPyBuffer) -> bool {
+    if view.len == 0 {
+        return true;
+    }
+    if view.strides.is_null() {
+        return true; // C-contiguous by definition
+    }
+    if view.shape.is_null() {
+        // CPython asserts shape != NULL here (debug) / reads NULL (UB);
+        // the ce posture answers 0 — unreachable for well-formed views.
+        return false;
+    }
+    let mut sd = view.itemsize;
+    let mut i = view.ndim - 1;
+    while i >= 0 {
+        let dim = *view.shape.add(i as usize);
+        if dim > 1 && *view.strides.add(i as usize) != sd {
+            return false;
+        }
+        sd *= dim;
+        i -= 1;
+    }
+    true
+}
+
+/// abstract.c _IsFortranContiguous (the exact loop, incl. the
+/// strides-NULL "effectively 1-D" arm).
+unsafe fn is_fortran_contiguous(view: &ApxPyBuffer) -> bool {
+    if view.len == 0 {
+        return true;
+    }
+    if view.strides.is_null() {
+        if view.ndim <= 1 {
+            return true;
+        }
+        if view.shape.is_null() {
+            return false; // malformed-view posture (see _IsCContiguous)
+        }
+        // Effectively 1-d: at most one dim has shape > 1.
+        let mut sd = 0isize;
+        for i in 0..view.ndim {
+            if *view.shape.add(i as usize) > 1 {
+                sd += 1;
+            }
+        }
+        return sd <= 1;
+    }
+    if view.shape.is_null() {
+        return false; // malformed-view posture (see _IsCContiguous)
+    }
+    let mut sd = view.itemsize;
+    for i in 0..view.ndim {
+        let dim = *view.shape.add(i as usize);
+        if dim > 1 && *view.strides.add(i as usize) != sd {
+            return false;
+        }
+        sd *= dim;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// --- leaf slice-C (gh #439 residual) --- the memoryview token helpers +
+// the structseq UnnamedField face.
+// ---------------------------------------------------------------------------
+
+/// The Opaque name the runtime memoryview mint carries (mirrors
+/// is_released_memoryview's sniffer and ap-run buffers.rs's model).
+fn is_memoryview_handle(h: CeHandle) -> bool {
+    if h.is_null() {
+        return false;
+    }
+    // SAFETY: live minted ce handle (established precondition); short
+    // payload borrow (worker-serialization protocol).
+    unsafe {
+        matches!(
+            (&*h).payload.borrow().as_ref(),
+            Some(CePayload::Opaque(o))
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview"
+        )
+    }
+}
+
+/// PyMemoryView_Check(op) — the CPython macro `Py_IS_TYPE(op,
+/// &PyMemoryView_Type)` as a fn face (the header routes the macro to
+/// this symbol; the memoryview token accessor apx_PyMemoryView_Type is
+/// the type identity ap-run's make_memoryview_obj mints against).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMemoryView_Check`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null answers 0 (CPython: NULL is UB; 0 is the
+/// safe, consumer-invisible posture).
+#[no_mangle]
+pub unsafe extern "C" fn PyMemoryView_Check(o: PyObjPtr) -> c_int {
+    is_memoryview_handle(o as CeHandle) as c_int
+}
+
+/// PyMemoryView_GET_BUFFER(op) -> const Py_buffer* — the CPython macro
+/// reading the memoryview's private buffer snapshot. The runtime model
+/// stores the view state as Opaque attrs (`<buffer>`/`<start>`/`<len>`/
+/// `<readonly>`/`<format>`/`<itemsize>`/`<released>` — buffers.rs); this
+/// projects them into a leaked process-lifetime ApxPyBuffer (the ce
+/// ownership model never frees; one canonical block per handle keeps
+/// repeated calls pointer-stable, the CPython macro's stability).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMemoryView_GET_BUFFER`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — CPython UBs on non-memoryviews; we answer NULL
+/// (consumer contract: check with PyMemoryView_Check first).
+#[no_mangle]
+pub unsafe extern "C" fn PyMemoryView_GET_BUFFER(o: PyObjPtr) -> *mut ApxPyBuffer {
+    let h = o as CeHandle;
+    if !is_memoryview_handle(h) {
+        return std::ptr::null_mut();
+    }
+    let v = match crate::value_conv::to_value(h) {
+        Some(v) => v,
+        None => return std::ptr::null_mut(),
+    };
+    // One canonical block per handle (the macro's pointer stability).
+    // usize-keyed + usize-valued like the state.rs type-token registry
+    // (raw pointers are not Send for a static).
+    static GB_BLOCKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cached = GB_BLOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .copied();
+    if let Some(addr) = cached {
+        let b = addr as *mut ApxPyBuffer;
+        // Refresh in place (the view state can move: release, slices of
+        // the same handle keep identity).
+        fill_memoryview_buffer(b, &v);
+        return b;
+    }
+    let leaked: &'static mut ApxPyBuffer = Box::leak(Box::new(std::mem::zeroed::<ApxPyBuffer>()));
+    fill_memoryview_buffer(leaked, &v);
+    GB_BLOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(h as usize, leaked as *mut ApxPyBuffer as usize);
+    leaked as *mut ApxPyBuffer
+}
+
+/// Project the runtime memoryview Value's attrs into the block (the
+/// 1-D byte-window model: ndim=1, shape=&len, strides=&itemsize).
+unsafe fn fill_memoryview_buffer(b: *mut ApxPyBuffer, v: &ap_obj::value::Value) {
+    let Value::Obj(o) = v else { return };
+    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    let get = |k: &str| attrs.get(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(k)));
+    let ivalue = |k: &str, dflt: isize| -> isize {
+        get(k)
+            .and_then(|v| v.as_int())
+            .and_then(|v| v.to_i64())
+            .unwrap_or(dflt as i64) as isize
+    };
+    // SAFETY: the data Gc read mirrors ap-run's mv_state projection.
+    let data = match get("<buffer>") {
+        Some(Value::Bytes(bv)) => bv.clone(),
+        _ => return,
+    };
+    let start = ivalue("<start>", 0).max(0) as usize;
+    let len = ivalue("<len>", data.len() as isize).max(0);
+    let readonly = matches!(get("<readonly>"), Some(Value::Bool(true)));
+    let released = matches!(get("<released>"), Some(Value::Bool(true)));
+    let format = match get("<format>") {
+        Some(Value::Str(s)) => s.as_str().to_string(),
+        _ => "B".to_string(),
+    };
+    let itemsize = ivalue("<itemsize>", 1);
+    drop(attrs);
+    let slice_start = start.min(data.len());
+    let n = len.max(0) as usize;
+    let bytes: &'static [u8] = if released {
+        Box::leak(Vec::new().into_boxed_slice())
+    } else {
+        Box::leak(
+            data.as_ref()[slice_start..(slice_start + n).min(data.len())]
+                .to_vec()
+                .into_boxed_slice(),
+        )
+    };
+    let view_len = if released { 0 } else { n as isize };
+    (*b).buf = bytes.as_ptr() as *mut c_void;
+    (*b).obj = std::ptr::null_mut(); // the snapshot borrows; base lives in the mv
+    (*b).len = view_len;
+    (*b).itemsize = itemsize;
+    (*b).readonly = readonly as c_int;
+    (*b).ndim = 1;
+    let fmtb: &'static [u8] = Box::leak(
+        format
+            .into_bytes()
+            .into_iter()
+            .chain([0])
+            .collect::<Vec<u8>>()
+            .into_boxed_slice(),
+    );
+    (*b).format = fmtb.as_ptr() as *mut c_char;
+    (*b).shape = std::ptr::addr_of_mut!((*b).len);
+    (*b).strides = std::ptr::addr_of_mut!((*b).itemsize);
+    (*b).suboffsets = std::ptr::null_mut();
+    (*b).internal = std::ptr::null_mut();
+}
+
+/// PyStructSequence_UnnamedField — the CPython data symbol
+/// (`const char * const`, "<unnamed field>"... PROBED value on 3.14.7 is
+/// "unnamed field", no angle brackets). Rides the accessor-fn pattern the
+/// header binds the macro to (data symbols don't cross the source-shim
+/// model — every other apx data token does the same).
+///
+/// --- leaf slice-C (gh #439 residual) --- CPython's structseq uses this
+/// string for field-less reprs; pybin-style consumers strcmp against it.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyStructSequence_UnnamedField`
+/// must uphold the CPython contract this symbol implements.
+#[no_mangle]
+pub extern "C" fn apx_PyStructSequence_UnnamedField() -> *const c_char {
+    // process-lifetime (the ce ownership model never frees).
+    let leaked: &'static [u8] = Box::leak(b"unnamed field\0".to_vec().into_boxed_slice());
+    leaked.as_ptr() as *const c_char
 }
 
 // ---------------------------------------------------------------------------
