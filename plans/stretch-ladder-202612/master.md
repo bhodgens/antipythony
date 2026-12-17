@@ -163,14 +163,17 @@ byte-exact battery covering regression.
 | NEW: 451-bctb | QUEUED | - | bc-tier exc.tb propagation + vendored traceback.py header (successor) |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
 | NEW: 448-numpyband | COMPLETE (branch) | 1be28928 | landed; 10/0 first-hand; #444 unmasked at named pybind stop |
-| NEW: 449-getargs | PENDING | - | inspect.getargs-on-our-functions early stop (cheap, pure-Python) |
+| NEW: 449-getargs | COMPLETE (branch) | 3736516c | folded into sl-small row above (dup row cleaned) |
 | 445-dict-rebind | COMPLETE (branch) | 95415aa7 | landed; 24/24 first-hand; S5 root closed, re-score at integration |
 | 08-s2-buffer-core | COMPLETE (branch) | 1ab88652 | slice-A landed: bf slots carried + FillInfo dialect fix; ap-ce 0-fail re-verified on merged tip |
-| NEW: 453-g10gate | QUEUED | - | g10_tp_new expected-vs-base parity (gate may be dead) |
+| NEW: 462-regr | COMPLETE (branch) | a27e2469 | 3 lost-fix restorations + CI weakdict gate; fixes #461 all 5 rows + #453 behavior |
+| NEW: 461-weakdict | COMPLETE via #462 (branch) | a27e2469 | closes at main-merge |
+| NEW: 453-g10gate | PARTIAL | a27e2469 | behavior closed via #462; CI-leg wiring = sl-ciwire lane |
 | NEW: 446/449/452 | COMPLETE (branch) | 3736516c | all three landed; 14/14 + composition 60/0 first-hand |
 | 09-s2-capsule-structseq | COMPLETE (branch) | af1e972d | slices B+C landed (N-D fills, IsContiguous table, tokens; UnnamedNamedTuple survey-claim corrected); residuals -> gh #460/#461 |
 | NEW: 444-pyinit | COMPLETE (branch) | 710c06fe | landed; 10/0 + truth table; torch graft NOT needed (named pybind stop = T5 chain end-state this campaign, #455-adjacent) |
-| 10-integration | PENDING | - | |
+| NEW: 454-kwarg | COMPLETE (branch) | 82e1e7a2 | restored from e4914d55 shape; echo-back pin 9/0 first-hand; C-side validator route viable |
+| 10-integration | PENDING | - | after sl-regr/463/451/460/ciwire land |
 
 ## Integration Test Plan
 
