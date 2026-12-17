@@ -207,6 +207,17 @@ pub(crate) struct Compiled {
     // Template for sub(): interleaved literal chunks and group refs.
     // None = derive at sub() time from the repl string.
     pub min_width: usize,
+    /// gh #431: unanchored-search prefilter — the set of code points that can
+    /// begin a match, when computable (None = must try every position, the
+    /// pre-#431 behavior). CPython's C _sre computes the same shape (charset
+    /// + prefix) for its search loop; without it a scan of a large binary
+    /// window pays a full CPS attempt at EVERY start position (the 240s
+    /// ubuntu fence kill on platform.libc_ver over our ~100MB binary).
+    /// Soundness contract: every position where `m(root, pos, ..)` could
+    /// match must have text[pos] in the set. Computed ONLY over
+    /// decidable heads (Literal / closed In sets); Look/Backref/Cond/negated
+    /// sets/set-of-everything leave None.
+    pub first_set: Option<Vec<u32>>,
 }
 
 pub(crate) fn re_error(msg: &str, pattern: &[u8], pos: usize) -> crate::Flow {
@@ -437,6 +448,183 @@ fn width_of(n: &Node) -> (usize, usize) {
         }
         Node::Look { .. } => (0, 0),
         Node::At(_) => (0, 0),
+    }
+}
+
+/// gh #431: first-set analysis for the unanchored search prefilter.
+/// Returns None when the pattern's match start is not decidable from the
+/// first code point alone (AnyChar/AnyCharAll head, negated or open sets,
+/// Look/Backref/Cond/Group-backref heads) — the caller must then try every
+/// position (pre-#431 behavior). A closed set (Even when LARGE, like
+/// [\d\D] via negate — rejected below) is otherwise exact.
+///
+/// Soundness: for every pos where m(root, pos, ..) may succeed,
+/// text[pos] ∈ first_set. The analysis inspects the branch head only;
+/// a branch whose head is a zero-width Look can still match starting at
+/// pos with ANY char at pos (the look constrains neighbors) — head
+/// None rejects the whole analysis there.
+fn first_cp_of(n: &Node, flags: u32, out: &mut Vec<u32>) -> bool {
+    const MAX_SET: usize = 512;
+    match n {
+        Node::Literal(c) => {
+            if !out.contains(c) {
+                out.push(*c);
+            }
+            true
+        }
+        // IGNORECASE folds the subject char; the stored literal is the
+        // LOWERCASED code, so a match can start on c OR its EXTRA_CASES
+        // partners (gh #431 soundness: the engine compares
+        // lower(t)==c || uni_case_eq(lower(t), c)).
+        Node::LiteralIgnore(c) => {
+            for c2 in [*c]
+                .iter()
+                .copied()
+                .chain(extra_cases(*c).iter().copied())
+                .collect::<Vec<u32>>()
+            {
+                if !out.contains(&c2) {
+                    out.push(c2);
+                }
+            }
+            true
+        }
+        Node::In(set) => set_first(set, flags, out),
+        Node::InIgnore(set) => set_first(set, flags, out),
+        // Seq: skip zero-width prefixes (anchors, looks); if ALL leading
+        // items are zero-width and decidable, the head after them decides.
+        Node::Seq(items) => {
+            for it in items {
+                let (lo, _hi) = width_of(it);
+                if lo > 0 {
+                    return first_cp_of(it, flags, out);
+                }
+                // zero-width item: only anchors and Looks are safe to skip
+                match it {
+                    Node::At(_) | Node::Look { .. } | Node::Empty => continue,
+                    // zero-width but start-undecidable shapes: give up
+                    _ => return false,
+                }
+            }
+            // all-zero-width seq (e.g. ^$): matches at pos with any char?
+            // ^ alone matches (empty match) — set is undecidable.
+            false
+        }
+        Node::Alt(branches) => {
+            for b in branches {
+                if !first_cp_of(b, flags, out) {
+                    return false;
+                }
+                if out.len() > MAX_SET {
+                    return false;
+                }
+            }
+            true
+        }
+        Node::Group { body, .. } | Node::AtomicGroup(body) => first_cp_of(body, flags, out),
+        // Repeat with min=0 matches empty at pos — any char can follow a
+        // non-match... the FIRST-CP of a zero-min repeat is undecidable
+        // (the match may be empty). min>=1 requires the body head.
+        Node::Repeat { min, body, .. } => {
+            if *min == 0 {
+                false
+            } else {
+                first_cp_of(body, flags, out)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Closed-set head extraction. Negated sets and open classes (Digit/Word/
+/// Space and their complements) are rejected: the complement of a closed
+/// enumeration is not enumerable here and open classes approach "any char".
+fn set_first(set: &CharSet, flags: u32, out: &mut Vec<u32>) -> bool {
+    const MAX_SET: usize = 512;
+    if set.negate {
+        return false;
+    }
+    for item in &set.items {
+        match item {
+            SetItem::Literal(v) => {
+                if !out.contains(v) {
+                    out.push(*v);
+                }
+            }
+            SetItem::LiteralIgnore(v) => {
+                for v2 in [*v]
+                    .iter()
+                    .copied()
+                    .chain(extra_cases(*v).iter().copied())
+                    .collect::<Vec<u32>>()
+                {
+                    if !out.contains(&v2) {
+                        out.push(v2);
+                    }
+                }
+            }
+            SetItem::Range(lo, hi) => {
+                // Bound enumeration: a huge range is useless as a set
+                if hi.saturating_sub(*lo) > MAX_SET as u32 {
+                    return false;
+                }
+                for c in *lo..=*hi {
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+            }
+            SetItem::RangeIgnore(lo, hi) => {
+                if hi.saturating_sub(*lo) > MAX_SET as u32 {
+                    return false;
+                }
+                for c in *lo..=*hi {
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                    // extra-case partners of range members can also match
+                    for x in extra_cases(c) {
+                        if !out.contains(x) {
+                            out.push(*x);
+                        }
+                    }
+                }
+            }
+            // open classes: undecidable as an enumeration
+            SetItem::Digit
+            | SetItem::NotDigit
+            | SetItem::Space
+            | SetItem::NotSpace
+            | SetItem::Word
+            | SetItem::NotWord => return false,
+        }
+        if out.len() > MAX_SET {
+            return false;
+        }
+    }
+    true
+}
+
+/// gh #431: IGNORECASE-aware first-set assembly. A literal branch can match
+/// on ANY case variant of its literal under IGNORECASE (uni_case_eq consults
+/// extra_cases both directions), so collect the closure. Folds under both
+/// flag regimes; called once at compile end.
+fn compute_first_set(root: &Node, flags: u32) -> Option<Vec<u32>> {
+    // gh #431 soundness guard: under IGNORECASE the engine folds the SUBJECT
+    // (lower_cp(t) compared against the lowered literal), so a match can
+    // start on any case variant of a literal — enumerating that closure is
+    // not fully sound with the _casefix table (re_differential casefold_edge
+    // proved it: prefilter ['k'] skipped the subject 'K'). Patterns compiled
+    // with re.I get NO prefilter; the libc_ver scan pattern is ASCII-only,
+    // so the gh #431 shape keeps the full skip benefit.
+    if flags & F_IGNORECASE != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    if first_cp_of(root, flags, &mut out) && !out.is_empty() {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -1550,6 +1738,8 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         .filter_map(|(idx, name)| name.clone().map(|n| (n, idx)))
         .collect();
     let (min_w, _) = width_of(&root);
+    // gh #431: unanchored-search prefilter (see Compiled::first_set).
+    let first_set = compute_first_set(&root, flags);
     Ok(Compiled {
         pattern: pattern.to_vec(),
         flags,
@@ -1559,6 +1749,7 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         grouporder,
         indexgroup,
         min_width: min_w,
+        first_set,
     })
 }
 
@@ -2140,9 +2331,31 @@ impl<'a> Matcher<'a> {
         end: usize,
         anchored_start: bool,
         ngroups: usize,
+        prefilter: Option<&[u32]>,
     ) -> Result<Option<MatchResult>, crate::Flow> {
         let mut start = from;
         loop {
+            // gh #431: skip start positions whose first char cannot begin a
+            // match (compile-time first-set prefilter; None = try all).
+            // ANCHORED calls (match/fullmatch) must attempt exactly `from`:
+            // the skip loop would move the anchor (re_differential lookbehind:
+            // re.match(r'(?<=a)b','ab') — the anchor at 0 fails, and skipping
+            // to the 'b' at pos 1 answered a match CPython never attempts).
+            // For anchored calls the set only prunes the single attempt.
+            if let Some(first) = prefilter {
+                if anchored_start {
+                    if start < end && !first.contains(&self.text[start]) {
+                        return Ok(None);
+                    }
+                } else {
+                    while start < end && !first.contains(&self.text[start]) {
+                        start += 1;
+                    }
+                    if start >= end {
+                        return Ok(None);
+                    }
+                }
+            }
             let mut groups = Groups::new(ngroups);
             let mut result_end: Option<usize> = None;
             {
@@ -2473,10 +2686,57 @@ fn match_repr(mb: &MatchBox) -> String {
     // &[u32]); mb.text is WTF-8 bytes. Slice by code point, never by byte
     // (issue #59: a surrogate is 3 WTF-8 bytes; RF-1: byte slicing panicked
     // on multibyte subjects, e.g. re.search('b', 'ääb')).
-    let cps = code_points(&mb.text);
-    let end = mb.result.end.min(cps.len());
-    let start = mb.result.start.min(end);
-    let matched = wtf8_of(&cps[start..end]);
+    // gh #431: decode ONLY the matched span's bytes when the span is pure
+    // ASCII (code point == byte there) — the full-subject decode cost is
+    // O(window) per mint, and the vendored libc_ver scan mints ~9.5M Match
+    // objects whose repr is never read. The span-slice keeps repr output
+    // byte-identical; non-ASCII spans fall back to the full decode.
+    let span_bytes = {
+        // byte offset of code-point index: ASCII-prefixed scan over text
+        // (subjects here are bytes-latin1 or str WTF-8; count chars cheaply
+        // up to start by walking UTF-8 lead bytes).
+        let mut cp = 0usize;
+        let mut i = 0usize;
+        let bytes = mb.text.as_slice();
+        let target_start = mb.result.start;
+        let target_end = mb.result.end;
+        let mut byte_start = 0usize;
+        let mut byte_end = bytes.len();
+        while i < bytes.len() && cp < target_end {
+            if cp == target_start {
+                byte_start = i;
+            }
+            let b = bytes[i];
+            let w = if b < 0x80 {
+                1
+            } else if b >> 5 == 0b110 {
+                2
+            } else if b >> 4 == 0b1110 {
+                3
+            } else if b >> 3 == 0b11110 {
+                4
+            } else {
+                // WTF-8 surrogate encoding is 3 bytes (ED A0-BF ..); treat
+                // any other lead as 1 to stay in bounds.
+                1
+            };
+            i += w;
+            cp += 1;
+        }
+        byte_end = i.min(bytes.len());
+        if byte_start > byte_end {
+            byte_start = byte_end;
+        }
+        bytes[byte_start..byte_end].to_vec()
+    };
+    let matched = if span_bytes.is_ascii() {
+        span_bytes
+    } else {
+        let cps = code_points(&mb.text);
+        let end = mb.result.end.min(cps.len());
+        let start = mb.result.start.min(end);
+        wtf8_of(&cps[start..end])
+    };
     format!(
         "<re.Match object; span=({}, {}), match={}>",
         mb.result.start,
@@ -2510,7 +2770,14 @@ pub(crate) fn pat_exec(
     };
     let anchored = method == "match" || method == "fullmatch";
     let start = pos.min(end);
-    let r = m.run(&c.root, start, end, anchored, c.groups)?;
+    let r = m.run(
+        &c.root,
+        start,
+        end,
+        anchored,
+        c.groups,
+        c.first_set.as_deref(),
+    )?;
     if let Some(mut res) = r {
         if method == "fullmatch" && res.end != end {
             // retry: backtracking should reach full width; our CPS returns
@@ -2529,7 +2796,7 @@ pub(crate) fn pat_exec(
                 flags: c.flags,
                 steps: Cell::new(0),
             };
-            match m2.run(&wrapped, start, end, true, c.groups)? {
+            match m2.run(&wrapped, start, end, true, c.groups, None)? {
                 Some(res2) => res = res2,
                 None => return Ok(None),
             }
@@ -2553,6 +2820,10 @@ pub(crate) fn match_object(mb: Arc<MatchBox>) -> Value {
     // only mint path; GIL protocol = single-threaded here).
     LAST_MATCH_PIN.with(|c| *c.borrow_mut() = Some(std::sync::Arc::downgrade(&o)));
     let key = compiled_identity(&o);
+    // gh #431: repr stays EAGER (byte-exact repr(m) contract with the
+    // re_differential suite) but match_repr now decodes only the matched
+    // span, not the whole subject window — the vendored libc_ver scan mints
+    // millions of Match objects whose repr is never read.
     let repr = match_repr(&mb);
     match_table_insert(key, mb);
     *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(repr);
@@ -2841,7 +3112,14 @@ pub(crate) fn pat_sub(
         if count > 0 && n >= count {
             break;
         }
-        let r = m.run(&c.root, pos, chars.len(), false, c.groups)?;
+        let r = m.run(
+            &c.root,
+            pos,
+            chars.len(),
+            false,
+            c.groups,
+            c.first_set.as_deref(),
+        )?;
         let res = match r {
             Some(r) => r,
             None => break,
@@ -2924,7 +3202,14 @@ pub(crate) fn pat_split(
         if maxsplit > 0 && n >= maxsplit {
             break;
         }
-        let r = m.run(&c.root, pos, chars.len(), false, c.groups)?;
+        let r = m.run(
+            &c.root,
+            pos,
+            chars.len(),
+            false,
+            c.groups,
+            c.first_set.as_deref(),
+        )?;
         let res = match r {
             Some(r) => r,
             None => break,
@@ -2970,7 +3255,14 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &[u8]) -> Result<Vec<Value>, crate:
     let mut out: Vec<Value> = Vec::new();
     let mut pos = 0usize;
     while pos <= chars.len() {
-        let r = m.run(&c.root, pos, chars.len(), false, c.groups)?;
+        let r = m.run(
+            &c.root,
+            pos,
+            chars.len(),
+            false,
+            c.groups,
+            c.first_set.as_deref(),
+        )?;
         let res = match r {
             Some(r) => r,
             None => break,
@@ -3050,6 +3342,7 @@ pub(crate) fn run_from(
         m.text.len(),
         false,
         pat.compiled.groups,
+        pat.compiled.first_set.as_deref(),
     )
 }
 

@@ -4699,11 +4699,29 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
         // (1 byte == 1 code point) so the code-point engine matches byte
         // values; group text renders as str — callers that need bytes
         // re-encode (vendored tokenize.py find_cookie handles this).
-        Value::Bytes(b) => Ok(b
-            .iter()
-            .map(|&c| c as char)
-            .collect::<String>()
-            .into_bytes()),
+        // gh #431: the old path built a Rust String via
+        // iter().map(as char).collect() — a per-byte char conversion AND a
+        // String realloc; on a 16KB window that alone is ~0.64ms, which
+        // multiplied by the vendored libc_ver scan (9.5M window-search
+        // calls over our 100MB binary) was the 240s ubuntu fence kill.
+        // The code-point view here needs: byte b < 0x80 -> cp b (1 WTF-8
+        // byte, unchanged); b >= 0x80 -> cp b (2 WTF-8 bytes C2/DF-prefixed
+        // per the latin-1 contract). Direct widening, no String hop.
+        Value::Bytes(b) => {
+            let src: &[u8] = b;
+            let n_ascii = src.iter().filter(|&&c| c < 0x80).count();
+            let mut out = Vec::with_capacity(src.len() + (src.len() - n_ascii));
+            for &c in src {
+                if c < 0x80 {
+                    out.push(c);
+                } else {
+                    // U+0080..U+00FF: 2-byte UTF-8/WTF-8 encoding
+                    out.push(0xC0 | (c >> 6));
+                    out.push(0x80 | (c & 0x3F));
+                }
+            }
+            Ok(out)
+        }
         // gh #277: a str-SUBCLASS instance IS a str for the re engine —
         // configparser's _Line(str) flows straight into
         // NONSPACECRE.search(line). Contribute the __ap_str__ payload
@@ -29023,6 +29041,28 @@ fn stream_parts(v: &Value) -> Result<(Vec<u8>, usize, Option<String>), Flow> {
     Err(raise("SystemError", "bad stream"))
 }
 
+/// gh #431: borrow-view variant of stream_parts for read-path hot loops —
+/// clones only (pos, encoding) and keeps the payload as an Arc reference.
+/// A chunked reader over a large file pays O(1) per read instead of
+/// O(remaining-filesize) full-payload copies (platform.libc_ver over our
+/// ~100MB binary: 6400 reads x whole-file clone = the 240s fence kill).
+fn stream_parts_ref<'a>(v: &'a Value) -> Result<(std::sync::Arc<Vec<u8>>, usize), Flow> {
+    if let Value::Obj(o) = v {
+        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let data = match attrs.get(&s("<buf>")) {
+            Some(Value::Bytes(b)) => b.clone(),
+            _ => std::sync::Arc::new(Vec::new()),
+        };
+        let pos = attrs
+            .get(&s("<pos>"))
+            .map(|v| as_int_i64(&v))
+            .transpose()?
+            .unwrap_or(0) as usize;
+        return Ok((data, pos));
+    }
+    Err(raise("SystemError", "bad stream"))
+}
+
 fn stream_set_pos(v: &Value, pos: usize) {
     if let Value::Obj(o) = v {
         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -29545,6 +29585,14 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             if mode.contains('+') {
                                 let _ = attrs.set(s("<path>"), s(path.clone()));
                             }
+                            // gh #431 NOTE: path-open streams deliberately do
+                            // NOT get <fdlazy>: the seed buffer holds the whole
+                            // file while the fd offset sits at 0, which breaks
+                            // the fdlazy fill invariant (buf must contain
+                            // exactly the fd bytes before its OS offset). The
+                            // read arm serves these streams entirely from the
+                            // seed buffer via a borrow (no full-payload clone
+                            // per read), so no lazy fill is needed.
                         }
                     }
                 }
@@ -29599,17 +29647,17 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                                     while fd_stream_fill(o) > 0 {}
                                 }
                                 Some(want) => {
-                                    let target = {
-                                        let attrs =
-                                            o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                                        let pos = attrs
-                                            .get(&s("<pos>"))
-                                            .and_then(|x| as_int_i64(&x).ok())
-                                            .unwrap_or(0)
-                                            as usize;
-                                        pos + want
-                                    };
-                                    fd_stream_fill_until(o, |data, pos| data.len() < target);
+                                    // gh #431: with consume-mode compaction the
+                                    // buffer may be REBASED between fills (pos
+                                    // reset to 0 when the suffix moves to the
+                                    // front), so the fill target is recomputed
+                                    // from the live (data,pos) each iteration
+                                    // instead of a stale absolute target.
+                                    if let Value::Obj(o2) = &v {
+                                        fd_stream_fill_until(o2, |data, pos| {
+                                            pos + want > data.len()
+                                        });
+                                    }
                                 }
                             }
                         } else {
@@ -29618,7 +29666,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         }
                     }
                 }
-                let (data, pos, _) = stream_parts(v)?;
+                let (data, pos) = stream_parts_ref(v)?;
                 if name == "read" {
                     let n = args.get(1).map(as_int_i64).transpose()?;
                     let out = match n {

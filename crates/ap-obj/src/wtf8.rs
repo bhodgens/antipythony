@@ -189,6 +189,15 @@ pub fn decode_at(b: &[u8], i: usize) -> Option<(u32, usize)> {
 /// surrogate payload simply falls through to the byte walk).
 pub fn code_points(b: impl AsRef<[u8]>) -> Vec<u32> {
     let b = b.as_ref();
+    // gh #431: pure-ASCII fast path — every byte IS its code point, and the
+    // bulk path (from_utf8().chars().map().collect()) pays a UTF-8 validation
+    // pass PLUS a per-char iterator hop (~40ns/byte measured; the re face
+    // decodes every subject window, so libc_ver's chunk scan over a 100MB
+    // binary spends 0.65ms per 16KB window in decode alone). An ASCII prefix
+    // check is one branch; u32::from is one widening copy.
+    if b.is_ascii() {
+        return b.iter().map(|&c| c as u32).collect();
+    }
     if let Ok(s) = std::str::from_utf8(b) {
         return s.chars().map(|c| c as u32).collect();
     }
