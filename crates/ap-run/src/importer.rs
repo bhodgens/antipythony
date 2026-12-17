@@ -578,6 +578,16 @@ fn find_on_path(name: &str) -> Option<Found> {
                 file: file.to_string_lossy().into_owned(),
             });
         }
+        // gh #444: bare-file extension candidates at the path root
+        // (<dir>/<name>.so — the build-ext / wheel layout). find_submodule
+        // already had this arm (T5-R2); the TOP-LEVEL finder was missing
+        // it, so a .so living directly on a sys.path entry never reached
+        // the Found::Extension dlopen route and died as ModuleNotFoundError.
+        if let Some(f) = extension_candidate(bp, name) {
+            return Some(Found::Extension {
+                file: f.to_string_lossy().into_owned(),
+            });
+        }
     }
     // Leaf tier1-linecache: standalone-binary arm — no sys.path entry served
     // the face and the vendored tree is absent, so the embedded store answers
