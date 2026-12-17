@@ -178,7 +178,7 @@ byte-exact battery covering regression.
 | 09-s2-capsule-structseq | COMPLETE (branch) | af1e972d | slices B+C landed (N-D fills, IsContiguous table, tokens; UnnamedNamedTuple survey-claim corrected); residuals -> gh #460/#461 |
 | NEW: 444-pyinit | COMPLETE (branch) | 710c06fe | landed; 10/0 + truth table; torch graft NOT needed (named pybind stop = T5 chain end-state this campaign, #455-adjacent) |
 | NEW: 454-kwarg | COMPLETE (branch) | 82e1e7a2 | restored from e4914d55 shape; echo-back pin 9/0 first-hand; C-side validator route viable |
-| 10-integration | PENDING | - | after sl-regr/463/451/460/ciwire land |
+| 10-integration | IN_PROGRESS | 3f64bb2a base | sl-int10 lane running full battery at tip (T3/T4/T5 gates, suites, ce-s1 battery, corpus) + green-up commit landed (fmt + ratchet); merge to main per merge-plan on GO |
 
 ## Integration Test Plan
 
