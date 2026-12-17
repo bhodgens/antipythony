@@ -22342,6 +22342,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         && !matches!(
             name,
             "__class__" | "__dict__" | "__doc__" | "__new__"
+            // gh #464: NoneType carries NO typing-protocol surface in
+            // CPython (dir(None) has no __orig_bases__/__bases__/
+            // __parameters__) — serving the virtual marker made
+            // pydantic's get_bases-style scans (getattr(tp,
+            // "__orig_bases__") over every MRO entry, None-typed
+            // placeholders included) read a truthy builtin instead of
+            // falling to the AttributeError default, poisoning the
+            // base walk.
+            | "__orig_bases__" | "__bases__" | "__parameters__"
                 // A-1 fix (attrs _create_slots_class): getattr(item,
                 // "__closure__", None) over the class dict hits a None value
                 // (an erased cell slot); CPython raises AttributeError so the
