@@ -5948,3 +5948,11 @@ upstream_sha256 = ""
 deviated_sha256 = "235ac04794e6237d9b32aba5571776867adeda06dffe419d794374b91faa2e91"
 note = "antipythony shim with no CPython counterpart (zope.interface is third-party): minimal InterfaceClass/SpecificationBase token surface backing the advisory-only zope shim (4b228b8)."
 
+
+[[file]]
+path = "stringprep.py"
+upstream_path = "stringprep.py"
+status = "pristine"
+upstream_sha256 = "60b6c83581093029312efb6670b11c540090b3f78bcf72264467b494f02f21a5"
+deviated_sha256 = "60b6c83581093029312efb6670b11c540090b3f78bcf72264467b494f02f21a5"
+note = ""

@@ -4047,6 +4047,57 @@ fn fallback_decode(b: &[u8], codec: &str, errors: &str) -> Result<Value, Excepti
         Err(_) => Err(unknown()),
     }
 }
+/// gh #427 follow-up: str.encode of a codec the native arms don't know
+/// (punycode — encodings/idna.py's ToASCII calls label.encode("punycode")).
+/// Mirror of fallback_decode: consult the codec registry (the vendored
+/// encodings/punycode.py face) and call its CodecInfo.encode.
+fn fallback_encode(text: &[u8], codec: &str, errors: &str) -> Result<Value, ExceptionValue> {
+    let unknown = || ExceptionValue::msg("LookupError", format!("unknown encoding: {}", codec));
+    let interp = crate::interp::current_interp_handle();
+    let codecs_v = match crate::importer::import_module(&interp, "codecs") {
+        Ok(v) => v,
+        Err(Flow::Raise(e)) => return Err(e),
+        Err(_) => return Err(unknown()),
+    };
+    let lookup = crate::interp::attr_get_public(&interp, &codecs_v, "lookup")
+        .ok()
+        .flatten()
+        .ok_or_else(unknown)?;
+    let info = match crate::interp::call_value_pub(
+        &interp,
+        &lookup,
+        &[Value::Str(PyString::new(codec))],
+        &[],
+    ) {
+        Ok(v) => v,
+        Err(Flow::Raise(e)) => return Err(e),
+        Err(_) => return Err(unknown()),
+    };
+    let enc = crate::interp::attr_get_public(&interp, &info, "encode")
+        .ok()
+        .flatten()
+        .ok_or_else(unknown)?;
+    match crate::interp::call_value_pub(
+        &interp,
+        &enc,
+        &[
+            Value::Str(PyString::from_wtf8(text.to_vec())),
+            Value::Str(PyString::new(errors)),
+        ],
+        &[],
+    ) {
+        Ok(r) => {
+            // CodecInfo.encode returns (bytes, consumed).
+            match &r {
+                Value::Tuple(t) if t.0.len() == 2 => Ok(t.0[0].clone()),
+                other => Ok(other.clone()),
+            }
+        }
+        Err(Flow::Raise(e)) => Err(e),
+        Err(_) => Err(unknown()),
+    }
+}
+
 /// str.encode(codec) — lives here (method surface) not in builtins.
 ///
 /// B2/F1 step 11: `s` is WTF-8 BYTES (a lone surrogate is one code point),
@@ -4138,7 +4189,13 @@ pub fn encode_str(s: &[u8], codec: &str) -> MResult {
                 };
             }
             let _ = other;
-            Err(raise("LookupError", format!("unknown encoding: {other}")))
+            // gh #427 follow-up: unknown-to-native codecs fall back to the
+            // codec registry (vendored encodings/ faces) like bytes.decode's
+            // W113 fallback — punycode must resolve, not LookupError.
+            match fallback_encode(s, other, "strict") {
+                Ok(v) => Ok(v),
+                Err(e) => Err(Flow::Raise(e)),
+            }
         }
     }
 }

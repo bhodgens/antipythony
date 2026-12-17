@@ -4264,6 +4264,9 @@ fn build_unicodedata(_i: &crate::frame::Interpreter) -> Value {
             "name",
             "lookup",
             "category",
+            // gh #427 follow-up: stringprep.py calls
+            // ucd_3_2_0.normalize("NFKC", ...) (map_table_b2/b3)
+            "normalize",
             "bidirectional",
             "combining",
             "mirrored",
@@ -4273,8 +4276,18 @@ fn build_unicodedata(_i: &crate::frame::Interpreter) -> Value {
             "decimal",
             "numeric",
         ] {
-            let _ = ucd_attrs.set(s(f), marker("unicodedata.ucd_3_2_0"));
+            // gh #427 follow-up: per-fn marker names — the attr CALL
+            // dispatches by the marker name (stringprep.py calls
+            // unicodedata.ucd_3_2_0.category/normalize/bidirectional);
+            // the old shared "unicodedata.ucd_3_2_0" marker raised
+            // NameError on every call.
+            let _ = ucd_attrs.set(s(f), marker(&format!("unicodedata.{f}")));
         }
+        // gh #427 follow-up: stringprep.py's module body runs
+        // `assert unicodedata.ucd_3_2_0.unidata_version == '3.2.0'` (and the
+        // vendored encodings/idna.py imports stringprep) — the attr must
+        // exist on the UCD singleton or the import face dies mid-file.
+        let _ = ucd_attrs.set(s("unidata_version"), s("3.2.0"));
     }
     let _ = ns.set(s("ucd_3_2_0"), Value::Obj(ucd));
     let _ = ns.set(s("UCD"), s("<class 'unicodedata.UCD'>"));
@@ -30944,6 +30957,15 @@ pub fn call_native(
         "hashlib" => call_hashlib(fname, args, kwargs),
         // gh #290: the _hashlib/_hmac C-accel faces.
         "_hashlib" => call__hashlib(fname, args, kwargs),
+        // gh #427: `_operator._compare_digest` rides the same C-pair
+        // dispatch as _hashlib's (the oracle kwargs text differs —
+        // `_operator.compare_digest()` vs `_hashlib.compare_digest()`).
+        "_operator" if fname == "_compare_digest" => Some(compare_digest_dispatch(
+            "_operator",
+            "_compare_digest",
+            args,
+            kwargs,
+        )),
         "_hmac" => call__hmac(fname, args, kwargs),
         // gh #290: hmacobj_HASH bound-method markers (digest/hexdigest/
         // update/copy) minted by native_attr's hmacobj arm — the receiver
@@ -31554,48 +31576,134 @@ fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
 /// (digest/hexdigest/update/copy recompute per call — RFC 2104 over the
 /// accumulated message), and compare_digest rides CPython's dialects
 /// (non-ASCII str -> TypeError; length mismatch -> False).
+/// gh #427: the compare_digest type/arity-error band, byte-exact vs the
+/// CPython 3.14.7 oracle (`_hashlib.compare_digest` / `_operator._compare_digest`
+/// C pair — secrets/hmac ride the _hashlib re-export). The oracle's bands,
+/// verified live:
+///   * arity:        "compare_digest expected 2 arguments, got <n>" (no parens)
+///   * kwargs:       "<mod>.compare_digest() takes no keyword arguments"
+///   * non-ASCII str:"comparing strings with non-ASCII characters is not supported"
+///   * str vs buffer:"a bytes-like object is required, not 'str'"
+///   * buffer vs non-buffer (no str): "a bytes-like object is required, not '<t>'"
+///   * otherwise (no buffer): "unsupported operand types(s) or combination of types:
+///     '<ta>' and '<tb>'" (CPython's _operator typo `types(s)` is IN the oracle)
+/// `oracle_mod` is the module prefix the ORACLE reports for kwargs
+/// rejections ("_hashlib" for the secrets/hmac path, "_operator" for the
+/// operator face); `arity_name` is the fn name the oracle's ARITY text
+/// spells ("compare_digest" on _hashlib, "_compare_digest" on _operator).
+pub fn compare_digest_dispatch(
+    oracle_mod: &str,
+    arity_name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> BResult {
+    if !kwargs.is_empty() {
+        return Err(raise(
+            "TypeError",
+            format!("{oracle_mod}.{arity_name}() takes no keyword arguments"),
+        ));
+    }
+    if args.len() != 2 {
+        return Err(raise(
+            "TypeError",
+            format!("{arity_name} expected 2 arguments, got {}", args.len()),
+        ));
+    }
+    let a = &args[0];
+    let b = &args[1];
+    // Buffer extraction: bytes, opaque bytearray, opaque memoryview.
+    let buf = |v: &Value| -> Option<Vec<u8>> {
+        match v {
+            Value::Bytes(by) => Some(by.as_ref().clone()),
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+                bytearray_state(v).ok()
+            }
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
+                let st = crate::buffers::mv_state(v).ok()?;
+                if st.released {
+                    return None;
+                }
+                let start = st.start.max(0) as usize;
+                let end = (start + st.len.max(0) as usize).min(st.data.len());
+                Some(st.data[start..end].to_vec())
+            }
+            _ => None,
+        }
+    };
+    let a_str = matches!(a, Value::Str(_));
+    let b_str = matches!(b, Value::Str(_));
+    let a_buf = buf(a);
+    let b_buf = buf(b);
+    if a_str || b_str {
+        // CPython accepts the str/str form ONLY when both sides are ASCII
+        // (the timing-safe memcmp is over the encoded bytes); a str paired
+        // with a buffer is the bytes-like band, a str paired with any other
+        // non-buffer kind is the operand band with types in ARG ORDER.
+        if a_str && b_str {
+            let (Value::Str(x), Value::Str(y)) = (a, b) else {
+                unreachable!("both str checked above")
+            };
+            if !x.as_str().chars().all(|c| (c as u32) < 128)
+                || !y.as_str().chars().all(|c| (c as u32) < 128)
+            {
+                return Err(raise(
+                    "TypeError",
+                    "comparing strings with non-ASCII characters is not supported",
+                ));
+            }
+            return Ok(Value::Bool(x.as_str().as_bytes() == y.as_str().as_bytes()));
+        }
+        let other_is_buf = if a_str {
+            b_buf.is_some()
+        } else {
+            a_buf.is_some()
+        };
+        if other_is_buf {
+            return Err(raise(
+                "TypeError",
+                "a bytes-like object is required, not 'str'",
+            ));
+        }
+        return Err(raise(
+            "TypeError",
+            format!(
+                "unsupported operand types(s) or combination of types: '{}' and '{}'",
+                a.type_name(),
+                b.type_name()
+            ),
+        ));
+    }
+    let a_is_buf = a_buf.is_some();
+    let b_is_buf = b_buf.is_some();
+    match (a_buf, b_buf) {
+        (Some(x), Some(y)) => Ok(Value::Bool(x == y)),
+        // Exactly one buffer + one non-buffer (no str): the bytes-like band
+        // names the NON-buffer side. Neither a buffer: operand band.
+        (Some(_), None) | (None, Some(_)) => {
+            let ta = a.type_name();
+            let tname = if a_is_buf { b.type_name() } else { ta.clone() };
+            let shown = if a_is_buf { tname } else { ta };
+            Err(raise(
+                "TypeError",
+                format!("a bytes-like object is required, not '{shown}'"),
+            ))
+        }
+        (None, None) => Err(raise(
+            "TypeError",
+            format!(
+                "unsupported operand types(s) or combination of types: '{}' and '{}'",
+                a.type_name(),
+                b.type_name()
+            ),
+        )),
+    }
+}
+
 pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = (|| -> BResult {
         match fname {
             "compare_digest" => {
-                let a = required(args, "compare_digest")?;
-                let b = args.get(1).ok_or_else(|| {
-                    raise("TypeError", "compare_digest() expected exactly 2 arguments")
-                })?;
-                match (a, b) {
-                    (Value::Str(x), Value::Str(y)) => {
-                        if !x.as_str().chars().all(|c| (c as u32) < 128)
-                            || !y.as_str().chars().all(|c| (c as u32) < 128)
-                        {
-                            return Err(raise(
-                                "TypeError",
-                                "comparing strings with non-ASCII characters is not supported",
-                            ));
-                        }
-                        let xb = x.as_str().as_bytes();
-                        let yb = y.as_str().as_bytes();
-                        Ok(Value::Bool(xb == yb))
-                    }
-                    // gh #290: CPython's _hashlib.compare_digest mixed-type
-                    // dialect — the str side renders as the rejected arg
-                    // ("a bytes-like object is required, not 'str'").
-                    (Value::Str(_), _) | (_, Value::Str(_)) => {
-                        let tn = match (a, b) {
-                            (Value::Str(_), _) => "str",
-                            (_, Value::Str(_)) => "str",
-                            _ => "str",
-                        };
-                        Err(raise(
-                            "TypeError",
-                            format!("a bytes-like object is required, not '{}'", tn),
-                        ))
-                    }
-                    _ => {
-                        let xb = bytes_arg(a)?;
-                        let yb = bytes_arg(b)?;
-                        Ok(Value::Bool(xb == yb))
-                    }
-                }
+                compare_digest_dispatch("_hashlib", "compare_digest", args, _kwargs)
             }
             "openssl_md5" | "openssl_sha1" | "openssl_sha224" | "openssl_sha256"
             | "openssl_sha384" | "openssl_sha512" | "openssl_sha3_224" | "openssl_sha3_256"
