@@ -10513,23 +10513,72 @@ pub fn builtin_eval(interp: &Interpreter, args: &[Value]) -> crate::EvalResult {
         Some(v) => v,
         None => return Err(raise("SyntaxError", "invalid syntax")),
     };
-    // W111: eval(source, globals[, locals]) — ForwardRef.evaluate passes the
-    // caller's namespace. v0 note: explicit namespaces are folded into
-    // interp.globals (same documented shape as builtin_exec).
+    // W111 (gh #463): eval(source, globals[, locals]) — ForwardRef.evaluate
+    // passes the caller's namespace. The explicit-dict arm evaluates in a
+    // STRICT frame over the GIVEN globals (locals consulted first when
+    // given): names resolve locals -> given globals -> builtins, exactly like
+    // CPython. The old shape folded both dicts into interp.globals, which
+    // (a) leaked every namespace name into every later module-scope lookup
+    // process-wide and (b) made a forward-ref eval see imported-module
+    // classes (fastapi models.py 'Header' -> email.header.Header instead of
+    // NameError). Statement source still delegates to builtin_exec, which
+    // already honors explicit (globals, locals) without folding.
     if args.len() >= 2 {
-        if let Value::Dict(d) = &args[1] {
-            for (k, v) in d.items() {
-                let _ = interp.globals.set(k, v);
-            }
+        if let Some(Value::Dict(gd)) = args.get(1) {
+            let locals = match args.get(2) {
+                Some(Value::Dict(ld)) => Some(ld.clone()),
+                _ => None,
+            };
+            return crate::interp::eval_expr_in_ns(&interp.rc(), &expr, gd.clone(), locals);
         }
-        if let Some(Value::Dict(ld)) = args.get(2) {
-            for (k, v) in ld.items() {
-                let _ = interp.globals.set(k, v);
+    }
+    // gh #463 (caller-frame arm): 1-arg eval in CPython reads the CALLER
+    // FRAME's f_globals + f_locals. f_locals carries the frame's OWN bound
+    // locals — NOT free/cell vars (oracle p3b: a nested fn's
+    // eval('outer_local') raises NameError; locals() omits free vars too).
+    // Snapshot the innermost live python frame into a module-shaped eval
+    // frame: globals = the caller's defining globals, class_ns = bound
+    // plain locals + (class-body frames) the class namespace, consulted
+    // before globals. No caller frame (native context) keeps the
+    // module-over-interp.globals shape.
+    let caller_frame = interp
+        .py_frames
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .last()
+        .cloned();
+    let rc = interp.rc();
+    if let Some(cf) = caller_frame {
+        if !cf.is_module {
+            let snap = ap_obj::dict::PyDict::new();
+            if let Some(cns) = &cf.class_ns {
+                for (k, v) in cns.items() {
+                    let _ = snap.set(k, v);
+                }
             }
+            {
+                for (name, loc) in cf.locals.borrow().iter() {
+                    // OWN slots only: CellSlot (free/closure vars) stays out
+                    // — the oracle's f_locals excludes them for eval.
+                    if let crate::frame::Loc::Slot(cell) = loc {
+                        if let Some(v) = cell.borrow().clone() {
+                            let _ =
+                                snap.set(Value::Str(ap_obj::PyString::new(name.clone())), v);
+                        }
+                    }
+                }
+            }
+            let mut frame = crate::frame::Frame::new_module(cf.globals.clone());
+            if !snap.items().is_empty() {
+                frame.class_ns = Some(snap);
+            }
+            let frame = std::sync::Arc::new(frame);
+            let reg = crate::interp::interp_registry(&rc);
+            return crate::interp::eval_expr_pub_frame(&rc, &frame, &expr, &reg);
         }
     }
     // Evaluate in a module-shaped frame over interp.globals.
-    crate::interp::eval_expr_public(&interp.rc(), &expr)
+    crate::interp::eval_expr_public(&rc, &expr)
 }
 
 /// `exec(source[, globals[, locals]])` (04.01): statement execution over the
