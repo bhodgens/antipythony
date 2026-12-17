@@ -7240,6 +7240,22 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
         }
     }
     // Set algebra first (| & ^ - on sets/frozensets).
+    // gh #450: CPython 3.14 truth (live-probed): the RESULT TYPE of set
+    // algebra follows the LHS — set OP (set|frozenset) -> set,
+    // frozenset OP (set|frozenset) -> frozenset (nb_* slots return
+    // Py_NEWREF of the left operand's type). The old (Set,Set)->Set
+    // else Frozen rule mis-typed every mixed binary (set | frozenset
+    // came back a frozenset — the poison that made the later aug-assign
+    // rebind land on the frozen face), and the Sub arm's blanket Set
+    // broke frozenset - frozenset. LHS-type rule pins now live in
+    // tests/set_inplace_differential.rs.
+    let set_result_type = |a: &Value| -> fn(ap_obj::Gc<ap_obj::PySet>) -> Value {
+        if matches!(a, Value::Set(_)) {
+            Value::Set
+        } else {
+            Value::Frozen
+        }
+    };
     match (a, op, b) {
         (Value::Set(x) | Value::Frozen(x), BinOp::BitOr, Value::Set(y) | Value::Frozen(y)) => {
             let out = ap_obj::PySet::new();
@@ -7249,10 +7265,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             for e in y.iter() {
                 let _ = out.add(e);
             }
-            return Ok(match (a, b) {
-                (Value::Set(_), Value::Set(_)) => Value::Set(out),
-                _ => Value::Frozen(out),
-            });
+            return Ok(set_result_type(a)(out));
         }
         (Value::Set(x) | Value::Frozen(x), BinOp::BitAnd, Value::Set(y) | Value::Frozen(y)) => {
             let out = ap_obj::PySet::new();
@@ -7261,10 +7274,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                     let _ = out.add(e);
                 }
             }
-            return Ok(match (a, b) {
-                (Value::Set(_), Value::Set(_)) => Value::Set(out),
-                _ => Value::Frozen(out),
-            });
+            return Ok(set_result_type(a)(out));
         }
         (Value::Set(x) | Value::Frozen(x), BinOp::BitXor, Value::Set(y) | Value::Frozen(y)) => {
             let out = ap_obj::PySet::new();
@@ -7278,10 +7288,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                     let _ = out.add(e);
                 }
             }
-            return Ok(match (a, b) {
-                (Value::Set(_), Value::Set(_)) => Value::Set(out),
-                _ => Value::Frozen(out),
-            });
+            return Ok(set_result_type(a)(out));
         }
         (Value::Set(x) | Value::Frozen(x), BinOp::Sub, Value::Set(y) | Value::Frozen(y)) => {
             let out = ap_obj::PySet::new();
@@ -7290,7 +7297,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                     let _ = out.add(e);
                 }
             }
-            return Ok(Value::Set(out));
+            return Ok(set_result_type(a)(out));
         }
         // Issue #20 follow-up (T3 S2.5): set ops over dict_keys views —
         // pydantic's _config does `V2_REMOVED_KEYS & config_dict.keys()`
@@ -17370,28 +17377,140 @@ pub fn aug_binop_value(
             ),
         ));
     }
+    // gh #450 (S-03-26 family sweep): set/frozenset in-place ops.
+    // CPython 3.14 truth table (live-probed): a `set` LHS MUTATES its own
+    // storage and rebinds the SAME object (id stable — `__ior__` etc.
+    // return self); a `frozenset` LHS has no nb_inplace slots, so `|=`
+    // falls back to the binary `x | y` and rebinds a FRESH frozenset.
+    // The old path had only the binary arms: `x |= frozenset(...)`
+    // rebinded x to the mixed-binary result which the legacy (Set,Set)
+    // rule typed frozenset — poisoning the receiver so a later `x.add`
+    // died with SystemError 'bad receiver for pydict fn add'.
+    // Mutating in place (not just returning Set) also keeps aliases
+    // CPython-correct: `b = a; b |= y` updates a.
+    if matches!(op, BinOp::BitOr | BinOp::Sub | BinOp::BitAnd | BinOp::BitXor) {
+     if let Value::Set(dst) = cur {
+        // Snapshot RHS elements first (PySet::iter snapshots — x |= x
+        // stays safe; all reads complete before any write).
+        let rhs_items: Option<Vec<Value>> = match rhs {
+            Value::Set(s) | Value::Frozen(s) => Some(s.iter().collect()),
+            Value::Obj(bo) if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "dict_keys" => {
+                Some(view_keys(bo).iter().cloned().collect())
+            }
+            _ => None,
+        };
+        if let Some(items) = rhs_items {
+            match op {
+                BinOp::BitOr => {
+                    for e in items {
+                        let _ = dst.add(e);
+                    }
+                }
+                BinOp::Sub => {
+                    for e in &items {
+                        dst.pop_discard(e);
+                    }
+                }
+                BinOp::BitAnd => {
+                    let doomed: Vec<Value> = match rhs {
+                        Value::Set(s) | Value::Frozen(s) => dst
+                            .iter()
+                            .filter(|e| !s.contains(e).unwrap_or(false))
+                            .collect(),
+                        _ => dst
+                            .iter()
+                            .filter(|e| !items.iter().any(|k| ap_obj::dict::values_eq(e, k)))
+                            .collect(),
+                    };
+                    for e in doomed {
+                        dst.pop_discard(&e);
+                    }
+                }
+                BinOp::BitXor => {
+                    // symmetric difference: discard-when-present / add-when-absent
+                    for e in items {
+                        if dst.contains(&e).unwrap_or(false) {
+                            dst.pop_discard(&e);
+                        } else {
+                            let _ = dst.add(e);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Ok(cur.clone());
+        }
+        // unsupported RHS (list/str/dict/int): fall through so the generic
+        // path raises CPython's TypeError phrasing.
+     }
+    }
     // 02.03 in-place protocol (S-03-26): __iX__ first, falling back to the
     // full binary machinery; result REBINDS the target name.
     let interp2 = current_interp_for_bindings();
+    // gh #450: the error sym is the AUGSYMBOL form — CPython's in-place
+    // failure message is "unsupported operand type(s) for |=: ...", not
+    // the binary "|": (probed 3.14: `set() |= [2]`, `x += []`).
     let (iop, op_name, rop_name, sym) = match op {
-        BinOp::Add => ("__iadd__", "__add__", "__radd__", "+"),
-        BinOp::Sub => ("__isub__", "__sub__", "__rsub__", "-"),
-        BinOp::Mul => ("__imul__", "__mul__", "__rmul__", "*"),
-        BinOp::Div => ("__itruediv__", "__truediv__", "__rtruediv__", "/"),
-        BinOp::FloorDiv => ("__ifloordiv__", "__floordiv__", "__rfloordiv__", "//"),
-        BinOp::Mod => ("__imod__", "__mod__", "__rmod__", "%"),
-        BinOp::Pow => ("__ipow__", "__pow__", "__rpow__", "**"),
-        BinOp::MatMul => ("__imatmul__", "__matmul__", "__rmatmul__", "@"),
-        BinOp::LShift => ("__ilshift__", "__lshift__", "__rlshift__", "<<"),
-        BinOp::RShift => ("__irshift__", "__rshift__", "__rrshift__", ">>"),
-        BinOp::BitOr => ("__ior__", "__or__", "__ror__", "|"),
-        BinOp::BitXor => ("__ixor__", "__xor__", "__rxor__", "^"),
-        BinOp::BitAnd => ("__iand__", "__and__", "__rand__", "&"),
+        BinOp::Add => ("__iadd__", "__add__", "__radd__", "+="),
+        BinOp::Sub => ("__isub__", "__sub__", "__rsub__", "-="),
+        BinOp::Mul => ("__imul__", "__mul__", "__rmul__", "*="),
+        BinOp::Div => ("__itruediv__", "__truediv__", "__rtruediv__", "/="),
+        BinOp::FloorDiv => ("__ifloordiv__", "__floordiv__", "__rfloordiv__", "//="),
+        BinOp::Mod => ("__imod__", "__mod__", "__rmod__", "%="),
+        BinOp::Pow => ("__ipow__", "__pow__", "__rpow__", "**="),
+        BinOp::MatMul => ("__imatmul__", "__matmul__", "__rmatmul__", "@="),
+        BinOp::LShift => ("__ilshift__", "__lshift__", "__rlshift__", "<<="),
+        BinOp::RShift => ("__irshift__", "__rshift__", "__rrshift__", ">>="),
+        BinOp::BitOr => ("__ior__", "__or__", "__ror__", "|="),
+        BinOp::BitXor => ("__ixor__", "__xor__", "__rxor__", "^="),
+        BinOp::BitAnd => ("__iand__", "__and__", "__rand__", "&="),
     };
     match user_binop_inplace(&interp2, iop, op_name, rop_name, sym, cur, rhs) {
         Some(r) => r,
         None => eval_binop(cur, op, rhs),
     }
+    .map_err(|flow| {
+        // gh #450: when the in-place protocol fully falls back to the
+        // binary machinery (no __iX__/__X__/__rX__ slot — e.g. set |=
+        // list), CPython reports the AUGSYMBOL in the TypeError ("|=:"
+        // not "|:"). Rewrite only the operand-types message's symbol
+        // token; user-slot messages routed through user_binop already
+        // carry the aug sym from the tuple above.
+        let Flow::Raise(mut ev) = flow else {
+            return flow;
+        };
+        if ev.class == "TypeError" {
+            let aug = match op {
+                BinOp::Add => "+=",
+                BinOp::Sub => "-=",
+                BinOp::Mul => "*=",
+                BinOp::Div => "/=",
+                BinOp::FloorDiv => "//=",
+                BinOp::Mod => "%=",
+                BinOp::Pow => "**=",
+                BinOp::MatMul => "@=",
+                BinOp::LShift => "<<=",
+                BinOp::RShift => ">>=",
+                BinOp::BitOr => "|=",
+                BinOp::BitXor => "^=",
+                BinOp::BitAnd => "&=",
+            };
+            let bin = &aug[..aug.len() - 1];
+            let needle = format!("unsupported operand type(s) for {bin}: ");
+            if let Some(Value::Str(sv)) = ev.args.first() {
+                let msg = sv.as_str();
+                if let Some(pos) = msg.find(&needle) {
+                    let mut m = msg.to_string();
+                    m.replace_range(
+                        pos..pos + needle.len(),
+                        &format!("unsupported operand type(s) for {aug}: "),
+                    );
+                    ev.args[0] = Value::Str(PyString::new(m));
+                }
+            }
+        }
+        Flow::Raise(ev)
+    })
 }
 
 // ===========================================================================
@@ -17892,6 +18011,22 @@ fn user_binop_inplace(
     b: &Value,
 ) -> Option<EResult> {
     if let Some((f, _)) = crate::classes::special_lookup(interp, a, iop) {
+        // gh #450: for the builtin set family the C-level nb_inplace slots
+        // are intrinsic — the object-virtual dunder marker answers
+        // getattr(fs, "__ior__") on a frozenset where CPython's frozenset
+        // has NO in-place slot at all (probed 3.14: hasattr(frozenset,
+        // '__ior__') is False; the set family has only ior/isub/iand/ixor).
+        // Calling the marker made `fs |= x` return the receiver (identity
+        // True); CPython falls back to the binary x OP y and rebinds a
+        // FRESH frozenset. Skip the marker lookup for the set family: the
+        // mutating Set-LHS arm in aug_binop_value already handled the
+        // real-slot cases, and user_binop below gives the exact binary
+        // fallback semantics for Frozen LHS.
+        if matches!(a, Value::Set(_) | Value::Frozen(_))
+            && matches!(iop, "__ior__" | "__isub__" | "__iand__" | "__ixor__")
+        {
+            return user_binop(interp, op, rop, sym, a, b);
+        }
         let r = call_value(
             interp,
             &module_frame_pub(),
