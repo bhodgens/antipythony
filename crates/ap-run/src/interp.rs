@@ -13953,6 +13953,19 @@ fn call_type_ctor(
         }
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, name);
         *o.args.lock().unwrap_or_else(|p| p.into_inner()) = args.to_vec();
+        // gh #458: NameError('m', name='n') / UnboundLocalError(..., name=..)
+        // — CPython's NameError name= kwarg becomes the instance getset,
+        // NOT part of args (args stays ('m',), oracle-pinned). Park as an
+        // instance attr; the attr_get Exception arm reads attrs first.
+        if matches!(name, "NameError" | "UnboundLocalError") {
+            if let Some((_, nv)) = kwargs.iter().find(|(k, _)| k == "name") {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new("name")), nv.clone());
+            }
+        }
         // gh #41: CPython's OSError.__new__ applies the errno->subclass
         // dispatch table (exceptions.c get_oserror) at CONSTRUCTION: any
         // direct OSError(errno, ...) call with a mapped errno returns the
@@ -23116,6 +23129,40 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     "text" => return Ok(Some(Value::None)),
                     _ => {}
                 }
+            }
+            // gh #458: NameError instances carry CPython's `name` getset —
+            // the failing identifier ('SchemaOrBool' for an eval/exec miss,
+            // the name= constructor kwarg, None for a bare raise). Pydantic
+            // errors.PydanticUndefinedAnnotation.from_name_error reads
+            // e.name, so the T4 forward-ref wall needs this face. Read
+            // precedence: instance attrs (authoritative — written by the
+            // ctor faces for name= kwargs and by Python-level assignment)
+            // FIRST, then derive from the exact "name 'X' is not defined"
+            // args[0] our (and the JIT/bytecode tiers') lookup raise sites
+            // format, else None. UnboundLocalError NEVER derives (CPython
+            // leaves its .name None even for real unbound-local misses —
+            // pinned vs the 3.14.7 oracle).
+            if name == "name" && matches!(o.name.as_str(), "NameError" | "UnboundLocalError") {
+                if let Some(v) = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("name")))
+                {
+                    return Ok(Some(v));
+                }
+                if o.name == "NameError" {
+                    let args = o.args.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(Value::Str(sv)) = args.first() {
+                        let t = sv.as_str_opt().unwrap_or_default();
+                        if let Some(rest) = t.strip_prefix("name '") {
+                            if let Some(id) = rest.strip_suffix("' is not defined") {
+                                return Ok(Some(Value::Str(PyString::new(id.to_string()))));
+                            }
+                        }
+                    }
+                }
+                return Ok(Some(Value::None));
             }
             if let Some(v) = builtins_modules::exception_attr(&o.name, name) {
                 return Ok(Some(v));

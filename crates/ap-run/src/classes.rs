@@ -4573,6 +4573,46 @@ fn instance_attr(
     {
         return Ok(v);
     }
+    // gh #458: NameError-family instances (UserInstance flavor — Python-level
+    // construction and raise through the class table) answer the `name`
+    // getset: an explicit attr/ctor-kwarg already returned above; otherwise
+    // derive from the exact "name 'X' is not defined" args[0] the lookup
+    // raise sites format (None for UnboundLocalError — CPython keeps its
+    // .name None on real unbound-local misses, oracle-pinned 3.14.7 — and
+    // for bare raises whose args[0] isn't the lookup form).
+    if name == "name" && t.flags.is_exception && exc_mro_has_nameerror(t) {
+        // A real `name` on the class MRO (user `class E(NameError): name =
+        // 'x'` — CPython MRO lookup finds the class attr before the parent
+        // getset) wins over the derived face.
+        if t.lookup_with_owner("name").is_none() {
+            let argvals: Vec<Value> = match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("args")))
+            {
+                Some(Value::Tuple(tp)) => tp.0.clone(),
+                _ => o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            };
+            if !t
+                .mro
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|m| m.name == "UnboundLocalError")
+            {
+                if let Some(Value::Str(sv)) = argvals.first() {
+                    let s = sv.as_str_opt().unwrap_or_default();
+                    if let Some(rest) = s.strip_prefix("name '") {
+                        if let Some(id) = rest.strip_suffix("' is not defined") {
+                            return Ok(Value::Str(PyString::new(id.to_string())));
+                        }
+                    }
+                }
+            }
+            return Ok(Value::None);
+        }
+    }
     // 3. Non-data descriptor / plain class attribute. Plain functions bind
     // as methods with the runtime instance (S-03-21/30: type(self) binding);
     // the DEFINING class rides the binding (zero-arg super start, S-03-18).
@@ -6667,6 +6707,21 @@ pub fn instantiate(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .set(Value::Str(PyString::new("args")), argv);
+            // gh #458: NameError/UnboundLocalError accept the structured
+            // `name=` keyword (CPython NameError(name='x') getset). Park it
+            // as an instance attr so the read faces (instance_attr here,
+            // attr_get's Exception arm in interp.rs) answer e.name; CPython
+            // does NOT fold it into args (NameError('m', name='n').args ==
+            // ('m',) — oracle-pinned).
+            if crate::classes::exc_mro_has_nameerror(t) {
+                if let Some((_, nv)) = kwargs.iter().find(|(k, _)| k == "name") {
+                    let _ = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("name")), nv.clone());
+                }
+            }
             *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
             // CPython: BaseExceptionGroup(...) with all-Exception excs
             // derives to ExceptionGroup (e008).
@@ -7865,6 +7920,17 @@ pub fn class_of_value_here(v: &Value) -> Option<Arc<TypeRef>> {
             .clone(),
         _ => None,
     }
+}
+
+/// gh #458: does this exception class's MRO include NameError (i.e. the
+/// type carries CPython's `name` getset: NameError itself + UnboundLocalError
+/// + user subclasses). Used by the ctor/instance_attr faces.
+pub(crate) fn exc_mro_has_nameerror(t: &std::sync::Arc<ap_obj::classes::TypeRef>) -> bool {
+    t.mro
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| m.name == "NameError")
 }
 
 /// The interned exception class payload by name (must exist).
