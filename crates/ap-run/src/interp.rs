@@ -7572,7 +7572,10 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                                 stash_recursive(interp, x);
                             }
                         }
-                        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                        Value::Obj(o)
+                            if o.kind == ap_obj::ObjKind::UserInstance
+                                || o.kind == ap_obj::ObjKind::NamedTuple =>
+                        {
                             // Leave already-stashed reprs alone (idempotent;
                             // the container path re-stashes every arg).
                             if o.repr_text
@@ -9724,7 +9727,20 @@ fn call_value_inner_impl(
                                 }
                                 None => (String::new(), Vec::new()),
                             };
-                        let mut out = format!("{typename}(");
+                        // gh #446 differential pin: CPython's generated
+                        // __repr__ renders self.__class__.__name__ — a
+                        // SUBCLASS of a namedtuple reprs under ITS OWN name
+                        // (class C(NT): C(1,2) -> "C(a=1, b=2)", not the
+                        // base's "NT(...)"). The marker's slice_parts carry
+                        // the DEFINING class; prefer the receiver's live
+                        // class name, falling back to the defining name.
+                        let recv_name = match &recv {
+                            Value::Obj(_) => crate::classes::class_of_value(interp, &recv)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| typename.clone()),
+                            _ => typename.clone(),
+                        };
+                        let mut out = format!("{recv_name}(");
                         for (i, f) in fields.iter().enumerate() {
                             if i > 0 {
                                 out.push_str(", ");
@@ -17165,6 +17181,14 @@ fn str_of_value(interp: &Arc<Interpreter>, _frame: &Arc<Frame>, v: &Value) -> Re
                 None => Ok(default_instance_repr(v)),
             }
         }
+        // gh #446: NamedTuple-kind instances take the same __str__ ->
+        // __repr__ -> payload route as print()/str() (py_str_of now
+        // dispatches a user __str__ FIRST — CPython f"{nt}" == str(nt):
+        // a user __str__ (httpx ParseResult) wins, else the namedtuple
+        // class __repr__ NT(a=1), never `<NT object at>`).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => {
+            crate::builtins::py_str_of(v).map_err(Flow::from_py)
+        }
         // 02.08 gap (s013): str() over a CONTAINER == repr() in CPython —
         // f-string {self.kids} on a list of user instances rendered the
         // default instance form because to_str bypassed repr_with_classes.
@@ -22960,6 +22984,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     let mut kwonly = 0i64;
                     let mut argcount = 0i64;
                     let mut varnames: Vec<Value> = Vec::new();
+                    // gh #449: CPython's co_varnames layout is positional,
+                    // then keyword-only, then *args, then **kwargs — NOT
+                    // declaration order. inspect.getargs slices names by
+                    // [0:argcount] / [argcount:+kwonly] / next/varargs /
+                    // next/varkw, so declaration order made def f(a,b,*args,
+                    // c,**kw) report varargs='c' and args=[a,b,args].
+                    let mut posnames: Vec<Value> = Vec::new();
+                    let mut kwnames: Vec<Value> = Vec::new();
+                    let mut vararg_name: Option<Value> = None;
+                    let mut varkw_name: Option<Value> = None;
                     let mut defaults: Vec<Value> = Vec::new();
                     let mut kwdefaults: Option<Gc<PyDict>> = None;
                     if let Some(def) = &sig {
@@ -22970,7 +23004,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 ParamKind::PosOnly => {
                                     posonly += 1;
                                     argcount += 1;
-                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    posnames.push(Value::Str(PyString::new(p.name.clone())));
                                     if let Some(d) = &p.default {
                                         if let Ok(v) = eval_default(interp, o, d) {
                                             defaults.push(v);
@@ -22979,7 +23013,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 ParamKind::PosOrKw => {
                                     argcount += 1;
-                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    posnames.push(Value::Str(PyString::new(p.name.clone())));
                                     if let Some(d) = &p.default {
                                         if let Ok(v) = eval_default(interp, o, d) {
                                             defaults.push(v);
@@ -22988,11 +23022,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 ParamKind::VarArg => {
                                     saw_vararg = true;
-                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    vararg_name = Some(Value::Str(PyString::new(p.name.clone())));
                                 }
                                 ParamKind::KwOnly => {
                                     kwonly += 1;
-                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    kwnames.push(Value::Str(PyString::new(p.name.clone())));
                                     let kd = kwdefaults.get_or_insert_with(PyDict::new);
                                     if let Some(d) = &p.default {
                                         if let Ok(v) = eval_default(interp, o, d) {
@@ -23003,10 +23037,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 ParamKind::KwArg => {
                                     saw_kwarg = true;
-                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    varkw_name = Some(Value::Str(PyString::new(p.name.clone())));
                                 }
                             }
                         }
+                        varnames.extend(posnames);
+                        varnames.extend(kwnames);
+                        varnames.extend(vararg_name);
+                        varnames.extend(varkw_name);
                         // CO_VARARGS 0x04, CO_VARKEYWORDS 0x08.
                         if saw_vararg {
                             co_flags |= 0x04;
