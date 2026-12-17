@@ -149,7 +149,7 @@ byte-exact battery covering regression.
 | 438-enum | COMPLETE | 551dfe72 | stage 0 = version pin 2.50.1->2.50.5 ONE LINE; stage 1 = pure-py restructure (donor uv cache JXc6fCfF7ZtcZdGp) |
 | 439-survey | COMPLETE (retitled #439) | 551dfe72 | S2-CORE BAND LANDED; residual slices A bf_getbuffer slots / B N-D / C tokens; real head wall -> #444 (PyInit multiphase) |
 | 01-verify-s2 | IN_PROGRESS | - | wave-1 lane B (deps_py path score on trunk) |
-| 02-staging-pure | QUEUED | - | needs exclusive cargo lane (wave 2) |
+| 02-staging-pure | COMPLETE (branch) | dab15f07 -> c0e3d4dc merged | gates 13/0 + 60/0 run first-hand by orchestrator; close #440 at main-merge |
 | 03-pc-shim-import | IN_PROGRESS | - | wave-1 lane A = stages 0+1 only; stage 2 folds into leaf 04 |
 | 04-pc-shim-validator | PENDING | - | stage 2+3 per enum build order |
 | 05-t4-gate | IN_PROGRESS | - | prep landed (13a200c5); head wall moved to W7 -> gh #447, impl lane sl-w7 running; leaf 05 gate re-dispatch after 447+438 |
