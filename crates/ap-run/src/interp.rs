@@ -14250,10 +14250,7 @@ fn call_type_ctor(
         let Value::Obj(o) = &args[0] else {
             return Err(raise(
                 "TypeError",
-                format!(
-                    "argument 1 must be type, not {}",
-                    args[0].type_name()
-                ),
+                format!("argument 1 must be type, not {}", args[0].type_name()),
             ));
         };
         return Ok(crate::methods::mint_pep585_alias(o, &args[1]));
@@ -18105,61 +18102,64 @@ pub fn aug_binop_value(
     // died with SystemError 'bad receiver for pydict fn add'.
     // Mutating in place (not just returning Set) also keeps aliases
     // CPython-correct: `b = a; b |= y` updates a.
-    if matches!(op, BinOp::BitOr | BinOp::Sub | BinOp::BitAnd | BinOp::BitXor) {
-     if let Value::Set(dst) = cur {
-        // Snapshot RHS elements first (PySet::iter snapshots — x |= x
-        // stays safe; all reads complete before any write).
-        let rhs_items: Option<Vec<Value>> = match rhs {
-            Value::Set(s) | Value::Frozen(s) => Some(s.iter().collect()),
-            Value::Obj(bo) if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "dict_keys" => {
-                Some(view_keys(bo).iter().cloned().collect())
-            }
-            _ => None,
-        };
-        if let Some(items) = rhs_items {
-            match op {
-                BinOp::BitOr => {
-                    for e in items {
-                        let _ = dst.add(e);
-                    }
+    if matches!(
+        op,
+        BinOp::BitOr | BinOp::Sub | BinOp::BitAnd | BinOp::BitXor
+    ) {
+        if let Value::Set(dst) = cur {
+            // Snapshot RHS elements first (PySet::iter snapshots — x |= x
+            // stays safe; all reads complete before any write).
+            let rhs_items: Option<Vec<Value>> = match rhs {
+                Value::Set(s) | Value::Frozen(s) => Some(s.iter().collect()),
+                Value::Obj(bo) if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "dict_keys" => {
+                    Some(view_keys(bo).iter().cloned().collect())
                 }
-                BinOp::Sub => {
-                    for e in &items {
-                        dst.pop_discard(e);
-                    }
-                }
-                BinOp::BitAnd => {
-                    let doomed: Vec<Value> = match rhs {
-                        Value::Set(s) | Value::Frozen(s) => dst
-                            .iter()
-                            .filter(|e| !s.contains(e).unwrap_or(false))
-                            .collect(),
-                        _ => dst
-                            .iter()
-                            .filter(|e| !items.iter().any(|k| ap_obj::dict::values_eq(e, k)))
-                            .collect(),
-                    };
-                    for e in doomed {
-                        dst.pop_discard(&e);
-                    }
-                }
-                BinOp::BitXor => {
-                    // symmetric difference: discard-when-present / add-when-absent
-                    for e in items {
-                        if dst.contains(&e).unwrap_or(false) {
-                            dst.pop_discard(&e);
-                        } else {
+                _ => None,
+            };
+            if let Some(items) = rhs_items {
+                match op {
+                    BinOp::BitOr => {
+                        for e in items {
                             let _ = dst.add(e);
                         }
                     }
+                    BinOp::Sub => {
+                        for e in &items {
+                            dst.pop_discard(e);
+                        }
+                    }
+                    BinOp::BitAnd => {
+                        let doomed: Vec<Value> = match rhs {
+                            Value::Set(s) | Value::Frozen(s) => dst
+                                .iter()
+                                .filter(|e| !s.contains(e).unwrap_or(false))
+                                .collect(),
+                            _ => dst
+                                .iter()
+                                .filter(|e| !items.iter().any(|k| ap_obj::dict::values_eq(e, k)))
+                                .collect(),
+                        };
+                        for e in doomed {
+                            dst.pop_discard(&e);
+                        }
+                    }
+                    BinOp::BitXor => {
+                        // symmetric difference: discard-when-present / add-when-absent
+                        for e in items {
+                            if dst.contains(&e).unwrap_or(false) {
+                                dst.pop_discard(&e);
+                            } else {
+                                let _ = dst.add(e);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                return Ok(cur.clone());
             }
-            return Ok(cur.clone());
+            // unsupported RHS (list/str/dict/int): fall through so the generic
+            // path raises CPython's TypeError phrasing.
         }
-        // unsupported RHS (list/str/dict/int): fall through so the generic
-        // path raises CPython's TypeError phrasing.
-     }
     }
     // 02.03 in-place protocol (S-03-26): __iX__ first, falling back to the
     // full binary machinery; result REBINDS the target name.

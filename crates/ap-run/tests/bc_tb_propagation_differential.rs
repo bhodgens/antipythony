@@ -114,7 +114,8 @@ fn check_tb_case(name: &str, src: &str) {
             "{name} [{leg}]: exit code mismatch (oracle {oracle_rc} vs ours {rc})"
         );
         assert_eq!(
-            oracle_err, ours,
+            oracle_err,
+            ours,
             "{name} [{leg}]: traceback stderr mismatch\n--- oracle ---\n{}\n--- ours ---\n{}",
             oracle_err.join("\n"),
             ours.join("\n")
