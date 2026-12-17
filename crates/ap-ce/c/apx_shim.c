@@ -330,6 +330,10 @@ long apx_PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) {
        out (GH #93: the full slot walk — doc -> __doc__, getattr -> the
        block's tp_getattro word). */
     void *tp_new = 0, *tp_init = 0, *tp_dealloc = 0, *tp_getattr = 0;
+    /* --- leaf slice-A --- the bf_getbuffer/bf_releasebuffer pair (gh #439
+       residual): carried to the registry AND seeded into the minted type
+       block's tp_as_buffer suite (exports.rs apx_type_register). */
+    void *bf_getbuffer = 0, *bf_releasebuffer = 0;
     const char *tp_doc = 0;
     PyMethodDef *methods = 0;
     PyGetSetDef *getsets = 0;
@@ -342,16 +346,19 @@ long apx_PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) {
         case Py_tp_getset: getsets = (PyGetSetDef *)s->pfunc; break;
         case Py_tp_doc: tp_doc = (const char *)s->pfunc; break;
         case Py_tp_getattr: tp_getattr = s->pfunc; break;
+        case Py_bf_getbuffer: bf_getbuffer = s->pfunc; break;
+        case Py_bf_releasebuffer: bf_releasebuffer = s->pfunc; break;
         default: break; /* unhandled slots fail loud below */
         }
     }
     extern long apx_type_register(const char *name, void *tp_new, void *tp_init,
                                   void *tp_dealloc, PyMethodDef *methods,
                                   PyGetSetDef *getsets, long basicsize,
-                                  const char *tp_doc, void *tp_getattr);
+                                  const char *tp_doc, void *tp_getattr,
+                                  void *bf_getbuffer, void *bf_releasebuffer);
     return apx_type_register(spec->name, tp_new, tp_init, tp_dealloc, methods,
                              getsets, (long)spec->basicsize, tp_doc,
-                             tp_getattr);
+                             tp_getattr, bf_getbuffer, bf_releasebuffer);
 }
 
 /* ------------------------------------------------------------------ */

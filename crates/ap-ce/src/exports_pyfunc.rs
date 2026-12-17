@@ -3035,11 +3035,52 @@ pub fn seed_fromspec_getattro(block: CeHandle, getattr: crate::ffi_types::PyCFun
         return;
     }
     // SAFETY: block is the live minted allocation (BLOCK_BYTES + 64 covers
-    // +0x90); single unaligned word store at the documented slot offset.
+    // +0x90); single unaligned word store at the documented tp_getattro offset.
     unsafe {
         std::ptr::write_unaligned(
             (block as usize + 0x90) as *mut u64,
             getattr as *const () as u64,
+        );
+    }
+}
+
+/// --- leaf slice-A (gh #439 residual) --- PyTypeObject tp_as_buffer offset
+/// (CPython 3.14 arm64, offsetof-probed live: tp_as_buffer@0xa0; the
+/// PyBufferProcs suite is {bf_getbuffer@0, bf_releasebuffer@8}).
+pub const TP_AS_BUFFER: usize = 0xa0;
+
+/// Seed the tp_as_buffer@0xa0 word of a FromSpec heaptype BLOCK with a
+/// persistent PyBufferProcs suite carrying the spec's bf slot fns
+/// (CPython's FromSpec contract: the declared slots land in the type's
+/// tp_as_buffer). A foreign C walk of the block — or CPython's inlined
+/// GetBuffer on a static-type consumer — sees the extension's exporters.
+/// No-op when the spec declared neither slot (the block keeps its zeroed,
+/// ABI-valid "no buffer suite" word).
+///
+/// # Safety
+/// FFI-adjacent: `block` must be a live minted FromSpec heaptype block;
+/// the stores are in-bounds word writes at documented offsets, and the
+/// suite is a leaked (process-lifetime) allocation.
+pub fn seed_fromspec_buffer(
+    block: CeHandle,
+    get: Option<crate::exports_buffer::GetBufferProc>,
+    rel: Option<crate::exports_buffer::ReleaseBufferProc>,
+) {
+    if (block as usize) < 0x1000 || (get.is_none() && rel.is_none()) {
+        return;
+    }
+    // The suite: 2 words, leaked to process lifetime (the ce model never
+    // frees minted type blocks, so the suite outruns every consumer).
+    let suite: &'static mut [u64; 2] = Box::leak(Box::new([
+        get.map(|f| f as *const () as u64).unwrap_or(0),
+        rel.map(|f| f as *const () as u64).unwrap_or(0),
+    ]));
+    // SAFETY: block covers TP_AS_BUFFER (BLOCK_BYTES + pad); single
+    // unaligned word store at the documented tp_as_buffer offset.
+    unsafe {
+        std::ptr::write_unaligned(
+            (block as usize + TP_AS_BUFFER) as *mut u64,
+            suite.as_ptr() as u64,
         );
     }
 }
