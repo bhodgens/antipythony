@@ -148,14 +148,17 @@ byte-exact battery covering regression.
 | 443-verdict | COMPLETE (closed #443) | 551dfe72 | S0/S1/S3/S4 GREEN; S2 live via probe path; S5 NEW wall -> #445; url-repr -> #446 |
 | 438-enum | COMPLETE | 551dfe72 | stage 0 = version pin 2.50.1->2.50.5 ONE LINE; stage 1 = pure-py restructure (donor uv cache JXc6fCfF7ZtcZdGp) |
 | 439-survey | COMPLETE (retitled #439) | 551dfe72 | S2-CORE BAND LANDED; residual slices A bf_getbuffer slots / B N-D / C tokens; real head wall -> #444 (PyInit multiphase) |
-| 01-verify-s2 | IN_PROGRESS | - | wave-1 lane B (deps_py path score on trunk) |
+| 01-verify-s2 | COMPLETE (closed #437) | a94d63f2 | S2 pure-py GREEN end-to-end on trunk; probe-.so residual -> #438 |
 | 02-staging-pure | COMPLETE (branch) | dab15f07 -> c0e3d4dc merged | gates 13/0 + 60/0 run first-hand by orchestrator; close #440 at main-merge |
 | 03-pc-shim-import | IN_PROGRESS | - | wave-1 lane A = stages 0+1 only; stage 2 folds into leaf 04 |
 | 04-pc-shim-validator | PENDING | - | stage 2+3 per enum build order |
 | 05-t4-gate | IN_PROGRESS | - | prep landed (13a200c5); head wall moved to W7 -> gh #447, impl lane sl-w7 running; leaf 05 gate re-dispatch after 447+438 |
 | NEW: 447-w7 | IN_PROGRESS | - | importlib off-by-one fix lane /Volumes/tmp/apwt/sl-w7 (pins + levels matrix) |
 | 06-traceback-attr | QUEUED | - | wave 2 (ap-run build lane) |
-| 07-t5-prewalls | IN_PROGRESS | - | wave-1 lane C (verify-first; probes committed at tests/t5-probe/) |
+| 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
+| NEW: 448-numpyband | PENDING | - | numpy legacy-wrap band crash lane (R52-class, word-offset re-derivation) - now T5 head after #447 |
+| NEW: 449-getargs | PENDING | - | inspect.getargs-on-our-functions early stop (cheap, pure-Python) |
+| 445-dict-rebind | IN_PROGRESS | - | leaf sl-dict /Volumes/tmp/apwt/sl-dict (pins + gates in brief) |
 | 08-s2-buffer-core | RESOPED | - | now slice A: bf_getbuffer/bf_releasebuffer SLOT plumbing via apx_shim.c spec-walker (:338-344) + exports_buffer.rs slot route; #439 retitled |
 | 09-s2-capsule-structseq | RESOPED | - | now slice B/C: N-D fills + memoryview-check/weakref legacy tokens |
 | NEW: 444-pyinit | PENDING | - | T5 head wall; design-enum DONE (6b7f6932) - re-scoped to exec-phase ABI + graft arm + validations; impl leaf 09b briefed from gh444-enumeration.md |
