@@ -4,7 +4,7 @@
 
 **Parent**: `plans/stretch-ladder-202612/master.md`
 **Issue**: bhodgens/antipythony#444
-**Scope**: Support PEP 489 multi-phase init through the ce dlopen seam: a binary whose PyModuleDef carries Py_mod_exec slots (and negative m_init) must register and execute, so `import numpy` passes its Py_mod_exec -1 stop and torch._C passes its "no registered PyInit surface" stop.
+**Scope**: CORRECTED by the 2026-12-17 design-enum (.hermes/audits/2026-12-17-stretch-ladder/gh444-enumeration.md): the multiphase slot walk ALREADY EXISTS (run_slots_cpython_layout, exports_dlopen.rs:211) - numpy REACHES Py_mod_exec and fails INSIDE it. Actual gaps, ranked: (a) exec slots transmuted as 2-arg + handed our minted handle where numpy derefs real PyModuleObject layout (exec called with ONE arg per CPython 3.14; slot ids create=1/exec=2/multi-interp=3/gil=4); (b) torch/_C is SINGLE-PHASE calling an undefined host-libpython symbol - needs a third 'graft as-is' arm to advance past importer.rs:2452; (c) missing CPython validations (unknown slot >4, duplicate create/gil, m_size<0 with m_slots -> SystemError; m_size is the negative field, m_init is a fn pointer - issue-body wording corrected). Plus PyModuleDef_Init interning (refcnt/type/m_index) and md_state reload-skip.
 **Dependencies**: sl-t5pre verdict (confirms the head wall live) + 444-survey
 **Estimated Context**: 100K
 **Budget:** 60m | 180 | full (wall | tool calls | thinking tier)
