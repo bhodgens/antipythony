@@ -97,6 +97,56 @@ except TypeError as e:
     );
 }
 
+// ------------------------------------------------------------------ gh #427 --
+
+#[test]
+fn gh427_compare_digest_band_differential() {
+    common::interpreter_gate();
+    // gh #427: the compare_digest type/arity-error band, byte-exact vs the
+    // 3.14.7 oracle (including the oracle's own `types(s)` typo). Covers
+    // secrets.compare_digest (the _hashlib re-export) and the
+    // _operator._compare_digest C-pair face.
+    assert_differential(
+        r#"
+import secrets, _hashlib, _operator
+def catch(f):
+    try:
+        return "OK " + repr(f())
+    except Exception as e:
+        return type(e).__name__ + ": " + str(e)
+for label, fn in [
+    ("int-int", lambda: secrets.compare_digest(1, 1)),
+    ("float-int", lambda: secrets.compare_digest(1.5, 1)),
+    ("str-int", lambda: secrets.compare_digest('a', 1)),
+    ("int-str", lambda: secrets.compare_digest(1, 'a')),
+    ("str-bytes", lambda: secrets.compare_digest('a', b'a')),
+    ("bytes-str", lambda: secrets.compare_digest(b'a', 'a')),
+    ("str-ba", lambda: secrets.compare_digest('a', bytearray(b'a'))),
+    ("ba-int", lambda: secrets.compare_digest(bytearray(b'a'), 1)),
+    ("int-bytes", lambda: secrets.compare_digest(1, b'a')),
+    ("int-list", lambda: secrets.compare_digest(1, [2])),
+    ("none-none", lambda: secrets.compare_digest(None, None)),
+    ("arity0", lambda: secrets.compare_digest()),
+    ("arity1", lambda: secrets.compare_digest('abc')),
+    ("arity3", lambda: secrets.compare_digest(1, 2, 3)),
+    ("kwargs", lambda: secrets.compare_digest(a=1, b=2)),
+    ("nonascii", lambda: secrets.compare_digest(chr(228), chr(228))),
+    ("ascii-ok", lambda: secrets.compare_digest('ab', 'ab')),
+    ("bytes-ne", lambda: secrets.compare_digest(b'a', b'b')),
+    ("ba-ok", lambda: secrets.compare_digest(bytearray(b'ab'), b'ab')),
+    ("mv-ok", lambda: secrets.compare_digest(memoryview(b'ab'), b'ab')),
+    ("op-int", lambda: _operator._compare_digest(1, 1)),
+    ("op-ok", lambda: _operator._compare_digest(b'x', b'x')),
+    ("op-arity", lambda: _operator._compare_digest(1, 2, 3)),
+    ("op-kw", lambda: _operator._compare_digest(a=1)),
+    ("hl-int", lambda: _hashlib.compare_digest(1, 2)),
+    ("hl-kw", lambda: _hashlib.compare_digest(a=1)),
+]:
+    print(label, catch(fn))
+"#,
+    );
+}
+
 // ------------------------------------------------------------------ gh #299 --
 
 #[test]
@@ -376,6 +426,31 @@ try:
     print(bytes(pb))
 except AttributeError as e:
     print("AttributeError:", e)
+"#,
+    );
+}
+
+// ------------------------------------------------------------------ gh #430 --
+
+#[test]
+fn gh430_stringprep_idna_differential() {
+    common::interpreter_gate();
+    // gh #430: stringprep + encodings.idna absent from the vendored face.
+    // Vendor stringprep.py pristine, wire ucd_3_2_0.unidata_version +
+    // per-fn markers, and give str.encode the codec-registry fallback
+    // (idna.py's ToASCII calls label.encode("punycode")).
+    assert_differential(
+        r#"
+import encodings.idna
+import stringprep
+print("idna:", hasattr(encodings.idna, "ToASCII"), hasattr(encodings.idna, "nameprep"), hasattr(encodings.idna, "Codec"))
+print("stringprep:", hasattr(stringprep, "in_table_a1"), hasattr(stringprep, "in_table_b1"), hasattr(stringprep, "map_table_b2"))
+print(encodings.idna.ToASCII("münchen"))
+print(encodings.idna.ToUnicode("xn--mnchen-3ya"))
+print(encodings.idna.nameprep("ABC"))
+print(stringprep.in_table_a1('a'), stringprep.in_table_c3(chr(10)))
+print("münchen".encode("punycode"))
+print(sorted(n for n in dir(stringprep) if n.startswith("in_table"))[:5])
 "#,
     );
 }

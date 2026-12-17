@@ -4022,7 +4022,11 @@ class Context(object):
 
         # Errors should only be risked on copies of the context
         # self._ignored_flags = []
-        raise error(explanation)
+        # DEVIATION (gh #425): CPython's live face is the _decimal C accel,
+        # which raises every signal with args == [signal class] (str(e) is
+        # the class list). The upstream pure-Python fallback carries the
+        # explanation text instead; conform to the accel shape.
+        raise error([condition])
 
     def _ignore_all_flags(self):
         """Ignore all flags, if they are raised"""

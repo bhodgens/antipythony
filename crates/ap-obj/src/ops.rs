@@ -436,93 +436,98 @@ fn true_div_int_int(x: &Int, y: &Int) -> Result<Value, PyException> {
     if y.is_zero() {
         return Err(PyException::zero_division());
     }
-    // Fast path: both fit i64 (or f64 exactly).
+    // Fast path: both fit i64 AND each converts to f64 EXACTLY (|v| <=
+    // 2^53). gh #423/#424: 576460752303423488/12009599006321323 through
+    // two inexact f64 operands produced 47.99999999999999 where CPython's
+    // correctly-rounded num/den answers 48.0 — the quotient of two rounded
+    // operands carries the operands' rounding error. Above 2^53 take the
+    // 45-digit decimal long-division path (its parse is correctly rounded).
     if let (Some(a), Some(b)) = (x.to_i64(), y.to_i64()) {
-        return Ok(Value::Float(a as f64 / b as f64));
-    }
-    // General: scale numerator by 2^64 for precision, quotient via bigint
-    // div, remainder adjusts by one ulp. Simpler exact route: compute the
-    // quotient's decimal scientific form to 25 significant digits and parse
-    // (f64 parse is correctly rounded; 25 digits >> 17 needed digits makes
-    // the parse exact for any tie pattern that survives division).
-    let num = x.to_string_raw();
-    let den = y.to_string_raw();
-    let (nneg, num_mag) = split_sign(&num);
-    let (dneg, den_mag) = split_sign(&den);
-    let neg = nneg != dneg;
-    let q = scientific_quotient(num_mag, den_mag)?;
-    let v: f64 = q
-        .parse()
-        .map_err(|_| PyException::int_div_too_large_for_float())?;
-    if v.is_infinite() {
-        return Err(PyException::int_div_too_large_for_float());
-    }
-    Ok(Value::Float(if neg { -v } else { v }))
-}
-
-fn split_sign(s: &str) -> (bool, &str) {
-    match s.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, s),
-    }
-}
-
-/// Decimal scientific quotient `0.d…e±X` with enough digits for exact f64
-/// rounding, or Err(overflow) when |num/den| would exceed ~1.8e308.
-fn scientific_quotient(num: &str, den: &str) -> Result<String, PyException> {
-    // digit-length estimate of the quotient's decimal exponent
-    let exp_est = num.len() as i64 - den.len() as i64;
-    if exp_est > 309 {
-        return Err(PyException::int_div_too_large_for_float());
-    }
-    // Long division on digit strings producing 45 significant digits
-    // (f64 needs at most 17 + tie-breaking slack; the f64 parser rounds
-    // the overlong decimal correctly).
-    let mut qdigits = String::new();
-    // rem as digit string, built incrementally
-    let mut rem = String::new();
-    let num_digits = num.as_bytes();
-    let mut pos = 0usize;
-    let want = 45usize;
-    while qdigits.len() < want {
-        // bring down the next digit (or a trailing 0 past the dividend end)
-        if pos < num_digits.len() {
-            rem.push(num_digits[pos] as char);
-            pos += 1;
-        } else {
-            rem.push('0');
+        const F53: i64 = 1i64 << 53;
+        if a.abs() <= F53 && b.abs() <= F53 {
+            return Ok(Value::Float(a as f64 / b as f64));
         }
-        let rem_trim = rem.trim_start_matches('0');
-        let rem_norm: &str = if rem_trim.is_empty() { "0" } else { rem_trim };
-        let (digit, new_rem) = divide_digit_str(rem_norm, den);
-        qdigits.push((b'0' + digit) as char);
-        rem = new_rem;
     }
-    // Straight long-division accounting: at digit k (1-based), the running
-    // remainder has been scaled by 10^k from num's most-significant end, so
-    // the quotient digits represent num/den as 0.d1d2… × 10^(N - D + 1)
-    // where N = |num| digits, D = |den| digits (e.g. 10^30/3: N=30, D=1 →
-    // 0.333… × 10^30 ✓).
-    let total_exp = num.len() as i64 - den.len() as i64 + 1;
-    Ok(format!("0.{qdigits}e{total_exp}"))
+    // General: correctly-rounded binary long division (gh #423/#424).
+    // CPython's int/int true division rounds the exact quotient to nearest,
+    // ties to even, at the f64 mantissa — the old 45-digit decimal-string
+    // route TRUNCATED before the f64 parse, and an engineered ratio whose
+    // exact value lands exactly ON an f64 rounding midpoint (e.g.
+    // 12009599006321323/576460752303423488) lost the tie to even.
+    {
+        let neg_q = x.is_negative() != y.is_negative();
+        let (xm, ym) = (x.abs(), y.abs());
+        let xbits = xm.to_radix_digits(2).len() as i64;
+        let ybits = ym.to_radix_digits(2).len() as i64;
+        // Scale so the quotient has >= 56 significant bits (53 mantissa +
+        // guard + rounding slack).
+        let shift = (56 + ybits - xbits).max(0) as u64;
+        let scaled = xm.shl(shift);
+        // Overflow pre-check: quotient magnitude vs the f64 exponent range.
+        // |num/den| >= 2^1024 → OverflowError (CPython
+        // "integer division result too large for a float").
+        let q_exp = xbits - ybits; // floor(log2(|q|)) ∈ {q_exp-1, q_exp}
+        if q_exp > 1024 {
+            return Err(PyException::int_div_too_large_for_float());
+        }
+        let q = scaled.floor_div(&ym);
+        let r = scaled.rem(&ym);
+        let sticky = !r.is_zero();
+        let qbits = q.to_radix_digits(2).len() as i64;
+        if qbits <= 53 {
+            // Small quotient: value = q × 2^-shift, ONE rounding (a
+            // step-wise /= 2 loop double-rounds odd quotients at the
+            // subnormal edge).
+            let v = ldexp2(q.to_f64().unwrap_or(f64::INFINITY), -(shift as i32));
+            if v.is_infinite() {
+                return Err(PyException::int_div_too_large_for_float());
+            }
+            return Ok(Value::Float(if neg_q { -v } else { v }));
+        }
+        // Keep 53 bits, guard bit + sticky for the rest (IEEE round-to-
+        // nearest, ties-to-even — CPython's l_divmod semantics).
+        let drop = (qbits - 53) as u64;
+        let mant_int = q.shr(drop);
+        let guard = q.shr(drop - 1).bitand(&Int::from_i64(1)).to_i64() == Some(1);
+        let mant = mant_int.to_i64().unwrap_or(0) as u64;
+        let mant = if guard && (sticky || mant & 1 == 1) {
+            mant + 1 // round up; a clean tie with an EVEN mantissa stays down
+        } else {
+            mant
+        };
+        // mant holds the top 53 bits: weight 2^drop; v = mant × 2^(drop-shift)
+        // — ONE multiply by an exact power of two, no intermediate rounding.
+        let v = ldexp2(mant as f64, drop as i32 - shift as i32);
+        if v.is_infinite() {
+            return Err(PyException::int_div_too_large_for_float());
+        }
+        Ok(Value::Float(if neg_q { -v } else { v }))
+    }
 }
 
-/// One quotient digit of rem/den (both magnitude digit strings), plus the
-/// new remainder. Uses num-bigint on the small strings (correctness-first;
-/// 02.05 optimizes the hot path).
-fn divide_digit_str(rem: &str, den: &str) -> (u8, String) {
-    use num_bigint::BigInt;
-    use num_integer::Integer;
-    use num_traits::Zero;
-    let r = BigInt::parse_bytes(rem.as_bytes(), 10).unwrap_or_else(BigInt::zero);
-    let d = BigInt::parse_bytes(den.as_bytes(), 10).unwrap_or_else(BigInt::zero);
-    // digit = floor(r / d), guaranteed 0..=9 by the caller's invariants
-    let (q, new_rem) = r.div_rem(&d);
-    let digit = q
-        .to_string()
-        .parse::<u8>()
-        .unwrap_or_else(|_| panic!("quotient digit out of range: {q}"));
-    (digit, new_rem.to_string())
+/// Exact 2^e scaling with a single final rounding (f64::powi is not
+/// guaranteed exact for large exponents). Steps subnormal targets in
+/// exact-power chunks so only the last multiply can round; e > 1023
+/// scales to INFINITY, deep underflow to ±0.0 — the f64 results the
+/// scale produces either way.
+fn ldexp2(m: f64, e: i32) -> f64 {
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    let (mut m, mut e) = (m, e);
+    while e < -1022 && m != 0.0 && m.is_finite() {
+        m *= f64::from_bits(((-1000 + 1023) as u64) << 52); // exact 2^-1000
+        e += 1000;
+    }
+    if e > 1023 {
+        return f64::INFINITY;
+    }
+    if e >= -1022 {
+        m * f64::from_bits((((e + 1023) as u64) & 0x7ff) << 52)
+    } else {
+        // e in (-∞, -1022) with m already flushed to 0 by the loop steps.
+        0.0f64.copysign(m)
+    }
 }
 
 /// float-involved op (S-01-7/8, C-16). The int operand converts exactly.

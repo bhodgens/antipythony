@@ -1685,7 +1685,12 @@ pub unsafe extern "C" fn PyList_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize)
     } else {
         Vec::new()
     };
-    new_handle(CeKind::List, CePayload::List(slice)) as PyObjPtr
+    // gh #420 C1 parity: the slice product mints the SAME layout-backed
+    // BLOCK face PyList_New uses (the t5-addloop economy) — a later
+    // PyList_Insert/SetItem over the slice then takes the block route (a
+    // plain CePayload::List CeObject here would leave the in-family write
+    // faces one registry-class below their receivers).
+    crate::exports_pyfunc::mint_layout_list(slice) as PyObjPtr
 }
 
 /// PyList_SetSlice: assign an iterable (list/tuple/dict-shapes ap-obj
@@ -1764,6 +1769,38 @@ pub unsafe extern "C" fn PyList_SetSlice(
 /// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
+    // gh #420 C1: the list BLOCK face route. `l` minted by PyList_New is a
+    // layout-backed BLOCK (registry-cell items; NOT a CeObject) — the old
+    // path fell through to the plain-CeObject arm whose
+    // `(&*h).payload.borrow_mut()` reinterpreted the block's ob_item/
+    // allocated words as a PayloadSlot RwLock (writes into random block
+    // words + drop glue over garbage bytes = the measured SIGSEGV on the
+    // FIRST Insert over a PyList_New'd list, rc=139 zero-flushed-stdout).
+    // SetItem/Append/Size already had this route (t5-addloop); Insert was
+    // the one in-family face that missed it.
+    let hb = o as CeHandle;
+    if crate::exports_pyfunc::is_pylist_block(hb) {
+        let Some(mut items) = (unsafe { crate::exports_pyfunc::pylist_block_items(hb) }) else {
+            bad_internal("Objects/listobject.c:507");
+            return -1;
+        };
+        // CPython list.insert clamp: negative wraps from the end (clamped
+        // at 0), beyond-len clamps at len.
+        let len = items.len() as isize;
+        let idx = if i < 0 { (len + i).max(0) } else { i.min(len) } as usize;
+        items.insert(idx, newitem as CeHandle);
+        {
+            let mut cell = crate::exports_pyfunc::pylist_block_items_cell()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(c) = cell.get_mut(&(hb as usize)) {
+                *c.borrow_mut() = items.iter().map(|h| *h as usize).collect();
+            }
+        }
+        // ob_size@0x10 stays macro-consistent with the registry Vec.
+        std::ptr::write_unaligned((hb as usize + 0x10) as *mut u64, items.len() as u64);
+        return 0;
+    }
     let Some(mut items) = list_items_of(o as CeHandle) else {
         bad_internal("Objects/listobject.c:507");
         return -1;
