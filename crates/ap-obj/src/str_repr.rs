@@ -128,8 +128,31 @@ pub fn bytes_repr(b: &[u8]) -> String {
 }
 
 use crate::exc::PyException;
+use crate::int::Gc;
 use crate::int::Int;
 use crate::value::Value;
+
+// gh #429 shared-local helpers for the bytes-% layer: ap-obj keeps its own
+// copies (ops.rs's are private fns) — same shapes, no cross-module churn.
+fn is_bytearray(o: &crate::object::PyObject) -> bool {
+    o.kind == crate::object::ObjKind::Opaque && o.name == "bytearray"
+}
+
+fn bytearray_buf(o: &crate::object::PyObject) -> Vec<u8> {
+    crate::dict::bytearray_data(o)
+        .map(|b| b.as_ref().clone())
+        .unwrap_or_default()
+}
+
+/// The bytes payload of a bytearray Opaque / memoryview Opaque (None for
+/// others). memoryview rides dict::memoryview_bytes (release/start/len
+/// aware); bytearray rides the <data> attr via bytearray_buf.
+fn bytearray_like_buf(o: &crate::object::PyObject) -> Option<Vec<u8>> {
+    if o.kind == crate::object::ObjKind::Opaque && o.name == "memoryview" {
+        return crate::dict::memoryview_bytes(o).map(|b| b.as_ref().clone());
+    }
+    None
+}
 
 /// 02.04a fix pass: printf-style `%` formatting (`fmt % args`) — the surface
 /// _py_warnings and much of the stdlib rely on. Supports the common
@@ -899,4 +922,592 @@ fn is_cf_format(cp: u32) -> bool {
             | 0xE0001
             | 0xE0020..=0xE007F
     )
+}
+
+// ===========================================================================
+// gh #429: bytes %-formatting (PEP 461) — `b"fmt" % args`, byte-exact vs
+// CPython 3.14 (all behaviors below probed against /opt/homebrew
+// python3.14 3.14.7).
+//
+// CPython's `bytes.__mod__` (Objects/bytesobject.c, formatobj →
+// _PyBytes_FormatEx): the conversion set is %b %s(=%b) %r %a %d %i %u %x %X
+// %o %c %% — %b/%s accept a bytes-like (bytes / bytearray / memoryview /
+// the gh #249 __ap_bytes__ payload) or an object with __bytes__; %d/%i/%u
+// accept __index__-able ints (error band '%x format: an integer is required,
+// not str'-shaped, from the gh #322/%x big-int path widened to bytes);
+// %r/%a are str/repr-rendered then ASCII-encoded (surrogates → \ud800
+// escapes); %c takes int 0..256 or a single byte. Width/precision/flags
+// ride the SAME machinery as str's % (percent_format): mapping keys
+// %(name)s with bytes keys (a str key raises KeyError b'k'), lazy
+// per-conversion fetch (gh #419), * width/precision, and the trailing-arg
+// check reports 'not all arguments converted during bytes formatting'.
+// ===========================================================================
+
+/// PEP 461 `bytes.__mod__`. `bytes_like_of` carries the __bytes__-dunder
+/// dispatch (Option return => the interpreter hook is installed; Err =>
+/// CPython's exact TypeError band).
+pub fn bytes_percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> {
+    // Mapping form: the KEY is bytes ('%(k)s' % {b'k': ...}); CPython
+    // KeyError-s a str key as b'k' (the repr band of the missing bytes key).
+    let mapping: Option<crate::dict::PyDict> = match args {
+        [Value::Dict(d)] => Some((**d).clone()),
+        _ => None,
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut arg_i = 0usize;
+    // gh #419 lazy fetch — bytes' exhausted-slot band differs from str's
+    // ONLY in the trailing-args check (below); the not-enough text is the
+    // shared CPython formula (probed: b'%b' % () -> TypeError 'not enough
+    // arguments for format string').
+    let mut fetch_arg = |arg_i: &mut usize| -> Result<Value, PyException> {
+        if *arg_i >= args.len() {
+            return Err(PyException::new(
+                "TypeError",
+                "not enough arguments for format string",
+            ));
+        }
+        let a = args[*arg_i].clone();
+        *arg_i += 1;
+        Ok(a)
+    };
+    let mut chars = fmt.iter().copied().peekable();
+    while let Some(c) = chars.next() {
+        if c != b'%' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&b'%') {
+            chars.next();
+            out.push(b'%');
+            continue;
+        }
+        let mut left_align = false;
+        let mut plus = false;
+        let mut space = false;
+        let mut zero_pad = false;
+        let mut alt = false;
+        // Mapping-key form FIRST (CPython's grammar: %(key) before flags).
+        let mut mapping_key: Option<Vec<u8>> = None;
+        if chars.peek() == Some(&b'(') {
+            chars.next();
+            let mut key = Vec::new();
+            // An unterminated %(name — CPython ValueError 'incomplete format key'.
+            let mut closed = false;
+            for ch in chars.by_ref() {
+                if ch == b')' {
+                    closed = true;
+                    break;
+                }
+                key.push(ch);
+            }
+            if !closed {
+                return Err(PyException::new("ValueError", "incomplete format key"));
+            }
+            if mapping.is_none() {
+                return Err(PyException::new("TypeError", "format requires a mapping"));
+            }
+            mapping_key = Some(key);
+        }
+        loop {
+            match chars.peek().copied() {
+                Some(b'-') => {
+                    left_align = true;
+                    chars.next();
+                }
+                Some(b'+') => {
+                    plus = true;
+                    chars.next();
+                }
+                Some(b' ') => {
+                    space = true;
+                    chars.next();
+                }
+                Some(b'0') => {
+                    zero_pad = true;
+                    chars.next();
+                }
+                Some(b'#') => {
+                    alt = true;
+                    chars.next();
+                }
+                _ => break,
+            }
+        }
+        // width: literal digits or `*` (next arg / keyed value).
+        let mut width: Option<usize> = None;
+        if chars.peek() == Some(&b'*') {
+            chars.next();
+            let wv = if let Some(key) = &mapping_key {
+                let d = mapping.as_ref().expect("mapping checked at key parse");
+                match d.get(&Value::Bytes(Gc::new(key.clone()))) {
+                    Some(v) => v,
+                    None => {
+                        return Err(PyException::new("KeyError", bytes_repr(key)));
+                    }
+                }
+            } else {
+                fetch_arg(&mut arg_i)?
+            };
+            let w = match &wv {
+                Value::Bool(b) => i64::from(*b),
+                Value::Int(n) => match n.to_i64() {
+                    Some(x) => x,
+                    None => return Err(PyException::new("TypeError", "* wants int")),
+                },
+                _ => return Err(PyException::new("TypeError", "* wants int")),
+            };
+            if w < 0 {
+                left_align = true;
+                width = Some((-w) as usize);
+            } else {
+                width = Some(w as usize);
+            }
+        } else {
+            while let Some(d) = chars.peek().and_then(|b| (*b as char).to_digit(10)) {
+                width = Some(width.unwrap_or(0) * 10 + d as usize);
+                chars.next();
+            }
+        }
+        // precision: literal digits or `*`.
+        let mut precision: Option<usize> = None;
+        if chars.peek() == Some(&b'.') {
+            chars.next();
+            if chars.peek() == Some(&b'*') {
+                chars.next();
+                let pv = if let Some(key) = &mapping_key {
+                    let d = mapping.as_ref().expect("mapping checked at key parse");
+                    match d.get(&Value::Bytes(Gc::new(key.clone()))) {
+                        Some(v) => v,
+                        None => {
+                            return Err(PyException::new("KeyError", bytes_repr(key)));
+                        }
+                    }
+                } else {
+                    fetch_arg(&mut arg_i)?
+                };
+                let p = match &pv {
+                    Value::Bool(b) => i64::from(*b),
+                    Value::Int(n) => match n.to_i64() {
+                        Some(x) => x,
+                        None => return Err(PyException::new("TypeError", "* wants int")),
+                    },
+                    _ => return Err(PyException::new("TypeError", "* wants int")),
+                };
+                if p < 0 {
+                    precision = Some(0);
+                } else {
+                    precision = Some(p as usize);
+                }
+            } else {
+                let mut p = 0usize;
+                while let Some(d) = chars.peek().and_then(|b| (*b as char).to_digit(10)) {
+                    p = p * 10 + d as usize;
+                    chars.next();
+                }
+                precision = Some(p);
+            }
+        }
+        // length modifiers (h/l/L) accepted and ignored (shared grammar).
+        while matches!(chars.peek().copied(), Some(b'h') | Some(b'l') | Some(b'L')) {
+            chars.next();
+        }
+        let conv = match chars.next() {
+            Some(c) => c,
+            None => return Err(PyException::new("ValueError", "incomplete format")),
+        };
+        let arg = if let Some(key) = &mapping_key {
+            let d = mapping.as_ref().expect("mapping checked at key parse");
+            match d.get(&Value::Bytes(Gc::new(key.clone()))) {
+                Some(v) => v,
+                None => return Err(PyException::new("KeyError", bytes_repr(key))),
+            }
+        } else {
+            fetch_arg(&mut arg_i)?
+        };
+        let rendered: Vec<u8> = match conv {
+            b'b' | b's' => {
+                let mut b = bytes_like_of(&arg)?;
+                // CPython %b precision truncates to the first p BYTES
+                // (probed 3.14.7: b'%.2b' % b'hello' -> b'he').
+                if let Some(p) = precision {
+                    b.truncate(p);
+                }
+                b
+            }
+            b'r' | b'a' => {
+                let s = bytes_repr_arg(&arg, conv as char)?;
+                match precision {
+                    Some(p) => truncate_cps(s.as_bytes(), p).to_vec(),
+                    None => s.into_bytes(),
+                }
+            }
+            b'd' | b'i' | b'u' => {
+                let (neg, digits_raw) = bytes_int_of(&arg, conv as char)?;
+                let digits = match precision {
+                    Some(p) if digits_raw.len() < p => {
+                        format!("{}{}", "0".repeat(p - digits_raw.len()), digits_raw)
+                    }
+                    _ => digits_raw,
+                };
+                let sign = if neg {
+                    "-"
+                } else if plus {
+                    "+"
+                } else if space {
+                    " "
+                } else {
+                    ""
+                };
+                format!("{}{}", sign, digits).into_bytes()
+            }
+            b'x' | b'X' | b'o' => {
+                let (neg, mag) = bytes_int_radix_mag(&arg, conv as char)?;
+                let mut s = if conv == b'x' {
+                    mag
+                } else if conv == b'X' {
+                    mag.to_uppercase()
+                } else {
+                    mag
+                };
+                if let Some(p) = precision {
+                    if s.len() < p {
+                        s = format!("{}{}", "0".repeat(p - s.len()), s);
+                    }
+                }
+                let sign = if neg {
+                    "-"
+                } else if plus {
+                    "+"
+                } else {
+                    ""
+                };
+                let prefix = match (conv, alt) {
+                    (b'x', true) => "0x",
+                    (b'X', true) => "0X",
+                    (b'o', true) => "0o",
+                    _ => "",
+                };
+                format!("{}{}{}", sign, prefix, s).into_bytes()
+            }
+            b'c' => match &arg {
+                Value::Int(n) => {
+                    let v = n
+                        .to_i64()
+                        .ok_or_else(|| PyException::new("OverflowError", "%c arg not in range(256)"))?;
+                    if !(0..=255).contains(&v) {
+                        return Err(PyException::new(
+                            "OverflowError",
+                            "%c arg not in range(256)",
+                        ));
+                    }
+                    vec![v as u8]
+                }
+                Value::Bool(b) => vec![u8::from(*b)],
+                Value::Bytes(b) => match b.as_ref()[..] {
+                    [one] => vec![one],
+                    _ => {
+                        return Err(PyException::new(
+                            "TypeError",
+                            format!(
+                                "%c requires an integer in range(256) or a single byte, not a bytes object of length {}",
+                                b.len()
+                            ),
+                        ))
+                    }
+                },
+                Value::Obj(o) if is_bytearray(o) => match bytearray_buf(o).as_slice() {
+                    [one] => vec![*one],
+                    buf => {
+                        let n = buf.len();
+                        return Err(PyException::new(
+                            "TypeError",
+                            format!(
+                                "%c requires an integer in range(256) or a single byte, not a bytearray object of length {}",
+                                n
+                            ),
+                        ));
+                    }
+                },
+                Value::Obj(o)
+                    if o.kind == crate::object::ObjKind::Opaque && o.name == "memoryview" =>
+                {
+                    match bytearray_like_buf(o).unwrap_or_default().as_slice() {
+                        [one] => vec![*one],
+                        buf => {
+                            let n = buf.len();
+                            return Err(PyException::new(
+                                "TypeError",
+                                format!(
+                                    "%c requires an integer in range(256) or a single byte, not a memoryview object of length {}",
+                                    n
+                                ),
+                            ));
+                        }
+                    }
+                }
+                other => {
+                    return Err(PyException::new(
+                        "TypeError",
+                        format!(
+                            "%c requires an integer in range(256) or a single byte, not {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            },
+            b'%' => vec![b'%'],
+            other => {
+                // CPython: index of the conversion char in the FORMAT bytes.
+                let idx = fmt.len() - 1 - chars.len();
+                return Err(PyException::new(
+                    "ValueError",
+                    format!(
+                        "unsupported format character '{}' (0x{:x}) at index {}",
+                        other as char, other, idx
+                    ),
+                ));
+            }
+        };
+        // Width padding: bytes-formatting counts BYTES (no code-point
+        // arithmetic — the payload is raw bytes end to end).
+        let padded: Vec<u8> = match width {
+            Some(w) if rendered.len() < w => {
+                let pad_n = w - rendered.len();
+                if left_align {
+                    let mut b = rendered.clone();
+                    b.extend(std::iter::repeat(b' ').take(pad_n));
+                    b
+                } else if zero_pad
+                    && matches!(
+                        conv,
+                        b'b' | b's' | b'r' | b'a' | b'd' | b'i' | b'u' | b'x' | b'X' | b'o'
+                    )
+                {
+                    let mut b: Vec<u8> = Vec::with_capacity(rendered.len() + pad_n);
+                    if matches!(rendered.first(), Some(b'-') | Some(b'+')) {
+                        b.push(rendered[0]);
+                        b.extend(std::iter::repeat(b'0').take(pad_n));
+                        b.extend_from_slice(&rendered[1..]);
+                    } else if alt
+                        && (conv == b'x' || conv == b'X' || conv == b'o')
+                        && rendered.len() >= 2
+                    {
+                        // %#08x -> 0x0000ff: prefix, then the zero fill,
+                        // then the digits (probed CPython shape).
+                        b.extend_from_slice(&rendered[..2]);
+                        b.extend(std::iter::repeat(b'0').take(pad_n));
+                        b.extend_from_slice(&rendered[2..]);
+                    } else {
+                        b.extend(std::iter::repeat(b'0').take(pad_n));
+                        b.extend_from_slice(&rendered);
+                    }
+                    b
+                } else {
+                    let mut b: Vec<u8> = Vec::with_capacity(rendered.len() + pad_n);
+                    b.extend(std::iter::repeat(b' ').take(pad_n));
+                    b.extend_from_slice(&rendered);
+                    b
+                }
+            }
+            _ => rendered,
+        };
+        out.extend_from_slice(&padded);
+    }
+    // Mapping form consumes the dict as a whole (arg_i stays 0).
+    if mapping.is_none() && arg_i < args.len() {
+        return Err(PyException::new(
+            "TypeError",
+            "not all arguments converted during bytes formatting",
+        ));
+    }
+    Ok(Value::Bytes(Gc::new(out)))
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter hooks (gc_gate seam pattern): ap-run installs these at entry.
+// With none installed (pure value-layer tests), user-class dunder dispatch
+// is inert — builtins still format.
+// ---------------------------------------------------------------------------
+
+/// Resolve a bytes-like payload: Ok(Some(bytes)) when the VALUE is one,
+/// Ok(None) when it definitively is not, Err(TypeError) for the
+/// dunder-dispatch band (__bytes__ present / wrong return / iterable
+/// fallback) — the hook lets ap-run consult the class MRO (ap-obj cannot:
+/// classes lives in ap-run).
+pub(crate) static BYTES_LIKE_HOOK: std::sync::OnceLock<
+    fn(&Value) -> Result<Option<Vec<u8>>, PyException>,
+> = std::sync::OnceLock::new();
+
+pub fn set_bytes_like_hook(f: fn(&Value) -> Result<Option<Vec<u8>>, PyException>) {
+    let _ = BYTES_LIKE_HOOK.set(f);
+}
+
+/// ASCII-encode a repr result (PEP 461 %a / encode for %r) — installed by
+/// ap-run (the real ascii() lives in builtins.rs). None when no hook: the
+/// value-layer fallback treats the repr as ASCII-clean.
+pub(crate) static ASCII_REPR_HOOK: std::sync::OnceLock<fn(&Value) -> Result<String, PyException>> =
+    std::sync::OnceLock::new();
+
+pub fn set_ascii_repr_hook(f: fn(&Value) -> Result<String, PyException>) {
+    let _ = ASCII_REPR_HOOK.set(f);
+}
+
+/// The __index__ dispatch for %d/%x/%o — an instance with __index__
+/// formats through it; Err carries CPython's '%x format: an integer is
+/// required, not str' band for non-indexable arguments.
+pub(crate) static INDEX_HOOK: std::sync::OnceLock<fn(&Value, char) -> Result<Int, PyException>> =
+    std::sync::OnceLock::new();
+
+pub fn set_index_hook(f: fn(&Value, char) -> Result<Int, PyException>) {
+    let _ = INDEX_HOOK.set(f);
+}
+
+/// %b/%s bytes-like resolution (builtins first — bytes/bytearray/memoryview
+/// / bytes-derived payloads — then the installed __bytes__ dispatch).
+fn bytes_like_of(v: &Value) -> Result<Vec<u8>, PyException> {
+    match v {
+        Value::Bytes(b) => Ok(b.as_ref().clone()),
+        Value::Obj(o) if is_bytearray(o) => Ok(bytearray_buf(o)),
+        Value::Obj(o)
+            if o.kind == crate::object::ObjKind::Opaque && o.name == "memoryview" =>
+        {
+            match bytearray_like_buf(o) {
+                Some(b) => Ok(b),
+                None => Err(PyException::new(
+                    "TypeError",
+                    "%b requires a bytes-like object, or an object that implements __bytes__, not 'memoryview'",
+                )),
+            }
+        }
+        other => {
+            // CPython's %b band names the RECEIVER's CLASS (probed 3.14.7:
+            // "... not 'Plain'" for a dunder-less instance).
+            let tn = match v {
+                Value::Obj(o) => o.name.clone(),
+                _ => v.type_name().to_string(),
+            };
+            match BYTES_LIKE_HOOK.get() {
+                Some(f) => match f(other)? {
+                    Some(b) => Ok(b),
+                    None => Err(PyException::new(
+                        "TypeError",
+                        format!(
+                            "%b requires a bytes-like object, or an object that implements __bytes__, not '{}'",
+                            tn
+                        ),
+                    )),
+                },
+                None => Err(PyException::new(
+                    "TypeError",
+                    format!(
+                        "%b requires a bytes-like object, or an object that implements __bytes__, not '{}'",
+                        tn
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+/// %d/%i/%u: CPython's %d band calls the int()-family conversion (a float
+/// truncates — probed 3.14.7: b'%d' % 1.5 -> b'1'; big floats too) and
+/// other types land in the '%d format: a real number is required, not X'
+/// band. __index__-able instances ride the hook; big ints keep full
+/// precision (gh #322 band: no C-long clamp).
+fn bytes_int_of(v: &Value, conv: char) -> Result<(bool, String), PyException> {
+    let n = match v {
+        Value::Int(i) => i.clone(),
+        Value::Bool(b) => Int::from_i64(i64::from(*b)),
+        // CPython %d/%i/%u on a non-int calls int()-family conversion: a
+        // FLOAT truncates (probed 3.14.7: b'%d' % 1.5 -> b'1'), anything
+        // else lands in the real-number band.
+        Value::Float(f) => Int::from_i64(*f as i64),
+        other => match INDEX_HOOK.get() {
+            Some(f) => match f(other, conv) {
+                Ok(n) => n,
+                Err(e) => {
+                    // The hook's miss text is the %x-shaped 'an integer is
+                    // required' band; %d re-maps to the real-number text.
+                    return Err(PyException::new(
+                        e.class.clone(),
+                        format!(
+                            "%{} format: a real number is required, not {}",
+                            conv,
+                            match other {
+                                Value::Obj(o) => o.name.clone(),
+                                _ => other.type_name().to_string(),
+                            }
+                        ),
+                    ));
+                }
+            },
+            None => {
+                return Err(PyException::new(
+                    "TypeError",
+                    format!(
+                        "%{} format: a real number is required, not {}",
+                        conv,
+                        other.type_name()
+                    ),
+                ))
+            }
+        },
+    };
+    let neg = n.is_negative();
+    let mag = match n.as_big() {
+        Some(b) => {
+            let s = b.to_string();
+            match s.strip_prefix('-') {
+                Some(m) => m.to_string(),
+                None => s,
+            }
+        }
+        None => n.to_i64().unwrap_or(0).unsigned_abs().to_string(),
+    };
+    Ok((neg, mag))
+}
+
+/// %x/%X/%o: magnitude in the target radix (same big-int band as %d).
+fn bytes_int_radix_mag(v: &Value, conv: char) -> Result<(bool, String), PyException> {
+    let n = match v {
+        Value::Int(i) => i.clone(),
+        Value::Bool(b) => Int::from_i64(i64::from(*b)),
+        other => match INDEX_HOOK.get() {
+            Some(f) => f(other, conv)?,
+            None => {
+                return Err(PyException::new(
+                    "TypeError",
+                    format!(
+                        "%{} format: an integer is required, not {}",
+                        conv,
+                        other.type_name()
+                    ),
+                ))
+            }
+        },
+    };
+    let neg = n.is_negative();
+    let mag = match n.abs().as_big() {
+        Some(b) => b.to_str_radix(if conv == 'o' { 8 } else { 16 }),
+        None => {
+            let d = n.to_i64().unwrap_or(0).unsigned_abs();
+            if conv == 'o' {
+                format!("{d:o}")
+            } else {
+                format!("{d:x}")
+            }
+        }
+    };
+    Ok((neg, mag))
+}
+
+/// %r: repr — %a routes through the installed ascii() hook when present
+/// (CPython %a IS ascii(obj)); the value-layer fallback uses plain repr.
+fn bytes_repr_arg(v: &Value, conv: char) -> Result<String, PyException> {
+    if conv == 'a' {
+        if let Some(f) = ASCII_REPR_HOOK.get() {
+            return f(v);
+        }
+    }
+    crate::ops::repr(v)
 }

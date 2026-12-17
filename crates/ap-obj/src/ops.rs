@@ -63,6 +63,16 @@ pub fn binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
             };
             return crate::str_repr::percent_format(fmt.as_bytes(), &args);
         }
+        // gh #429: PEP 461 — `bytes.__mod__` rides the same lazy-fetch
+        // spec machinery (flags/width/precision/mapping keys) with the
+        // bytes conversion set (%b %s %r %a %d %x %X %o %c %%).
+        if let Value::Bytes(fmt) = a {
+            let args: Vec<Value> = match b {
+                Value::Tuple(t) => t.0.to_vec(),
+                other => vec![other.clone()],
+            };
+            return crate::str_repr::bytes_percent_format(fmt.as_slice(), &args);
+        }
     }
     match op {
         BinOp::Add => match (a, b) {
@@ -256,6 +266,9 @@ pub fn int_binop(a: &Value, op: BinOp, b: &Value) -> Option<Result<Value, PyExce
             let xi = Int::Smi(i64::from(*v));
             return int_binop(&Value::Int(xi), op, b);
         }
+        // gh #429: `b"fmt" % args` must NOT fall through int_binop to the
+        // generic unsupported-operand band — route to the PEP 461 layer.
+        Value::Bytes(_) if op == BinOp::Mod => return None,
         _ => return None,
     };
     let y = match b {
@@ -567,6 +580,15 @@ fn float_binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
                     other => vec![other.clone()],
                 };
                 return crate::str_repr::percent_format(fmt.as_bytes(), &args);
+            }
+            // gh #429: PEP 461 — float-path % on a bytes format routes to
+            // bytes_percent_format before the fmod math.
+            if let Value::Bytes(fmt) = a {
+                let args: Vec<Value> = match b {
+                    Value::Tuple(t) => t.0.to_vec(),
+                    other => vec![other.clone()],
+                };
+                return crate::str_repr::bytes_percent_format(fmt.as_slice(), &args);
             }
             if bf == 0.0 {
                 return Err(PyException::zero_division());

@@ -147,6 +147,11 @@ pub fn run_module(
     // 02.04 stage 1: wire the cycle collector (roots + bridges) BEFORE any
     // module body allocates.
     crate::gcsupport::install(&interp);
+    // gh #429: install the bytes-%-format dunder dispatch hooks (PEP 461
+    // %b/%s __bytes__ + %r/%a ascii() + %d/%x/%o __index__). First-install
+    // wins, same OnceLock discipline as the gc hook; a pure value-layer
+    // caller never reaches here and the hooks stay inert.
+    crate::bytesfmt_hooks::install();
     // 02.07: register the main OS thread (current_thread/main_thread seeds).
     crate::threading::bootstrap_main(&interp);
     // Statement-line table for tracebacks (ruff AST walk; the IR is

@@ -3740,7 +3740,7 @@ impl crate::int::Int {
 /// gh #249: the bytes payload of a bytes-derived instance (class B(bytes):
 /// pass parks the buffer under __ap_bytes__; CPython: the member IS the
 /// bytes). None for plain objects.
-pub(crate) fn bytes_payload(v: &Value) -> Option<crate::int::Gc<Vec<u8>>> {
+pub fn bytes_payload(v: &Value) -> Option<crate::int::Gc<Vec<u8>>> {
     match v {
         Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => {
             bytes_payload_from_obj(o)
@@ -3771,7 +3771,7 @@ pub(crate) fn bytes_payload_from_obj(
 /// A-4 item 1: the bytearray Opaque object's buffer (None for other Objs).
 /// W111: the numeric payload of an int-derived instance (IntEnum members
 /// park the value under __ap_int__). None for plain objects.
-pub(crate) fn int_payload(v: &Value) -> Option<Int> {
+pub fn int_payload(v: &Value) -> Option<Int> {
     match v {
         Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => o
             .attrs

@@ -30,6 +30,7 @@ pub mod builtins;
 pub mod builtins_modules;
 // pp2-bz2: real bz2/lzma one-shot surfaces (replaces the raise-shims).
 pub mod buffers;
+pub mod bytesfmt_hooks;
 pub mod bz2_lzma;
 pub mod capsules;
 /// Unwind guard for the 02.05g GC capture point (audit 2026-11-28 finding 7).
