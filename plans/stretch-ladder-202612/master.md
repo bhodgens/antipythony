@@ -159,12 +159,14 @@ byte-exact battery covering regression.
 | 06-traceback-attr | COMPLETE (branch) | 849ce00b | four frame-lifecycle fixes landed, pins 15/0 first-hand; residuals -> gh #451 |
 | NEW: 451-bctb | QUEUED | - | bc-tier exc.tb propagation + vendored traceback.py header (successor) |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
-| NEW: 448-numpyband | PENDING | - | numpy legacy-wrap band crash lane (R52-class, word-offset re-derivation) - now T5 head after #447 |
+| NEW: 448-numpyband | COMPLETE (branch) | 1be28928 | landed; 10/0 first-hand; #444 unmasked at named pybind stop |
 | NEW: 449-getargs | PENDING | - | inspect.getargs-on-our-functions early stop (cheap, pure-Python) |
 | 445-dict-rebind | COMPLETE (branch) | 95415aa7 | landed; 24/24 first-hand; S5 root closed, re-score at integration |
-| 08-s2-buffer-core | RESOPED | - | now slice A: bf_getbuffer/bf_releasebuffer SLOT plumbing via apx_shim.c spec-walker (:338-344) + exports_buffer.rs slot route; #439 retitled |
+| 08-s2-buffer-core | COMPLETE (branch) | 1ab88652 | slice-A landed: bf slots carried + FillInfo dialect fix; ap-ce 0-fail re-verified on merged tip |
+| NEW: 453-g10gate | QUEUED | - | g10_tp_new expected-vs-base parity (gate may be dead) |
+| NEW: 446/449/452 | IN_PROGRESS | - | sl-small combined lane (str-mixin, getargs, fw2 pin row) |
 | 09-s2-capsule-structseq | RESOPED | - | now slice B/C: N-D fills + memoryview-check/weakref legacy tokens |
-| NEW: 444-pyinit | PENDING | - | T5 head wall; design-enum DONE (6b7f6932) - re-scoped to exec-phase ABI + graft arm + validations; impl leaf 09b briefed from gh444-enumeration.md |
+| NEW: 444-pyinit | IN_PROGRESS | - | sl-pyinit lane running on 1be28928 tip (exec ABI + validations; graft arm verify-first per 448's named pybind stop) |
 | 10-integration | PENDING | - | |
 
 ## Integration Test Plan
