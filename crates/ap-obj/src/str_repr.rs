@@ -143,11 +143,32 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
         [Value::Dict(d)] => Some((**d).clone()),
         _ => None,
     };
+    // gh #419: CPython fetches arguments LAZILY per conversion — a
+    // conversion whose positional slot is exhausted raises
+    // "TypeError: not enough arguments for format string" at THAT point
+    // ("%(a)s-%(b)d" % {...} keyed form and `%%` consume nothing; probed
+    // 3.14.7: "%d %d" % ("x",) still reports the per-conversion TYPE error
+    // because the first fetch succeeds — so no upfront count).
+    // Helper below: `fetch_arg`.
     // B2/F1 (issue #48): the output is WTF-8 BYTES — a `%s`/`%c` argument or
     // the format string itself may carry a lone surrogate, which no `str`
     // (and therefore no `String`) can hold.
     let mut out: Vec<u8> = Vec::new();
     let mut arg_i = 0usize;
+    // gh #419: the lazy positional fetch — exhausted slots raise CPython's
+    // exact "not enough arguments for format string" TypeError (the mapping
+    // form never reaches here: keyed fetches pull from the dict).
+    let mut fetch_arg = |arg_i: &mut usize| -> Result<Value, PyException> {
+        if *arg_i >= args.len() {
+            return Err(PyException::new(
+                "TypeError",
+                "not enough arguments for format string",
+            ));
+        }
+        let a = args[*arg_i].clone();
+        *arg_i += 1;
+        Ok(a)
+    };
     let cps: Vec<u32> = crate::wtf8::code_points(fmt);
     let mut chars = cps.iter().copied().peekable();
     while let Some(c) = chars.next() {
@@ -223,8 +244,7 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                     None => return Err(PyException::new("KeyError", key.clone())),
                 }
             } else {
-                let a = args.get(arg_i).cloned().unwrap_or(Value::None);
-                arg_i += 1;
+                let a = fetch_arg(&mut arg_i)?;
                 a
             };
             // CPython checks the * argument's type before the conversion.
@@ -272,8 +292,7 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                         None => return Err(PyException::new("KeyError", key.clone())),
                     }
                 } else {
-                    let a = args.get(arg_i).cloned().unwrap_or(Value::None);
-                    arg_i += 1;
+                    let a = fetch_arg(&mut arg_i)?;
                     a
                 };
                 let p = match &pv {
@@ -311,7 +330,13 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
         ) {
             chars.next();
         }
-        let conv_cp = chars.next().unwrap_or(b'%' as u32);
+        // gh #419 (byte-exact band): a `%` at end-of-format is CPython's
+        // "ValueError: incomplete format" — NOT a literal `%` render
+        // (probed 3.14.7: "%" % () and "%" % (1,) both raise).
+        let conv_cp = match chars.next() {
+            Some(cp) => cp,
+            None => return Err(PyException::new("ValueError", "incomplete format")),
+        };
         let conv = char::from_u32(conv_cp).unwrap_or('\u{FFFD}');
         let arg = if let Some(key) = &mapping_key {
             let d = mapping.as_ref().expect("mapping checked at key parse");
@@ -320,9 +345,7 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 None => return Err(PyException::new("KeyError", key.clone())),
             }
         } else {
-            let a = args.get(arg_i).cloned().unwrap_or(Value::None);
-            arg_i += 1;
-            a
+            fetch_arg(&mut arg_i)?
         };
         let rendered: Vec<u8> = match conv {
             's' => {
@@ -600,7 +623,6 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
     // Ascii/Unicode arms, so every existing consumer path is unchanged.
     Ok(Value::Str(crate::PyString::from_wtf8(out)))
 }
-
 /// B2/F1 (issue #48): the first `n` CODE POINTS of a WTF-8 payload.
 ///
 /// `str::chars().take(n)` cannot be used: a lone surrogate is one code point
