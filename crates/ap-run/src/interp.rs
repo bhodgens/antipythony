@@ -7499,6 +7499,380 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             let nb = norm(b);
             return ap_obj::ops::binop(a, mapped, &nb).map_err(Flow::from_py);
         }
+        // gh #429 (PEP 461): `bytes % args` / `bytearray % args` — the
+        // bytes-target % family. Normalizes user-facing operands into the
+        // leaf formatter's plain-builtin vocabulary (the leaf crate cannot
+        // dispatch class payloads), then routes through the ONE shared
+        // percent-format core:
+        //   - a bytes-SUBCLASS receiver contributes its __ap_bytes__
+        //     payload but the RESULT is a plain bytes value (CPython:
+        //     bytes.__mod__ is a bytes slot, not a subclass re-wrap);
+        //   - a __bytes__-protocol instance in the args contributes its
+        //     EXACT-bytes payload (non-bytes returns raise the CPython
+        //     "__bytes__ returned non-bytes (type X)" TypeError);
+        //   - __int__/__index__ objects in numeric conversions normalize
+        //     to their int payload (same shape as the str-side block).
+        if let Value::Obj(ao) = a {
+            let is_bytes_like_recv = ao.kind == ap_obj::ObjKind::UserInstance && {
+                let t = ao
+                    .type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|w| w.upgrade());
+                t.map(|t| t.mro.lock().unwrap().iter().any(|m| m.name == "bytes"))
+                    .unwrap_or(false)
+            };
+            if is_bytes_like_recv {
+                let payload = {
+                    let attrs = ao.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    attrs
+                        .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        .unwrap_or(Value::Bytes(Gc::new(Vec::new())))
+                        .clone()
+                };
+                // The receiver renders from its payload; the RESULT is a
+                // plain bytes value (bytes.__mod__ slot semantics).
+                let bb_args: Vec<Value> = match b {
+                    Value::Tuple(t) => t.0.iter().map(norm_value).collect(),
+                    other => vec![norm_value(other)],
+                };
+                let fmt_bytes: Vec<u8> = match payload {
+                    Value::Bytes(v) => v.as_ref().clone(),
+                    Value::Str(s) => s.as_str().as_bytes().to_vec(),
+                    other => other
+                        .as_int()
+                        .and_then(|i| i.to_i64())
+                        .map(|n| vec![0u8; n.max(0) as usize])
+                        .unwrap_or_default(),
+                };
+                let rendered = if matches!(b, Value::Tuple(_)) {
+                    ap_obj::str_repr::bytes_percent_format_tuple(&fmt_bytes, &bb_args)
+                } else {
+                    ap_obj::str_repr::bytes_percent_format(&fmt_bytes, &bb_args)
+                };
+                return rendered.map_err(Flow::from_py);
+            }
+            // Opaque bytearray receiver (the A-4 model: buffer under <data>).
+            if ao.kind == ap_obj::ObjKind::Opaque && ao.name == "bytearray" {
+                let data = {
+                    let attrs = ao.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    match attrs.get(&Value::Str(PyString::new("<data>"))) {
+                        Some(Value::Bytes(v)) => v.as_ref().clone(),
+                        _ => return Err(raise("SystemError", "bytearray without buffer")),
+                    }
+                };
+                let ba_args: Vec<Value> = match b {
+                    Value::Tuple(t) => t.0.iter().map(norm_value).collect(),
+                    other => vec![norm_value(other)],
+                };
+                // CPython: bytearray.__mod__ formats like bytes and the
+                // RESULT type is bytearray (probed: type(ba % 5) is
+                // bytearray) — format to bytes, re-wrap in the Opaque model.
+                let rendered = if matches!(b, Value::Tuple(_)) {
+                    ap_obj::str_repr::bytes_percent_format_tuple(&data, &ba_args)
+                } else {
+                    ap_obj::str_repr::bytes_percent_format(&data, &ba_args)
+                }
+                .map_err(Flow::from_py)?;
+                let payload = match rendered {
+                    Value::Bytes(v) => v.as_ref().clone(),
+                    _ => return Err(raise("SystemError", "bytes formatter returned non-bytes")),
+                };
+                let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "bytearray");
+                let _ = obj.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                    Value::Str(PyString::new("<data>")),
+                    Value::Bytes(Gc::new(payload.clone())),
+                );
+                let mut repr = "bytearray(".to_string();
+                repr.push_str(&ap_obj::str_repr::bytes_repr(&payload));
+                repr.push(')');
+                *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(repr);
+                return Ok(Value::Obj(obj));
+            }
+        }
+        // The __bytes__ protocol for %s/%b args: pre-extract into the leaf
+        // formatter's payload shape (Value::Obj named "__ap_bytes_payload__"
+        // with the payload under <data>). Plain bytes/bytearray/memoryview
+        // values stay untouched; the memoryview surface resolves here (the
+        // leaf crate has no buffers module).
+        fn norm_value(v: &Value) -> Value {
+            // __int__/__index__ normalization for %d/%i/%u (CPython calls
+            // int(x)) — same shape as the str-side `norm` closure above,
+            // which is scoped inside the str receiver block.
+            norm_value_slots(v, &["__int__", "__index__"])
+        }
+        fn norm_value_float(v: &Value) -> Value {
+            // gh #429 probed: %f/%e/%g dispatch __float__ (b'%f' % FL() is
+            // b'2.500000') AND __index__ (b'%f' % IX() is b'42.000000').
+            if !matches!(v, Value::Obj(_)) {
+                return v.clone();
+            }
+            let interp = current_interp_for_bindings();
+            for slot in ["__float__", "__index__"] {
+                if let Some((f, _)) = crate::classes::special_lookup(&interp, v, slot) {
+                    if let Ok(r) = call_value_pub3(&f, std::slice::from_ref(v)) {
+                        if matches!(r, Value::Int(_) | Value::Float(_)) {
+                            return r;
+                        }
+                    }
+                }
+            }
+            v.clone()
+        }
+        fn norm_value_index(v: &Value) -> Value {
+            // gh #429 probed: %x/%X/%o and %c dispatch __index__ ONLY — an
+            // __int__-only object TypeErrors ("%x format: an integer is
+            // required, not IN") while %d on the same object formats.
+            norm_value_slots(v, &["__index__"])
+        }
+        fn norm_value_slots(v: &Value, slots: &[&str]) -> Value {
+            if !matches!(v, Value::Obj(_)) {
+                return v.clone();
+            }
+            let interp = current_interp_for_bindings();
+            for slot in slots {
+                if let Some((f, _)) = crate::classes::special_lookup(&interp, v, slot) {
+                    if let Ok(r) = call_value_pub3(&f, std::slice::from_ref(v)) {
+                        if matches!(r, Value::Int(_)) {
+                            return r;
+                        }
+                    }
+                }
+            }
+            v.clone()
+        }
+        fn bytes_percent_norm(v: &Value) -> Value {
+            match v {
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                    // %r dispatch: pre-stash the class-level __repr__ into
+                    // repr_text (same shape as the str-side Mod block) so the
+                    // leaf's default_repr renders the USER repr (gh #429:
+                    // b'%r' % obj is b'rrr' for __repr__-bearing classes).
+                    {
+                        let has_repr = {
+                            let locked = o.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            locked.is_some()
+                        };
+                        if !has_repr {
+                            let interp = current_interp_for_bindings();
+                            if let Some((f, _)) =
+                                crate::classes::special_lookup(&interp, v, "__repr__")
+                            {
+                                if let Ok(rv) =
+                                    crate::interp::call_value_pub(&interp, &f, &[v.clone()], &[])
+                                {
+                                    if let Value::Str(sv) = rv {
+                                        *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                                            Some(sv.as_str().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // bytes-subclass instance arg: contributes its payload.
+                    let payload = {
+                        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        attrs.get(&Value::Str(PyString::new("__ap_bytes__")))
+                    };
+                    if let Some(Value::Bytes(data)) = payload {
+                        return bytes_payload_value(data.clone());
+                    }
+                    // __bytes__ protocol: call it, require an EXACT bytes
+                    // result (bytearray/memoryview/str returns raise the
+                    // CPython "__bytes__ returned non-bytes" TypeError).
+                    let interp = current_interp_for_bindings();
+                    if let Some((f, _)) = crate::classes::special_lookup(&interp, v, "__bytes__") {
+                        match call_value_pub3(&f, std::slice::from_ref(v)) {
+                            Ok(Value::Bytes(data)) => return bytes_payload_value(data),
+                            Ok(Value::Str(s)) => {
+                                // Normalize the error to the leaf's TypeError
+                                // vocabulary via the sentinel payload; the
+                                // formatter raises "__bytes__ returned
+                                // non-bytes (type str)" on __bytes__ ERR.
+                                return bytes_error_sentinel("str");
+                            }
+                            Ok(other) => {
+                                // The reported type is the RETURN VALUE's
+                                // real type (bytearray Opaque models report
+                                // their own name, not the static fallback).
+                                let tname = match &other {
+                                    Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque => {
+                                        o.name.clone()
+                                    }
+                                    _ => other.type_name().to_string(),
+                                };
+                                return bytes_error_sentinel(&tname);
+                            }
+                            Err(_) => {
+                                return bytes_error_sentinel("<raise>");
+                            }
+                        }
+                    }
+                    v.clone()
+                }
+                // memoryview: contributes its live buffer slice — as the
+                // MV-flavored marker, because CPython's %c accepts length-1
+                // bytes/bytearray but NOT memoryview (probed c14), while
+                // %s/%b accept both (probed o03/o11).
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
+                    match crate::buffers::mv_state(v) {
+                        Ok(st) => bytes_payload_value_named(st.data, "__ap_mv_payload__"),
+                        Err(_) => v.clone(),
+                    }
+                }
+                // bytearray: contributes its live buffer (gh #429 probed:
+                // b'%s' % bytearray(b'z') is b'z'; memoryview likewise).
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+                    let data = {
+                        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        match attrs.get(&Value::Str(PyString::new("<data>"))) {
+                            Some(Value::Bytes(b)) => Some(b.clone()),
+                            _ => None,
+                        }
+                    };
+                    match data {
+                        Some(b) => bytes_payload_value(b),
+                        None => v.clone(),
+                    }
+                }
+                // Numeric conversions accept __int__/__index__ objects
+                // (probed: b'%d' % IN() / b'%x' % IX() / b'%c' % IX()).
+                _ => norm_value(v),
+            }
+        }
+        fn bytes_payload_value(data: Gc<Vec<u8>>) -> Value {
+            bytes_payload_value_named(data, "__ap_bytes_payload__")
+        }
+        fn bytes_payload_value_named(data: Gc<Vec<u8>>, marker: &str) -> Value {
+            let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, marker);
+            let _ = obj
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new("<data>")), Value::Bytes(data));
+            Value::Obj(obj)
+        }
+        fn bytes_error_sentinel(tname: &str) -> Value {
+            let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "__ap_bytes_err__");
+            let _ = obj.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                Value::Str(PyString::new("<tname>")),
+                Value::Str(PyString::new(tname.to_string())),
+            );
+            Value::Obj(obj)
+        }
+        /// Positional conversion letters of a bytes format (gh #429): walk
+        /// the % specs skipping %%/flags/width/precision/length-mods and
+        /// return the conv byte per POSITIONAL slot (mapping-key specs
+        /// contribute nothing — the dict is consumed whole).
+        fn bytes_fmt_convs(fmt: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            while i < fmt.len() {
+                if fmt[i] != b'%' {
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                if i >= fmt.len() {
+                    break;
+                }
+                if fmt[i] == b'%' {
+                    i += 1;
+                    continue;
+                }
+                if fmt[i] == b'(' {
+                    // mapping key: skip to ')'
+                    while i < fmt.len() && fmt[i] != b')' {
+                        i += 1;
+                    }
+                    i += 1; // ')'
+                }
+                while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'0' | b'#') {
+                    i += 1;
+                }
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < fmt.len() && fmt[i] == b'.' {
+                    i += 1;
+                    if i < fmt.len() && fmt[i] == b'*' {
+                        out.push(b'*');
+                        i += 1;
+                    } else {
+                        while i < fmt.len() && fmt[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+                while i < fmt.len() && matches!(fmt[i], b'h' | b'l' | b'L') {
+                    i += 1;
+                }
+                if i < fmt.len() {
+                    out.push(fmt[i]);
+                    i += 1;
+                }
+            }
+            out
+        }
+        if op == BinOp::Mod && matches!(a, Value::Bytes(_)) {
+            // gh #429: normalize user-facing args, then the shared core.
+            // Per-convert numeric dispatch (CPython: %d/%i/%u call int(x);
+            // %x/%X/%o/%c call index(x)) — pre-scan the format to learn each
+            // positional arg's conversion, then normalize that arg with the
+            // matching slot list.
+            let fmt_bytes: Vec<u8> = match a {
+                Value::Bytes(v) => v.as_ref().clone(),
+                _ => unreachable!("matched above"),
+            };
+            let convs = bytes_fmt_convs(&fmt_bytes);
+            let mut nb_args: Vec<Value> = match b {
+                Value::Tuple(t) => t.0.iter().map(bytes_percent_norm).collect(),
+                other => vec![bytes_percent_norm(other)],
+            };
+            for (i, cv) in convs.iter().enumerate() {
+                if i >= nb_args.len() {
+                    break;
+                }
+                nb_args[i] = match cv {
+                    b'd' | b'i' | b'u' => norm_value(&nb_args[i]),
+                    b'x' | b'X' | b'o' | b'c' => norm_value_index(&nb_args[i]),
+                    b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => norm_value_float(&nb_args[i]),
+                    _ => nb_args[i].clone(),
+                };
+            }
+            // The "__ap_bytes_err__" sentinel maps back to the exact
+            // CPython TypeError BEFORE the formatter sees it.
+            fn check_bytes_err(args: &[Value]) -> Result<(), Flow> {
+                for v in args {
+                    if let Value::Obj(o) = v {
+                        if o.kind == ap_obj::ObjKind::Opaque && o.name == "__ap_bytes_err__" {
+                            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let tname = match attrs.get(&Value::Str(PyString::new("<tname>"))) {
+                                Some(Value::Str(s)) => s.as_str().to_string(),
+                                _ => String::new(),
+                            };
+                            return Err(raise(
+                                "TypeError",
+                                if tname == "<raise>" {
+                                    "__bytes__ raised an error".to_string()
+                                } else {
+                                    format!("__bytes__ returned non-bytes (type {tname})")
+                                },
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            check_bytes_err(&nb_args)?;
+            let rendered = if matches!(b, Value::Tuple(_)) {
+                ap_obj::str_repr::bytes_percent_format_tuple(&fmt_bytes, &nb_args)
+            } else {
+                ap_obj::str_repr::bytes_percent_format(&fmt_bytes, &nb_args)
+            };
+            return rendered.map_err(Flow::from_py);
+        }
     }
     // B2/F1 (issue #48): a str-SUBCLASS operand contributes its PAYLOAD to
     // `+` and the result is a PLAIN str (CPython: str.__add__ returns str, so
