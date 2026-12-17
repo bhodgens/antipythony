@@ -445,6 +445,64 @@ impl PyObject {
     /// qualifier derived from existing state, no new field), otherwise the
     /// bare `name`. A nested def has no qualname attr yet — the remaining
     /// code-object-qualname gap tracked on #55.
+    /// The class payload's `__module__` (gh #422/#424 repr band): instances
+    /// read it through the WEAK type_ref back-pointer, class objects through
+    /// their own strong class_ref. CPython's default type/instance reprs
+    /// qualify with the DEFINING module; the class dict's __module__ is the
+    /// same source exec_class_def stamps from the defining frame's globals.
+    /// Returns None when no payload is attached (fall back to __main__, the
+    /// pre-fix behavior for dynamic classes).
+    fn class_module_name(&self) -> Option<String> {
+        let payload = match self.kind {
+            ObjKind::UserInstance => self
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade()),
+            ObjKind::UserClass => self
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        }?;
+        let m = payload
+            .dict
+            .get(&crate::value::Value::Str(crate::PyString::new(
+                "__module__",
+            )))
+            .and_then(|v| match v {
+                crate::value::Value::Str(s) => Some(s.as_str().to_string()),
+                _ => None,
+            })?;
+        Some(m)
+    }
+
+    /// CPython's type.__repr__/object.__repr__ display name: `module.name`
+    /// with the `builtins` qualifier DROPPED (repr(int) is <class 'int'>)
+    /// and `__main__` KEPT (repr(C) in a script is <class '__main__.C'>).
+    fn class_display_name(&self) -> String {
+        match self.class_module_name() {
+            Some(m) if m == "builtins" => self.name.clone(),
+            Some(m) => format!("{}.{}", m, self.name),
+            None => format!("{}.{}", crate::MODULE_NAME, self.name),
+        }
+    }
+
+    /// Public wrapper for ap-run's default_instance_repr (gh #422): the
+    /// interpreter-side str()/print() container fallbacks render the same
+    /// module-qualified default forms this module's fmt_repr answers.
+    pub fn class_display_name_pub(&self) -> String {
+        self.class_display_name()
+    }
+
+    /// Public wrapper for the generator mint (gh #426): the generator
+    /// object's repr carries the creating function's `__qualname__`.
+    pub fn repr_qualname_pub(&self) -> String {
+        self.repr_qualname()
+    }
+
     fn repr_qualname(&self) -> String {
         self.attrs
             .lock()
@@ -622,6 +680,12 @@ impl PyObject {
             };
         }
         match self.kind {
+            // gh #426: CPython's generator repr carries the creating
+            // function's __qualname__ (minted into `name` by start_generator;
+            // genexprs mint "<genexpr>").
+            ObjKind::Generator => {
+                format!("<generator object {} at 0x{:x}>", self.name, ptr)
+            }
             // gh #275: compile() products render CPython's code-object repr
             // `<code object {co_name} at 0x.., file "{co_filename}", line
             // {co_firstlineno}>` (attrs carried by the <code> marker mint).
@@ -648,15 +712,16 @@ impl PyObject {
                 )
             }
             ObjKind::UserInstance => {
-                format!(
-                    "<{}.{} object at 0x{:x}>",
-                    crate::MODULE_NAME,
-                    self.name,
-                    ptr
-                )
+                // gh #422: qualify with the class's DEFINING module (CPython
+                // object.__repr__ = module.name; `builtins` rides bare via
+                // class_display_name). Pre-fix this hardcoded __main__.
+                format!("<{} object at 0x{:x}>", self.class_display_name(), ptr)
             }
-            // Class objects: <class 'name'> (S-03-04; c001 __bases__ repr).
-            ObjKind::UserClass => format!("<class '{}'>", self.name),
+            // Class objects: <class 'module.name'> (S-03-04; c001 __bases__
+            // repr). gh #422/#424: __main__ classes QUALIFY (CPython
+            // repr(C) is <class '__main__.C'>); pre-fix rendered the bare
+            // name here and in the interpreter's cls_display arm.
+            ObjKind::UserClass => format!("<class '{}'>", self.class_display_name()),
             // Builtin type objects repr like classes too (CPython repr(int)
             // is <class 'int'>; T2 gate finding 3: union __args__ render).
             ObjKind::Type => format!("<class '{}'>", self.name),
@@ -743,10 +808,27 @@ impl PyObject {
                         // Bound of a non-Obj value: not a user def either.
                         _ => true,
                     };
-                let qual = match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                let mut qual = match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                     Some(crate::value::Value::Obj(f)) => f.repr_qualname(),
                     _ => self.name.clone(),
                 };
+                // gh #424: CPython renders the CLASS-qualified qualname
+                // (`<bound method Fraction.from_decimal of ...>`). The
+                // underlying def's __qualname__ attr answers dotted when the
+                // class-creation stamp reached it; when it didn't (vendored
+                // module execs), derive the qualifier from the bound's
+                // method_owner class payload.
+                if !qual.contains('.') {
+                    if let Some(owner) = self
+                        .method_owner
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                    {
+                        qual = format!("{}.{}", owner.name, qual);
+                    }
+                }
                 if func_builtin {
                     let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
                     let recv = self

@@ -86,6 +86,18 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                     }
                 }
             }
+            // gh #422/#424: with no class-dict __str__/__repr__ override,
+            // str(cls) is type(cls).__str__ -> type.__repr__ — the
+            // module-qualified <class '...'> form. The value-layer to_str
+            // fallback rendered the BARE name (str(collections.Counter)
+            // was <class 'Counter'> vs the oracle's collections.Counter);
+            // repr_with_classes carries the same qualifier the repr() face
+            // answers.
+            if let Ok(rv) = crate::interp::repr_with_classes_public(&interp, v) {
+                if let Value::Str(sv) = &rv {
+                    return Ok(sv.as_str().to_string());
+                }
+            }
         }
         // 02.08 gap re-verify (issue #19): a Type-kind VALUE with repr_text
         // (typing._GenericAlias interned Type) renders it — CPython

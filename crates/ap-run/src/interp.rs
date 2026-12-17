@@ -18667,9 +18667,18 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                         .and_then(|t| t.dict.get_str("__module__"))
                     {
                         let m = m.as_str().to_string();
-                        if m != "builtins" && m != "__main__" {
+                        // gh #422/#424: CPython qualifies EVERY non-builtins
+                        // class, __main__ included (repr(C) in a script is
+                        // <class '__main__.C'>). The old "__main__ stays
+                        // bare" carve-out diverged (class C: ... ->
+                        // <class 'C'> vs the oracle's __main__.C form).
+                        if m != "builtins" {
                             disp = format!("{}.{}", m, o.name);
                         }
+                    } else {
+                        // No payload __module__ (dynamic class): CPython's
+                        // heap-type default is the __main__ qualifier.
+                        disp = format!("__main__.{}", o.name);
                     }
                     disp
                 };
@@ -18852,9 +18861,8 @@ fn default_instance_repr(v: &Value) -> String {
     }
     match v {
         Value::Obj(o) => format!(
-            "<{}.{} object at 0x{:x}>",
-            ap_obj::MODULE_NAME,
-            o.name,
+            "<{} object at 0x{:x}>",
+            o.class_display_name_pub(),
             ap_obj::value::addr_of(o)
         ),
         _ => v.type_name().to_string(),
