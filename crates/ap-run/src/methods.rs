@@ -109,22 +109,33 @@ pub fn slice_seq<T: Clone>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: 
         Ok(t) => t,
         Err(_) => return vec![],
     };
+    // gh #431: the step==1 forward path (the overwhelmingly common slice in
+    // real code — vendored platform.libc_ver's window slide, buffer trims)
+    // clones one-by-one through Vec::push with a bounds check per element;
+    // bulk-copy it. T: Clone stays for the strided path.
+    if step > 0 {
+        let s = start.max(0) as usize;
+        let e = (stop.max(0) as usize).min(items.len()).max(s);
+        if step == 1 {
+            return items[s..e].to_vec();
+        }
+        // strided forward: exact-size allocation, single pass
+        let n = (e - s).div_ceil(step as usize);
+        let mut out = Vec::with_capacity(n);
+        let mut i = s;
+        while i < e {
+            out.push(items[i].clone());
+            i += step as usize;
+        }
+        return out;
+    }
     let mut out = Vec::new();
     let mut i = start;
-    if step > 0 {
-        while i < stop {
-            if i >= 0 && i < len {
-                out.push(items[i as usize].clone());
-            }
-            i += step;
+    while i > stop {
+        if i >= 0 && i < len {
+            out.push(items[i as usize].clone());
         }
-    } else {
-        while i > stop {
-            if i >= 0 && i < len {
-                out.push(items[i as usize].clone());
-            }
-            i += step;
-        }
+        i += step;
     }
     out
 }
