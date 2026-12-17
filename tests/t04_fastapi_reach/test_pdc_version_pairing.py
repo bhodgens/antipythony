@@ -28,6 +28,10 @@ _C_SOURCES = [
     _WT / "tests" / "ce-s1" / "pydantic_core.c",
     _WT / "t3chat" / "deps" / "pydantic_core.c",
     _WT / "tests" / "ce-s1" / "_pydantic_core.c",
+    # gh #438 stage 2-3: the LIVE nested face is the staged pure module
+    # (the import walk prefers .py over the sibling .so); its __version__
+    # must ride the same pairing rule.
+    _WT / "t3chat" / "deps_pure" / "pydantic_core" / "_pydantic_core.py",
 ]
 
 

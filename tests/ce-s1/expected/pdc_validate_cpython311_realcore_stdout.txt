@@ -1,0 +1,33 @@
+OK user hello 3
+DICT {'role': 'user', 'content': 'hello', 'turn': 3}
+FS ['content', 'role', 'turn']
+TYPE ChatMessage
+COERCE 'u' 'c' 7
+ISTR string_type ('role',) Input should be a valid string
+BIT_MISSED
+COERCE2 7
+LOSSY int_from_float Input should be a valid integer, got a number with a fractional part
+ERR_TYPE ValidationError
+ERR_NAME ValidationError
+N 1
+T int_parsing
+LOC ('turn',)
+MSG Input should be a valid integer, unable to parse string as an integer
+IN 'bad'
+URL https://errors.pydantic.dev/2.14/v/int_parsing
+COUNT 1
+TITLE ChatMessage
+MISS_N 2
+MISS missing ('content',) Field required
+MISS missing ('turn',) Field required
+EXTRA False
+DEF 5 x []
+DEF_FS []
+DEF2 7 ['a']
+OPT n None
+STRICT int_type ('turn',) Input should be a valid integer
+STRICT int_type ('turn',) Input should be a valid integer
+STRICT-OK 7
+FACT [] 7
+FACT_INDEP []
+FACT_FS []
