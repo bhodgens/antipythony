@@ -8444,6 +8444,12 @@ pub fn builtin_id(args: &[Value]) -> BResult {
                 Value::Dict(d) => Gc::as_ptr(d) as *const u8 as i64,
                 Value::List(l) => Gc::as_ptr(l) as *const u8 as i64,
                 Value::Set(st) => Gc::as_ptr(st) as *const u8 as i64,
+                // gh #450: Frozen shared the default constant id — two
+                // DISTINCT frozensets answered id-equal (and a rebind was
+                // unobservable). Same payload-pointer rule as Set; the
+                // Set/Frozen tags may alias one PySet, matching CPython's
+                // `frozenset(x) is x` fast path sharing.
+                Value::Frozen(st) => Gc::as_ptr(st) as *const u8 as i64,
                 Value::Tuple(t) => Gc::as_ptr(t) as *const u8 as i64,
                 Value::Str(x) => ap_obj::ops::hash(&Value::Str(x.clone())).unwrap_or_default(),
                 Value::Int(i) => i.to_i64().unwrap_or(0x5EED_0000_0000_0000u64 as i64),

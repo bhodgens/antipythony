@@ -690,7 +690,30 @@ fn unsupported_binop(a: &Value, op: BinOp, b: &Value) -> PyException {
                 )
             }
         }
-        BinOp::Mul => format!("can't multiply sequence by non-int of type '{}'", b_name),
+        // gh #450: "can't multiply sequence by non-int" is CPython's
+        // SEQUENCE phrasing and fires whenever EITHER operand is a
+        // sequence (the other side's nb_multiply / reflected __rmul__
+        // meets a non-index count) — the message names the NON-sequence
+        // operand (probed 3.14: "ab"*set -> "...type 'set'"; set()*"x" ->
+        // reflected str.__rmul__ -> "...type 'set'"; set()*set() -> the
+        // generic operand-types message; a sequence*sequence failure
+        // names the RHS).
+        BinOp::Mul
+            if matches!(
+                a,
+                Value::Str(_) | Value::Bytes(_) | Value::List(_) | Value::Tuple(_)
+            ) =>
+        {
+            format!("can't multiply sequence by non-int of type '{}'", b_name)
+        }
+        BinOp::Mul
+            if matches!(
+                b,
+                Value::Str(_) | Value::Bytes(_) | Value::List(_) | Value::Tuple(_)
+            ) =>
+        {
+            format!("can't multiply sequence by non-int of type '{}'", a_name)
+        }
         _ => format!(
             "unsupported operand type(s) for {}: '{}' and '{}'",
             match op {
