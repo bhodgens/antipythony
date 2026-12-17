@@ -32,6 +32,19 @@ else the survivor wall gets a fresh issue with exact bytes.
 
 Shared across all leaves (violations fail review):
 
+- **Design answers from wave-0 survey (binding for leaves 01/06/08)**:
+  - Leaf 01/#437 minimal seam: per-name 'executing' flag at
+    `sys_modules_insert` (importer.rs:339) OR make the import_from_module
+    fallback getattr-before-reimport ordering explicit (importer.rs:2778-
+    2790); the AST interp path is the live seam (bytecode rejects ImportFrom
+    at ap-bytecode/src/lower.rs:706).
+  - Leaf 06/#441: fix must CONVERGE the three tb file sources (fn_exit
+    fn_entry_file interp.rs:14181-14184 / catch frame.globals.__file__
+    25841-25925 / module-frame script prepend 1150-1159), not patch one.
+  - Leaf 08 slice A: `buffer_export_of` (runtime_ctx.rs:310) is the natural
+    per-type registration seam; ap-obj needs NO buffer Value arm (the A-4
+    no-arm posture stands; value.rs:165 Bytes-only is by design).
+
 - **GATE-SUITES** (run in your worktree, report exact counts):
   `cargo test -p ap-run` (lib), `cargo test -p ap-cli --test
   stdlib_modules_differential` (48 baseline), `cargo test -p ap-ce` (36
