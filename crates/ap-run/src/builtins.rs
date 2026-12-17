@@ -4040,10 +4040,39 @@ pub fn builtin_round(args: &[Value]) -> BResult {
             let _ = n;
             Ok(Value::Int(Int::Smi(i64::from(*b))))
         }
-        (other, _) => Err(raise(
-            "TypeError",
-            format!("type {} doesn't define __round__ method", other.type_name()),
-        )),
+        // gh #424: user-defined __round__ (the vendored Fraction's) rides
+        // the dunder protocol — CPython round(x) is type(x).__round__(x[,
+        // ndigits]); the old native-only match raised
+        // "type object doesn't define __round__ method" on any instance.
+        (other, nd) => {
+            if matches!(other, Value::Obj(_)) {
+                let interp = crate::interp::current_interp_for_bindings_pub();
+                if let Some((f, _)) = crate::classes::special_lookup(&interp, other, "__round__") {
+                    let mut args = vec![other.clone()];
+                    if let Some(n) = nd {
+                        args.push(Value::Int(ap_obj::int::Int::from_i64(n)));
+                    }
+                    return crate::interp::call_value_pub(&interp, &f, &args, &[]);
+                }
+                // CPython's error names the RECEIVER's class (type(x).__name__),
+                // not the value-layer name ("object" for every UserInstance).
+                let tn = match other {
+                    Value::Obj(_) => crate::classes::class_of_value(&interp, other)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| other.type_name().to_string()),
+                    _ => other.type_name().to_string(),
+                };
+                return Err(raise(
+                    "TypeError",
+                    format!("type {} doesn't define __round__ method", tn),
+                ));
+            }
+            let _ = nd;
+            Err(raise(
+                "TypeError",
+                format!("type {} doesn't define __round__ method", other.type_name()),
+            ))
+        }
     }
 }
 
