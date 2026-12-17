@@ -104,14 +104,35 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
             // writable views raise ValueError "cannot hash writable
             // memoryview object" (CPython dialect).
             if o.kind == crate::object::ObjKind::Opaque && o.name == "memoryview" {
-                let writable = {
+                let (writable, ndim, format) = {
                     let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    !matches!(ab.get_str("<readonly>"), Some(Value::Bool(true)))
+                    let writable = !matches!(ab.get_str("<readonly>"), Some(Value::Bool(true)));
+                    // --- sl-460 (gh #460) --- the N-D face: CPython
+                    // restricts hashing to byte formats (1-D); an N-D or
+                    // non-byte-format view raises the pinned ValueError.
+                    let ndim = ab
+                        .get_str("<ndim>")
+                        .and_then(|v| v.as_int())
+                        .and_then(|v| v.to_i64())
+                        .unwrap_or(1);
+                    let format = match ab.get_str("<format>") {
+                        Some(Value::Str(x)) => x.as_str().to_string(),
+                        _ => "B".to_string(),
+                    };
+                    (writable, ndim, format)
                 };
                 if writable {
                     return Err(crate::exc::PyException {
                         class: "ValueError",
                         message: "cannot hash writable memoryview object".to_string(),
+                        tb_frames: Vec::new(),
+                    });
+                }
+                if ndim > 1 || !matches!(format.as_str(), "B" | "b" | "c") {
+                    return Err(crate::exc::PyException {
+                        class: "ValueError",
+                        message: "memoryview: hashing is restricted to formats 'B', 'b' or 'c'"
+                            .to_string(),
                         tb_frames: Vec::new(),
                     });
                 }

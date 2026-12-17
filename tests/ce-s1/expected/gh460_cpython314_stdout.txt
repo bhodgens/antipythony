@@ -1,0 +1,33 @@
+T NdBuf
+M1 2 4 i False 8 (2, 4) (16, 4) 2 True False True ()
+M1 obj NdBuf True
+M2 tobytes -> '070000006b000000'
+M2 tolist -> [[7, 107, 207, 307], [407, 507, 607, 707]]
+M2 hex -> '070000006b000000'
+M2 bytes -> 8
+S m[1,2] -> 607
+S m[0,0] -> 7
+S m[-1,-1] -> 707
+S m[5,0] FAIL IndexError : index out of bounds on dimension 1
+S m[1,2,3] FAIL TypeError : cannot index 2-dimension view with 3-element tuple
+S m[0] FAIL NotImplementedError : multi-dimensional sub-views are not implemented
+S m[0:1] -> (2, (1, 4), [[7, 107, 207, 307]])
+I iter FAIL NotImplementedError : multi-dimensional sub-views are not implemented
+I count FAIL NotImplementedError : multi-dimensional sub-views are not implemented
+I index FAIL NotImplementedError : multi-dimensional lookup is not implemented
+H writable FAIL ValueError : cannot hash writable memoryview object
+RO 2 (2, 4) (16, 4) True i 8 [[7, 107, 207, 307], [407, 507, 607, 707]]
+H ro ND FAIL ValueError : memoryview: hashing is restricted to formats 'B', 'b' or 'c'
+C cast B -> (1, 8, '070000006b000000')
+C cast i FAIL TypeError : memoryview: cannot cast between two non-byte formats
+RE 2 (2, 4) (16, 4) 8 i 4 False [[7, 107, 207, 307], [407, 507, 607, 707]]
+REL attr FAIL ValueError : operation forbidden on released memoryview object
+REL ctor FAIL ValueError : operation forbidden on released memoryview object
+N42 TypeError: memoryview: a bytes-like object is required, not 'int'
+NS TypeError: memoryview: a bytes-like object is required, not 'str'
+F1 2 (2, 4) (4, 8) 8 False True True
+F tobytes -> '07000000cf000000'
+F tolist -> [[7, 207, 407, 607], [107, 307, 507, 707]]
+F m[1,2] -> 507
+F cast B FAIL TypeError : memoryview: casts are restricted to C-contiguous views
+F hash FAIL ValueError : memoryview: hashing is restricted to formats 'B', 'b' or 'c'

@@ -1654,6 +1654,18 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
             if st.readonly {
                 return Err(raise("TypeError", "cannot modify read-only memory"));
             }
+            // --- sl-460 (gh #460) --- N-D slot-export views: multi-index
+            // assignment through the stride face (the method dispatch
+            // owns the write-back; payload views keep the v0 reject).
+            if st.ndim > 1 && !st.shape.is_empty() {
+                let r = crate::buffers::call_memoryview_method(
+                    "__setitem__",
+                    &[obj.clone(), key.clone(), v.clone()],
+                    &[],
+                )
+                .ok_or_else(|| raise("BufferError", "memoryview: setitem failed (v0)"))?;
+                return r.map(|_| ());
+            }
             let _ = (key, v);
             Err(raise(
                 "BufferError",
