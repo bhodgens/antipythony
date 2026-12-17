@@ -480,40 +480,75 @@ fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option
         .map(|s| s.to_string())
 }
 
-/// CPython-format traceback (C-25/S-06-7): frames outermost-first with the
-/// innermost LAST, `  File "path", line N, in qualname` + 4-space source
-/// echo, then `ExcType[: str(exc)]`. Chained reports render FIRST (S-06-8).
-fn render_traceback(interp: &Arc<Interpreter>, exc: &ExceptionValue) -> String {
+/// gh #441 (1): the frame list for ONE traceback section, sourced from the
+/// exception's OWN `exc.tb` (CPython renders each exception's own traceback;
+/// exc_hier carries per-exception tb at :205/:291). The interpreter-wide
+/// deque is shared across chained links and is truncated on catch, so
+/// rendering it for a `__cause__`/`__context__` link shows the WRONG
+/// exception's frames (pre-audit probes d/h: the "During handling" section
+/// carried the final exception's frames). exc.tb is outermost-first — every
+/// writer insert(0)/push_fronts the OUTER frame before the inner ones
+/// unwind — the same order the global table iteration produced.
+///
+/// `global_fallback` (top-level section only): keep the legacy deque when
+/// exc.tb is EMPTY (bytecode-tier parity — exc_enter carries tb on the
+/// park but a fully-bc route may leave the EV's own tb sparse), so bc-tier
+/// output never regresses. A CHAINED link with no tb renders NO
+/// `Traceback (most recent call last):` header — exactly CPython's
+/// `tb is None` section: `raise X from ValueError('y')` (Y never raised)
+/// prints just the footer line, oracle-verified on 3.14.7.
+fn exc_tb_section_frames(
+    interp: &Arc<Interpreter>,
+    exc: &ExceptionValue,
+    global_fallback: bool,
+) -> Option<Vec<(String, usize, String)>> {
+    if !exc.tb.is_empty() {
+        return Some(exc.tb.clone());
+    }
+    if global_fallback {
+        return Some(
+            interp
+                .tb_frames
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .cloned()
+                .collect(),
+        );
+    }
+    None
+}
+
+/// One exception section: frames (when Some) + the `ExcType: msg` footer,
+/// chain links NOT followed here (render_traceback owns the walk). The
+/// gh #204 module-qualified footer rule and the T2 per-frame FILE
+/// attribution + source echo are unchanged — this is the old
+/// render_traceback body lifted verbatim.
+fn render_exc_section(
+    interp: &Arc<Interpreter>,
+    exc: &ExceptionValue,
+    frames: Option<&[(String, usize, String)]>,
+) -> String {
     let mut out = String::new();
-    out.push_str("Traceback (most recent call last):\n");
-    for (qualname, line, file) in interp
-        .tb_frames
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-    {
-        // T2 gate finding 2: per-frame FILE attribution — a library frame
-        // renders its defining module's path and the source echo comes from
-        // THAT file, not the driver script.
-        let file = if file.is_empty() {
-            interp.script_path.as_str()
-        } else {
-            file.as_str()
-        };
-        out.push_str(&format!(
-            "  File \"{}\", line {}, in {}\n",
-            file, line, qualname
-        ));
-        if let Some(src_line) = source_line_for(interp, file, *line) {
-            out.push_str("    ");
-            out.push_str(src_line.trim());
-            out.push('\n');
+    if let Some(frames) = frames {
+        out.push_str("Traceback (most recent call last):\n");
+        for (qualname, line, file) in frames {
+            let file = if file.is_empty() {
+                interp.script_path.as_str()
+            } else {
+                file.as_str()
+            };
+            out.push_str(&format!(
+                "  File \"{}\", line {}, in {}\n",
+                file, line, qualname
+            ));
+            if let Some(src_line) = source_line_for(interp, file, *line) {
+                out.push_str("    ");
+                out.push_str(src_line.trim());
+                out.push('\n');
+            }
         }
     }
-    // gh #204: module stdlib exceptions render module-qualified in the
-    // traceback footer (CPython: `binascii.Incomplete: tbcheck`); builtins
-    // stay bare (`ValueError: x`). One qualifier lookup at the render site
-    // — the raise/catch machinery is untouched.
     let exc_display = crate::classes::exc_qualified_name(interp, &exc.class);
     let msg = exc.py_str().unwrap_or_default();
     if msg.is_empty() {
@@ -522,21 +557,79 @@ fn render_traceback(interp: &Arc<Interpreter>, exc: &ExceptionValue) -> String {
         out.push_str(&format!("{}: {}", exc_display, msg));
     }
     out.push('\n');
+    out
+}
+
+/// CPython-format traceback (C-25/S-06-7): frames outermost-first with the
+/// innermost LAST, `  File "path", line N, in qualname` + 4-space source
+/// echo, then `ExcType[: str(exc)]`. Chained reports render FIRST (S-06-8).
+fn render_traceback(interp: &Arc<Interpreter>, exc: &ExceptionValue) -> String {
+    let own = exc_tb_section_frames(interp, exc, true);
+    let mut out = render_exc_section(interp, exc, own.as_deref());
     if let Some(cause) = &exc.cause {
-        let mut pre = render_traceback(interp, cause);
+        let mut pre = render_traceback_chained(interp, cause);
         pre.push_str("\nThe above exception was the direct cause of the following exception:\n\n");
         pre.push_str(&out);
         return pre;
     }
     // CPython pin: an explicit `raise X from Y` sets __suppress_context__ —
-    // the implicit context is HELD (still on the instance) but NOT rendered.
+    // the implicit context is HELD (still on the instance) but NOT rendered
+    // (probes g/h vs g/g2: the None/fresh-cause paths must stay silent).
     if let Some(ctx) = &exc.context {
-        let mut pre = render_traceback(interp, ctx);
-        pre.push_str("\nDuring handling of the above exception, another exception occurred:\n\n");
+        if !is_context_suppressed(exc) {
+            let mut pre = render_traceback_chained(interp, ctx);
+            pre.push_str(
+                "\nDuring handling of the above exception, another exception occurred:\n\n",
+            );
+            pre.push_str(&out);
+            return pre;
+        }
+    }
+    out
+}
+
+/// Chained (cause/context) section render: the link's OWN exc.tb only, no
+/// global-deque fallback — a link never inherits the final exception's
+/// frames (gh #441 (1); the old recursion re-rendered the global table
+/// for every link).
+fn render_traceback_chained(interp: &Arc<Interpreter>, exc: &ExceptionValue) -> String {
+    let own = exc_tb_section_frames(interp, exc, false);
+    let mut out = render_exc_section(interp, exc, own.as_deref());
+    if let Some(cause) = &exc.cause {
+        let mut pre = render_traceback_chained(interp, cause);
+        pre.push_str("\nThe above exception was the direct cause of the following exception:\n\n");
         pre.push_str(&out);
         return pre;
     }
+    if let Some(ctx) = &exc.context {
+        if !is_context_suppressed(exc) {
+            let mut pre = render_traceback_chained(interp, ctx);
+            pre.push_str(
+                "\nDuring handling of the above exception, another exception occurred:\n\n",
+            );
+            pre.push_str(&out);
+            return pre;
+        }
+    }
     out
+}
+
+/// __suppress_context__ read for the render gate: the Raise arm sets the
+/// flag True on the carried instance for every explicit `from` (interp.rs
+/// 2056/2130); the EV itself knows the same via `cause.is_some()`.
+fn is_context_suppressed(exc: &ExceptionValue) -> bool {
+    if exc.cause.is_some() {
+        return true;
+    }
+    if let Some(Value::Obj(io)) = &exc.instance {
+        return io
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(PyString::new("__suppress_context__")))
+            .is_some_and(|b| matches!(b, Value::Bool(true)));
+    }
+    false
 }
 
 // ===========================================================================
@@ -1967,11 +2060,13 @@ fn exec_stmt(
                         // Suppressed: the raising frames die with it (same
                         // rule as the handled-except path).
                         {
+                            // gh #441 (3) audit: same push_front inversion as
+                            // the handled-except path — entries this `with`
+                            // pushed sit at the FRONT, the pre-existing outer
+                            // entries at the tail. Drain the front.
                             let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-                            let at = tb_snapshot.min(d.len());
-                            // Discard the tail (entries pushed at/after the
-                            // snapshot): the VecDeque return value is dead.
-                            let _ = d.split_off(at);
+                            let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+                            d.drain(0..pushed);
                         }
                         return Ok(StmtOut::Next); // exception swallowed (S-02-41)
                     }
@@ -2743,6 +2838,29 @@ fn exec_try(
             // (tb_snapshot was taken BEFORE the body: it marks where this
             // exception's unwound frames begin.)
             let _body_tb_start = tb_snapshot;
+            // gh #441 (probe_j): CPython stamps a propagating frame's tb
+            // entry at the UNWIND site (the statement whose callee raised),
+            // but the frame's last_line cell keeps advancing while the
+            // except/finally bodies run — so the frame-exit hook would
+            // stamp the finally's last executed line (`pass` at line 8
+            // instead of `b()` at line 3). Record the unwind line +
+            // identity here and restore the cell on the SAME-exception
+            // propagate path (a different exception — handler-body raise,
+            // finally-raise — legitimately owns the new line).
+            let unwind_line = frame.last_line.get();
+            let exc_inst = exc.instance.clone();
+            let exc_cls = exc.class.clone();
+            let exc_rline = exc.raise_line;
+            let exc_nargs = exc.args.len();
+            let same_exc = |e: &ExceptionValue| -> bool {
+                match (&exc_inst, &e.instance) {
+                    (Some(Value::Obj(x)), Some(Value::Obj(y))) => std::sync::Arc::ptr_eq(x, y),
+                    (None, None) => {
+                        exc_cls == e.class && exc_rline == e.raise_line && exc_nargs == e.args.len()
+                    }
+                    _ => false,
+                }
+            };
             // gh #99: CPython holds the in-flight exception as the thread's
             // current exception while the handlers/finalbody run — a raise
             // inside the finally chains it as the implicit __context__
@@ -2768,6 +2886,11 @@ fn exec_try(
                 .current_exception
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = prev_exc;
+            if let Ok(StmtOut::Unwind(Flow::Raise(ref e))) = out {
+                if same_exc(e) && unwind_line > 0 {
+                    frame.last_line.set(unwind_line);
+                }
+            }
             return out;
         }
         Err(other) => {
@@ -25849,15 +25972,21 @@ fn exec_try_unwind(
                     .tb
                     .first()
                     .is_some_and(|(q, l, f)| q == &frame.qualname && *l == line && f == &file);
+                // gh #441 (2): the global deque push must honor the SAME
+                // dedupe as exc.tb. The `already` guard used to cover only
+                // exc.tb; the unconditional push_front re-added the
+                // catching frame on EVERY catch of a repeated exception
+                // (probe_b: 27 Console.size lines / 161 APTB2 events vs 43
+                // FEXIT2 exits — the ×N repeat blocks in the #443 S5 wall).
                 if !already {
                     exc.tb
                         .insert(0, (frame.qualname.clone(), line, file.clone()));
+                    interp
+                        .tb_frames
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push_front((frame.qualname.clone(), line, file));
                 }
-                interp
-                    .tb_frames
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push_front((frame.qualname.clone(), line, file));
             }
             if let Some(name) = &h.name {
                 let exc_obj = exception_instance(&exc);
@@ -25922,9 +26051,18 @@ fn exec_try_unwind(
         Some(Ok(())) => {
             // Handled: the raising frames die with this exception.
             {
+                // gh #441 (3): tb_frames is a PUSH_FRONT deque (newest at
+                // the FRONT); `split_off(tb_snapshot)` (the old code) kept
+                // the NEWEST entries and dropped the pre-existing OUTER
+                // frames — the truncation was inverted (probe_j: the final
+                // uncaught traceback kept the CAUGHT KeyError frames and
+                // lost b()/d(); oracle shows the exact inverse). Correct
+                // handled-path rule: drop the entries THIS try pushed =
+                // the front `len - snapshot` entries, keeping the older
+                // outer tail.
                 let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-                let at = tb_snapshot.min(d.len());
-                let _ = d.split_off(at);
+                let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+                d.drain(0..pushed);
             }
             // s042: `sys.exit(n)` latches interp.exit_code at the
             // builtin (`exit`) seam. CPython derives the process
@@ -25974,8 +26112,14 @@ fn exec_try_unwind(
                         tb_snapshot, end, frame.qualname
                     );
                 }
+                // gh #441 (3) audit: push_front layout — the entries this
+                // try pushed (body frames + catch entry + handler-body
+                // frames) are the FRONT `end - snapshot` entries, not the
+                // [snapshot..end] index range the old code drained (that
+                // range, in the front-push layout, is the OLDER outer tail).
                 let mut tb = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-                tb.drain(tb_snapshot..end);
+                let pushed = end.saturating_sub(tb_snapshot.min(end));
+                tb.drain(0..pushed);
             }
             // gh #139 (RT-03): a finally-produced Flow must win over
             // the pending unwind on the handler-raised arm (CPython:
