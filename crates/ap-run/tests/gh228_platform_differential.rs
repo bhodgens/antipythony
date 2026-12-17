@@ -99,7 +99,7 @@ print(platform.libc_ver())
 /// (our vendored 3.14.7 darwin-clang build vs ubuntu's 3.14.10 gcc; the
 /// gh #409 version-skew discipline). Each side must satisfy the same
 /// STRUCTURE predicate instead.
-fn assert_structural(src: &str, tag: &str, check: impl Fn(&str) + Send + Sync) {
+fn assert_structural(src: &str, tag: &str, check: impl Fn(&str, bool) + Send + Sync) {
     let py = match common::reference_or_skip() {
         Some(py) => py,
         None => return,
@@ -119,13 +119,15 @@ fn assert_structural(src: &str, tag: &str, check: impl Fn(&str) + Send + Sync) {
     );
     let ours = normalize(&actual.stdout);
     let theirs = normalize(&expected.stdout);
-    check(&ours);
-    check(&theirs);
+    check(&ours, true);
+    // The reference side is a DIFFERENTLY-BUILT interpreter (gh #409 skew
+    // discipline): structural checks only, no vendored-tag identity pins.
+    check(&theirs, false);
 }
 
 /// Identity lines are 6-strong: executable path, version string,
 /// version_info[:3] tuple, hexversion — structural invariants only.
-fn check_sys_pins(out: &str) {
+fn check_sys_pins(out: &str, _is_ours: bool) {
     let mut lines = out.lines();
     let exe = lines.next().expect("sys.executable line");
     assert!(!exe.trim().is_empty(), "sys.executable must be non-empty");
@@ -173,7 +175,7 @@ import platform
 print(platform.architecture())
 "#,
         "architecture_bits",
-        |out| {
+        |out, is_ours| {
             let line = out.trim();
             assert!(
                 line == "('64bit', '')"
@@ -215,12 +217,22 @@ print(platform.python_compiler())
 print(platform.python_implementation())
 "#,
         "python_meta_identity",
-        |out| {
+        |out, is_ours| {
             let lines: Vec<&str> = out.lines().collect();
-            assert_eq!(
-                lines[0], "('3', '14', '7')",
-                "python_version_tuple must be our vendored tag (3,14,7)"
-            );
+            if is_ours {
+                assert_eq!(
+                    lines[0], "('3', '14', '7')",
+                    "python_version_tuple must be our vendored tag (3,14,7)"
+                );
+            } else {
+                // The reference is a differently-built interpreter (gh #409
+                // skew discipline): structural 3.14.x check only.
+                let ref_tag = lines[0];
+                assert!(
+                    ref_tag.starts_with("('3', '14',"),
+                    "reference python_version_tuple must be 3.14.x, got {ref_tag}"
+                );
+            }
             // python_build: (buildno, builddate) — both non-empty, date
             // plausibly a CPython build stamp ('main', '<date> <time>').
             let build = lines[1];
