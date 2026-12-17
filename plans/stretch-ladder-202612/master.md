@@ -156,7 +156,7 @@ byte-exact battery covering regression.
 | 07-t5-prewalls | IN_PROGRESS | - | wave-1 lane C (verify-first; probes committed at tests/t5-probe/) |
 | 08-s2-buffer-core | RESOPED | - | now slice A: bf_getbuffer/bf_releasebuffer SLOT plumbing via apx_shim.c spec-walker (:338-344) + exports_buffer.rs slot route; #439 retitled |
 | 09-s2-capsule-structseq | RESOPED | - | now slice B/C: N-D fills + memoryview-check/weakref legacy tokens |
-| NEW: 444-pyinit | PENDING | - | T5 head wall (multiphase init registration) - new leaf 09b, gates torch+numpy chains |
+| NEW: 444-pyinit | PENDING | - | T5 head wall; design-enum DONE (6b7f6932) - re-scoped to exec-phase ABI + graft arm + validations; impl leaf 09b briefed from gh444-enumeration.md |
 | 10-integration | PENDING | - | |
 
 ## Integration Test Plan
