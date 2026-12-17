@@ -148,7 +148,7 @@ fn rearm_numpy_common_cache(mp: PyObjPtr) -> Option<CeHandle> {
         }
         return None;
     }
-    let cache_addr = base + 0x32c9c8;
+    let cache_addr = base + (crate::numpy_image::common_cache());
     // The seam contract: only re-arm when the receiver IS the cache word's
     // content — a non-null receiver must EQUAL the word's current value
     // (numpy's own stale-product shape); a NULL receiver is accepted ONLY

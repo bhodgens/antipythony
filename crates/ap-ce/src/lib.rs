@@ -39,6 +39,7 @@ pub mod exports_t5small;
 pub mod exports_typelayout;
 pub mod exports_weakdict;
 pub mod ffi_types;
+pub mod numpy_image;
 pub mod payloads;
 pub mod runtime_ctx;
 pub mod slots;
