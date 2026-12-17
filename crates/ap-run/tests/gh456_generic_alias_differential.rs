@@ -214,3 +214,45 @@ print(repr(None | int))
         "union",
     );
 }
+
+/// gh #459 (leaf sl-t4fwd): string forward-ref args ride the PEP 585 alias
+/// AS-IS (CPython generic_alias.c stores non-type args verbatim — the
+/// issue's convert-at-mint hypothesis was DISPROVEN against the live 3.14
+/// oracle). The wall was the __unpacked__ member (typing._eval_type:470
+/// reads it unguarded) + the silently-truncating tuple(genexp) collector
+/// that hid the raise. Pins here lock the alias FACE; the consumption
+/// behavior is pinned in gh459_fwdref_alias_differential.rs.
+#[test]
+fn gh459_str_arg_rides_raw() {
+    assert_differential(
+        r"
+a = dict[str, 'X']
+print(a.__args__, len(a.__args__), type(a.__args__[1]).__name__)
+print(repr(a))
+import typing
+print(typing.get_args(a))
+b = list[int, 'Y', str]
+print(b.__args__, len(b.__args__))
+print(a.__unpacked__, a.__typing_unpacked_tuple_args__, a.__parameters__)
+",
+        "fwd_raw",
+    );
+}
+
+/// gh #459: types.GenericAlias(origin, args) ctor (typing._eval_type
+/// re-mints through it) mints the identical face as origin[args].
+#[test]
+fn gh459_types_generic_alias_ctor() {
+    assert_differential(
+        r"
+import types
+g = types.GenericAlias(dict, (str, 'X'))
+print(repr(g), g.__args__, g.__unpacked__)
+s = dict[str, 'X']
+print(repr(s) == repr(g), s.__args__ == g.__args__, type(g).__name__)
+h = types.GenericAlias(list, int)
+print(repr(h), h.__args__)
+",
+        "ga_ctor",
+    );
+}

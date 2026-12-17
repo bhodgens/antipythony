@@ -3914,9 +3914,16 @@ fn unpack_into(
             // 02.04a (interp bug #13b): generic iterables (classes with
             // metaclass __iter__, __getitem__-iterables) unpack via the
             // iterator protocol.
-            let ok = iterable_of(other).ok().map(|it| crate::iter::collect(&it));
+            // gh #459: a generator-body raise during unpack drains must
+            // PROPAGATE (CPython: x, y = (boom() ...) surfaces the body
+            // error), not truncate to "not enough values to unpack".
+            let ok = match iterable_of(other) {
+                Ok(it) => Some(crate::iter::collect_result(&it)),
+                Err(_) => None,
+            };
             match ok {
-                Some(items) => items,
+                Some(Ok(items)) => items,
+                Some(Err(f)) => return Err(f),
                 None => {
                     return Err(raise(
                         "TypeError",
@@ -9589,7 +9596,7 @@ fn call_value_inner_impl(
                             Value::List(l) => l.items().to_vec(),
                             Value::Tuple(t) => t.0.clone(),
                             other => match crate::interp::iterable_of_public(other) {
-                                Ok(it) => crate::iter::collect(&it),
+                                Ok(it) => crate::iter::collect_result(&it)?,
                                 Err(f) => return Err(f),
                             },
                         };
@@ -14142,6 +14149,38 @@ fn call_type_ctor(
                 ))
             });
     }
+    // gh #459: `types.GenericAlias(origin, args)` ctor — the vendored
+    // typing._eval_type REMINTS PEP 585 aliases through exactly this call
+    // (typing.py:488 `return GenericAlias(t.__origin__, ev_args)`), so
+    // pydantic's forward-ref resolution dies without it. Mint the SAME
+    // shape as the `origin[...]` subscription path (mint_pep585_alias
+    // already normalizes non-tuple keys to a 1-tuple, matching CPython:
+    // GenericAlias(dict, str) is dict[str]; a non-type origin is accepted
+    // as-is per the oracle: GenericAlias(5, (str,)) is 5[str]).
+    if name == "GenericAlias" {
+        if !kwargs.is_empty() {
+            return Err(raise(
+                "TypeError",
+                "GenericAlias() takes no keyword arguments",
+            ));
+        }
+        if args.len() != 2 {
+            return Err(raise(
+                "TypeError",
+                format!("GenericAlias expected 2 arguments, got {}", args.len()),
+            ));
+        }
+        let Value::Obj(o) = &args[0] else {
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "argument 1 must be type, not {}",
+                    args[0].type_name()
+                ),
+            ));
+        };
+        return Ok(crate::methods::mint_pep585_alias(o, &args[1]));
+    }
     builtins::call_builtin(interp, name, args, kwargs)
 }
 
@@ -15260,6 +15299,14 @@ pub(crate) fn remove_pending_generator_error_for(fiber_id: u64) {
     PENDING_GEN_ERROR.with(|p| {
         p.borrow_mut().remove(&fiber_id);
     });
+}
+
+/// gh #459: drain-facing variant — take the staged body error for THIS
+/// generator fiber only (an unraised stage from an abandoned generator must
+/// not bleed into a collector draining a DIFFERENT one). Returns Some(Flow)
+/// when the fiber retired on a raise instead of clean exhaustion.
+pub(crate) fn take_pending_generator_error_for_pub(id: u64) -> Option<Flow> {
+    PENDING_GEN_ERROR.with(|p| p.borrow_mut().remove(&id))
 }
 
 pub(crate) fn take_pending_generator_error() -> Option<Flow> {
