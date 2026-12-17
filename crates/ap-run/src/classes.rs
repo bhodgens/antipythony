@@ -2365,7 +2365,9 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
         // attrs — same treatment.
         Value::Obj(o)
             if (o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias")
-                || (o.kind == ap_obj::ObjKind::Namespace && o.name == "_GenericAlias") =>
+                // gh #456: the PEP 585 mint is Namespace "GenericAlias" now.
+                || (o.kind == ap_obj::ObjKind::Namespace
+                    && (o.name == "_GenericAlias" || o.name == "GenericAlias")) =>
         {
             let origin = if o.kind == ap_obj::ObjKind::Opaque {
                 o.slice_parts

@@ -1937,19 +1937,35 @@ pub fn builtin_tuple(args: &[Value]) -> BResult {
         Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque => {
             // 02.08-lite native types: tuple(struct_time) over <values>.
             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            match attrs.get(&Value::Str(PyString::new("<values>"))) {
-                Some(Value::List(l)) => Ok(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
+            let drained = match attrs.get(&Value::Str(PyString::new("<values>"))) {
+                Some(Value::List(l)) => Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
                 // T2 (inspect._signature_bound_method: tuple(
                 // sig.parameters.values())): dict-values views park their
                 // snapshot in <payload> — drain it like list().
                 _ => match attrs.get(&Value::Str(PyString::new("<payload>"))) {
-                    Some(Value::List(l)) => Ok(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
-                    _ => Err(raise(
-                        "TypeError",
-                        format!("'{}' object is not iterable", o.type_name()),
-                    )),
+                    Some(Value::List(l)) => Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
+                    _ => None,
                 },
+            };
+            if let Some(t) = drained {
+                return Ok(t);
             }
+            // gh #457 (T4 leading wall): LIVE dict views park ONLY the
+            // <dict> back-pointer (make_dict_view_of, L05 memperf) and
+            // deque parks <items> — the snapshot reads above miss and the
+            // old arm raised "'object' object is not iterable" while
+            // list()/iter()/sum()/unpack all worked. Route through the
+            // central iterable_of (its Opaque arm drives native_iter, the
+            // ONE place view/deque iteration lives: live dict cursors,
+            // deque items) so tuple()/`*`-args inherit the same face
+            // instead of per-builtin snapshot arms. Non-iterable Opaques
+            // still raise the CPython-shaped TypeError, now with the REAL
+            // type name (gh #457 names fixed in ap-obj type_name()).
+            drop(attrs);
+            let vv = Value::Obj(o.clone());
+            let it = iterable_of(&vv)?;
+            let items = crate::iter::collect(&it);
+            Ok(Value::Tuple(Gc::new(Tuple(items))))
         }
         Some(v) => {
             let it = iterable_of(v)?;
@@ -2407,10 +2423,34 @@ pub fn check_isinstance_public(v: &Value, t: &Value) -> Result<Value, Flow> {
     check_isinstance(v, t)
 }
 
+/// gh #456: True for the PEP 585 builtin-alias mint (methods.rs Type arm:
+/// Namespace kind, name "GenericAlias"; the pre-fix name "_GenericAlias"
+/// rides the same identity). CPython isinstance/issubclass REFUSE these
+/// ("isinstance() argument 2 cannot be a parameterized generic").
+fn is_generic_alias_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Namespace
+                && (o.name == "GenericAlias" || o.name == "_GenericAlias")
+    )
+}
+
+/// Public wrapper for the interp-side isinstance/issubclass guards (gh #456).
+pub fn is_generic_alias_value_pub(v: &Value) -> bool {
+    is_generic_alias_value(v)
+}
+
 fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
     // T2 (inspect.isclass): an instance is never an instance of `type`.
     // Only UserClass/Type subjects can be. Guard here too — the
     // class_isinstance path doesn't cover every dispatch (hook callbacks).
+    if is_generic_alias_value(t) {
+        return Err(raise(
+            "TypeError",
+            "isinstance() argument 2 cannot be a parameterized generic",
+        ));
+    }
     if matches!(t, Value::Obj(to) if to.kind == ap_obj::ObjKind::Type && to.name == "type") {
         let is_class_subject = matches!(v, Value::Obj(vo)
             if vo.kind == ap_obj::ObjKind::UserClass || vo.kind == ap_obj::ObjKind::Type);
@@ -6569,7 +6609,24 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
                 )),
             );
         }
+        // gh #457: the view classes are BUILTINS (CPython <class 'dict_keys'>
+        // bare). The class-value repr renders via the payload's __module__
+        // (interp repr arm: qualified unless "builtins"); without this the
+        // dynamic-class default qualified them __main__.dict_keys.
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__module__")),
+            Value::Str(PyString::new("builtins")),
+        );
         let v = ap_obj::classes::make_class_value(t);
+        // gh #457: dict-view classes are BUILTINS — repr <class 'dict_keys'>
+        // bare (CPython type.__repr__ strips the builtins module; the
+        // __main__ default would qualify them wrongly).
+        if let Value::Obj(to) = &v {
+            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+            if rep.is_none() {
+                *rep = Some(format!("<class '{}'>", name));
+            }
+        }
         interp
             .type_objects
             .lock()
@@ -6777,6 +6834,21 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
         if let Value::Obj(to) = &t {
             *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some("<class 'types.GenericAlias'>".to_string());
+        }
+    }
+    // gh #457: the collections.deque class reprs module-qualified in
+    // CPython (<class 'collections.deque'>) while __name__ stays bare.
+    if name == "deque" {
+        if let Value::Obj(to) = &t {
+            if to
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+            {
+                *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some("<class 'collections.deque'>".to_string());
+            }
         }
     }
     // Class-1b (gh #327): _collections_abc-backed stub classes mint THROUGH
