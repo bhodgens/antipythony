@@ -155,7 +155,8 @@ byte-exact battery covering regression.
 | 05-t4-gate | IN_PROGRESS | - | prep landed (13a200c5); W7 FIXED+merged (29d2c2b9); gate re-run now unblocked past S1/S3, next stop = pure-init wall -> sl-ior/#450 |
 | NEW: 447-w7 | COMPLETE (branch) | sl-w7 tip -> 29d2c2b9 | landed + evidence comment; closes at main-merge |
 | NEW: 450-set-ior | IN_PROGRESS | - | sl-ior lane /Volumes/tmp/apwt/sl-ior (fix + truth-table pins + #438 stage-1 E2E) |
-| 06-traceback-attr | QUEUED | - | wave 2 (ap-run build lane) |
+| 06-traceback-attr | COMPLETE (branch) | 849ce00b | four frame-lifecycle fixes landed, pins 15/0 first-hand; residuals -> gh #451 |
+| NEW: 451-bctb | QUEUED | - | bc-tier exc.tb propagation + vendored traceback.py header (successor) |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
 | NEW: 448-numpyband | PENDING | - | numpy legacy-wrap band crash lane (R52-class, word-offset re-derivation) - now T5 head after #447 |
 | NEW: 449-getargs | PENDING | - | inspect.getargs-on-our-functions early stop (cheap, pure-Python) |
