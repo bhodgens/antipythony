@@ -38,7 +38,7 @@ def test_pdc_chain_t4_lite(tmp_path):
         "import sys\n"
         f"sys.path.insert(0, {str(_STAGE)!r})\n"
         "import pydantic_core\n"
-        "assert pydantic_core.__version__ == '2.50.1'\n"
+        "assert pydantic_core.__version__ == '2.50.5'\n"
         "import pydantic\n"
         "assert pydantic.version.VERSION\n"
         "from pydantic import BaseModel\n"
