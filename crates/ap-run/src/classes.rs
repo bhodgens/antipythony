@@ -5873,6 +5873,31 @@ pub fn attr_set_protocol(
                     return r;
                 }
             }
+            // gh #445: `inst.__dict__ = d` is object.c's dictdescr_set —
+            // it REBINDS the instance namespace (vars()/attr reads/writes
+            // route through d afterwards; a non-dict value raises TypeError
+            // with the exact CPython text). Intercept BEFORE the slot arm:
+            // a class declaring `__dict__` in __slots__ (pydantic BaseModel)
+            // must rebind the instance dict, not park the value in
+            // SLOT_STORAGE — CPython's __dict__ slot IS the namespace
+            // (a getset descriptor), not member storage.
+            if name == "__dict__" && (t.has_instance_dict() || t.is_slot("__dict__")) {
+                // gh #445 carve-out: CPython's SimpleNamespace (and every
+                // subclass — the read-only getset descriptor is inherited)
+                // rejects __dict__ writes with AttributeError "readonly
+                // attribute" (3.14 oracle-verified). Our vendored
+                // types.SimpleNamespace is a plain UserInstance, so the
+                // MRO-name check gates the rebind.
+                if t.mro
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == "SimpleNamespace")
+                {
+                    return Err(raise("AttributeError", "readonly attribute".to_string()));
+                }
+                return instance_dict_rebind(o, v);
+            }
             // Slots with no dict: only declared names settable (S-03-13).
             if !t.has_instance_dict() && !t.is_slot(name) {
                 return Err(raise(
@@ -5919,6 +5944,8 @@ pub fn attr_set_protocol(
                     .map_err(Flow::from_py);
             }
             // Data descriptor __set__ (instance dict NOT consulted).
+            // (gh #445's __dict__ rebind branch intercepts above, before
+            // the slot arm.)
             if let Some((entry, _)) = t.lookup_with_owner(name) {
                 if is_data_descriptor(interp, &entry) {
                     return descr_set(interp, &entry, obj, v, &t.name, name);
@@ -5933,6 +5960,11 @@ pub fn attr_set_protocol(
         // 02.03b: module-attribute writes (warnings: `_wm._filters_version
         // += 1` where _wm is the warnings module object).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
+            // gh #445: module.__dict__ is a read-only getset in CPython
+            // (3.14 oracle: `AttributeError: readonly attribute`).
+            if name == "__dict__" {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ns) = &*ns {
                 ns.set(Value::Str(PyString::new(name)), v)
@@ -5971,6 +6003,13 @@ pub fn attr_set_protocol(
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Function || o.kind == ap_obj::ObjKind::BuiltinFn =>
         {
+            // gh #445: for PYTHON functions, `f.__dict__ = d` is the real
+            // func_dict slot write — REBIND. BuiltinFn markers keep the
+            // plain store (runtime bookkeeping rides their attrs and CPython
+            // rejects __dict__ writes on C callables anyway).
+            if name == "__dict__" && o.kind == ap_obj::ObjKind::Function {
+                return instance_dict_rebind(o, v);
+            }
             o.attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -6042,12 +6081,27 @@ pub fn attr_set_protocol(
         // __spec__.submodule_search_locations on every module — namespace
         // objects must accept attribute writes into their attrs (CPython:
         // ModuleSpec is a plain class with instance __dict__).
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace => o
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .set(Value::Str(PyString::new(name)), v)
-            .map_err(Flow::from_py),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace => {
+            // gh #445: __dict__ writes on namespace-backed objects split
+            // by what CPython's type does with the slot:
+            //   * SimpleNamespace / builtin C namespaces: __dict__ is a
+            //     read-only getset — AttributeError "readonly attribute"
+            //     (3.14 oracle-verified for set, del, and non-dict alike).
+            //   * plain-Python-shaped instances (ModuleSpec, traceback
+            //     frames, …): __dict__ is the instance namespace slot —
+            //     REBIND, same rules as a UserInstance.
+            if name == "__dict__" {
+                if matches!(o.name.as_str(), "SimpleNamespace" | "monitoring.events") {
+                    return Err(raise("AttributeError", "readonly attribute".to_string()));
+                }
+                return instance_dict_rebind(o, v);
+            }
+            o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new(name)), v)
+                .map_err(Flow::from_py)
+        }
         // T5-modattr (gh #94 round 2): CPython functions/builtin methods and
         // Opaque markers all carry a __dict__ and accept arbitrary attr
         // writes (torch/__init__.py:1091 `__obj.__module__ = "torch"` over
@@ -6094,6 +6148,46 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                     )
                     .map(|_| ());
                 }
+            }
+            // gh #445: del inst.__dict__ (CPython dictdescr_del / object.c
+            // dictdescr_dealloc) RESETS the namespace to a fresh empty
+            // dict — the old dict object survives independently and later
+            // attribute writes land in the new one. A slots class without
+            // a dict rejects with the setattr-rejection text (verified on
+            // the 3.14 oracle). __delattr__ overrides already dispatched
+            // above.
+            if name == "__dict__" {
+                // CPython rejects deleting the namespace of BaseException
+                // instances and functions (TypeError "cannot delete
+                // __dict__"); SimpleNamespace-style C namespaces report the
+                // readonly AttributeError (3.14 oracle-verified).
+                if t.mro
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == "BaseException")
+                {
+                    return Err(raise("TypeError", "cannot delete __dict__".to_string()));
+                }
+                if t.mro
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == "SimpleNamespace")
+                {
+                    return Err(raise("AttributeError", "readonly attribute".to_string()));
+                }
+                if t.has_instance_dict() || t.is_slot("__dict__") {
+                    *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = PyDict::new();
+                    return Ok(());
+                }
+                return Err(raise(
+                    "AttributeError",
+                    format!(
+                        "'{}' object has no attribute '__dict__' and no __dict__ for setting new attributes",
+                        t.name
+                    ),
+                ));
             }
             // Data descriptor with __delete__ (S-03-11).
             if let Some((entry, _)) = t.lookup_with_owner(name) {
@@ -6199,6 +6293,11 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
         // raises AttributeError when absent — same message shape as the read
         // path ("module' object has no attribute").
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
+            // gh #445: module.__dict__ is read-only (del: AttributeError
+            // "readonly attribute" on the 3.14 oracle).
+            if name == "__dict__" {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             let ns = o
                 .module_ns
                 .lock()
@@ -6216,6 +6315,23 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                     format!("'module' object has no attribute '{}'", name),
                 ));
             }
+            Ok(())
+        }
+        // gh #445 del-parity for the namespace-carrying object kinds:
+        //   * python functions: del f.__dict__ raises TypeError
+        //     "cannot delete __dict__" (3.14 oracle).
+        //   * SimpleNamespace / builtin C namespaces: AttributeError
+        //     "readonly attribute".
+        //   * plain-shaped Namespace instances (ModuleSpec…): reset the
+        //     store, same as a UserInstance rebind.
+        Value::Obj(o) if name == "__dict__" && o.kind == ap_obj::ObjKind::Function => {
+            Err(raise("TypeError", "cannot delete __dict__".to_string()))
+        }
+        Value::Obj(o) if name == "__dict__" && o.kind == ap_obj::ObjKind::Namespace => {
+            if matches!(o.name.as_str(), "SimpleNamespace" | "monitoring.events") {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
+            *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = PyDict::new();
             Ok(())
         }
         other => Err(raise(
@@ -7607,6 +7723,64 @@ fn type_miss_name(t_name: &str) -> String {
         .unwrap_or_else(|| t_name.to_string())
 }
 
+/// gh #445: rebind an instance's namespace to `v` (CPython object.c
+/// dictdescr_set / inst_dict_setslot semantics).
+///
+///   * `v` is a plain dict (exact `dict`, a `dict` subclass instance, or a
+///     `mappingproxy`? — NO: CPython rejects mappingproxy with the same
+///     TypeError) — replace the instance namespace so `a.__dict__ is d`,
+///     writes to `d` show through attribute reads, and attribute writes
+///     land in `d`.
+///   * `v` is not a dict — raise TypeError with the byte-exact CPython
+///     text: `__dict__ must be set to a dictionary, not a '<type>'`.
+///
+/// Layout: `PyObject.attrs` IS the instance namespace (a Gc<PyDict> handle
+/// every read/write arm re-locks). Rebinding therefore SWAPS the handle in
+/// place: the new namespace must be the same `Gc<PyDict>` cell the rest of
+/// the runtime reads (`instance_dict_handle`, the read arms, vars()). A
+/// dict-subclass value (`Value::Obj` with `__ap_dict__` backing) has no
+/// exact-PyDict cell to hand back; CPython keeps routing through its item
+/// protocol, but our store assumes an exact PyDict, so seed the attrs cell
+/// with the subclass's current entries and keep it (a snapshot — identity
+/// `a.__dict__ is d` then reports the plain-dict copy; accepted divergence,
+/// disclosed in the leaf verdict).
+fn instance_dict_rebind(o: &Gc<ap_obj::PyObject>, v: Value) -> Result<(), Flow> {
+    // Non-dict rejection FIRST (CPython validates before touching the
+    // namespace): every exact-dict shape plus a Value::Obj carrying a
+    // __ap_dict__ backing (dict subclass) are acceptable; anything else
+    // raises with type_name_of's display name ('str', 'int', 'NoneType',
+    // 'list', 'mappingproxy', ...).
+    let new_dict: Gc<PyDict> = match &v {
+        Value::Dict(d) => d.clone(),
+        // dict subclass: CPython keeps routing through the subclass's item
+        // protocol; our store is an exact PyDict, so bind the namespace to
+        // the subclass's backing dict — writes to the instance and to the
+        // dict object both land in the same cell (a.__dict__ is d still
+        // diverges: d is the Obj wrapper, not the PyDict).
+        Value::Obj(_) => match dict_backing(&v) {
+            Some(d) => d,
+            None => return Err(non_dict_type_error(&v)),
+        },
+        _ => return Err(non_dict_type_error(&v)),
+    };
+    // Swap the live namespace handle. Every attrs reader locks o.attrs
+    // fresh, so the swap is immediately visible; AttrIC InstDict entries
+    // re-probe the live attrs dict on hit (see ic.rs AttrIc.v doc), so no
+    // counter bump is required for correctness.
+    *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = new_dict;
+    Ok(())
+}
+
+fn non_dict_type_error(v: &Value) -> Flow {
+    raise(
+        "TypeError",
+        format!(
+            "__dict__ must be set to a dictionary, not a '{}'",
+            type_name_of(v)
+        ),
+    )
+}
+
 /// A handle to the instance's LIVE attribute dict (vars(x) mutations must
 /// be visible through x — the c008 `c.__dict__["x"] = 99` probe relies on
 /// this). v0: PyDict clones share the RefCell state, so a clone IS live.
@@ -7619,6 +7793,12 @@ fn instance_dict_handle(o: &Gc<ap_obj::PyObject>) -> Gc<PyDict> {
 /// IS o.__dict__ in CPython).
 pub fn instance_dict_handle_pub(o: &Gc<ap_obj::PyObject>) -> Gc<PyDict> {
     instance_dict_handle(o)
+}
+
+/// gh #445: public rebind entry for the interp's object.__setattr__
+/// marker arm (same slot-write semantics as `inst.__dict__ = d`).
+pub fn instance_dict_rebind_pub(o: &Gc<ap_obj::PyObject>, v: Value) -> Result<(), Flow> {
+    instance_dict_rebind(o, v)
 }
 
 /// The binding TypeErrors from __new__/__init__ carry the QUALIFIED name

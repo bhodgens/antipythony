@@ -11341,6 +11341,62 @@ fn call_value_inner_impl(
                                 if let (Value::Obj(io), Some(attr), Some(val)) =
                                     (&subject, attr, val)
                                 {
+                                    // gh #445: object.__setattr__(inst,
+                                    // '__dict__', d) is the same slot write
+                                    // `inst.__dict__ = d` compiles to —
+                                    // rebind (or TypeError) instead of
+                                    // parking under the '__dict__' key.
+                                    // UserInstance receivers only; the
+                                    // pydantic store-dict shim shape.
+                                    let rebind = attr == "__dict__"
+                                        && io.kind == ap_obj::ObjKind::UserInstance;
+                                    if rebind {
+                                        let t = io
+                                            .type_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .as_ref()
+                                            .and_then(|w| w.upgrade());
+                                        let sn_readonly = t.as_ref().is_some_and(|t| {
+                                            t.mro
+                                                .lock()
+                                                .unwrap()
+                                                .iter()
+                                                .any(|m| m.name == "SimpleNamespace")
+                                        });
+                                        let ok = match &t {
+                                            Some(t) => {
+                                                (t.has_instance_dict() || t.is_slot("__dict__"))
+                                                    && !sn_readonly
+                                            }
+                                            // Class-less instance: fall
+                                            // through to the plain store.
+                                            None => false,
+                                        };
+                                        if ok {
+                                            crate::classes::instance_dict_rebind_pub(io, val)?;
+                                            return Ok(Value::None);
+                                        }
+                                        if sn_readonly {
+                                            return Err(raise(
+                                                "AttributeError",
+                                                "readonly attribute".to_string(),
+                                            ));
+                                        }
+                                        if let Some(t) = &t {
+                                            // slots-without-dict class:
+                                            // CPython's setattr rejection.
+                                            if !t.is_slot("__dict__") {
+                                                return Err(raise(
+                                                    "AttributeError",
+                                                    format!(
+                                                        "'{}' object has no attribute '__dict__' and no __dict__ for setting new attributes",
+                                                        t.name
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
                                     let _ = io
                                         .attrs
                                         .lock()
