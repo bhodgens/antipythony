@@ -3528,16 +3528,56 @@ fn raise_from_value(v: &Value) -> Result<ExceptionValue, Flow> {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                if let Some(prev) = inflight {
-                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::IdxDebug) {
-                        eprintln!(
-                            "[W112-MERGE] inflight class={} tb_len={}",
-                            prev.class,
-                            prev.tb.len()
-                        );
+                // gh #451 (F2): the merge is for RE-RAISES of the
+                // in-flight exception (pluggy relay: `raise e` where e IS
+                // the live EV). It must NOT fire for a FRESH instance
+                // raised while a DIFFERENT exception is being handled —
+                // `raise RuntimeError('wrapped')` inside
+                // `except ZeroDivisionError:` was overwriting the fresh
+                // EV's (empty) tb with the caught exception's frames, so
+                // the final section showed the ZeroDivisionError's
+                // frames (f2_printexc tree leg). Identity: same carried
+                // instance object, or both instance-less with the same
+                // class+raise_line (the is_same guard the Raise arms use).
+                let same_exception = inflight.as_ref().is_some_and(|prev| {
+                    let prev = &**prev;
+                    if let (Some(Value::Obj(x)), Value::Obj(y)) = (&prev.instance, v) {
+                        return std::sync::Arc::ptr_eq(x, y);
                     }
-                    if prev.tb.len() > ev.tb.len() {
-                        ev.tb = prev.tb.clone();
+                    // No carried instance on the in-flight EV (class
+                    // raise): the re-raised instance must carry its OWN
+                    // recorded chain (non-empty __ap_tb__ — a caught
+                    // instance) AND match the in-flight class. A fresh
+                    // instance (no __ap_tb__ written yet) or a
+                    // different-class fresh raise never merges.
+                    if !prev.instance.is_none() || prev.class != ev.class {
+                        return false;
+                    }
+                    if let Value::Obj(o) = v {
+                        o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("__ap_tb__")))
+                            .is_some_and(|tv| match tv {
+                                Value::List(l) => !l.items().is_empty(),
+                                _ => false,
+                            })
+                    } else {
+                        false
+                    }
+                });
+                if same_exception {
+                    if let Some(prev) = inflight {
+                        if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::IdxDebug) {
+                            eprintln!(
+                                "[W112-MERGE] inflight class={} tb_len={}",
+                                prev.class,
+                                prev.tb.len()
+                            );
+                        }
+                        if prev.tb.len() > ev.tb.len() {
+                            ev.tb = prev.tb.clone();
+                        }
                     }
                 }
             }
@@ -25261,7 +25301,23 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 )))),
                 // 02.04: unittest.result._clean_tracebacks walks the
                 // exception chain (__cause__/__context__/__traceback__).
-                "__cause__" | "__context__" | "__suppress_context__" => Ok(Some(Value::None)),
+                // gh #451 (F1): the raise arms (walker Raise + bc raise_op)
+                // MATERIALIZE the chain onto the carried instance's attrs
+                // when a chain exists. The old hard-coded None shadowed
+                // those writes (attr reads fell to the strict `other` arm
+                // only past this match), so a bytecode-tier handler-body
+                // `sys.exception().__context__` read answered None and
+                // traceback.print_exc lost the chained section entirely
+                // (f2_seq: bc rendered 1 section, oracle 2). Default to
+                // None (CPython: unchained exc) but honor a stored value.
+                "__cause__" | "__context__" | "__suppress_context__" => {
+                    let stored = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new(name)));
+                    Ok(Some(stored.unwrap_or(Value::None)))
+                }
                 // 02.04a (interp bug #6): exceptions carry __traceback__ —
                 // types.py probes it at import (TracebackType/FrameType).
                 // T1 (scrapy fix pass): real tb chain via the shared helper
@@ -25303,6 +25359,17 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             let script = interp.script_path.clone();
                             return Ok(Some(build_tb_chain(&script, &entries)));
                         }
+                        // gh #451 (F2): an EMPTY __ap_tb__ means this EV
+                        // was MATERIALIZED but never propagated through a
+                        // frame-exit hook — a fresh `raise X from Y` link
+                        // (Y constructed, never raised). CPython: Y.__traceback__
+                        // is None, so traceback.py renders NO header. The
+                        // old fall-through answered the interpreter-wide
+                        // deque (fabricated frames of the CURRENT unwind —
+                        // f2_fromnever showed the wrap's own frame under a
+                        // bogus header). Absent __ap_tb__ still falls
+                        // through (legacy paths).
+                        return Ok(Some(Value::None));
                     }
                     let interp = crate::interp::current_interp_handle();
                     Ok(Some(crate::classes::traceback_value(&interp)))
@@ -25404,6 +25471,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             let script = interp.script_path.clone();
                             return Ok(Some(build_tb_chain(&script, &entries)));
                         }
+                        // gh #451 (F2): the attr is PRESENT but EMPTY —
+                        // exception_instance materialized this instance
+                        // without a propagated frame (a fresh
+                        // `raise X from Y` link). CPython: Y.__traceback__
+                        // is None. The T2 "never None" floor stays for
+                        // instances with NO __ap_tb__ at all (never
+                        // materialized through a catch).
+                        return Ok(Some(Value::None));
                     }
                     // T2 (pytest runner.py:191 asserts
                     // e.__traceback__ is not None): never answer None —

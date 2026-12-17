@@ -4730,7 +4730,50 @@ fn instance_attr(
     }
     // 02.04a (interp bug #6): exceptions carry __traceback__ (types.py
     // probes it at import: TracebackType = type(exc.__traceback__)).
+    // gh #451 (F1): render THIS exception's own recorded chain when the
+    // instance carries one (__ap_tb__, written by exception_instance at
+    // bind). The old unconditional traceback_value() returned the
+    // interpreter-WIDE deque — correct only while the deque still holds
+    // this exception's frames. On the bytecode tier exc_enter truncates
+    // the deque to the catching frame's entry base at catch time, so a
+    // mid-frame __traceback__ read saw just the head (tb_next=None):
+    // tree showed the full chain, bc showed 1 frame. Same rule as the
+    // interp.rs Exception-kind __traceback__ read arm.
     if t.flags.is_exception && name == "__traceback__" {
+        if let Some(Value::List(lst)) = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(ap_obj::value::PyString::new("__ap_tb__")))
+        {
+            let entries: Vec<(String, usize, String)> = lst
+                .items()
+                .iter()
+                .filter_map(|it| match it {
+                    Value::Tuple(tt) if tt.0.len() >= 2 => {
+                        let q = match &tt.0[0] {
+                            Value::Str(sv) => sv.as_str().to_string(),
+                            _ => return None,
+                        };
+                        let l = tt.0[1].as_int()?.to_i64()? as usize;
+                        let f = match tt.0.get(2) {
+                            Some(Value::Str(sv)) => sv.as_str().to_string(),
+                            _ => String::new(),
+                        };
+                        Some((q, l, f))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !entries.is_empty() {
+                let script = interp.script_path.clone();
+                return Ok(crate::interp::build_tb_chain(&script, &entries));
+            }
+            // gh #451 (F2): present-but-empty __ap_tb__ = materialized
+            // fresh link never propagated (raise X from Y, Y unraised):
+            // CPython __traceback__ is None; no fabricated deque frames.
+            return Ok(Value::None);
+        }
         return Ok(traceback_value(interp));
     }
     // T1-d (twisted _ModuleProxy): user-defined __getattribute__ on the

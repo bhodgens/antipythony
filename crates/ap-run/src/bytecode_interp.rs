@@ -1284,8 +1284,16 @@ fn run_frame(
                         // fp-exceptions: a RAISE in flight routes through
                         // this frame's exception table (zero-cost until
                         // raised). No arc -> propagate (frame Err exit).
+                        // gh #451 (F1): sync the frame line FIRST — the
+                        // catch-seam insert in exc_enter reads
+                        // frame.last_line when the EV carries no
+                        // raise_line, and without the sync the catching
+                        // frame records the STALE line of the last
+                        // instrumented op (the def line on a cold frame)
+                        // instead of the raising line.
                         if let Flow::Raise(ref exc) = f {
                             if let Some(entry) = code.excs.find_handler(pc as u32) {
+                                sync_frame_line(frame, cur_line);
                                 stack.truncate(entry.stack_depth as usize);
                                 exc_enter(interp, frame, exc.clone(), tb_base);
                                 pc = entry.handler as usize;
@@ -1307,6 +1315,9 @@ fn run_frame(
                 let f = $f;
                 if let Flow::Raise(ref exc) = f {
                     if let Some(entry) = code.excs.find_handler(pc as u32) {
+                        // gh #451 (F1): sync before the catch-seam insert
+                        // (hop! same fix) — stale last_line = def line.
+                        sync_frame_line(frame, cur_line);
                         stack.truncate(entry.stack_depth as usize);
                         exc_enter(interp, frame, exc.clone(), tb_base);
                         pc = entry.handler as usize;
@@ -3096,7 +3107,7 @@ fn run_frame(
     // propagated OUT of a bytecode handler chain) — the matching tb_frames
     // entries die with it (exec_try's unwind truncation discipline).
     let parked_at_exit = BC_PARKED_EXC.with(|c| c.borrow_mut().take());
-    if let Some((_, _, tb_snapshot)) = parked_at_exit {
+    if let Some((_parked_exc, _prev, tb_snapshot)) = parked_at_exit {
         // gh #441 (3) mirror (park-discard at frame exit): drain the FRONT
         // entries pushed since the snapshot, keep the older outer tail.
         let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
