@@ -9,16 +9,24 @@ of work" = full-tree execution mandate AND the GO ruling for owner-gated
 items inside this scope. Never touches anything marked owner-gated OUTSIDE
 this scope (#436 R52 pricing stays owner-gated - different campaign).
 
-## IN FLIGHT (wave 0, dispatch deleg_71f3d53c)
+## IN FLIGHT (wave 1, dispatch deleg_dd4592dc)
 
 | Lane | Leaf | Deliverable |
 | --- | --- | --- |
-| sa-0-7b185574 | Anchor survey Q1-Q10 @ ce85c1ef | .scratch/survey-anchors.md - gates tree authoring |
-| sa-1-9233f238 | gh #443 t3chat S0-S5 re-score | .scratch/gh443-verdict.md - closes/prices #443 |
-| sa-2-0f93dde4 | gh #438 pydantic_core surface enum | .scratch/gh438-enumeration.md - feeds shim leaf |
-| sa-3-6a198069 | gh #439 S2 buffer-protocol survey | .scratch/gh439-s2-survey.md - feeds S2 slices |
+| sa-0-d61d393b | sl-shim: gh #438 stages 0+1 (version pin + pure-py restructure) | t3chat/fastapi past version gate |
+| sa-1-82324b5f | sl-t5pre: gh #442 verify-first | t5-prewalls-verdict.md |
+| sa-2-a6b15199 | sl-s2verify: S2 pure-py-shim score + #445 minimal repro | s2-dataclass-verify.md |
 
-## QUEUED (dispatch-ready once tree authored; dependency order per gh #20)
+Build lane: /Volumes/tmp/aptarget/sl-wave1 (exclusive cargo, .lane.lock protocol), trunk release build in flight (proc_63542d62a587).
+
+## CLOSED THIS TURN (2026-12-17 triage)
+
+- gh #443 closed (re-score verdict banked).
+- gh #439 band CLOSED-as-landed, retitled to residual semantics slices.
+- New issues filed + wired under #20: #444 (PyInit multiphase - T5 head wall), #445 (dataclass field-loss - T3 S5), #446 (httpx url repr - minor).
+- Epic gh #20 re-ordered per new dependency map (comment 7800589778).
+
+## QUEUED (dispatch-ready; NEW dependency order per gh #20)
 
 1. L-437: interp from-import consults module `__getattr__` post-sys.modules
    (F-STRUCT-1) - engine leaf, gates T3 S2 + T4 import face.
