@@ -268,7 +268,7 @@ fn seed_cast_info_loop_slot(trace: bool) {
                 std::ptr::read_unaligned((s + 0x10) as *const usize)
             })
             .filter(|t| *t > 0x1000)
-            .unwrap_or(base + 0x2f9828);
+            .unwrap_or(base + (ap_ce::numpy_image::pylong_arrtype()));
         if callable_static >= base && callable_static < base + 0x400000 {
             let w10 = unsafe { std::ptr::read_unaligned((callable_static + 0x10) as *const usize) };
             if w10 > 0x1000 {
@@ -280,7 +280,7 @@ fn seed_cast_info_loop_slot(trace: bool) {
                 let in_img = w30 >= base && w30 < base + 0x400000;
                 let plausible_code = in_img && w30 & 0x7 == 0;
                 if !plausible_code {
-                    let stub = base + 0x8c4b8; // object_arrtype_call
+                    let stub = base + (ap_ce::numpy_image::object_arrtype_call()); // object_arrtype_call
                     unsafe {
                         std::ptr::write_unaligned(slot as *mut u64, stub as u64);
                     }
@@ -301,42 +301,44 @@ fn seed_cast_info_loop_slot(trace: bool) {
             }
         }
     }
-    let ld = base + 0x2f5218; // the LONG_Descr static (nm ground truth)
-                              // t5-scalar R26 — PREREQUISITE (b) LIVE DUMP + FACE (f), same seam.
-                              //
-                              // Prereq (b): read [PyArrayDescr_TypeFull+0x10] LIVE before trusting any
-                              // transfer through it. FILE TRUTH (this round's file-bytes decode, corrected
-                              // vs the R25 doc): the R25 doc's base+0x2f1510 target is WRONG — nm gives
-                              // _PyArrayDescr_TypeFull = 0x301510 (0x2f1510 is a __DATA_CONST word the
-                              // descr band OVERLAPS: the 0x78-stride overlap face from R14). The true
-                              // static's file words: +0x0=0x50000c0000000 (immortal tag), +0x8=0x0,
-                              // +0x10=0x0, +0x30=0x10254c (arraydescr_dealloc — REAL code). So the
-                              // TypeFull+0x10 slot is FILE-ZERO: a br through it would fault. The R25
-                              // doc's 0x3ce54 read was read from the WRONG (overlapped) address.
-                              //
-                              // Prereq (a) answered from the transfer-shape evidence (no lldb this
-                              // round — lldb-under-debugserver open() stall, documented in the R26 doc):
-                              // the scalar-ctor's `blr [x0+0x30]` with x0=LONG_Descr enters
-                              // gentype_dealloc. In a 3.14 PyTypeObject +0x30 IS tp_dealloc — numpy is
-                              // calling descr dealloc. numpy NEVER deallocates its own file-static
-                              // descrs (word0 = the 0x50000c0000000 static-immortal tag): the DECREF
-                              // that reached 0 on a descr numpy still owns can only come from OUR
-                              // refcount path (ce_xdecref/drop_refcnt on a foreign-shaped block the
-                              // is-faces don't classify, or a minted re-mint product sharing the descr
-                              // identity). ROOT CAUSE CLASS: our refcount path, not numpy's own walk.
-                              //
-                              // FACE (f): repair [LONG_Descr+8] (the descr's ob_type word) when it is
-                              // 0 or outside the image — target base+0x301510 (the nm-TRUE static the
-                              // file fixup names: LONG_Descr's FILE +0x8 = 0x301510, read this round).
-                              // CONTENT-CLASS gated + idempotent. NOTE the R25-doc premise that the
-                              // live [LONG_Descr+8] is "the R12/R23 re-mint product" is FALSIFIED for
-                              // THIS seed order: the descr-repair faces run before us and the trace
-                              // below prints the live word every seam pass — evidence, not guesswork.
+    let ld = base + (ap_ce::numpy_image::long_descr()); // the LONG_Descr static (nm ground truth)
+                                                        // t5-scalar R26 — PREREQUISITE (b) LIVE DUMP + FACE (f), same seam.
+                                                        //
+                                                        // Prereq (b): read [PyArrayDescr_TypeFull+0x10] LIVE before trusting any
+                                                        // transfer through it. FILE TRUTH (this round's file-bytes decode, corrected
+                                                        // vs the R25 doc): the R25 doc's base+0x2f1510 target is WRONG — nm gives
+                                                        // _PyArrayDescr_TypeFull = 0x301510 (0x2f1510 is a __DATA_CONST word the
+                                                        // descr band OVERLAPS: the 0x78-stride overlap face from R14). The true
+                                                        // static's file words: +0x0=0x50000c0000000 (immortal tag), +0x8=0x0,
+                                                        // +0x10=0x0, +0x30=0x10254c (arraydescr_dealloc — REAL code). So the
+                                                        // TypeFull+0x10 slot is FILE-ZERO: a br through it would fault. The R25
+                                                        // doc's 0x3ce54 read was read from the WRONG (overlapped) address.
+                                                        //
+                                                        // Prereq (a) answered from the transfer-shape evidence (no lldb this
+                                                        // round — lldb-under-debugserver open() stall, documented in the R26 doc):
+                                                        // the scalar-ctor's `blr [x0+0x30]` with x0=LONG_Descr enters
+                                                        // gentype_dealloc. In a 3.14 PyTypeObject +0x30 IS tp_dealloc — numpy is
+                                                        // calling descr dealloc. numpy NEVER deallocates its own file-static
+                                                        // descrs (word0 = the 0x50000c0000000 static-immortal tag): the DECREF
+                                                        // that reached 0 on a descr numpy still owns can only come from OUR
+                                                        // refcount path (ce_xdecref/drop_refcnt on a foreign-shaped block the
+                                                        // is-faces don't classify, or a minted re-mint product sharing the descr
+                                                        // identity). ROOT CAUSE CLASS: our refcount path, not numpy's own walk.
+                                                        //
+                                                        // FACE (f): repair [LONG_Descr+8] (the descr's ob_type word) when it is
+                                                        // 0 or outside the image — target base+0x301510 (the nm-TRUE static the
+                                                        // file fixup names: LONG_Descr's FILE +0x8 = 0x301510, read this round).
+                                                        // CONTENT-CLASS gated + idempotent. NOTE the R25-doc premise that the
+                                                        // live [LONG_Descr+8] is "the R12/R23 re-mint product" is FALSIFIED for
+                                                        // THIS seed order: the descr-repair faces run before us and the trace
+                                                        // below prints the live word every seam pass — evidence, not guesswork.
     unsafe {
         let w8 = std::ptr::read_unaligned((ld + 0x8) as *const usize);
         let w0 = std::ptr::read_unaligned(ld as *const usize);
         // Prereq (b) live word: nm-TRUE TypeFull at +0x301510, +0x10 at +0x301520.
-        let tf10 = std::ptr::read_unaligned((base + 0x301520) as *const usize);
+        let tf10 = std::ptr::read_unaligned(
+            (base + (ap_ce::numpy_image::descr_type_full() + 0x10)) as *const usize,
+        );
         // t5-scalar R28 arm 1 — THE LIVE [LONG_Descr+0x30] WORD (never before
         // printed live; the file value is 0x8 — see fixup_audit: LONG_Descr+0x30
         // file word = 0x8, NOT the 0x10254c arraydescr_dealloc code word that
@@ -352,7 +354,7 @@ fn seed_cast_info_loop_slot(trace: bool) {
         let r28_dump = std::env::var_os("APX_CE_R28_DUMP").is_some();
         if r28_dump {
             let w30 = std::ptr::read_unaligned((ld + 0x30) as *const usize);
-            let arr_static = base + 0x2f9828;
+            let arr_static = base + (ap_ce::numpy_image::pylong_arrtype());
             let arr_w30 = std::ptr::read_unaligned((arr_static + 0x30) as *const usize);
             eprintln!(
                 "[t5scalar] R28 live +0x30: LONG_Descr+0x30={w30:#x} file=0x8 | PyLongArrType+0x30={arr_w30:#x} (statics ld={ld:#x} arr={arr_static:#x})"
@@ -365,7 +367,7 @@ fn seed_cast_info_loop_slot(trace: bool) {
         // layout), +0x38 (the next type slot — the plan's second dump
         // word). Env-gated like R28 (APX_CE_R29_DUMP), reads only.
         if std::env::var_os("APX_CE_R29_DUMP").is_some() {
-            let arr_static = base + 0x2f9828;
+            let arr_static = base + (ap_ce::numpy_image::pylong_arrtype());
             let a8 = unsafe { std::ptr::read_unaligned((arr_static + 0x8) as *const usize) };
             let a10 = unsafe { std::ptr::read_unaligned((arr_static + 0x10) as *const usize) };
             let a30 = unsafe { std::ptr::read_unaligned((arr_static + 0x30) as *const usize) };
@@ -394,7 +396,7 @@ fn seed_cast_info_loop_slot(trace: bool) {
         let heap_meta = w8 > 0x10000 && w8 & 0x7 == 0 && !in_img;
         let plausible_type = in_img && w8 & 0x7 == 0;
         if !plausible_type && !heap_meta {
-            let tf = base + 0x301510; // nm-TRUE &PyArrayDescr_TypeFull
+            let tf = base + (ap_ce::numpy_image::descr_type_full()); // nm-TRUE &PyArrayDescr_TypeFull
             std::ptr::write_unaligned((ld + 0x8) as *mut u64, tf as u64);
             // R39: TypeFull's +0x3c8 is 0 in the file and numpy never fills
             // it (the wrap targets the descr, not the base type) — wire the
@@ -425,7 +427,16 @@ fn seed_cast_info_loop_slot(trace: bool) {
     let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
     // The block is numpy's HEAP cast/slots product (out-of-image, like the
     // R22-repaired blocks); an in-image word is a static — leave it alone.
-    if blk <= 0x10000 || blk & 0x7 != 0 || (blk >= base && blk < base + 0x400000) {
+    // gh #448: the immortal-TAG class (0x5000_0000_0000_0000 top byte, the
+    // static-immortal encoding) is NEVER a heap block — the class-A crash
+    // was the gate accepting the tag word0 (aligned, out-of-image) and
+    // reading [tag+0x38] as code. Decline before any deref.
+    if blk <= 0x10000
+        || blk & 0x7 != 0
+        || (blk >> 56) == 0x5
+        || blk >= 0x1000000000000
+        || (blk >= base && blk < base + 0x400000)
+    {
         return;
     }
     // SAFETY: blk passed the heap-shape gate; +0x38 is within numpy's own
@@ -436,7 +447,7 @@ fn seed_cast_info_loop_slot(trace: bool) {
     if w38_is_code {
         return;
     }
-    let default_guard = base + 0xd8448;
+    let default_guard = base + (ap_ce::numpy_image::fromspec_guard());
     // SAFETY: the store mirrors numpy's own FromSpec_int default
     // (d7588 stp x11/x9 — x11 = base+0xd8448) into the same slot;
     // idempotent via the code-shape gate above.
@@ -1817,7 +1828,7 @@ unsafe fn scalar_type_ctor_value(
                     let base = ap_ce::state::numpy_image_base();
                     if base > 0x10000 && base & 0xfff == 0 {
                         ap_ce::state::publish_mint_snapshot(trace);
-                        let ld = base + 0x2f5218;
+                        let ld = base + (ap_ce::numpy_image::long_descr());
                         // SAFETY: ld is numpy's mapped image (the same read
                         // every repair face performs at this seam).
                         let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
@@ -2020,7 +2031,8 @@ unsafe fn scalar_type_ctor_value(
                             // block after this call). The cache anchor +
                             // tail wire ran at exec entry (pre-PyInit).
                             ap_ce::state::set_numpy_image_base(
-                                (callable as usize).saturating_sub(0x2f9828),
+                                (callable as usize)
+                                    .saturating_sub((ap_ce::numpy_image::pylong_arrtype())),
                             );
                         }
                         return Some(Ok(scalar));

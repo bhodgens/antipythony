@@ -484,6 +484,14 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
             let ok = unsafe { apx_image_base_of(init, &mut base) };
             let trace = std::env::var_os("APX_CE_TRACE").is_some();
             if ok == 1 && base > 0x10000 {
+                // gh #448 — PER-IMAGE OFFSET RE-DERIVATION (the class-A kill):
+                // parse this exact .so's LC_SYMTAB and re-derive every
+                // descr-band word offset by symbol name BEFORE any wire face
+                // runs (the campaign's live re-derivation discipline; the
+                // homebrew numpy 2.4.6 image carries the same symbols at
+                // shifted addresses vs the 2.4.3 image the constants came
+                // from). Fallback = the 2.4.3 constants on parse failure.
+                crate::numpy_image::derive_and_set(&path, trace);
                 // t5-scalar R15 — THE WALK-BAND TAIL WIRE, FIRST (it must
                 // run BEFORE the LONG-descr wire below: the LONG +0x3c8
                 // store of the R14 face lands INSIDE CFLOAT_Descr+0x8 —
@@ -534,7 +542,7 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 }
                 let mut base: usize = 0;
                 if unsafe { apx_image_base_of(init, &mut base) } == 1 && base > 0x10000 {
-                    let ld = base + 0x2f5218;
+                    let ld = base + (crate::numpy_image::long_descr());
                     let a8 = unsafe { std::ptr::read_unaligned((ld + 0x3a8) as *const usize) };
                     let c8 = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
                     let o8 = unsafe { std::ptr::read_unaligned((ld + 0x8) as *const usize) };
