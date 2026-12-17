@@ -3125,6 +3125,14 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                     return Ok(interned_type(interp, "Random"));
                 }
+                // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report
+                // the interned "ref" Type (its __name__ reads ReferenceType —
+                // CPython type(weakref.ref(x))).
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                {
+                    return Ok(interned_type(interp, "ref"));
+                }
                 // gh #212: scandir entries are Opaque "os.DirEntry" shells —
                 // type(e) is the interned DirEntry type (CPython: DirEntry),
                 // and type(it) the ScandirIterator face.
@@ -3518,6 +3526,10 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // (CPython: type(lib).__name__ == "CDLL"); _FuncPtr likewise.
                     "ctypes.CDLL" => "CDLL".to_string(),
                     "ctypes._FuncPtr" => "_FuncPtr".to_string(),
+                    // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens
+                    // report ReferenceType (CPython: type(weakref.ref(x)) is
+                    // weakref.ReferenceType; __name__ == "ReferenceType").
+                    "_weakref_token" | "_weakref_proxy" => "ReferenceType".to_string(),
                     // T5-R46: a numpy ufunc instance token types as the
                     // numpy.ufunc class (numeric.py: `ufunc = type(sin)` —
                     // the CLASS object enters Python land ONLY through this
@@ -3712,6 +3724,14 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         && o.name == "RegexFlag" =>
                 {
                     "EnumType".to_string()
+                }
+                // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report
+                // ReferenceType (the interned "ref" Type; CPython type(weakref.ref(x))).
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
+                {
+                    "ReferenceType".to_string()
                 }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
@@ -6488,6 +6508,12 @@ pub fn install_builtins(interp: &Interpreter) {
         // 02.04a fix pass: pathlib imports Sequence.register(memoryview)
         // (_collections_abc:1066) — the NAME must resolve as a type.
         "memoryview",
+        // Plan 10 S2 slice 2 (gh #462 restore): capsule instances type-check.
+        "PyCapsule",
+        // Plan 10 S2 slice 3 (gh #462 restore): the weakref ref type
+        // (type(weakref.ref(x)) identity; __name__ reads ReferenceType via
+        // the interned "ref" Type display override).
+        "ref",
         // 02.04a fix pass: typing.py (Protocol machinery) reads `complex`.
         "complex",
         // 02.03b-fix: pathlib/itertools read `slice` as a type (islice
