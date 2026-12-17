@@ -1034,6 +1034,17 @@ pub fn exec_class_def(
 ) -> EResult {
     // 1. Bases + explicit metaclass in the ENCLOSING frame (S-03-1).
     let mut bases_v: Vec<Value> = Vec::new();
+    // gh #464: the class STATEMENT bases, pre-__mro_entries__ substitution.
+    // CPython's __build_class__ keeps `orig_bases` and, whenever
+    // update_bases() actually replaced a base, parks them into the class
+    // namespace AFTER the body ran and BEFORE the metaclass is called
+    // (Python/bltinmodule.c: `if (bases != orig_bases)
+    // PyMapping_SetItemString(ns, "__orig_bases__", orig_bases)`). That is
+    // the GENERAL source of __orig_bases__ for every alias/function base
+    // shape (TypedDict, NamedTuple, Generic[T], List[int], ...); typing's
+    // metaclass guards only fill shapes where no substitution happened.
+    let mut statement_bases: Vec<Value> = Vec::new();
+    let mut bases_replaced = false;
     let mut class_kwargs: Vec<(String, Value)> = Vec::new();
     for b in &c.bases {
         let v = eval_expr(interp, frame, b, reg)?;
@@ -1053,6 +1064,10 @@ pub fn exec_class_def(
                 continue;
             }
         }
+        // gh #464: this base was written in the class statement, so it
+        // belongs in __orig_bases__ regardless of __mro_entries__
+        // substitution below (CPython: orig_bases = the RAW args tuple).
+        statement_bases.push(v.clone());
         // T1-d (typing.NamedTuple / PEP 560): non-class bases with
         // __mro_entries__ replace themselves in the bases (NamedTuple ->
         // tuple). The replaced base rides __orig_bases__.
@@ -1073,6 +1088,7 @@ pub fn exec_class_def(
                     .cloned()
                 {
                     bases_v.push(origin);
+                    bases_replaced = true;
                 }
                 continue;
             }
@@ -1125,6 +1141,11 @@ pub fn exec_class_def(
                         };
                         if !entries.is_empty() {
                             bases_v.extend(entries);
+                            // gh #464: a __mro_entries__ substitution —
+                            // CPython update_bases() returned a DIFFERENT
+                            // tuple, so __build_class__ will park the raw
+                            // statement bases as __orig_bases__.
+                            bases_replaced = true;
                             replaced = true;
                         }
                     }
@@ -1420,6 +1441,23 @@ pub fn exec_class_def(
                 let _ = ns.set(Value::Str(PyString::new(mangled)), v);
             }
         }
+    }
+
+    // gh #464: __orig_bases__ park (CPython __build_class__, general
+    // mechanism — NOT TypedDict-specific). When __mro_entries__
+    // substitution rewrote any base, the RAW statement bases are written
+    // into the class namespace AFTER the body ran and BEFORE the
+    // metaclass is called; type.__new__ then carries them into the class
+    // dict, and typing's metaclass guards (`if not hasattr(...)`) correctly
+    // decline to overwrite. Shapes with NO substitution (plain heap-class
+    // bases) park nothing — CPython's `if (bases != orig_bases)` guard —
+    // which is why plain `class C(Base)` only carries __orig_bases__ when
+    // the metaclass itself supplies it (TypedDict) or never (plain type).
+    if bases_replaced {
+        let _ = ns.set(
+            Value::Str(PyString::new("__orig_bases__")),
+            Value::Tuple(Gc::new(Tuple(statement_bases.clone()))),
+        );
     }
 
     // 3. Resolve base TypeRefs (S-03-1: `class A:` == `class A(object):`).
