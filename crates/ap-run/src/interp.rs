@@ -14548,7 +14548,13 @@ fn start_generator(
                 super_ctx,
             },
         );
-    let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Generator, "generator");
+    let obj = ap_obj::PyObject::new(
+        ap_obj::ObjKind::Generator,
+        // gh #426: CPython's generator repr carries the creating function's
+        // __qualname__ (<generator object g at 0x...>). The name rides the
+        // generic `<{name} object at 0x...>` fallthrough in default_repr.
+        &o.repr_qualname_pub(),
+    );
     *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(gen_id);
     Ok(Value::Obj(obj))
 }
