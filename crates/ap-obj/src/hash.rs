@@ -180,6 +180,32 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                     return hash_int(&n.clone());
                 }
             }
+            // gh #456: PEP 585 aliases hash structurally (CPython
+            // GenericAlias.__hash__ combines origin+args) — equal aliases
+            // must share a hash so dict/set keying behaves. Rides the
+            // tuple hash of (origin, args): CPython uses the same
+            // (origin, args) tuple digest.
+            if o.kind == crate::object::ObjKind::Namespace
+                && (o.name == "GenericAlias" || o.name == "_GenericAlias")
+            {
+                let pair_v = {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let origin = attrs.get(&crate::Value::Str(crate::PyString::new("__origin__")));
+                    let args = attrs.get(&crate::Value::Str(crate::PyString::new("__args__")));
+                    match (origin, args) {
+                        (Some(xo), Some(xa)) => {
+                            Some(crate::Value::Tuple(Gc::new(crate::value::Tuple(vec![
+                                xo.clone(),
+                                xa.clone(),
+                            ]))))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(pv) = pair_v {
+                    return py_hash(&pv);
+                }
+            }
             let h = crate::value::addr_of(o) as i64;
             Ok(if h == -1 { -2 } else { h })
         }

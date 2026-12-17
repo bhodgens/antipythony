@@ -7142,8 +7142,9 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                         || (o.kind == ap_obj::ObjKind::Opaque
                             && o.name == "typing._GenericAlias")
                         // Type.__getitem__-shaped alias (dict[...], list[...]).
+                        // gh #456: post-fix name "GenericAlias" too.
                         || (o.kind == ap_obj::ObjKind::Namespace
-                            && o.name == "_GenericAlias") =>
+                            && (o.name == "_GenericAlias" || o.name == "GenericAlias")) =>
                 {
                     true
                 }
@@ -13219,11 +13220,30 @@ fn call_value_inner_impl(
                 // native-type alias CALL lands here (kind name 'object' ->
                 // "'object' object is not callable"). CPython:
                 // _GenericAlias.__call__ constructs the origin class.
-                ap_obj::ObjKind::Namespace if o.name == "_GenericAlias" => {
+                ap_obj::ObjKind::Namespace
+                    if o.name == "_GenericAlias" || o.name == "GenericAlias" =>
+                {
                     let origin = {
                         let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         a.get_str("__origin__").unwrap_or(Value::None)
                     };
+                    // gh #456: CPython GenericAlias(x)(...) constructs the
+                    // ORIGIN — for the builtin containers the origin is the
+                    // interned Type (kind Type, no base payload), so the
+                    // instantiate path minted a bare `<dict object>` instead
+                    // of a real container. Route the five builtin container
+                    // names straight through the ctor table.
+                    if let Value::Obj(oo) = &origin {
+                        if oo.kind == ap_obj::ObjKind::Type
+                            && matches!(
+                                oo.name.as_str(),
+                                "dict" | "list" | "set" | "tuple" | "frozenset"
+                            )
+                        {
+                            let interp_rc = current_interp_for_bindings();
+                            return builtins::call_builtin(&interp_rc, &oo.name, args, kwargs);
+                        }
+                    }
                     match origin {
                         v @ (Value::Obj(_) | Value::Str(_)) => {
                             let interp_rc = current_interp_for_bindings();
@@ -19628,6 +19648,14 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
     let t = args
         .get(1)
         .ok_or_else(|| raise("TypeError", "isinstance expected 2 arguments, got 1"))?;
+    // gh #456: CPython refuses PEP 585 parameterized generics in
+    // isinstance (the runtime-checkable form lives in typing.* only).
+    if crate::builtins::is_generic_alias_value_pub(t) {
+        return Err(raise(
+            "TypeError",
+            "isinstance() argument 2 cannot be a parameterized generic",
+        ));
+    }
     // 02.08f (s026): Union-marker VALUE isinstance Union-marker — the
     // vendored get_origin/get_args isinstance(tp, Union) probe requires
     // True here (CPython _UnionGenericAlias.__instancecheck__).
@@ -20141,6 +20169,13 @@ fn class_issubclass(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
     let b = args
         .get(1)
         .ok_or_else(|| raise("TypeError", "issubclass expected 2 arguments, got 1"))?;
+    // gh #456: CPython refuses PEP 585 parameterized generics here too.
+    if crate::builtins::is_generic_alias_value_pub(b) {
+        return Err(raise(
+            "TypeError",
+            "issubclass() argument 2 cannot be a parameterized generic",
+        ));
+    }
     // Custom metaclass __subclasscheck__ (S-03-31; c033 WS).
     if let Value::Obj(to) = b {
         if to.kind == ap_obj::ObjKind::UserClass {

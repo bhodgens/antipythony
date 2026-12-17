@@ -428,6 +428,21 @@ impl PyObject {
             ObjKind::NamedTuple => self.name.clone(),
             ObjKind::UserInstance => self.name.clone(),
             ObjKind::Descriptor => self.name.clone(),
+            // gh #457 (T4 wall): live dict views and deque are Opaque
+            // shells — CPython reports their REAL type names (type(d.keys())
+            // .__name__ == "dict_keys", type(deque()).__name__ == "deque").
+            // The generic Opaque fallthrough flattened them to "object",
+            // poisoning every "'{}' object is not iterable"-style error text
+            // AND the type() face (the builtin_tuple/iterable_of fallthroughs
+            // read this same name).
+            ObjKind::Opaque
+                if matches!(
+                    self.name.as_str(),
+                    "dict_keys" | "dict_values" | "dict_items" | "deque"
+                ) =>
+            {
+                self.name.clone()
+            }
             ObjKind::Opaque if self.name == "JSONDecoder" || self.name == "JSONEncoder" => {
                 // gh #382 residual 1 (fix-stdlib-sweep2 ruling): json's
                 // _default_decoder/_default_encoder are INSTANCES of the C
