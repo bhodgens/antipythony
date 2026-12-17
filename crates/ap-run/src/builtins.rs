@@ -212,6 +212,44 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                 }
             }
         }
+        // gh #446: a NamedTuple-kind instance with a USER-defined __str__
+        // (httpx's ParseResult.__str__ renders the URL string) must dispatch
+        // it BEFORE the repr_text short-circuit below — CPython str(nt)
+        // calls type(nt).__str__ through the real MRO. The owner==object /
+        // native-marker guards keep plain namedtuple products (struct_time,
+        // version_info) on their existing repr_text path.
+        if matches!(
+            v,
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple
+        ) {
+            if let Some((f, owner)) = crate::classes::special_lookup(&interp, v, "__str__") {
+                let is_marker = matches!(&f, Value::Obj(fo)
+                    if fo.kind == ap_obj::ObjKind::BuiltinFn
+                        && (fo.name.starts_with("__ap_namedtuple_")
+                            || fo.name.starts_with("__object_virtual_")));
+                if !is_marker && owner.name != "object" {
+                    let r =
+                        crate::interp::call_value_pub(&interp, &f, std::slice::from_ref(v), &[])
+                            .map_err(|flow| match flow {
+                                crate::Flow::Raise(e) => ap_obj::exc::PyException::new(
+                                    Box::leak(e.class.clone().into_boxed_str()),
+                                    e.args
+                                        .first()
+                                        .map(|a| crate::builtins::py_str_of(a).unwrap_or_default())
+                                        .unwrap_or_default(),
+                                ),
+                                _ => ap_obj::exc::PyException::new("SystemError", ""),
+                            })?;
+                    return match r {
+                        Value::Str(sv) => Ok(sv.as_str_opt().unwrap_or_default().to_string()),
+                        other => Err(ap_obj::exc::PyException::new(
+                            "TypeError",
+                            format!("__str__ returned non-string (type {})", other.type_name()),
+                        )),
+                    };
+                }
+            }
+        }
     }
     if let Value::Obj(o) = v {
         // 02.08-lite native types carry a precomputed repr (struct_time etc).
@@ -2797,6 +2835,20 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
             ) =>
         {
             if o.name.as_str() == b {
+                return true;
+            }
+            // gh #449: inspect.iscode is `isinstance(co, types.CodeType)`
+            // and types.CodeType IS the interned "code" type, while our
+            // code payloads are minted Namespace("<code>") (gh #275's
+            // type(c).__name__ == "code" arm in interp pairs the same
+            // spelling). Exact-name compare missed the angle-bracket
+            // carrier, so iscode answered False and inspect.getargs died
+            // "'...' is not a code object" (numpy 2.4.3
+            // array_function_dispatch early stop).
+            if o.kind == ap_obj::ObjKind::Namespace
+                && o.name == "<code>"
+                && matches!(b, "code" | "CodeType")
+            {
                 return true;
             }
             // Wave-58: stream-subclass instances (CaptureIO(TextIOWrapper))
