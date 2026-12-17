@@ -8512,6 +8512,15 @@ fn call_value_inner_impl(
                             }
                         }
                         if let Some(Value::Obj(so)) = args.first() {
+                            // Plan 10 S2 slice 3 (gh #462 restore): weakref
+                            // tokens report the interned "ref" Type (its
+                            // __name__ reads ReferenceType — CPython:
+                            // type(weakref.ref(x))).
+                            if so.kind == ap_obj::ObjKind::Opaque
+                                && (so.name == "_weakref_token" || so.name == "_weakref_proxy")
+                            {
+                                return Ok(builtins::interned_type(interp, "ref"));
+                            }
                             if so.kind == ap_obj::ObjKind::Opaque && so.name == "thread" {
                                 let cls = so
                                     .attrs
@@ -12504,6 +12513,18 @@ fn call_value_inner_impl(
                                         // import RuntimeError.
                                         let tn = match subject {
                                             Value::Obj(o) => {
+                                                // Plan 10 S2 slice 3 (gh #462
+                                                // restore): weakref tokens
+                                                // report the interned "ref"
+                                                // Type (its __name__ reads
+                                                // ReferenceType — CPython
+                                                // type(weakref.ref(x))).
+                                                if o.kind == ap_obj::ObjKind::Opaque
+                                                    && (o.name == "_weakref_token"
+                                                        || o.name == "_weakref_proxy")
+                                                {
+                                                    "ref".to_string()
+                                                } else
                                                 // 02.08-full part 1: named
                                                 // native iterators report
                                                 // their function name (s012
@@ -18736,6 +18757,15 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                         return Some(Ok(crate::builtins::interned_type(interp, "Random")));
                     }
+                    // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens
+                    // report weakref.RefType (the interned "ref" Type —
+                    // CPython: type(weakref.ref(x)) is weakref.ReferenceType,
+                    // __name__ == "ReferenceType").
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                    {
+                        return Some(Ok(crate::builtins::interned_type(interp, "ref")));
+                    }
                     // gh #371: type(struct_time instance) is the interned
                     // "time.struct_time" Type VALUE — the exact object the
                     // time module ns slot carries — so the identity
@@ -19181,6 +19211,15 @@ fn class_protocol_builtin(
                 // are _GenericAlias instances, NOT object).
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias" {
                     let t = crate::builtins::interned_type(interp, "typing._GenericAlias");
+                    return Some(Ok(t));
+                }
+                // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report
+                // weakref.RefType (the interned "ref" Type — its __name__
+                // reads ReferenceType; CPython: type(weakref.ref(x))).
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                {
+                    let t = crate::builtins::interned_type(interp, "ref");
                     return Some(Ok(t));
                 }
                 // A-3 item 5: opaque native result records report their own
@@ -21372,6 +21411,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     "typing._GenericAlias",
                 )));
             }
+            // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens answer
+            // __class__ with the interned weakref.ref Type (its __name__
+            // reads ReferenceType — CPython: type(weakref.ref(x)) is
+            // weakref.ReferenceType).
+            if o.kind == ap_obj::ObjKind::Opaque
+                && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                && name == "__class__"
+            {
+                return Ok(Some(crate::builtins::interned_type(interp, "ref")));
+            }
             // gh #212: scandir entries/iterators are Opaque "os.DirEntry"/
             // "os.ScandirIterator" shells — __class__ is the interned bare
             // type (CPython: type(e) is posix.DirEntry; the degenerate
@@ -21469,6 +21518,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         }
         let tname = match obj {
             Value::Frozen(_) => "frozenset",
+            // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report the
+            // interned "ref" Type (its __name__ reads ReferenceType — CPython
+            // type(weakref.ref(x))).
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
+            {
+                "ref"
+            }
             // 02.08-full part 1: named native iterators report their
             // function name as the class (s012 type(itertools.count(1))).
             Value::Obj(o)
