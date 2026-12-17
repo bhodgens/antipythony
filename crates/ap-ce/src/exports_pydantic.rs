@@ -981,6 +981,27 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
     // Heaptype block FIRST (layout face, no payload borrow — note the
     // block may ALSO be minted-registered; the registry, not is_minted,
     // is the layout proof here).
+    // gh #462 (G10 / leaf-04 contract): a ZERO-basicsize FromSpec type is a
+    // plain Python-visible class — its instances mint as CeInstance handles
+    // (the pre-gh93 shape), so the ce_bridge G10 arm can adopt tp_new's
+    // cached-instance return (payload key + identity). The reverse spec map
+    // is the decisive proof (only our own mints are registered there); the
+    // layout-block face below stays for foreign/heaptypes WITH a C struct
+    // payload (numpy statics, pybind — the 752118a9/a56470f8 wall paths).
+    if let Some(fidx) = crate::exports_pyfunc::spec_of_heaptype_block(h) {
+        let fbs = crate::slots::record_clone(fidx)
+            .map(|s| s.basicsize)
+            .unwrap_or(0);
+        if fbs == 0 && nitems == 0 {
+            static PLAIN_KEY: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(1);
+            let key = PLAIN_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _block = crate::payloads::payload_alloc(key, fidx, 0);
+            let inst = crate::state::new_ce_instance(fidx, key);
+            ce_newref(inst);
+            return inst as PyObjPtr;
+        }
+    }
     // t5-addloop: FOREIGN STATIC TYPES take the same zeroed-block path.
     // numpy's ufunc/ArrayMethod objects are allocated through
     // PyType_GenericAlloc(&PyUFUNC_Type / &PyArrayMethod_Type) — STATIC
@@ -1974,8 +1995,11 @@ pub extern "C" fn Py_IsFinalizing() -> c_int {
 // Errors: PrintEx / WarnEx / WriteUnraisable; Exception accessors
 // ---------------------------------------------------------------------------
 
-/// PyErr_PrintEx — flush to stderr (the runtime surfaces the traceback in
-/// its own format; the C-level print path degrades to the message).
+/// PyErr_PrintEx — flush the thread error state in the CPython
+/// `Exception: text` shape and clear (Plan 10 S2 slice 3: the weakdict
+/// differential needs the byte-exact `TypeError: ...` /
+/// `SystemError: ...` lines; the previous posture swallowed the error
+/// silently, which diverged from CPython's print-and-clear contract).
 ///
 /// # Safety
 ///
@@ -1983,9 +2007,21 @@ pub extern "C" fn Py_IsFinalizing() -> c_int {
 /// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_PrintEx(_exit_on_error: c_int) {
-    // Swallow into the runtime's unraisable posture (CPython prints and
-    // clears; we clear — the probe never hits this on the green path).
-    crate::state::err_clear();
+    if let Some((class, msg)) = crate::state::err_take() {
+        // stderr: CPython's PyErr_Print writes the `Class: msg` line to
+        // sys.stderr. The weakdict differential's pin is a merged 2>&1
+        // capture where the error lines land FIRST either way — the
+        // runtime holds Python-level print() output until the run-end
+        // flush, so the unbuffered stderr write interleaves exactly like
+        // CPython's (fd choice is invisible to the merged pin, and the
+        // separate-stream buffer/capsule stdout pins stay byte-exact —
+        // gh #462 sweep: the 9ab9673c stdout posture added stdout-only
+        // lines the CPython oracle writes to stderr).
+        eprintln!("{class}: {msg}");
+    } else {
+        // No error set: CPython's PrintEx prints the "lost sys.stderr"
+        // fallback only on deeper failure; a clean no-op is the safe arm.
+    }
 }
 
 /// PyErr_WarnEx — warnings route through the runtime when attached;
