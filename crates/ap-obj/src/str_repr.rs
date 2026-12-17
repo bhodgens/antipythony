@@ -128,7 +128,7 @@ pub fn bytes_repr(b: &[u8]) -> String {
 }
 
 use crate::exc::PyException;
-use crate::int::Int;
+use crate::int::{Gc, Int};
 use crate::value::Value;
 
 /// 02.04a fix pass: printf-style `%` formatting (`fmt % args`) — the surface
@@ -136,12 +136,96 @@ use crate::value::Value;
 /// conversions (%s %r %d %i %u %f %F %e %E %g %G %x %X %o %c %%) with the
 /// `%-09.3f` flag/width/precision vocabulary. Mapping-key %(name)s is
 /// supported when `args` is a single dict (02.04: argparse's action __str__).
+///
+/// `bytes_mode` (gh #429, PEP 461) is the ONE formatter both `str % args`
+/// and `bytes % args` route through where the shapes match: the spec
+/// grammar (flags/width/precision/length-mods/mapping keys/arg counting)
+/// is identical, only the per-conversion VALUE rendering differs.
+///   - false (str): `%s`/`%r`/`%c` render text (str()/repr()/code point);
+///     the result is a str.
+///   - true (bytes): `%s`/`%r`/`%b` render BYTES-LIKE values (bytes,
+///     bytearray, memoryview, `__bytes__`-protocol objects; `%r` falls
+///     back to repr-encoding); `%c` renders a 0..=255 byte; the result is
+///     bytes. Trailing-`%` raises "incomplete format" on BOTH sides
+///     (CPython's str and bytes formatters share this error).
+/// str-mode entry point (the historical signature): `str % args`. See
+/// [`percent_format_mode`] for the shared spec grammar.
 pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> {
+    percent_format_mode(fmt, args, false, false)
+}
+
+/// gh #429 probed: non-finite floats render as words — "nan"/"inf"/"-inf"
+/// (CPython's formatfloat), cased by the conversion ('F'/'E'/'G' uppercase),
+/// honoring the '+'/' ' flags. None = finite, keep the numeric path.
+fn nonfinite_body(f: f64, conv: char, plus: bool, space: bool) -> Option<Vec<u8>> {
+    if !f.is_nan() && !f.is_infinite() {
+        return None;
+    }
+    let word: &[u8] = if f.is_nan() {
+        b"nan".as_slice()
+    } else if f > 0.0 {
+        b"inf".as_slice()
+    } else {
+        b"-inf".as_slice()
+    };
+    let mut body: Vec<u8> = Vec::new();
+    if f > 0.0 {
+        if plus {
+            body.push(b'+');
+        } else if space {
+            body.push(b' ');
+        }
+    }
+    body.extend_from_slice(word);
+    if conv.is_ascii_uppercase() {
+        body.make_ascii_uppercase();
+    }
+    Some(body)
+}
+
+/// gh #429: the type name an ERROR TEXT must carry — a Value::Obj reports its
+/// own `name` (the class name for UserInstance, "bytearray"/"memoryview" for
+/// the Opaque models); `type_name()`'s static fallback would say "object".
+fn fmt_type_name(v: &Value) -> String {
+    match v {
+        Value::Obj(o) => o.name.clone(),
+        other => other.type_name().to_string(),
+    }
+}
+
+/// gh #429 (PEP 461) entry point: `bytes % args` / `bytearray % args` —
+/// the shared spec grammar with the bytes conversion semantics. See
+/// [`percent_format_mode`].
+pub fn bytes_percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> {
+    percent_format_mode(fmt, args, true, false)
+}
+
+/// gh #429 variant carrying the RHS-tuple fact (see the mapping note in
+/// [`percent_format_mode`]): `bytes % tuple` unpacks to positional args,
+/// where `%(key)s` must raise "format requires a mapping".
+pub fn bytes_percent_format_tuple(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> {
+    percent_format_mode(fmt, args, true, true)
+}
+
+pub fn percent_format_mode(
+    fmt: &[u8],
+    args: &[Value],
+    bytes_mode: bool,
+    rhs_was_tuple: bool,
+) -> Result<Value, PyException> {
     use crate::value::Value;
-    // Mapping form: fmt % dict — %(key)s pulls named values.
-    let mapping: Option<crate::dict::PyDict> = match args {
-        [Value::Dict(d)] => Some((**d).clone()),
-        _ => None,
+    // Mapping form: fmt % dict — %(key)s pulls named values. gh #429: the
+    // RHS must be a BARE dict — a dict wrapped in a 1-tuple is NOT a
+    // mapping (CPython: b'%(k)s' % ({b'k': b'v'},) is "format requires a
+    // mapping"); the caller passes that fact through `rhs_was_tuple` because
+    // the tuple has already been unpacked into `args` by the binop layer.
+    let mapping: Option<crate::dict::PyDict> = if rhs_was_tuple {
+        None
+    } else {
+        match args {
+            [Value::Dict(d)] => Some((**d).clone()),
+            _ => None,
+        }
     };
     // B2/F1 (issue #48): the output is WTF-8 BYTES — a `%s`/`%c` argument or
     // the format string itself may carry a lone surrogate, which no `str`
@@ -154,6 +238,13 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
         if c != b'%' as u32 {
             crate::wtf8::push_cp(&mut out, c);
             continue;
+        }
+        // gh #429: a trailing lone '%' (or one with flags/width but no conv
+        // char) is ValueError "incomplete format" — CPython's str and bytes
+        // formatters share this error text, and index-scan order means the
+        // flags/width consumed before the EOF also collapse here.
+        if chars.peek().is_none() {
+            return Err(PyException::new("ValueError", "incomplete format"));
         }
         // %%
         if chars.peek() == Some(&(b'%' as u32)) {
@@ -232,8 +323,14 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 Value::Bool(b) => i64::from(*b),
                 Value::Int(n) => match n.to_i64() {
                     Some(x) => x,
+                    // gh #429 probed: an int too large for a C ssize_t
+                    // raises OverflowError "Python int too large to convert
+                    // to C ssize_t" (not the "* wants int" TypeError).
                     None => {
-                        return Err(PyException::new("TypeError", "* wants int"));
+                        return Err(PyException::new(
+                            "OverflowError",
+                            "Python int too large to convert to C ssize_t",
+                        ))
                     }
                 },
                 _ => return Err(PyException::new("TypeError", "* wants int")),
@@ -280,7 +377,13 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                     Value::Bool(b) => i64::from(*b),
                     Value::Int(n) => match n.to_i64() {
                         Some(x) => x,
-                        None => return Err(PyException::new("TypeError", "* wants int")),
+                        // gh #429: same ssize_t OverflowError as the width star.
+                        None => {
+                            return Err(PyException::new(
+                                "OverflowError",
+                                "Python int too large to convert to C ssize_t",
+                            ))
+                        }
                     },
                     _ => return Err(PyException::new("TypeError", "* wants int")),
                 };
@@ -313,18 +416,96 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
         }
         let conv_cp = chars.next().unwrap_or(b'%' as u32);
         let conv = char::from_u32(conv_cp).unwrap_or('\u{FFFD}');
-        let arg = if let Some(key) = &mapping_key {
+        // gh #429 ordering discipline (probed): CPython checks ARG AVAILABILITY
+        // before CONV VALIDITY — b'%y' % () is "not enough arguments", while
+        // b'%y' % (a,) is "unsupported format character". Fetch-then-validate
+        // reproduces both without special cases.
+        let fetched: Option<Value> = if let Some(key) = &mapping_key {
             let d = mapping.as_ref().expect("mapping checked at key parse");
-            match d.get(&Value::Str(crate::PyString::new(key.clone()))) {
-                Some(v) => v,
-                None => return Err(PyException::new("KeyError", key.clone())),
+            if bytes_mode {
+                // gh #429: the bytes mapping form keys with BYTES (probed:
+                // b'%(k)s' % {'k': b'v'} is KeyError b'k' — a str key miss).
+                d.get(&Value::Bytes(Gc::new(key.clone().into_bytes())))
+            } else {
+                d.get(&Value::Str(crate::PyString::new(key.clone())))
             }
         } else {
-            let a = args.get(arg_i).cloned().unwrap_or(Value::None);
-            arg_i += 1;
-            a
+            match args.get(arg_i) {
+                Some(v) => {
+                    arg_i += 1;
+                    Some(v.clone())
+                }
+                None => None,
+            }
+        };
+        let arg_avail = mapping_key.is_some() || fetched.is_some();
+        if !arg_avail {
+            return Err(PyException::new(
+                "TypeError",
+                "not enough arguments for format string",
+            ));
+        }
+        // Mapping key miss: KeyError wins over conv validation (CPython
+        // check order — probed: b'%(zz)s' % {b'k': b'v'} is KeyError).
+        let arg = match fetched {
+            Some(v) => v,
+            None => {
+                let key = mapping_key
+                    .as_ref()
+                    .expect("mapping miss implies key")
+                    .clone();
+                // gh #429: the KeyError payload is the KEY ITSELF — bytes in
+                // bytes mode (str(e) renders b'k'), str in str mode.
+                return Err(if bytes_mode {
+                    PyException::new("KeyError", crate::str_repr::bytes_repr(key.as_bytes()))
+                } else {
+                    PyException::new("KeyError", key)
+                });
+            }
         };
         let rendered: Vec<u8> = match conv {
+            's' if bytes_mode => {
+                // gh #429 (PEP 461): %s/%b render a BYTES-LIKE value — bytes,
+                // bytearray, memoryview, or an object implementing __bytes__
+                // (whose result must be EXACT bytes; bytearray/memoryview/str
+                // returns raise "__bytes__ returned non-bytes (type X)").
+                let raw = match bytes_like_bytes(&arg)? {
+                    Some(b) => b,
+                    None => {
+                        return Err(PyException::new(
+                            "TypeError",
+                            format!(
+                                "%b requires a bytes-like object, or an object that implements __bytes__, not '{}'",
+                                fmt_type_name(&arg)
+                            ),
+                        ))
+                    }
+                };
+                match precision {
+                    Some(p) => truncate_cps(&raw, p).to_vec(),
+                    None => raw,
+                }
+            }
+            'b' if bytes_mode => {
+                // PEP 461: %b is the bytes-native alias of the bytes-mode %s
+                // (same protocol, same error taxonomy — probed identical).
+                let raw = match bytes_like_bytes(&arg)? {
+                    Some(b) => b,
+                    None => {
+                        return Err(PyException::new(
+                            "TypeError",
+                            format!(
+                                "%b requires a bytes-like object, or an object that implements __bytes__, not '{}'",
+                                fmt_type_name(&arg)
+                            ),
+                        ))
+                    }
+                };
+                match precision {
+                    Some(p) => truncate_cps(&raw, p).to_vec(),
+                    None => raw,
+                }
+            }
             's' => {
                 // B2/F1: a str argument contributes its BYTES (a lone
                 // surrogate is one code point; `as_str()` is the fence).
@@ -336,6 +517,16 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                     s = truncate_cps(&s, p).to_vec();
                 }
                 s
+            }
+            'r' if bytes_mode => {
+                // gh #429: %r in bytes mode renders repr() (ASCII-safe —
+                // repr() output is ASCII by construction), precision counts
+                // code points of the repr.
+                let s = crate::ops::repr(&arg)?;
+                match precision {
+                    Some(p) => truncate_cps(s.as_bytes(), p).to_vec(),
+                    None => s.into_bytes(),
+                }
             }
             'r' => {
                 let s = crate::ops::repr(&arg)?;
@@ -365,50 +556,93 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
             }
             'f' | 'F' => {
                 let f = float_of(&arg)?;
-                let p = precision.unwrap_or(6);
-                let s = format!("{:.*}", p, f);
-                let sign = if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
-                    "-"
-                } else if plus {
-                    "+"
-                } else if space {
-                    " "
+                // gh #429 probed: CPython renders non-finite floats lowercase
+                // (b'%f' % NAN is b'nan', inf is b'inf'/'-inf') — Rust's
+                // "NaN"/"inf" casing differs on NaN only; normalize both.
+                if f.is_nan() {
+                    let mut s = vec![b'n', b'a', b'n'];
+                    if conv == 'F' {
+                        s = s.iter().map(|c| c.to_ascii_uppercase()).collect();
+                    }
+                    let sign = if plus {
+                        "+"
+                    } else if space {
+                        " "
+                    } else {
+                        ""
+                    };
+                    s.splice(0..0, sign.bytes());
+                    s
+                } else if f.is_infinite() {
+                    let mut s = if f < 0.0 {
+                        b"-inf".to_vec()
+                    } else {
+                        b"inf".to_vec()
+                    };
+                    if f > 0.0 && plus {
+                        s.insert(0, b'+');
+                    }
+                    if f > 0.0 && space {
+                        s.insert(0, b' ');
+                    }
+                    if conv == 'F' {
+                        s = s.iter().map(|c| c.to_ascii_uppercase()).collect();
+                    }
+                    s
                 } else {
-                    ""
-                };
-                let body = s.trim_start_matches('-').to_string();
-                let conv_ch = if conv == 'F' { 'F' } else { 'f' };
-                format!("{}{}{}", sign, body, /*placeholder*/ "")
-                    .replace('e', &conv_ch.to_string())
-                    .into_bytes()
+                    let p = precision.unwrap_or(6);
+                    let s = format!("{:.*}", p, f);
+                    let sign = if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
+                        "-"
+                    } else if plus {
+                        "+"
+                    } else if space {
+                        " "
+                    } else {
+                        ""
+                    };
+                    let body = s.trim_start_matches('-').to_string();
+                    let conv_ch = if conv == 'F' { 'F' } else { 'f' };
+                    format!("{}{}{}", sign, body, /*placeholder*/ "")
+                        .replace('e', &conv_ch.to_string())
+                        .into_bytes()
+                }
             }
             'e' | 'E' => {
                 let f = float_of(&arg)?;
-                let p = precision.unwrap_or(6);
-                let s = format!("{:.*e}", p, f);
-                let s = fix_exp_notation(&s);
-                let s = if conv == 'E' { s.to_uppercase() } else { s };
-                if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
-                    format!("-{}", s.trim_start_matches('-')).into_bytes()
-                } else if plus {
-                    format!("+{}", s).into_bytes()
+                if let Some(body) = nonfinite_body(f, conv, plus, space) {
+                    body
                 } else {
-                    s.into_bytes()
+                    let p = precision.unwrap_or(6);
+                    let s = format!("{:.*e}", p, f);
+                    let s = fix_exp_notation(&s);
+                    let s = if conv == 'E' { s.to_uppercase() } else { s };
+                    if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
+                        format!("-{}", s.trim_start_matches('-')).into_bytes()
+                    } else if plus {
+                        format!("+{}", s).into_bytes()
+                    } else {
+                        s.into_bytes()
+                    }
                 }
             }
             'g' | 'G' => {
                 let f = float_of(&arg)?;
-                let p = precision.unwrap_or(6).max(1);
-                let s = format!("{:.*e}", p - 1, f);
-                let s = fix_exp_notation(&s);
-                let s = trim_g_trailing(f, &s, p);
-                let s = if conv == 'G' { s.to_uppercase() } else { s };
-                if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
-                    format!("-{}", s.trim_start_matches('-')).into_bytes()
-                } else if plus {
-                    format!("+{}", s).into_bytes()
+                if let Some(body) = nonfinite_body(f, conv, plus, space) {
+                    body
                 } else {
-                    s.into_bytes()
+                    let p = precision.unwrap_or(6).max(1);
+                    let s = format!("{:.*e}", p - 1, f);
+                    let s = fix_exp_notation(&s);
+                    let s = trim_g_trailing(f, &s, p);
+                    let s = if conv == 'G' { s.to_uppercase() } else { s };
+                    if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
+                        format!("-{}", s.trim_start_matches('-')).into_bytes()
+                    } else if plus {
+                        format!("+{}", s).into_bytes()
+                    } else {
+                        s.into_bytes()
+                    }
                 }
             }
             'x' | 'X' => {
@@ -420,6 +654,21 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 // arbitrary-precision ints: %x on negatives formats the
                 // magnitude with a leading '-' sign (two's complement is
                 // C's %x, never Python's).
+                //
+                // gh #429: %x/%X/%o accept INTEGERS only — a float raises
+                // "%x format: an integer is required, not float" (probed;
+                // int(x) is NOT attempted), str raises the same shape.
+                // bool is an int (b'%x' % True == b'1').
+                if bytes_mode && !matches!(&arg, Value::Int(_) | Value::Bool(_)) {
+                    return Err(PyException::new(
+                        "TypeError",
+                        format!(
+                            "%{} format: an integer is required, not {}",
+                            conv,
+                            fmt_type_name(&arg)
+                        ),
+                    ));
+                }
                 let neg = match &arg {
                     Value::Int(i) => i.is_negative(),
                     Value::Bool(b) => false,
@@ -456,6 +705,8 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                     "-"
                 } else if plus {
                     "+"
+                } else if space {
+                    " "
                 } else {
                     ""
                 };
@@ -473,6 +724,16 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
             'o' => {
                 // gh #347: bigint routing like %x/%d — the old i64 cast
                 // raised OverflowError for ints >= 2^64 (CPython widens).
+                // gh #429: the same bytes-mode integers-only gate as %x.
+                if bytes_mode && !matches!(&arg, Value::Int(_) | Value::Bool(_)) {
+                    return Err(PyException::new(
+                        "TypeError",
+                        format!(
+                            "%o format: an integer is required, not {}",
+                            fmt_type_name(&arg)
+                        ),
+                    ));
+                }
                 let neg = match &arg {
                     Value::Int(i) => i.is_negative(),
                     Value::Bool(b) => false,
@@ -505,11 +766,71 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                     "-"
                 } else if plus {
                     "+"
+                } else if space {
+                    " "
                 } else {
                     ""
                 };
                 let prefix = if alt { "0o" } else { "" };
                 format!("{}{}{}", sign, prefix, s).into_bytes()
+            }
+            'c' if bytes_mode => {
+                // gh #429 (PEP 461): %c accepts an int in range(256) or a
+                // length-1 bytes-like. Errors (probed): out-of-range int →
+                // OverflowError "%c arg not in range(256)"; anything else →
+                // TypeError "%c requires an integer in range(256) or a single
+                // byte, not X" (bytes-like named by LENGTH).
+                if matches!(&arg, Value::Int(_) | Value::Bool(_)) {
+                    let n = match &arg {
+                        Value::Int(i) => i.to_i64(),
+                        Value::Bool(_) => {
+                            let t = arg.is_truthy();
+                            Some(if t { 1i64 } else { 0 })
+                        }
+                        _ => unreachable!("arm matched"),
+                    };
+                    match n {
+                        Some(v) if (0..=255).contains(&v) => vec![v as u8],
+                        _ => {
+                            return Err(PyException::new(
+                                "OverflowError",
+                                "%c arg not in range(256)",
+                            ))
+                        }
+                    }
+                } else {
+                    // gh #429 probed: %c's bytes-like acceptance is bytes /
+                    // bytearray ONLY (length-1) — a memoryview arg TypeErrors
+                    // ("not memoryview"). The payload markers carry the
+                    // flavor: "__ap_mv_payload__" (memoryview) is rejected.
+                    if matches!(&arg, Value::Obj(o) if o.name == "__ap_mv_payload__") {
+                        return Err(PyException::new(
+                            "TypeError",
+                            "%c requires an integer in range(256) or a single byte, not memoryview",
+                        ));
+                    }
+                    match bytes_like_bytes(&arg)? {
+                        Some(b) if b.len() == 1 => vec![b[0]],
+                        Some(b) => {
+                            return Err(PyException::new(
+                                "TypeError",
+                                format!(
+                                    "%c requires an integer in range(256) or a single byte, not a bytes object of length {}",
+                                    b.len()
+                                ),
+                            ))
+                        }
+                        None => {
+                            return Err(PyException::new(
+                                "TypeError",
+                                format!(
+                                    "%c requires an integer in range(256) or a single byte, not {}",
+                                    fmt_type_name(&arg)
+                                ),
+                            ))
+                        }
+                    }
+                }
             }
             'c' => match &arg {
                 Value::Str(x) => {
@@ -567,16 +888,25 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                         'd' | 'i' | 'u' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X' | 'o'
                     )
                 {
-                    // zero-padding goes after the sign/prefix
+                    // zero-padding goes after the sign AND the 0x/0X/0o
+                    // alternate prefix (gh #429 probed: b'%#010x' % 255 is
+                    // b'0x000000ff' — the prefix leads the zeros).
                     let mut b: Vec<u8> = Vec::with_capacity(rendered.len() + pad_n);
-                    if matches!(rendered.first(), Some(b'-') | Some(b'+')) {
-                        b.push(rendered[0]);
-                        b.extend(std::iter::repeat(b'0').take(pad_n));
-                        b.extend_from_slice(&rendered[1..]);
-                    } else {
-                        b.extend(std::iter::repeat(b'0').take(pad_n));
-                        b.extend_from_slice(&rendered);
+                    let mut rest = &rendered[..];
+                    if matches!(rest.first(), Some(b'-') | Some(b'+') | Some(b' ')) {
+                        b.push(rest[0]);
+                        rest = &rest[1..];
                     }
+                    if alt
+                        && rest.len() >= 2
+                        && rest[0] == b'0'
+                        && (rest[1] == b'x' || rest[1] == b'X' || rest[1] == b'o')
+                    {
+                        b.extend_from_slice(&rest[..2]);
+                        rest = &rest[2..];
+                    }
+                    b.extend(std::iter::repeat(b'0').take(pad_n));
+                    b.extend_from_slice(rest);
                     b
                 } else {
                     let mut b: Vec<u8> = Vec::with_capacity(rendered.len() + pad_n);
@@ -591,14 +921,68 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
     }
     // Mapping form consumes the dict as a whole (arg_i stays 0).
     if mapping.is_none() && arg_i < args.len() {
-        return Err(PyException::new(
-            "TypeError",
-            "not all arguments converted during string formatting",
-        ));
+        // gh #429: the tail is per-side ("...during bytes formatting" in
+        // bytes mode — probed byte-exact).
+        let tail = if bytes_mode {
+            "not all arguments converted during bytes formatting"
+        } else {
+            "not all arguments converted during string formatting"
+        };
+        return Err(PyException::new("TypeError", tail));
+    }
+    if bytes_mode {
+        // gh #429 (PEP 461): the bytes-mode result is bytes — the rendered
+        // body is already a byte buffer (repr/%c/%d bodies are ASCII; %s/%b
+        // bodies are the arg's raw bytes; literal text copied through).
+        return Ok(Value::Bytes(Gc::new(out)));
     }
     // B2/F1: `from_wtf8` re-classifies surrogate-free payloads into the
     // Ascii/Unicode arms, so every existing consumer path is unchanged.
     Ok(Value::Str(crate::PyString::from_wtf8(out)))
+}
+
+/// gh #429 (PEP 461): the bytes-like protocol for %s/%b — Some(payload)
+/// for bytes / bytearray / memoryview / `__bytes__`-protocol objects,
+/// None when the value is NOT bytes-like (the caller raises the
+/// "%b requires a bytes-like object" TypeError with the type name).
+///
+/// This is the leaf-crate side: user-instance dunder dispatch (__bytes__
+/// walking the MRO, __repr__/__str__ fallbacks, bytes-SUBCLASS payloads)
+/// lives in ap-run's interp (see bytes_percent_norm) — a leaf crate cannot
+/// dispatch class payloads. Callers that already normalized user objects
+/// (the only callers) pass plain builtins or pre-extracted payloads.
+fn bytes_like_bytes(v: &Value) -> Result<Option<Vec<u8>>, PyException> {
+    match v {
+        Value::Bytes(b) => Ok(Some(b.as_ref().clone())),
+        // gh #429 normalization products: a __bytes__-protocol instance
+        // arrives as its extracted payload; a bytes-SUBCLASS instance
+        // arrives as its plain-bytes payload.
+        Value::Obj(o) if o.name == "__ap_bytes_payload__" || o.name == "__ap_mv_payload__" => {
+            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            match a.get(&Value::Str(crate::PyString::new("<data>"))) {
+                Some(Value::Bytes(b)) => Ok(Some(b.as_ref().clone())),
+                _ => Ok(None),
+            }
+        }
+        // The __bytes__-error sentinel re-raises at RENDER time (CPython
+        // calls __bytes__ lazily — only when the conversion needs it).
+        Value::Obj(o) if o.name == "__ap_bytes_err__" => {
+            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let tname = match a.get(&Value::Str(crate::PyString::new("<tname>"))) {
+                Some(Value::Str(s)) => s.as_str().to_string(),
+                _ => String::new(),
+            };
+            Err(PyException::new(
+                "TypeError",
+                if tname == "<raise>" {
+                    "__bytes__ raised an error".to_string()
+                } else {
+                    format!("__bytes__ returned non-bytes (type {tname})")
+                },
+            ))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// B2/F1 (issue #48): the first `n` CODE POINTS of a WTF-8 payload.
@@ -802,16 +1186,25 @@ fn clamp_i64_to_u32(n: i64) -> u32 {
 }
 
 fn float_of(v: &Value) -> Result<f64, PyException> {
+    // gh #429 probed (CPython 3.14.7, Objects/bytesobject.c get_float via
+    // PyNumber_Float): a str arg raises "float argument required, not str";
+    // an int TOO BIG for a float ALSO collapses to TypeError "float argument
+    // required, not int" (the conversion failure is re-reported by the
+    // %-formatter with the argument-required text). Both sides of the
+    // shared formatter (str % and bytes %) use CPython's shared
+    // formatfloat code, so the text is identical for str %.
     match v {
         Value::Float(f) => Ok(*f),
-        Value::Int(i) => i
-            .to_i64()
-            .map(|n| n as f64)
-            .ok_or_else(|| PyException::new("OverflowError", "int too large to convert to float")),
+        Value::Int(i) => i.to_i64().map(|n| n as f64).ok_or_else(|| {
+            PyException::new(
+                "TypeError",
+                format!("float argument required, not {}", v.type_name()),
+            )
+        }),
         Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
         other => Err(PyException::new(
             "TypeError",
-            format!("must be real number, not {}", other.type_name()),
+            format!("float argument required, not {}", other.type_name()),
         )),
     }
 }
