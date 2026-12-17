@@ -4986,8 +4986,24 @@ fn class_attr_get(
     }
     // 02.04: inspect.isabstract probes type.__flags__ (int bit mask); 0 =
     // no TPFLAGS — every v1 type is concrete.
+    // T5-R48 (the number.__class_getitem__ SIGBUS, this round's A/B): a
+    // NON-HEAPTYPE flag answer (0) + a __doc__=None answer is what routes
+    // numpy's add_newdoc of the marker FETCH RESULTS into the C add_docstring
+    // (function_base._needs_add_docstring: isinstance(obj,type) &&
+    // !(__flags__&HEAPTYPE) => needs C attach) — and the marker round-trip
+    // (BuiltinFn -> mint_pycfunc_block_for) handed numpy's arr_add_docstring
+    // a SHORT minted block whose [recv+0x108] tp_dict word read SIGBUSes
+    // 3/3 (the .ips decode: EXC_BAD_ACCESS KERN_PROTECTION_FAILURE at
+    // arr_add_docstring+404, `ldr x8,[x0,#0x8]` with x0=[recv+0x108] —
+    // past the mint's allocation). HEAPTYPE in the flag answer means
+    // CPython-shaped "docstring already attachable from python" → the
+    // CPython-exact skip (no C add_docstring call at all). The MINT
+    // markers this covers are all doc-attach receivers (the class-level
+    // method/getset/slot markers — none is ever CALLED through the C
+    // heaptype protocol). The __doc__ arm below already answers None for
+    // object-derived types, matching the heaptype __doc__ posture.
     if name == "__flags__" {
-        return Ok(Value::Int(ap_obj::Int::from_i64(0)));
+        return Ok(Value::Int(ap_obj::Int::from_i64(1 << 9)));
     }
     // 02.04a (interp bug #4, vendored-stdlib stress): object's virtual
     // methods answer at class level (types.py reads object.__init__ and
@@ -5223,6 +5239,81 @@ fn class_attr_get(
                 let w = ap_obj::PyObject::new(
                     ap_obj::ObjKind::BuiltinFn,
                     format!("numpy.getset.{name}"),
+                );
+                return Ok(Value::Obj(w));
+            }
+        }
+    }
+    // ===========================================================================
+    // T5-R48 — THE SLOT-WRAPPER RICH-COMPARISON FACE (the __ge__ stop,
+    // NEXT-T5-SCALAR-R47.md R48 Priced). CPython serves the rich-comparison
+    // dunders (and __hash__/__repr__/__str__/__len__/__getitem__/__setitem__)
+    // through type SLOTS (tp_richcompare@0xc8 / tp_hash@0x78 / tp_repr@0x58 /
+    // tp_str@0x88 / tp_as_sequence->sq_length / sq_item / sq_ass_item), never
+    // a tp_getset/tp_members row — so the R47 image-table face cannot answer
+    // them by construction and add_newdoc('numpy._core.multiarray','dtype',
+    // ('__ge__',…)) AttributeError'd here (_add_newdocs.py:6649).
+    //
+    // THE R46 LESSON (name the consumer before building the face) — the
+    // dtypes-band residual re-checked (APX_CE_R47_TRACE + file-bytes ground
+    // truth, this round's APX_CE_R48_TRACE): the ONLY class_attr_get readers
+    // of dunder names during the whole import are the add_newdoc band's
+    // getattr fetches; the R47 trace shows ZERO dunder-name protocol traffic
+    // on the scalar DTypeMeta classes (whose slots derive from
+    // numpy._DTypeMeta's tp_base chain — the C-side walk — not from
+    // class_attr_get). Band-safe by the SAME identity posture R47 proved:
+    // the answer fires ONLY on a foreign-token class Value whose OWN image
+    // block is in the R47 getset registry (identity-keyed by block address).
+    // The scalar DTypeMeta classes (numpy.int64DType et al) never took the
+    // park-time table walk (their blocks never parked through the
+    // SetItemString TYPE face before their module registration consumed
+    // them into the C band) — no registry entry, no answer, parent-exact
+    // AttributeError. numpy's own dtype/ndarray/flatiter/broadcast/flagsobj
+    // images answer. AND the dunder name must be a SLOT-BACKED name on the
+    // oracle (never __setitem__ — dtype's sq_ass_item is inherited through
+    // as_sequence mapping arms, no getset/method-table row; answering it
+    // would diverge from CPython's AttributeError).
+    //
+    // File-bytes ground truth (the .so FILE words, this round): dtype
+    // tp_richcompare@0xc8 = 0x10282c (non-NULL), ndarray = 0xd3148, flatiter
+    // = 0x123c6c, flagsobj = 0x116dc0; the SCALAR/abstract classes (number/
+    // generic/int64/ufunc/_DTypeMeta) all read tp_richcompare = 0x0 — the
+    // answer-gate discriminator holds in the on-disk image itself.
+    // ===========================================================================
+    let slotwrap_face_on = std::env::var_os("APX_CE_R48_SLOTWRAP_OFF").is_none();
+    if slotwrap_face_on
+        && matches!(
+            name,
+            // The rich-comparison family (the __ge__ stop itself):
+            "__ge__" | "__le__" | "__gt__" | "__lt__" | "__ne__" | "__eq__"
+            // The other slot-backed dunders the add_newdoc band fetches on
+            // the same classes:
+            | "__hash__" | "__repr__" | "__str__"
+        )
+    {
+        if let Value::Obj(cvo) = cls_v {
+            // Identity gate FIRST (the R47 posture): the class Value must be
+            // a foreign token whose own image block carries an R47-registry
+            // entry (the park-time tp_getset/tp_members walk ran on it).
+            // None = not a foreign token; Some(false) = foreign token with
+            // no registry entry (the scalar DTypeMeta classes) — both stay
+            // silent (parent-exact AttributeError).
+            let registered = matches!(ap_ce::state::foreign_class_has_getset(cvo, ""), Some(true))
+                || ap_ce::state::foreign_class_has_registry_entry(cvo);
+            if registered {
+                if std::env::var_os("APX_CE_R48_TRACE").is_some() {
+                    eprintln!("[r48] class_attr_get SLOTWRAP t={} name={}", t.name, name);
+                }
+                // The BuiltinFn marker kind (the R46 segv lesson — a
+                // Descriptor-kind marker crossing into numpy's C
+                // add_docstring Py_TYPE dispatch crashed 3/3; BuiltinFn
+                // markers pass, the 26+ docstring attaches earlier in the
+                // same band are the live proof). `numpy.slotwrapper.<name>`
+                // (distinct from the R47 getset markers — these ride the
+                // slot face, never the table face).
+                let w = ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("numpy.slotwrapper.{name}"),
                 );
                 return Ok(Value::Obj(w));
             }

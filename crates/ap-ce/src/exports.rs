@@ -809,6 +809,21 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
         // runs for the AddType route.
         if !v.is_null() && !crate::state::is_minted(v as CeHandle) {
             let vh = v as CeHandle;
+            // T5-R48 SIGBUS LESSON (the set_typeinfo crash, this round's
+            // A/B): the walk MUST gate on the block being a real TYPE.
+            // numpy's set_typeinfo parks typeDict[name] = descr (the
+            // _BYTE_Descr static band, 0xf0-stride/overlapping tails —
+            // the R10-R16 overlapping-tails ground truth): a descr's
+            // +0xf0 word IS THE NEXT DESCR's ob_refcnt (the immortal
+            // tag 0x0005_0000_C000_0000 on file — read the file bytes
+            // before trusting any tag found in foreign memory), and the
+            // old >= 0x1000 gate treated it as a tp_members table
+            // pointer, dereferenced it, and SIGBUSed. A descr is not a
+            // TYPE-shaped block: its ob_type word (+0x8) is the descr
+            // type, and apx_foreign_cpython_type requires the +0x18
+            // tp_name C-string face. The discriminator costs one probe
+            // and keeps every descr-sized foreign block out of the
+            // table walk.
             if crate::exports_pyfunc::apx_foreign_type_probe(vh) {
                 // SAFETY: vh passed apx_foreign_type_probe (fault-free
                 // mapped foreign memory); the +0xe8 read is the tp_methods

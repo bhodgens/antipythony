@@ -804,16 +804,12 @@ pub fn wire_dtypemeta_static_tail(block: usize) {
     // it, and `dtype(np.complex64).kind` died 'numpy.dtype' object has
     // no attribute 'kind' (the R43 stop's producer). Fall through to the
     // harmless-stores arm instead.
-    if singleton < 0x10000
-        || (singleton & 0x7) != 0
-        || (singleton & 0xffff000000000000) != 0
-    {
+    if singleton < 0x10000 || (singleton & 0x7) != 0 || (singleton & 0xffff000000000000) != 0 {
         return;
     }
     let dt_slots = unsafe { std::ptr::read_unaligned((block + 0x3c8) as *const usize) };
-    let dt_slots_plausible = dt_slots >= 0x10000
-        && (dt_slots & 0x7) == 0
-        && (dt_slots & 0xffff000000000000) == 0;
+    let dt_slots_plausible =
+        dt_slots >= 0x10000 && (dt_slots & 0x7) == 0 && (dt_slots & 0xffff000000000000) == 0;
     if !dt_slots_plausible {
         // The harmless stores (self-singleton + ob_type), then out.
         unsafe {
@@ -1632,7 +1628,8 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
             // face's seed above): Pack's second hop reads [dt_slots+0x30]
             // off EVERY repaired band block.
             let slots_static = base + 0x2ffd78;
-            let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
+            let setitem =
+                unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
             if setitem > 0x10000 && setitem & 0x7 == 0 {
                 // SAFETY: blk+0x30 inside the same repaired heap block (the
                 // 0x3e8-byte dt_slots copy; +0x30 is Pack's setitem slot).
@@ -2099,10 +2096,7 @@ pub fn descr_singleton_plausible(singleton: usize) -> bool {
     // when w0 is a plausible CODE pointer (the R13 slots0 gate inverted:
     // image-band, aligned, not a tag) — the walk-copy posture.
     let w0 = unsafe { std::ptr::read_unaligned(ob_type as *const usize) };
-    let code_class = w0 > 0x10000
-        && w0 < 0x1000000000000
-        && (w0 & 0x3) == 0
-        && (w0 >> 56) != 0x5;
+    let code_class = w0 > 0x10000 && w0 < 0x1000000000000 && (w0 & 0x3) == 0 && (w0 >> 56) != 0x5;
     if code_class {
         return true;
     }
@@ -2156,7 +2150,10 @@ pub fn validated_singleton_for_spelling(last: &str) -> Option<usize> {
         for k in &keys {
             let &b = m.get(*k).expect("key from iter");
             if !registry_block_is_dtypemeta(b) {
-                eprintln!("[r44] registry key={} block={:#x} NOT-DTYPEMETA (skip)", k, b);
+                eprintln!(
+                    "[r44] registry key={} block={:#x} NOT-DTYPEMETA (skip)",
+                    k, b
+                );
                 continue;
             }
             let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
@@ -2479,11 +2476,75 @@ pub fn foreign_class_has_getset(
             "[r47] has_getset blocks={:?} name={} reg-hits={:?} hit={}",
             blocks,
             name,
-            blocks.iter().map(|b| reg.get(b).map(|ns| ns.len()).unwrap_or(0)).collect::<Vec<_>>(),
+            blocks
+                .iter()
+                .map(|b| reg.get(b).map(|ns| ns.len()).unwrap_or(0))
+                .collect::<Vec<_>>(),
             hit
         );
     }
     Some(hit)
+}
+
+/// T5-R48: does this class Value carry a foreign_tp_getsets REGISTRY ENTRY at
+/// all (any row names)? The slot-wrapper face's identity gate — the dunder
+/// names live in NO table (tp_richcompare et al are type SLOTS), so the
+/// row-name check cannot gate them; the entry EXISTENCE (the park-time
+/// walk ran on this block — numpy's own dtype/ndarray/flatiter/broadcast/
+/// flagsobj images) is the discriminator. The scalar DTypeMeta classes
+/// carry no entry (parent-exact AttributeError — the R46/R47 band-safety
+/// posture). None = not a foreign token at all.
+pub fn foreign_class_has_registry_entry(o: &std::sync::Arc<ap_obj::object::PyObject>) -> bool {
+    let mut blocks: Vec<usize> = Vec::new();
+    if let Some(b) = heaptype_block_for_class_value(o) {
+        blocks.push(b as usize);
+    }
+    let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
+    for (blk, v) in block_class_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+    {
+        if let ap_obj::value::Value::Obj(io) = v {
+            if std::sync::Arc::as_ptr(io) as *const u8 as usize == me {
+                blocks.push(*blk);
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return false;
+    }
+    let reg = foreign_tp_getsets()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    blocks.iter().any(|b| reg.contains_key(b))
+}
+
+/// T5-R48: foreign blocks whose +0x108 word is NOT a plausible dict
+/// (the arr_add_docstring tp_dict read would fault on them — the .ips
+/// KERN_PROTECTION/SIGBUS family this round). Registered by the to_value
+/// foreign-type face; the ce_bridge add_docstring face answers
+/// CPython-plausibly (doc attach skipped — numpy's own
+/// _add_docstring try/except makes the skip parent-exact) instead of
+/// calling the C with a faulting receiver.
+pub fn note_junk_tp_dict_block(block: usize) {
+    junk_tp_dict_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(block);
+}
+
+pub fn is_junk_tp_dict_block(block: usize) -> bool {
+    junk_tp_dict_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&block)
+}
+
+fn junk_tp_dict_blocks() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
 /// The plain CeObject Type-token registry (T5-RELSGV): Type mints whose
@@ -2799,7 +2860,8 @@ pub fn from_value(v: &Value) -> CeHandle {
         }
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Opaque
-                && o.name.starts_with(crate::state::DESCR_INSTANCE_TOKEN_PREFIX) =>
+                && o.name
+                    .starts_with(crate::state::DESCR_INSTANCE_TOKEN_PREFIX) =>
         {
             // t5-scalar R43 — THE DESCR-INSTANCE IDENTITY BRIDGE (the
             // _dtype.py `__str__` wall): the token to_value minted for an

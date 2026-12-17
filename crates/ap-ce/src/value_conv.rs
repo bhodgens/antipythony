@@ -65,6 +65,50 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // a plausible tp_name, including the metaclass'd TensorBase posture
     // whose ob_type is another foreign static image).
     if !crate::state::is_minted(h) && crate::exports_pyfunc::apx_foreign_type_probe(h) {
+        // T5-R48 SIGBUS-2 (the Complex128DType doc-attach crash family):
+        // the foreign DTypeMeta WRAP-COPY heap blocks (numpy's
+        // dtypemeta_wrap memcpy products) carry a NON-NULL implausible
+        // word at +0x108 — the arr_add_docstring TYPE arm reads it as
+        // tp_dict and faults on [tp_dict+8]. NO IN-PLACE REPAIR: the
+        // first repair write SIGBUSed itself on a READ-ONLY mapped block
+        // (the static descr band parked as typeDict values — KERN_
+        // PROTECTION_FAILURE inside to_value_impl, .ips 2026-12-16-
+        // 202648). Record the block in a registry instead; the ce_bridge
+        // add_docstring face consults it and answers CPython-plausibly
+        // WITHOUT the C call (numpy's _add_docstring wraps the call in
+        // try/except — a skipped attach is parent-exact behavior).
+        {
+            let w = unsafe { std::ptr::read_unaligned((h as usize + 0x108) as *const usize) };
+            if w != 0 {
+                // GATE ORDER (the 2026-12-16-203151 SIGBUS lesson): the
+                // [w+0x8] deref below is a RAW read — it must never run
+                // on an unmapped/tag word. apx_foreign_type_probe is the
+                // vm_read_overwrite-backed fault-free shape probe; run it
+                // FIRST and treat any non-probeable word as junk.
+                let plausible_dict =
+                    crate::exports_pyfunc::apx_foreign_type_probe(w as crate::state::CeHandle)
+                        && w > 0x10000
+                        && w & 0x7 == 0
+                        && {
+                            let ot = unsafe { std::ptr::read_unaligned((w + 0x8) as *const usize) };
+                            ot > 0x1000
+                                && crate::exports_pyfunc::foreign_type_name(
+                                    ot as crate::state::CeHandle,
+                                )
+                                .map(|n| n == "dict" || n == "mappingproxy")
+                                .unwrap_or(false)
+                        };
+                if !plausible_dict {
+                    if std::env::var_os("APX_CE_R48_TRACE").is_some() {
+                        eprintln!(
+                            "[r48] tp_dict JUNK registered block={:#x} word={:#x}",
+                            h as usize, w
+                        );
+                    }
+                    crate::state::note_junk_tp_dict_block(h as usize);
+                }
+            }
+        }
         if let Some(v) = crate::state::block_class_values()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -310,20 +354,14 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         };
         let tok_name = cell_type_name()
             .map(|s| s.to_string())
-            .or_else(|| {
-                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
-            })
+            .or_else(|| crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle))
             .unwrap_or_else(|| "object".to_string());
         if std::env::var_os("APX_CE_R46_TRACE").is_some() {
             eprintln!("[r46] instance-token mint {} {:#x}", tok_name, h as usize);
         }
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,
-            format!(
-                "<apx.instance of {} at {:#x}>",
-                tok_name,
-                h as usize
-            ),
+            format!("<apx.instance of {} at {:#x}>", tok_name, h as usize),
         )));
     }
     // T5-R42: the CPython-LAYOUT PyCapsuleObject BLOCK face. The block
