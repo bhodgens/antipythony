@@ -151,10 +151,11 @@ byte-exact battery covering regression.
 | 01-verify-s2 | COMPLETE (closed #437) | a94d63f2 | S2 pure-py GREEN end-to-end on trunk; probe-.so residual -> #438 |
 | 02-staging-pure | COMPLETE (branch) | dab15f07 -> c0e3d4dc merged | gates 13/0 + 60/0 run first-hand by orchestrator; close #440 at main-merge |
 | 03-pc-shim-import | COMPLETE (branch) | 79f4e86d -> 2ee57fb9 | stage0 pin + nested shim landed; E2E gated by NEW gh #450 (set\|=frozenset rebind) - sl-ior lane running |
-| 04-pc-shim-validator | PENDING | - | stage 2+3 per enum build order |
+| 04-pc-shim-validator | QUEUED | - | unblocked by 644c97b0 (stage-1 E2E green); RootModel sweep miss folds in |
 | 05-t4-gate | IN_PROGRESS | - | prep landed (13a200c5); W7 FIXED+merged (29d2c2b9); gate re-run now unblocked past S1/S3, next stop = pure-init wall -> sl-ior/#450 |
 | NEW: 447-w7 | COMPLETE (branch) | sl-w7 tip -> 29d2c2b9 | landed + evidence comment; closes at main-merge |
-| NEW: 450-set-ior | IN_PROGRESS | - | sl-ior lane /Volumes/tmp/apwt/sl-ior (fix + truth-table pins + #438 stage-1 E2E) |
+| NEW: 450-set-ior | COMPLETE (branch) | 644c97b0 | landed; evidence on #450; #438 stage-1 E2E green |
+| NEW: 452-fw2pin | QUEUED | - | posix face pin row (face-owner scope, cheap) |
 | 06-traceback-attr | COMPLETE (branch) | 849ce00b | four frame-lifecycle fixes landed, pins 15/0 first-hand; residuals -> gh #451 |
 | NEW: 451-bctb | QUEUED | - | bc-tier exc.tb propagation + vendored traceback.py header (successor) |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
