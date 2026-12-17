@@ -63,6 +63,9 @@ typedef struct {
 #define Py_tp_repr    75
 #define Py_tp_str     76
 #define Py_tp_getattr 3
+/* --- leaf slice-A --- bf slot ids (CPython typeslots.h, probed 3.14). */
+#define Py_bf_getbuffer     1
+#define Py_bf_releasebuffer 2
 
 typedef struct {
     const char *name;

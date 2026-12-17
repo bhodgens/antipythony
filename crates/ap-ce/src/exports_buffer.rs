@@ -79,6 +79,98 @@ pub const PyBUF_F_CONTIGUOUS: c_int = 0x0040 | PyBUF_STRIDES;
 pub const PyBUF_ANY_CONTIGUOUS: c_int = 0x0080 | PyBUF_STRIDES;
 pub const PyBUF_INDIRECT: c_int = 0x0100 | PyBUF_STRIDES;
 
+// --- leaf slice-A (gh #439 residual) --- the bf slot proc types. The shim
+// spec-walker carries the Py_bf_getbuffer/Py_bf_releasebuffer slot fns
+// (CPython typeslots.h ids 1/2, probed 3.14) into the SpecRecord; the
+// GetBuffer/Release exports route slot-exporter objects through these
+// FIRST, the payload model second.
+pub type GetBufferProc =
+    unsafe extern "C" fn(slf: PyObjPtr, view: *mut ApxPyBuffer, flags: c_int) -> c_int;
+pub type ReleaseBufferProc = unsafe extern "C" fn(slf: PyObjPtr, view: *mut ApxPyBuffer);
+
+/// Resolve the SPEC INDEX behind a C-side handle for the bf-slot routing:
+/// the minted Instance/CeInstance payloads carry it directly; a layout
+/// heaptype instance resolves through its ob_type block; a faithful-Opaque
+/// handle resolves through the runtime instance's class TypeRef name
+/// (single-spec-per-name is the S0 contract, mirrored from from_value).
+fn bf_spec_index(h: CeHandle) -> Option<usize> {
+    if h.is_null() {
+        return None;
+    }
+    // Layout faces FIRST (gh #105 lesson: never payload-borrow a
+    // foreign-shaped block).
+    if crate::state::is_heaptype_block(h) {
+        return crate::exports_pyfunc::spec_of_heaptype_block(h);
+    }
+    if crate::state::is_heaptype_instance(h) {
+        // SAFETY: is_heaptype_instance proved h is OUR layout block —
+        // +0x8 is the mapped ob_type word (the same read value_conv does).
+        let ob = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+        if ob > 0x1000 {
+            return crate::exports_pyfunc::spec_of_heaptype_block(ob as CeHandle);
+        }
+        return None;
+    }
+    // gh #105 lesson (mirrored from ce_xdecref/bump_refcnt): the OTHER
+    // layout-block registries are NOT CeObjects either — a payload borrow
+    // on e.g. a mint_layout_str PyASCIIObject block reads a garbage
+    // RwLock (the bufferslot-band segv: CheckBuffer on a C str arg).
+    if crate::exports_pyfunc::is_funcrec_block(h)
+        || crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::exports_pyfunc::is_pytuple_block(h)
+        || crate::exports_pyfunc::is_pylist_block(h)
+        || crate::state::is_type_token(h)
+    {
+        return None;
+    }
+    if crate::state::is_minted(h) {
+        // SAFETY: minted handle = Box::into_raw'd CeObject, never freed;
+        // short payload borrow (worker-serialization protocol).
+        let direct = unsafe {
+            match (&*h).payload.borrow().as_ref() {
+                Some(CePayload::Instance { class_spec, .. }) => Some(*class_spec),
+                Some(CePayload::CeInstance { class_spec, .. }) => Some(*class_spec),
+                _ => None,
+            }
+        };
+        if direct.is_some() {
+            return direct;
+        }
+    }
+    // Faithful-Opaque face: the runtime UserInstance (from_value mints an
+    // Opaque-payload handle for it); resolve the class TypeRef name.
+    if let Some(Value::Obj(o)) = crate::value_conv::to_value(h) {
+        let class_name = o
+            .class_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|t| t.name.clone())
+            .or_else(|| {
+                o.type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .map(|t| t.name.clone())
+            });
+        if let Some(n) = class_name {
+            return crate::slots::spec_index_for_class_name(&n);
+        }
+    }
+    None
+}
+
+/// The bf slot pair for a handle's spec type when it EXPORTS via slots
+/// (bf_getbuffer must be set; the release proc is optional per CPython).
+fn slot_bf_exporters(h: CeHandle) -> Option<(GetBufferProc, Option<ReleaseBufferProc>)> {
+    let idx = bf_spec_index(h)?;
+    let (get, rel) = crate::slots::bf_slots_for_spec(idx);
+    get.map(|g| (g, rel))
+}
+
 // ---------------------------------------------------------------------------
 // Exporter extraction: the runtime bytes-like surfaces
 // ---------------------------------------------------------------------------
@@ -280,6 +372,18 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
         );
         return -1;
     }
+    // --- leaf slice-A (gh #439 residual) --- SLOT EXPORTERS FIRST: a
+    // PyType_FromSpec type that declared Py_bf_getbuffer exports through
+    // the extension's own proc (the CPython type-slot contract). The proc
+    // fills the view (typically via PyBuffer_FillInfo, which increfs the
+    // exporter) and answers 0/-1 with the error indicator it set. N-D/
+    // strides beyond what the exporter fills is slice-B scope.
+    if let Some((get, _rel)) = slot_bf_exporters(h) {
+        // SAFETY: `get` is the extension's own getbufferproc from its
+        // PyType_Slot table (live code in the dlopen'd image); view is
+        // caller-allocated (the C contract). Errors stay the exporter's.
+        return unsafe { get(o, view, flags) };
+    }
     match buffer_export(h) {
         Some(exp) => {
             let exporter = new_exporter_ref(h);
@@ -359,11 +463,21 @@ pub unsafe extern "C" fn PyBuffer_Release(view: *mut ApxPyBuffer) {
         return;
     }
     if !(*view).obj.is_null() {
-        ce_xdecref((*view).obj as CeHandle);
+        // --- leaf slice-A (gh #439 residual) --- CPython 3.14's exact
+        // release order (pybuffer.h inline): bf_releasebuffer slot FIRST
+        // (on the exporter + live view with obj still set), then ONLY
+        // view->obj is cleared, then the exporter decref. len/buf fields
+        // KEEP their values (probed: rel2 len2=8 — the pre-fix buf/len
+        // zeroing was a divergence the bufferslot differential pins).
+        let obj = (*view).obj;
+        if let Some((_get, Some(rel))) = slot_bf_exporters(obj as CeHandle) {
+            // SAFETY: the extension's own releasebufferproc from its
+            // PyType_Slot table; view is the caller's live Py_buffer.
+            rel(obj, view);
+        }
         (*view).obj = std::ptr::null_mut();
+        ce_xdecref(obj as CeHandle);
     }
-    (*view).buf = std::ptr::null_mut();
-    (*view).len = 0;
 }
 
 /// PyObject_CheckBuffer(obj) — 1 when the object exports a buffer.
@@ -377,6 +491,11 @@ pub unsafe extern "C" fn PyBuffer_Release(view: *mut ApxPyBuffer) {
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_CheckBuffer(o: PyObjPtr) -> c_int {
     let h = o as CeHandle;
+    // --- leaf slice-A --- a slot exporter answers 1 before any payload
+    // sniff (CPython: tp_as_buffer->bf_getbuffer is the whole question).
+    if slot_bf_exporters(h).is_some() {
+        return 1;
+    }
     match crate::value_conv::to_value(h) {
         Some(v) => match bytes_like_of(&v) {
             Some(_) => 1,
@@ -439,7 +558,7 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
     flags: c_int,
 ) -> c_int {
     if view.is_null() {
-        err_set("SystemError", "PyBuffer_FillInfo: NULL view");
+        err_set("SystemError", "PyObject_GetBuffer: NULL view");
         return -1;
     }
     if buf.is_null() {
@@ -450,22 +569,38 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
         err_set("BufferError", "Object is not writable.");
         return -1;
     }
+    // --- leaf slice-A --- field dialect byte-pinned against the live
+    // CPython 3.14.7 probe (bufferslot band): format rides "B" ONLY when
+    // PyBUF_FORMAT is requested; shape is &view->len itself (CPython
+    // pybuffer.c) and only when PyBUF_ND; strides is &view->itemsize and
+    // only when PyBUF_STRIDES; the exporter is INCREF'd (PyBuffer_Release
+    // drops it). ndim is always 1, itemsize always 1 (FillInfo is the
+    // bytes-shaped helper — N-D exporters fill by hand, slice-B scope).
     (*view).buf = buf;
     (*view).obj = o;
+    // CPython: Py_INCREF(obj) — the view owns a reference (the ce-side
+    // Release ce_xdecref pairs with this bump).
+    crate::state::ce_newref(o as CeHandle);
     (*view).len = len;
     (*view).itemsize = 1;
     (*view).readonly = readonly;
     (*view).ndim = 1;
-    // gh #87 class: NUL-terminate the typestring (strcmp contract).
-    let fmt: &'static [u8] = Box::leak(b"B\0".to_vec().into_boxed_slice());
-    (*view).format = fmt.as_ptr() as *mut c_char;
-    if flags & (PyBUF_ND | PyBUF_STRIDES) != 0 {
-        let shape: &'static mut [isize] = Box::leak(Box::new([len]));
-        (*view).shape = shape.as_mut_ptr();
-        let strides: &'static mut [isize] = Box::leak(Box::new([1]));
-        (*view).strides = strides.as_mut_ptr();
+    if flags & PyBUF_FORMAT != 0 {
+        // gh #87 class: NUL-terminated inside the allocation (strcmp
+        // consumers) — the leaked "B\0" is process-lifetime.
+        let fmt: &'static [u8] = Box::leak(b"B\0".to_vec().into_boxed_slice());
+        (*view).format = fmt.as_ptr() as *mut c_char;
+    } else {
+        (*view).format = std::ptr::null_mut();
+    }
+    if (flags & PyBUF_ND) == PyBUF_ND {
+        (*view).shape = std::ptr::addr_of_mut!((*view).len);
     } else {
         (*view).shape = std::ptr::null_mut();
+    }
+    if (flags & PyBUF_STRIDES) == PyBUF_STRIDES {
+        (*view).strides = std::ptr::addr_of_mut!((*view).itemsize);
+    } else {
         (*view).strides = std::ptr::null_mut();
     }
     (*view).suboffsets = std::ptr::null_mut();
