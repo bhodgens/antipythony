@@ -39581,9 +39581,11 @@ fn call_importlib(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                     if pkg_str.is_empty() {
                         return Err(raise(
                             "TypeError",
-                            "the 'package' argument is required to perform a relative \
-                             import for module"
-                                .to_string(),
+                            format!(
+                                "the 'package' argument is required to perform a relative \
+                                 import for '{}'",
+                                mod_name
+                            ),
                         ));
                     }
                     let mut level = 0usize;
@@ -39595,18 +39597,43 @@ fn call_importlib(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                         }
                     }
                     let tail = mod_name[level..].to_string();
-                    let mut bits: Vec<&str> = pkg_str.rsplit('.').take(level).collect();
-                    bits.reverse();
-                    if bits.len() < level {
+                    // gh #447 W7: CPython _bootstrap._resolve_name is
+                    // `bits = package.rsplit('.', level - 1)`; if fewer than
+                    // `level` parts remain the import is beyond the top-level
+                    // package; otherwise base = bits[0] — level 1 keeps the
+                    // package VERBATIM (only extra dots drop trailing
+                    // components). The old rsplit('.').take(level) kept the
+                    // last `level` components and rejoined them, so every
+                    // multi-component package resolved exactly one dot short
+                    // ('._streams','anyio.abc' -> 'abc._streams').
+                    // Rust str::rsplit has no maxsplit; drop (level - 1)
+                    // trailing components by trimming from the right.
+                    let mut rest = pkg_str.as_str();
+                    let mut drops = level - 1;
+                    while drops > 0 {
+                        match rest.rfind('.') {
+                            Some(pos) => {
+                                rest = &rest[..pos];
+                                drops -= 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    let bits_len = if rest.is_empty() {
+                        0
+                    } else {
+                        rest.matches('.').count() + 1 + (level - 1 - drops)
+                    };
+                    if bits_len < level {
                         return Err(raise(
                             "ImportError",
                             "attempted relative import beyond top-level package".to_string(),
                         ));
                     }
                     mod_name = if tail.is_empty() {
-                        bits.join(".")
+                        rest.to_string()
                     } else {
-                        format!("{}.{}", bits.join("."), tail)
+                        format!("{}.{}", rest, tail)
                     };
                 }
                 let interp =
