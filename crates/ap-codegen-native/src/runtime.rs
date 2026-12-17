@@ -347,6 +347,41 @@ static RAISE_CTX_FN: std::sync::RwLock<
     Option<fn(&ap_obj::value::Value, Option<ap_obj::value::Value>) -> ap_obj::value::Value>,
 > = std::sync::RwLock::new(None);
 
+/// gh #432: host reader for the INTERPRETER's in-flight exception (the
+/// `current_exception` latch ap-run owns). A HELPER failure (IndexError
+/// from h_subscript, KeyError from dict.get, ...) parks a PyException on
+/// ctx.pending_exc and has NO Value form in this crate (cross-crate rule
+/// 2), so the staged-slot in-flight candidate is None exactly when the
+/// finally-raise needs the latch most. The host (ap-run's
+/// install_inflight_chain) materializes the latch's instance Value at
+/// install time; this side consults it after the staged slot misses.
+/// None = unwired (unit tests / AOT pre-init): the staged-slot path
+/// covers the explicit-raise class exactly as gh #428 shipped it.
+static IN_FLIGHT_FN: std::sync::RwLock<Option<fn() -> Option<ap_obj::value::Value>>> =
+    std::sync::RwLock::new(None);
+
+/// gh #432: install the interpreter in-flight reader (ap-run calls once at
+/// JIT init, next to set_raise_with_context).
+pub fn set_in_flight_exc_reader(f: Option<fn() -> Option<ap_obj::value::Value>>) {
+    *IN_FLIGHT_FN.write().unwrap() = f;
+}
+
+/// gh #432: host converter for the PENDING helper-failure record. A helper
+/// failure parks a PyException on ctx.pending_exc; only ap-run can turn it
+/// into a Value (cross-crate rule 2). Installed next to the reader above.
+static PENDING_VALUE_FN: std::sync::RwLock<
+    Option<fn(&ap_obj::exc::PyException) -> Option<ap_obj::value::Value>>,
+> = std::sync::RwLock::new(None);
+
+/// gh #432: install the pending-record converter (ap-run calls once at JIT
+/// init). The fn must be TOTAL (any PyException -> an exception instance
+/// Value); it never runs on unit-test/AOT pre-init paths (unwired = None).
+pub fn set_pending_exc_value_reader(
+    f: Option<fn(&ap_obj::exc::PyException) -> Option<ap_obj::value::Value>>,
+) {
+    *PENDING_VALUE_FN.write().unwrap() = f;
+}
+
 /// gh #428: install the raise-chaining converter. `f` receives the raised
 /// VALUE the terminator parks plus the in-flight candidate VALUE (the
 /// staged exception instance, when one is being handled), and returns the
@@ -3129,16 +3164,50 @@ pub extern "C" fn raise_with_context(ctx: &mut ExecCtx, v: u32) -> HelperStatus 
     // dispatch staged (the handler body / finally is running "while
     // handling" it). Read BEFORE the converter (the slot read needs the
     // ctx borrow; the converter gets an owned clone).
-    let in_flight = ctx
+    // gh #432: a HELPER failure (IndexError from h_subscript, a dict.get
+    // KeyError, an attr protocol error, ...) parks a PyException on
+    // ctx.pending_exc and stages NO instance slot, so the staged-slot
+    // candidate is None exactly when the finally-raise needs the chain
+    // most. CPython's finally-raise REPLACES the in-flight exception and
+    // chains it as __context__; a stale pending record must not win the
+    // boundary rebuild (call_status prefers pending_exc on a status-1
+    // exit). So: take the pending record, convert it through the host
+    // seam, chain it, and CLEAR it — the explicit raise is the exception
+    // that leaves this body. Fallback chain: staged slot > pending record
+    // > the interpreter latch (an OUTER tree handler's in-flight exception
+    // stays current across a JIT'd callee, gh #99).
+    let staged = ctx
         .staged_exc_slot
         .and_then(|s| ctx.slots.get(s as usize))
         .filter(|c| !matches!(c, Value::None))
         .cloned();
+    let pending = ctx.pending_exc.take();
+    let pending_v = pending.as_ref().and_then(|py| {
+        PENDING_VALUE_FN
+            .read()
+            .ok()
+            .and_then(|g| (*g).and_then(|f| f(py)))
+    });
+    let in_flight = staged.or(pending_v).or_else(|| {
+        IN_FLIGHT_FN
+            .read()
+            .ok()
+            .and_then(|g| (*g).and_then(|f| f()))
+    });
     let chained = RAISE_CTX_FN
         .read()
         .unwrap()
         .map(|f| f(&raw, in_flight))
-        .unwrap_or(raw);
+        .unwrap_or_else(|| {
+            // Unwired host (unit tests): restore the pending record so the
+            // baseline boundary contract is unchanged.
+            ctx.pending_exc = pending;
+            raw.clone()
+        });
+    // gh #432: with the converter wired the explicit raise replaced the
+    // pending record (taken above); the staged-slot trace clears with the
+    // raise too (nothing is in flight after the raise leaves the body).
+    ctx.staged_exc_slot = None;
     ctx.ret = chained;
     1
 }

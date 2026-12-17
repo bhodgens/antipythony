@@ -348,3 +348,62 @@ for k in range(100):
 "#,
     );
 }
+
+/// gh #432: an IMPLICIT helper error (IndexError from `[][5]` — the JIT
+/// h_subscript seam, not a user raise) inside a try body must chain as
+/// `__context__` under a finally-raise. CPython: `TypeError IndexError`.
+/// Pre-fix the adaptive route escaped the finally-raise uncaught (the
+/// helper failure never staged an exception instance, so StageExc staged
+/// None and the finally's raise had nothing in flight to replace).
+#[test]
+fn gh428_helper_failure_finally_raise_context() {
+    let work = workdir();
+    check_shape(
+        &work,
+        "helper_failure_finally_raise",
+        r#"def f():
+    try:
+        x = [][5]
+    finally:
+        raise TypeError('outer')
+
+try:
+    f()
+except TypeError as e:
+    ctx = e.__context__
+    print(type(e).__name__, type(ctx).__name__ if ctx is not None else None)
+"#,
+    );
+}
+
+/// gh #432 warm variant: the same implicit-helper-error shape driven
+/// through the tier-1 fast path (warm loop), so the JIT'd body's dispatch
+/// + finally chain is exercised at steady state, not just the boxed
+/// baseline twin.
+#[test]
+fn gh428_helper_failure_finally_raise_warm() {
+    let work = workdir();
+    check_shape(
+        &work,
+        "helper_failure_finally_raise_warm",
+        r#"
+def f(n):
+    total = 0
+    for i in range(n):
+        total += i
+    try:
+        x = [][5] if total >= 0 else total
+    finally:
+        if total % 2 == 0 or total % 2 == 1:
+            raise TypeError('outer')
+    return 0
+
+for k in range(200):
+    try:
+        f(10)
+    except TypeError as e:
+        ctx = e.__context__
+        print(type(e).__name__, type(ctx).__name__ if ctx is not None else None)
+"#,
+    );
+}
