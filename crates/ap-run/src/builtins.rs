@@ -6284,11 +6284,40 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
                 .clone();
             match inflight {
                 Some(ev) => {
-                    let inst = ev.instance.clone().unwrap_or_else(|| {
-                        let i = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, ev.class.clone());
-                        *i.args.lock().unwrap_or_else(|p| p.into_inner()) = ev.args.clone();
-                        Value::Obj(i)
-                    });
+                    // gh #451 (F2): materialize through the shared
+                    // exception_instance (chain dunders Python-visible) and
+                    // record the in-flight EV's OWN tb on the instance
+                    // (same W112 protocol as the exc_info arm above). The
+                    // old bare fabricate left __ap_tb__ absent, so a
+                    // handler-body sys.exception().__traceback__ read fell
+                    // through to the interpreter-wide deque — print_exc's
+                    // final section then showed the PREVIOUS caught
+                    // exception's frames (f2_printexc: RuntimeError section
+                    // carried the ZeroDivisionError's `1/0` line).
+                    let inst = ev
+                        .instance
+                        .clone()
+                        .unwrap_or_else(|| crate::interp::exception_instance_pub(&ev));
+                    if let Value::Obj(io) = &inst {
+                        if !ev.tb.is_empty() {
+                            let entries: Vec<Value> = ev
+                                .tb
+                                .iter()
+                                .map(|(q, l, f)| {
+                                    Value::Tuple(ap_obj::int::Gc::new(ap_obj::value::Tuple(vec![
+                                        Value::Str(PyString::new(q.as_str())),
+                                        Value::Int(Int::from_i64(*l as i64)),
+                                        Value::Str(PyString::new(f.as_str())),
+                                    ])))
+                                })
+                                .collect();
+                            let _ =
+                                io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    Value::Str(PyString::new("__ap_tb__")),
+                                    Value::List(PyList::from_vec(entries)),
+                                );
+                        }
+                    }
                     Some(Ok(inst))
                 }
                 None => Some(Ok(Value::None)),
