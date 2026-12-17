@@ -602,23 +602,57 @@ pub unsafe extern "C" fn PyErr_NormalizeException(
     if e.is_null() {
         return;
     }
-    // Already an instance (Opaque carrying a runtime object): done.
+    // gh #421 D2: normalize per CPython's normalize_exception semantics,
+    // all three probe shapes:
+    //   plain  — SetString(ValueError,"plain") -> Fetch (val = the message
+    //            str) -> Normalize materializes a ValueError instance whose
+    //            str() IS "plain";
+    //   mismatch — a TypeError instance parked under a ValueError class:
+    //            CPython REPLACES it with a fresh ValueError instance whose
+    //            message is str(old) ("type-msg" — probed: cls stays
+    //            ValueError, val str = "type-msg");
+    //   intval — SetObject(ValueError, 33): Fetch carried the str form
+    //            ("33"), Normalize materializes ValueError("33").
+    // The class slot stays whatever the exc slot carries (the exc-class
+    // block; CPython keeps type(exc) — the MISMATCHED instance's own class
+    // does NOT win).
     let v_h = v as CeHandle;
     if !v_h.is_null() {
         // SAFETY: h is non-null (checked above) and a live minted ce handle
         // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
         // borrow is short (worker-serialization protocol, the markers.rs claim).
-        let is_instance = unsafe {
-            matches!(
-                (&*v_h).payload.borrow().as_ref(),
-                Some(CePayload::Opaque(_))
-            )
+        let inst_payload = unsafe {
+            match (&*v_h).payload.borrow().as_ref() {
+                Some(CePayload::Opaque(v)) => Some(v.clone()),
+                _ => None,
+            }
         };
-        if is_instance {
+        if let Some(obj) = inst_payload {
+            // An instance rides the slot. Is it an instance OF the exc
+            // class? (name match — the runtime exc hierarchy's class name;
+            // a subclass instance normalizes to itself per CPython's
+            // isinstance check, and our name-level probe is the ce-tier
+            // contract: builtin exc instances carry the class name.)
+            let class = exception_class_of_token(e);
+            let (inst_class, inst_text) = crate::runtime_ctx::exc_describe(&Value::Obj(obj));
+            if inst_class == class {
+                // Already normalized (the instance IS of the class):
+                // pass through unchanged.
+                return;
+            }
+            // Mismatched instance: re-instantiate under the exc class with
+            // str(old) as the message (the probed CPython shape).
+            let Some(inst) = crate::runtime_ctx::make_exception_instance(&class, &inst_text) else {
+                return; // No runtime: leave the triple as-is.
+            };
+            let new_v = crate::state::from_value(&inst);
+            ce_newref(new_v);
+            *val = new_v as PyObjPtr;
             return;
         }
     }
-    // Bare value: materialize the instance (class + str(val)).
+    // Bare value (the message str, an int, ...): materialize the instance
+    // (class + str(val)).
     let class = exception_class_of_token(e);
     let text = if v_h.is_null() {
         String::new()
@@ -670,7 +704,17 @@ pub unsafe extern "C" fn PyErr_SetObject(exc: PyObjPtr, value: PyObjPtr) {
         _ => Decide::Other,
     };
     match decided {
-        Decide::Instance(obj) => errtb_set_instance(&Value::Obj(obj)),
+        // gh #421 D2 (mismatch): CPython's SetObject keeps the CLASS SLOT
+        // from the exc argument — the instance only fills the value slot.
+        // errtb_set_instance derives the class from the instance (the
+        // Python-raise shape), so a TypeError instance parked under
+        // SetObject(ValueError, inst) leaked cls=TypeError into Fetch's
+        // class token. Patch the class back (Restore's type-slot-wins
+        // rule, which PyErr_SetObject shares).
+        Decide::Instance(obj) => {
+            errtb_set_instance(&Value::Obj(obj));
+            errtb_patch_class(&class);
+        }
         Decide::Text(t) => errtb_set(&class, t),
         Decide::Other => {
             let text = crate::value_conv::to_value(v)
