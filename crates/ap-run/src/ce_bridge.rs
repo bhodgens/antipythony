@@ -3304,6 +3304,20 @@ pub fn native_ce_module(
         // cwd. Undefined Py* symbols resolve against THIS process (the
         // binary exports them via -export_dynamic — the source-shim model).
         if !ensure_loaded(name) {
+            // gh #444: when a candidate .so EXISTED and the dlopen+PyInit
+            // attempt ran but its conversion failed (slot validation /
+            // exec error), the bridge left the real exception (class, msg)
+            // in the error state — surface it verbatim the way CPython
+            // propagates the loader's SystemError/ImportError, instead of
+            // silently falling through to ModuleNotFoundError (which
+            // masked every #444 gap behind "No module named"). No .so and
+            // no error = plain miss; a stale error without a .so is not
+            // this name's (ordinary miss — keep returning None).
+            if ext_lib_exists(name) {
+                if let Some((class, msg)) = err_take() {
+                    return Some(Err(Flow::Raise(ExceptionValue::msg(&class, msg))));
+                }
+            }
             return None;
         }
         // G7: the dlopen route calls PyInit directly, so the import-seam
