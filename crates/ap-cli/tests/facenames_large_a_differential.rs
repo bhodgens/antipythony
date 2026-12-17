@@ -269,3 +269,44 @@ print(re._cache, re._cache2)
 "#,
     );
 }
+
+// ------------------------------------------------------------------ gh #433 --
+
+/// gh #433: the sre first-set prefilter must NOT fire for ANY
+/// ignorecase-flagged pattern — compile re.I AND the inline forms
+/// (global (?i), scoped (?i:...), negation (?-i:...) re-enabling inside an
+/// (?i) pattern). Regression from the gh #431 landing: the inline forms
+/// skipped the compile-flags guard and got an UNfolded first set, so
+/// findall(r"(?i)ABC","xAbCy") skipped the 'AbC' at pos 1 (ubuntu CI
+/// facenames_large_a_differential::re_engine_end_to_end). Also pins the
+/// scoped-flag parse ORDER (flags in effect while the body parses) that
+/// the same investigation exposed: (?s:.) must match \n, (?x: a b ) must
+/// strip spaces, (?i:abc) must fold.
+#[test]
+fn re_inline_ignorecase_prefilter_off() {
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import re
+# the exact issue shapes: inline global flag + findall
+print(re.findall(r"(?i)ABC", "xAbCy"))
+print(re.compile(r"(?i)ABC").findall("xAbCy"))
+# scoped form
+print(re.findall(r"(?i:ABC)", "xAbCy"))
+print(re.findall(r"(?i:a)BC", "AbC"))
+# negation re-enables case inside an ic pattern
+print(re.findall(r"(?i)a(?-i:BC)", "xAbCy"))
+print(re.findall(r"(?i)a(?-i:BC)", "xaBC"))
+# compile-flag variant (the gh #431-guarded shape, still correct)
+print(re.findall(r"ABC", "xAbCy", re.I))
+# case-sensitive shapes keep their answers (prefilter still sound there)
+print(re.findall(r"ABC", "xAbCy"))
+print(re.findall(r"(?s:.)", "a\nb"))
+print(re.match(r"(?s:.)(?:x)", "\nx").group(0))
+print(re.findall(r"(?x: a b )", "ab"))
+print(re.search(r"(?i:abc)", "ABC").group(0))
+print(re.search(r"(?i)abc", "ABC").group(0))
+print(re.search(r"(?m:b$)", "ab\nc").group(0))
+"#,
+    );
+}
