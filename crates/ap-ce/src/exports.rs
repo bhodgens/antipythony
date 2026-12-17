@@ -436,6 +436,13 @@ pub unsafe extern "C" fn PyObject_Str(o: PyObjPtr) -> PyObjPtr {
         Some(v) => {
             let s = match &v {
                 ap_obj::value::Value::Str(sv) => sv.as_str().to_string(),
+                // gh #421 D2: an exception instance strs to its MESSAGE
+                // (str(ValueError("plain")) == "plain"), not the default
+                // repr — the runtime's own py_str dialect via the
+                // ExcDescribe seam (KeyError repr etc. carried). A
+                // non-exception Obj falls back to to_str (repr) inside
+                // exc_describe, which is the pre-change behavior.
+                ap_obj::value::Value::Obj(_) => crate::runtime_ctx::exc_describe(&v).1,
                 other => ap_obj::ops::repr(other).unwrap_or_else(|_| "<str failed>".to_string()),
             };
             new_handle(CeKind::Str, CePayload::Str(s)) as PyObjPtr
@@ -604,14 +611,22 @@ pub unsafe extern "C" fn PyTuple_SetItem(o: PyObjPtr, i: isize, v: PyObjPtr) -> 
             err_set("SystemError", format!("expected tuple, not '{tn}'"));
             return -1;
         }
-        if let Some(CePayload::Tuple(items)) = &mut *(&*h).payload.borrow_mut() {
-            let idx = i as usize;
-            while items.len() <= idx {
-                items.push(py_none());
-            }
-            items[idx] = v as CeHandle;
-        }
-        0
+        // gh #420 C10: EVERY plain-CePayload::Tuple handle came FROM the
+        // runtime (a from_value mint — Python owns it too, the shared
+        // shape), so it is IMMUTABLE to C exactly like CPython's
+        // refcount>1 tuple: CPython 3.14 (tupleobject.c:123) raises
+        // SystemError "Objects/tupleobject.c:123: bad argument to internal
+        // function" and leaves the tuple unchanged. Only the C-side-owned
+        // mints (PyTuple_New / apx_PyTuple_Pack — the BLOCK face above)
+        // carry a C owner with sole write rights, and they took the block
+        // route already. The old face silently returned 0 with the content
+        // unchanged (and even GREW the tuple for i >= len) — the C10
+        // probe's `None` + `(5, 6)` row.
+        err_set(
+            "SystemError",
+            "Objects/tupleobject.c:123: bad argument to internal function",
+        );
+        -1
     }
 }
 
