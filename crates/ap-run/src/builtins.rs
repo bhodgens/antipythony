@@ -9493,6 +9493,16 @@ pub fn call_builtin(
                 Ok(Value::Bytes(Gc::new(vec![0u8; len])))
             }
             Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
+            // --- sl-460 (gh #460) --- bytes(memoryview) rides the buffer
+            // protocol (CPython PyObject_Bytes -> memoryview tobytes), NOT
+            // the iterable arm: an N-D slot view gathers via the strides.
+            Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
+                let st = crate::buffers::mv_state(&Value::Obj(o.clone()))?;
+                if st.released {
+                    return Err(raise("ValueError", crate::buffers::RELEASED_MSG));
+                }
+                Ok(Value::Bytes(Gc::new(crate::buffers::view_bytes_pub(&st))))
+            }
             // gh #303: bytes(PickleBuffer) — the buffer protocol face; the
             // Opaque shell carries the bytes under <buf>.
             Some(Value::Obj(o))

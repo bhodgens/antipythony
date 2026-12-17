@@ -1399,6 +1399,129 @@ pub unsafe extern "C" fn PyStructSequence_NewType(desc: *mut ApxPyStructSequence
     new_handle(CeKind::Opaque, CePayload::Opaque(type_obj)) as PyObjPtr
 }
 
+/// --- leaf sl-460 (gh #460) --- the PYTHON-side slot-exporter route:
+/// export a runtime Value through its type's registered Py_bf_getbuffer
+/// slot (the same handle->spec resolution and guard list the C-side
+/// PyObject_GetBuffer uses). Returns the flattened view face
+/// (bytes, readonly, format, itemsize, ndim, shape, strides, suboffsets)
+/// when the value's type is a slot exporter; None when it is not (the
+/// caller falls back to the payload face). Errors ride err_take.
+///
+/// Only the view fields memoryview() consumes are crossed; suboffsets is
+/// empty (the nd.c exporter fills none; a suboffset view would be an
+/// INDIRECT export beyond this seam's shape).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: the extension's bf_getbuffer
+/// proc is invoked through the PyType_Slot table (slice-A posture).
+pub unsafe fn slot_export_of_value(
+    v: &Value,
+) -> Result<
+    Option<(
+        Vec<u8>,
+        bool,
+        String,
+        i64,
+        i64,
+        Vec<i64>,
+        Vec<i64>,
+        i64,
+        bool,
+    )>,
+    (String, String),
+> {
+    // Resolve the handle the same way the C face does: from_value mints a
+    // faithful-Opaque handle (the S0 name contract makes bf_spec_index
+    // resolve the class TypeRef name to the spec), so a Python-side value
+    // reaches the SAME slot registry the C-side GetBuffer walks.
+    let h = crate::state::from_value(v);
+    if slot_bf_exporters(h).is_none() {
+        return Ok(None);
+    }
+    let mut view: ApxPyBuffer = std::mem::zeroed();
+    // PyBUF_FULL_RO: the memoryview ctor's demand mask (CPython
+    // memoryobject.c memoryview_frombuffer uses the full read-only face).
+    let rc = PyObject_GetBuffer(h as PyObjPtr, &mut view, PyBUF_INDIRECT | PyBUF_FORMAT);
+    if rc != 0 {
+        // The exporter's own error (class + text) crosses verbatim.
+        return Err(crate::state::err_take().unwrap_or((
+            "BufferError".to_string(),
+            "error getting buffer".to_string(),
+        )));
+    }
+    let readonly = view.readonly != 0;
+    let itemsize = view.itemsize as i64;
+    let ndim = view.ndim as i64;
+    let format = if view.format.is_null() {
+        String::new()
+    } else {
+        // SAFETY: the exporter owns a NUL-terminated format C string.
+        unsafe { std::ffi::CStr::from_ptr(view.format) }
+            .to_string_lossy()
+            .to_string()
+    };
+    // shape/strides: only read within ndim; a NULL pointer means the
+    // exporter declined that face (the FillInfo 1-D posture).
+    let mut shape: Vec<i64> = Vec::new();
+    let mut strides: Vec<i64> = Vec::new();
+    if ndim > 0 {
+        if !view.shape.is_null() {
+            for k in 0..ndim as usize {
+                // SAFETY: the exporter filled at least ndim shape entries.
+                shape.push(unsafe { std::ptr::read_unaligned(view.shape.add(k)) } as i64);
+            }
+        }
+        if !view.strides.is_null() {
+            for k in 0..ndim as usize {
+                // SAFETY: the exporter filled at least ndim stride entries.
+                strides.push(unsafe { std::ptr::read_unaligned(view.strides.add(k)) } as i64);
+            }
+        }
+    }
+    let nlen = view.len.max(0) as usize;
+    // Snapshot span: the stride span (a strided N-D export reaches past
+    // view.len bytes) — max over axes of (shape-1)*|stride| + itemsize,
+    // falling back to view.len (the FillInfo 1-D posture).
+    let mut span = nlen;
+    if ndim > 0 && !view.strides.is_null() && !view.shape.is_null() {
+        let mut off: usize = 0;
+        for k in 0..ndim as usize {
+            // SAFETY: the exporter filled at least ndim shape entries.
+            let sh = unsafe { std::ptr::read_unaligned(view.shape.add(k)) }.max(0) as usize;
+            // SAFETY: the exporter filled at least ndim stride entries.
+            let st = unsafe { std::ptr::read_unaligned(view.strides.add(k)) }.abs() as usize;
+            off += sh.saturating_sub(1) * st;
+        }
+        span = span.max(off + itemsize.max(0) as usize);
+    }
+    let data = if view.buf.is_null() || span == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: view.buf is the exporter's live buffer region (the
+        // GetBuffer contract); a strided export's span stays inside it
+        // (CPython's own memoryview keeps the same span bound). Snapshot
+        // copy — the runtime model has no zero-copy window.
+        let slice = unsafe { std::slice::from_raw_parts(view.buf as *const u8, span) };
+        slice.to_vec()
+    };
+    let has_suboff = !view.suboffsets.is_null();
+    // Release through the exported face so the extension's own
+    // bf_releasebuffer (if registered) runs in CPython order.
+    PyBuffer_Release(&mut view);
+    Ok(Some((
+        data,
+        readonly,
+        format,
+        itemsize,
+        ndim,
+        shape,
+        strides,
+        nlen as i64,
+        has_suboff,
+    )))
+}
+
 /// t5-heapaudit audit face: the Py_buffer.format typestring mint (the same
 /// leak route the GetBuffer faces carried pre-fix — the RED pin for the
 /// gh #87 NUL-terminator class). The PRODUCTION fix terminates; this face
