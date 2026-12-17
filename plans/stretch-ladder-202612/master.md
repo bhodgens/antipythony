@@ -38,9 +38,10 @@ Shared across all leaves (violations fail review):
     fallback getattr-before-reimport ordering explicit (importer.rs:2778-
     2790); the AST interp path is the live seam (bytecode rejects ImportFrom
     at ap-bytecode/src/lower.rs:706).
-  - Leaf 06/#441: fix must CONVERGE the three tb file sources (fn_exit
-    fn_entry_file interp.rs:14181-14184 / catch frame.globals.__file__
-    25841-25925 / module-frame script prepend 1150-1159), not patch one.
+  - Leaf 06/#441: SUPERSEDED by the 2026-12-17 pre-audit - file attribution
+    is correct; land the FOUR frame-lifecycle fixes instead (chained-render
+    exc.tb source, catch-push guard, split_off direction, run_loaded module
+    frames). See leaf doc.
   - Leaf 08 slice A: `buffer_export_of` (runtime_ctx.rs:310) is the natural
     per-type registration seam; ap-obj needs NO buffer Value arm (the A-4
     no-arm posture stands; value.rs:165 Bytes-only is by design).
