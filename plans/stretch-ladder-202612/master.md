@@ -153,8 +153,9 @@ byte-exact battery covering regression.
 | 03-pc-shim-import | COMPLETE (branch) | 79f4e86d -> 2ee57fb9 | stage0 pin + nested shim landed; E2E gated by NEW gh #450 (set\|=frozenset rebind) - sl-ior lane running |
 | 04-pc-shim-validator | COMPLETE (branch) | f3650073 | pure-face validator landed; RootModel closed via real _schema_gather |
 | 05-t4-gate | VERDICT LANDED (branch) | 4f6dfab6 | NOT GREEN: lazy-BaseModel wall = staging artifact (drop APX_EXT_DIR; pydantic chain incl ChatMessage GREEN); W7 confirmed; walls -> #457/#456 sl-t4walls lane; ladder re-run at tip queued |
-| NEW: 457-tupleview | IN_PROGRESS | - | sl-t4walls lane (central native_iter routing + Opaque names) |
-| NEW: 456-pep585 | IN_PROGRESS | - | sl-t4walls lane (GenericAlias flatten/name/repr) |
+| NEW: 457-tupleview | COMPLETE (branch) | e8ac1e3b | landed; 16/0 first-hand |
+| NEW: 456-pep585 | COMPLETE (branch) | e8ac1e3b | landed; forward-ref re-surface -> sl-t4fwd lane |
+| NEW: 458-nameerr | COMPLETE (branch) | 94f9635b | landed; 20/0 first-hand; T4 next stop = dict fwd-ref args |
 | NEW: 447-w7 | COMPLETE (branch) | sl-w7 tip -> 29d2c2b9 | landed + evidence comment; closes at main-merge |
 | NEW: 450-set-ior | COMPLETE (branch) | 644c97b0 | landed; evidence on #450; #438 stage-1 E2E green |
 | NEW: 452-fw2pin | QUEUED | - | posix face pin row (face-owner scope, cheap) |
