@@ -17001,6 +17001,19 @@ fn iterable_of(v: &Value) -> Result<Gc<PyIterator>, Flow> {
     // 02.08-lite: native opaque iterables (deque) via the module layer.
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::Opaque {
+            // --- sl-460 (gh #460) --- an N-D slot-export memoryview
+            // iterates via SUB-VIEWS: CPython raises NotImplementedError
+            // (the 1-D byte face keeps the native byte iterator).
+            if o.name == "memoryview" {
+                if let Ok(st) = crate::buffers::mv_state(v) {
+                    if st.ndim > 1 && !st.shape.is_empty() {
+                        return Err(crate::builtins_modules::raise(
+                            "NotImplementedError",
+                            "multi-dimensional sub-views are not implemented",
+                        ));
+                    }
+                }
+            }
             if let Some(it) = builtins_modules::native_iter(v) {
                 return Ok(it);
             }
