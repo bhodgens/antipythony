@@ -338,6 +338,24 @@ pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value 
             Value::Str(PyString::new("__parameters__")),
             Value::Tuple(Gc::new(Tuple(tvs))),
         );
+        // gh #459: CPython types.GenericAlias exposes the Unpack member
+        // pair on EVERY alias (generic_alias.c getset list): __unpacked__
+        // False and __typing_unpacked_tuple_args__ None for concrete
+        // aliases. The vendored typing._eval_type GenericAlias arm reads
+        // `t.__unpacked__` unguarded (typing.py:470) — a mint without the
+        // member raised AttributeError('object' object has no attribute
+        // '__unpacked__'), and pydantic's tuple(genexp) consumption chain
+        // (gh #459 wall) hid that raise behind the collectors' silent
+        // truncation, surfacing the bogus "Expected two type arguments
+        // ... got 1". Park both members False/None (oracle byte).
+        let _ = attrs.set(
+            Value::Str(PyString::new("__unpacked__")),
+            Value::Bool(false),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("__typing_unpacked_tuple_args__")),
+            Value::None,
+        );
     }
     // CPython GenericAlias.__repr__: `origin[arg, arg]` with _type_repr
     // (module.qualname, builtins stripped). Empty args -> `list[()]`
