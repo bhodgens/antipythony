@@ -152,7 +152,8 @@ byte-exact battery covering regression.
 | 02-staging-pure | QUEUED | - | needs exclusive cargo lane (wave 2) |
 | 03-pc-shim-import | IN_PROGRESS | - | wave-1 lane A = stages 0+1 only; stage 2 folds into leaf 04 |
 | 04-pc-shim-validator | PENDING | - | stage 2+3 per enum build order |
-| 05-t4-gate | PENDING | - | after 03/04 |
+| 05-t4-gate | IN_PROGRESS | - | prep landed (13a200c5); head wall moved to W7 -> gh #447, impl lane sl-w7 running; leaf 05 gate re-dispatch after 447+438 |
+| NEW: 447-w7 | IN_PROGRESS | - | importlib off-by-one fix lane /Volumes/tmp/apwt/sl-w7 (pins + levels matrix) |
 | 06-traceback-attr | QUEUED | - | wave 2 (ap-run build lane) |
 | 07-t5-prewalls | IN_PROGRESS | - | wave-1 lane C (verify-first; probes committed at tests/t5-probe/) |
 | 08-s2-buffer-core | RESOPED | - | now slice A: bf_getbuffer/bf_releasebuffer SLOT plumbing via apx_shim.c spec-walker (:338-344) + exports_buffer.rs slot route; #439 retitled |
