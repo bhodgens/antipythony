@@ -164,7 +164,10 @@ byte-exact battery covering regression.
 | NEW: 463-fwdns | COMPLETE (branch) | eb28a9db | 14/0; T4 stop -> #464 |
 | NEW: 460-memview | COMPLETE (branch) | e02bd897 | slot-registry ctor + N-D face; 9/0 |
 | NEW: 453-ciwire | COMPLETE (branch) | c6175283 | battery in CI, g10/weakdict enforcing; 11 reds -> #465 |
-| NEW: 464-origbases | IN_PROGRESS | - | sl-464 lane (truth-table first) - T4 head |
+| NEW: 464-origbases | COMPLETE (branch) | cfe46936 | landed 13/0; T4 -> #466 add_note |
+| NEW: 466-addnote | IN_PROGRESS | - | sl-466 (exception face; T4 current head) |
+| NEW: 467-unionfwd | IN_PROGRESS | - | sl-467 (Union str->ForwardRef posture) |
+| NEW: 468-proptype | IN_PROGRESS | - | sl-468 (slots descriptor precedence + T3 S5 re-score) |
 | NEW: 465-batterytriage | QUEUED | - | post-integration disposition pass (2 crash + 1 hang priority) |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
 | NEW: 448-numpyband | COMPLETE (branch) | 1be28928 | landed; 10/0 first-hand; #444 unmasked at named pybind stop |
