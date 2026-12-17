@@ -581,9 +581,12 @@ fn exc_enter(interp: &Arc<Interpreter>, frame: &Arc<Frame>, exc: ExceptionValue,
         .map(|a| (*a).clone());
     // exec_try's tb_snapshot: the frame's entry base (callee pushes die).
     {
+        // gh #441 (3) mirror: push_front deque — callee pushes since frame
+        // entry live at the FRONT; drain them (the old split_off(tb_base)
+        // kept the newest and dropped the outer tail).
         let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-        let at = tb_base.min(d.len());
-        let _ = d.split_off(at);
+        let pushed = d.len().saturating_sub(tb_base.min(d.len()));
+        d.drain(0..pushed);
     }
     let tb_snapshot = tb_base;
     BC_PARKED_EXC.with(|c| {
@@ -678,9 +681,11 @@ fn pop_exc(
     let saved = BC_PARKED_EXC.with(|c| c.borrow_mut().take());
     if let Some((_, prev, tb_snapshot)) = saved {
         {
+            // gh #441 (3) mirror (pop_exc handled path): drain the FRONT
+            // entries the try pushed, keep the older outer tail.
             let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-            let at = tb_snapshot.min(d.len());
-            let _ = d.split_off(at);
+            let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+            d.drain(0..pushed);
         }
         *interp
             .current_exception
@@ -3092,9 +3097,11 @@ fn run_frame(
     // entries die with it (exec_try's unwind truncation discipline).
     let parked_at_exit = BC_PARKED_EXC.with(|c| c.borrow_mut().take());
     if let Some((_, _, tb_snapshot)) = parked_at_exit {
+        // gh #441 (3) mirror (park-discard at frame exit): drain the FRONT
+        // entries pushed since the snapshot, keep the older outer tail.
         let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-        let at = tb_snapshot.min(d.len());
-        let _ = d.split_off(at);
+        let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+        d.drain(0..pushed);
     }
     // Frame exit: prune every iterator this frame registered (break /
     // return / unwind paths; exhaustion already pruned inside pull_iter).
