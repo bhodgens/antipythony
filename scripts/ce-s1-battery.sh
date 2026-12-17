@@ -62,9 +62,12 @@ buffer|buffer|
 bufferslot|bufferslot|
 capsule|capsule|
 containers|containers|
-g1_vectorcall|g1_vectorcall|
 g2_mutex|g2_mutex_stress|
+# gh #453 integration fix: g1's driver imports g3_doubleconv's .so, so the
+# build-ext leg for g3 MUST run before g1 (integration leaf 10 caught the
+# alphabetical-ordering defect; g1 passes in isolation both ways).
 g3_doubleconv|g3_doubleconv|
+g1_vectorcall|g1_vectorcall|
 g4_bounds|g4_bounds|
 g5_sharedhandle|g5_sharedhandle|
 g6_dynexc|g6_dynexc|
@@ -122,7 +125,21 @@ for entry in $LEGS; do
   [ -f "$DIR/$drv" ]     || { echo "SKIP $leg (no $drv)"; continue; }
 
   pin="$DIR/expected/${leg}_antipythony_stdout.txt"
-  [ -f "$pin" ] || pin="$DIR/expected/${leg}_cpython314_stdout.txt"
+  if [ -f "$pin" ]; then
+    # Antipythony-era pins (recorded incl. error-print rows): compare MERGED
+    # stream, matching the cargo twin gates (e.g. weakdict's PyErr_PrintEx
+    # rows land on CPython-correct stderr post gh #462).
+    stream=merged
+  else
+    pin="$DIR/expected/${leg}_cpython314_stdout.txt"
+    stream=stdout   # oracle pins are strict stdout captures; stderr drift stays visible on failure only
+  fi
+  # Per-leg override: the weakdict CPython pin was recorded with the
+  # error-print rows inline (merged stream, matching the driver's 2>&1
+  # capture and the cargo twin gate build_ext_weakdict_tier_...).
+  case "$leg" in
+    weakdict) stream=merged;;
+  esac
   if [ ! -f "$pin" ]; then
     echo "SKIP $leg (no committed pin)"; continue
   fi
@@ -134,14 +151,21 @@ for entry in $LEGS; do
   if ! "$BIN" build-ext "$DIR/$csrc.c" -o "$DIR/lib${csrc}.so" >/dev/null 2>"$DIR/.battery-build-err.txt"; then
     status="FAIL(build-ext)"; sed 's/^/    /' "$DIR/.battery-build-err.txt"
   else
-    # one run: capture stdout (pinned) + rc; stderr shown only on failure.
+    # one run: capture per the pin's stream posture (see the pin-selection
+    # block) + rc; rc!=0 (crash) always fails.
     got_file="$(mktemp)"; rc_file="$(mktemp)"
-    ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>"$DIR/.battery-stderr.txt" ) ; echo $? > "$rc_file"
+    if [ "$stream" = stdout ]; then
+      ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>"$DIR/.battery-stderr.txt" ) ; echo $? > "$rc_file"
+    else
+      # merged-stream pin posture: error rows (PyErr_PrintEx) land on stderr;
+      # the cargo twin gates compare the merged stream too. rc still gates
+      # crashes; stderr-only drift fails the diff against the recorded pin.
+      ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>&1 ) ; echo $? > "$rc_file"
+    fi
     rc="$(cat "$rc_file")"
     if [ "$rc" -ne 0 ]; then
       status="FAIL(rc=$rc)"
       diff -u "$pin" "$got_file" | head -20 | sed 's/^/    /'
-      tail -3 "$DIR/.battery-stderr.txt" | sed 's/^/    [stderr] /'
     elif ! diff -q "$pin" "$got_file" >/dev/null; then
       status="FAIL(diverges $(basename "$pin"))"
       diff -u "$pin" "$got_file" | head -30 | sed 's/^/    /'
