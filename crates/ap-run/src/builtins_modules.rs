@@ -13452,8 +13452,13 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
-
-        let _ = ns.set(s("_readlink_flags"), i(0));
+        // gh #452: the _readlink_flags row was RE-ADDED by merge 52193da2
+        // after gh #301 removed it — CPython 3.14.7 (darwin AND linux)
+        // posix has no such module attribute (posixmodule.c defines none;
+        // verified against the live oracle), the comment above documents
+        // the removal, and no vendored file reads it. Deleting the row
+        // restores the 256-name oracle surface (fw2_misc posix pin green
+        // against BOTH the recorded bytes and the live reference).
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
