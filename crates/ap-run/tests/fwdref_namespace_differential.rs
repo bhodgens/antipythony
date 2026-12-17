@@ -48,11 +48,7 @@ fn assert_differential(src: &str, tag: &str) {
         Some(py) => py,
         None => return,
     };
-    let dir = std::env::temp_dir().join(format!(
-        "ap_gh463_{}_{}",
-        std::process::id(),
-        tag
-    ));
+    let dir = std::env::temp_dir().join(format!("ap_gh463_{}_{}", std::process::id(), tag));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let tmp = dir.join("case.py");
     std::fs::write(&tmp, src).expect("write temp case");
@@ -98,11 +94,7 @@ fn gh463_module_class_bare_name_stays_in_its_module() {
     };
     let dir = std::env::temp_dir().join(format!("ap_gh463_leak_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    std::fs::write(
-        dir.join("mod_a.py"),
-        "class Header:\n    pass\n",
-    )
-    .expect("write mod_a");
+    std::fs::write(dir.join("mod_a.py"), "class Header:\n    pass\n").expect("write mod_a");
     std::fs::write(
         dir.join("case.py"),
         r"

@@ -160,7 +160,12 @@ byte-exact battery covering regression.
 | NEW: 450-set-ior | COMPLETE (branch) | 644c97b0 | landed; evidence on #450; #438 stage-1 E2E green |
 | NEW: 452-fw2pin | QUEUED | - | posix face pin row (face-owner scope, cheap) |
 | 06-traceback-attr | COMPLETE (branch) | 849ce00b | four frame-lifecycle fixes landed, pins 15/0 first-hand; residuals -> gh #451 |
-| NEW: 451-bctb | QUEUED | - | bc-tier exc.tb propagation + vendored traceback.py header (successor) |
+| NEW: 451-bctb | COMPLETE (branch) | sl-451 merge | bc exc.tb 4 seams + F2 engine-side (vendored untouched); 16/0 RED-first |
+| NEW: 463-fwdns | COMPLETE (branch) | eb28a9db | 14/0; T4 stop -> #464 |
+| NEW: 460-memview | COMPLETE (branch) | e02bd897 | slot-registry ctor + N-D face; 9/0 |
+| NEW: 453-ciwire | COMPLETE (branch) | c6175283 | battery in CI, g10/weakdict enforcing; 11 reds -> #465 |
+| NEW: 464-origbases | IN_PROGRESS | - | sl-464 lane (truth-table first) - T4 head |
+| NEW: 465-batterytriage | QUEUED | - | post-integration disposition pass (2 crash + 1 hang priority) |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
 | NEW: 448-numpyband | COMPLETE (branch) | 1be28928 | landed; 10/0 first-hand; #444 unmasked at named pybind stop |
 | NEW: 449-getargs | COMPLETE (branch) | 3736516c | folded into sl-small row above (dup row cleaned) |

@@ -378,8 +378,7 @@ pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value 
         // Type payloads to __main__, which is WRONG for the PEP 585
         // origin — CPython reprs type[int] as 'type[int]').
         let origin_txt = match o {
-            oo if oo.kind == ap_obj::ObjKind::Type || oo.kind == ap_obj::ObjKind::UserClass =>
-            {
+            oo if oo.kind == ap_obj::ObjKind::Type || oo.kind == ap_obj::ObjKind::UserClass => {
                 let module = {
                     let attrs = oo.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     match attrs.get(&Value::Str(PyString::new("__module__"))) {
@@ -402,8 +401,7 @@ pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value 
                     _ => oo.name.clone(),
                 }
             }
-            _ => ap_obj::ops::repr(&Value::Obj(o.clone()))
-                .unwrap_or_else(|_| "object".to_string()),
+            _ => ap_obj::ops::repr(&Value::Obj(o.clone())).unwrap_or_else(|_| "object".to_string()),
         };
         *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(format!("{}[{}]", origin_txt, inner));

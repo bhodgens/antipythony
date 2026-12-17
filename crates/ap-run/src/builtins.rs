@@ -6311,11 +6311,10 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
                                     ])))
                                 })
                                 .collect();
-                            let _ =
-                                io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                                    Value::Str(PyString::new("__ap_tb__")),
-                                    Value::List(PyList::from_vec(entries)),
-                                );
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__ap_tb__")),
+                                Value::List(PyList::from_vec(entries)),
+                            );
                         }
                     }
                     Some(Ok(inst))
@@ -10601,8 +10600,7 @@ pub fn builtin_eval(interp: &Interpreter, args: &[Value]) -> crate::EvalResult {
                     // — the oracle's f_locals excludes them for eval.
                     if let crate::frame::Loc::Slot(cell) = loc {
                         if let Some(v) = cell.borrow().clone() {
-                            let _ =
-                                snap.set(Value::Str(ap_obj::PyString::new(name.clone())), v);
+                            let _ = snap.set(Value::Str(ap_obj::PyString::new(name.clone())), v);
                         }
                     }
                 }
