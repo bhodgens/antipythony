@@ -286,22 +286,28 @@ fn err_invalid(op: &str) {
 // ---------------------------------------------------------------------------
 
 /// PyCapsule_New(pointer, name, destructor) -> capsule | NULL + ValueError
-/// "PyCapsule_New called with null pointer" — REMOVED (R42): CPython's
-/// Modules/capsule.c PyCapsule_New has NO NULL-pointer rejection; NULL is
-/// legal (numpy's install_logical_ufunc_promoter mints exactly
-/// PyCapsule_New(NULL, "numpy._ufunc_promoter", NULL), and the
-/// "called with null pointer" ValueError text does not exist in the 3.14
-/// capsule.c source). The old face's NULL check REJECTED the band's own
-/// ctor shape.
+/// "PyCapsule_New called with null pointer" (gh #418 A6, probed first-hand
+/// vs /opt/homebrew/bin/python3.14 3.14.7: PyCapsule_New(NULL, <any-name>,
+/// NULL) raises ValueError with that exact message on EVERY NULL-pointer
+/// shape — both-null, NULL+name, NULL+empty-name; the oracle never returns
+/// a capsule for a NULL pointer). The R42-era "NULL is legal" reading is
+/// corrected here: CPython 3.14's capsule.c rejects the NULL pointer
+/// outright (the probe's A6 oracle row is the primary evidence; live
+/// ctypes.pythonapi probe re-confirmed 3/3 shapes raising).
 ///
-/// The R42 mint: a CPython-LAYOUT PyCapsuleObject BLOCK (ob_type = the
+/// The R42 mint (see mint_pycapsule_block) is unchanged for the NON-NULL
+/// path: a CPython-LAYOUT PyCapsuleObject BLOCK (ob_type = the
 /// PyCapsule_Type cell at +0x8, pointer@0x10, context@0x18, name@0x20,
 /// dtor@0x28 — the capsule.h order) with the runtime capsule payload
 /// co-allocated after the block. numpy's promoter band validates the mint
 /// with RAW MACRO ob_type compares (PyUFunc_AddPromoter so+0x1c3eb4:
-/// `cmp x8, x9(=_PyCapsule_Type)`) before any C API helper runs — a
-/// runtime-Opaque CeObject (kind discriminant at +0x8) failed every one
-/// (the "promoter must (currently) be a PyCapsule." wall this face kills).
+/// `cmp x8, x9(=_PyCapsule_Type)`) before any C API helper runs.
+///
+/// (On the R42 numpy note: a PyCapsule_New(NULL, ...) call in any real
+/// consumer would raise on CPython 3.14 exactly as here, so a band that
+/// truly ran on CPython cannot pass a NULL pointer through this ctor —
+/// if a numpy promoter surface still needs a NULL-pointer capsule, that
+/// surface is CPython-divergent by definition and is the next wall.)
 /// destructor may be NULL.
 ///
 /// # Safety
@@ -315,6 +321,13 @@ pub unsafe extern "C" fn PyCapsule_New(
     name: *const c_char,
     destructor: *mut c_void,
 ) -> PyObjPtr {
+    // gh #418 A6: the NULL-pointer rejection is CPython-EXACT (probe +
+    // live ctypes probe, 3.14.7). Fire BEFORE the name read (CPython's
+    // check order) so a NULL pointer never mints.
+    if pointer.is_null() {
+        err_set("ValueError", "PyCapsule_New called with null pointer");
+        return std::ptr::null_mut();
+    }
     let name_s = if name.is_null() {
         None
     } else {

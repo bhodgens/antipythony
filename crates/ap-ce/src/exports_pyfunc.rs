@@ -2201,6 +2201,22 @@ pub fn exc_class_block(name: &str) -> CeHandle {
     h
 }
 
+/// gh #418 A4/A5 / #421 D1/D4: the CLASS NAME behind a minted
+/// exception-class block (the reverse lookup over exc_class_blocks).
+/// apx_DisplayTypeName routes here so a C extension reading the FETCHED
+/// class token's tp_name (pybind's obj_class_name, the probe's
+/// exc_cls_name) sees `ValueError`/`RuntimeError`/... — not the
+/// `pybind11_detail_function_record` Opaque fallback name (the measured
+/// `cls=object` divergence). Some(name) iff `h` IS a minted exc-class
+/// block; the funcrec-registry blocks that are NOT exc classes (real
+/// pybind function records) answer None.
+pub fn exc_class_block_name(h: CeHandle) -> Option<String> {
+    let m = exc_class_blocks().lock().unwrap_or_else(|p| p.into_inner());
+    m.iter()
+        .find(|(_, addr)| **addr == h as usize)
+        .map(|(name, _)| name.clone())
+}
+
 // ---------------------------------------------------------------------------
 // The layout-backed PyInstanceMethodObject face (gh #75, T5 descfunc leaf).
 //

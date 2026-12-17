@@ -1021,6 +1021,24 @@ pub unsafe extern "C" fn apx_PyIter_Check(o: PyObjPtr) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn apx_DisplayTypeName(o: PyObjPtr) -> *const c_char {
     static NAMES: std::sync::Mutex<Vec<std::ffi::CString>> = std::sync::Mutex::new(Vec::new());
+    // gh #418 A4/A5 / #421 D1/D4: the minted exception-class blocks ride
+    // the funcrec-block registry (NOT CeObjects), so to_value answers the
+    // generic pybind function-record Opaque and the name came out `object`
+    // / record-flavored — the measured `cls=object` on every FETCHED class
+    // token. The tp_name-reading face answers first: a minted exc-class
+    // block's tp_name@0x18 IS the class name (mint_exc_class_block).
+    //
+    // SAFETY: o null-checked; a non-null o that passes the registry probe
+    // is a live minted exc-class block whose tp_name word is the mint's
+    // own leaked NUL-terminated string, so the reads are in-bounds.
+    if !o.is_null() && crate::state::is_funcrec_block(o as CeHandle) {
+        if let Some(name) = crate::exports_pyfunc::exc_class_block_name(o as CeHandle) {
+            let c = std::ffi::CString::new(name).unwrap_or_default();
+            let mut g = NAMES.lock().unwrap_or_else(|p| p.into_inner());
+            g.push(c);
+            return g.last().unwrap().as_ptr();
+        }
+    }
     let name = match value_of(o) {
         Some(v) => match vt() {
             Some(t) => (t.display_name)(&v),
