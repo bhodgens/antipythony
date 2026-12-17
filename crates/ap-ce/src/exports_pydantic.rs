@@ -1799,16 +1799,48 @@ pub unsafe extern "C" fn PyModule_ExecDef(module: PyObjPtr, _def: *mut c_void) -
     0
 }
 
-/// PyModuleDef_Init — return the def pointer (CPython returns the def as
-/// a PyObject* whose ob_base is set; identity pass-through on S1).
+/// PyModuleDef_Init — CPython (moduleobject.c) dresses the static def as a
+/// PyObject and INTERNs it: when `m_base.m_index == 0` (never initialized),
+/// it sets ob_refcnt=1, ob_type=&PyModuleDef_Type, and assigns the next
+/// process-global monotonic module index. The m_index==0 guard makes it
+/// idempotent; two different modules must not share one def (index
+/// collision silently aliases them in modules_by_index).
+///
+/// gh #444: the old face was a bare pass-through (no dressing, no index),
+/// so a wheel whose exec phase consults def identity saw an undressed
+/// HEAD_INIT struct. We dress refcnt + m_index. DIVERGENCE (recorded):
+/// ob_type stays NULL — our layout table has no PyModuleDef_Type cell,
+/// and writing a module-ish type word would make PyModule_Check true on a
+/// DEF pointer (a worse lie than the CPython-faithful null head).
 ///
 /// # Safety
 ///
 /// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModuleDef_Init`
 /// must uphold the CPython contract this symbol implements.
-/// def: opaque CPython void* payloads per the paired API contract.
+/// def: a live PyModuleDef* inside a mapped image (the loader contract).
 #[no_mangle]
 pub unsafe extern "C" fn PyModuleDef_Init(def: *mut c_void) -> *mut c_void {
+    if !def.is_null() {
+        // PyModuleDef_Base: ob_refcnt@+0, ob_type@+8, ob_size@+16,
+        // m_init@+24, m_index@+32 (moduleobject.h, 3.14).
+        // SAFETY: def is a mapped PyModuleDef per the C-API contract; the
+        // m_index word at +32 and refcnt word at +0 are in-bounds fields.
+        let m_index = (def as *mut u8).add(32) as *mut i64;
+        // SAFETY: same field read as the write below.
+        let idx = unsafe { std::ptr::read_unaligned(m_index) };
+        if idx == 0 {
+            // SAFETY: refcnt word at +0 (first field of the base head).
+            unsafe {
+                std::ptr::write_unaligned(def as *mut u8 as *mut i64, 1);
+                // Monotonic process-global index (CPython
+                // _PyImport_GetNextModuleIndex analog).
+                static NEXT_DEF_INDEX: std::sync::atomic::AtomicI64 =
+                    std::sync::atomic::AtomicI64::new(1);
+                let new_idx = NEXT_DEF_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::ptr::write_unaligned(m_index, new_idx);
+            }
+        }
+    }
     def
 }
 
