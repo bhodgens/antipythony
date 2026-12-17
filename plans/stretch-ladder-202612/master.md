@@ -161,7 +161,7 @@ byte-exact battery covering regression.
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
 | NEW: 448-numpyband | PENDING | - | numpy legacy-wrap band crash lane (R52-class, word-offset re-derivation) - now T5 head after #447 |
 | NEW: 449-getargs | PENDING | - | inspect.getargs-on-our-functions early stop (cheap, pure-Python) |
-| 445-dict-rebind | IN_PROGRESS | - | leaf sl-dict /Volumes/tmp/apwt/sl-dict (pins + gates in brief) |
+| 445-dict-rebind | COMPLETE (branch) | 95415aa7 | landed; 24/24 first-hand; S5 root closed, re-score at integration |
 | 08-s2-buffer-core | RESOPED | - | now slice A: bf_getbuffer/bf_releasebuffer SLOT plumbing via apx_shim.c spec-walker (:338-344) + exports_buffer.rs slot route; #439 retitled |
 | 09-s2-capsule-structseq | RESOPED | - | now slice B/C: N-D fills + memoryview-check/weakref legacy tokens |
 | NEW: 444-pyinit | PENDING | - | T5 head wall; design-enum DONE (6b7f6932) - re-scoped to exec-phase ABI + graft arm + validations; impl leaf 09b briefed from gh444-enumeration.md |
