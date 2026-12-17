@@ -17,7 +17,26 @@
 
 ## Goal
 
-A raise through a 3-deep library chain prints true file:line per frame, byte-exact vs oracle for the pinned repros.
+RECLASSIFIED by the 2026-12-17 pre-audit
+(.hermes/audits/2026-12-17-stretch-ladder/441-preaudit.md): file attribution
+is CORRECT on trunk; the live defects are four frame-lifecycle bugs. This
+leaf lands them all, pins-first:
+
+1. Chained-render: `render_traceback` (interp.rs:486; sections 526/534)
+   renders the GLOBAL deque for cause/context links -> each link must
+   render from ITS exception's `exc.tb`.
+2. Doubling: catch-arm `tb_frames.push_front` (interp.rs:25857) unguarded
+   -> gate with `!already`.
+3. Truncation: `split_off(tb_snapshot)` (interp.rs:25925) inverted for
+   push_front writers -> `split_off(len - snapshot)`.
+4. Module frames dropped: no tb hook in run_loaded (importer.rs:1102) ->
+   prepend in exec_compiled's Err arm.
+
+`fn_entry_file` stays the canonical file getter. CPython 3.14 caret anchors
+(`~~~^^`) OUT of scope - recorded, not shipped here.
+
+A raise through a 3-deep library chain renders per-section-correct frames,
+byte-exact vs oracle for the pinned repros.
 
 ## Interface Contract
 
@@ -26,10 +45,10 @@ Anchors: `.scratch/survey-anchors.md` (survey @ ce85c1ef) sections Q6; re-anchor
 
 ## Tasks
 
-1. Reproduce minimal (import-time raise inside a library module body).
-2. RED differential first (frame list + formatted output vs oracle).
-3. Fix the attribution source per survey Q6 anchors.
-4. Battery: re_differential, classes_differential, method_surface, traceback suites + corpus.
+1. Copy the pre-audit probes (probe_{a..k} under sl-buftier .scratch/441audit/) into the pin suite - live-spawn differential vs /opt/homebrew/bin/python3.14, basename-tuple frame comparison per the platform rule.
+2. RED-first per defect: four pin groups (chained-section source, duplicate-triple absence, handled-path outer-frame retention, module-frame presence) all RED on base.
+3. Implement the four fixes at the anchored sites; one commit-shaped change each so review can bisect.
+4. Battery: re_differential, classes_differential, method_surface, traceback-touching suites, ap-run lib, ap-cli stdlib (48), corpus runner. Every wall hunt since 2026-11 depends on this - no partial shipped silently.
 
 ## Self-Verification Checklist
 
