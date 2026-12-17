@@ -168,7 +168,7 @@ byte-exact battery covering regression.
 | 08-s2-buffer-core | COMPLETE (branch) | 1ab88652 | slice-A landed: bf slots carried + FillInfo dialect fix; ap-ce 0-fail re-verified on merged tip |
 | NEW: 453-g10gate | QUEUED | - | g10_tp_new expected-vs-base parity (gate may be dead) |
 | NEW: 446/449/452 | COMPLETE (branch) | 3736516c | all three landed; 14/14 + composition 60/0 first-hand |
-| 09-s2-capsule-structseq | RESOPED | - | now slice B/C: N-D fills + memoryview-check/weakref legacy tokens |
+| 09-s2-capsule-structseq | COMPLETE (branch) | af1e972d | slices B+C landed (N-D fills, IsContiguous table, tokens; UnnamedNamedTuple survey-claim corrected); residuals -> gh #460/#461 |
 | NEW: 444-pyinit | COMPLETE (branch) | 710c06fe | landed; 10/0 + truth table; torch graft NOT needed (named pybind stop = T5 chain end-state this campaign, #455-adjacent) |
 | 10-integration | PENDING | - | |
 
