@@ -1,0 +1,49 @@
+Q1 C 2x4 isz4: (16, 4, 23130, 23130, 23130, 23130, 23130, 23130)
+Q1 F 2x4 isz4: (4, 8, 23130, 23130, 23130, 23130, 23130, 23130)
+Q1 C 3x4x5 isz4: (80, 20, 4, 23130, 23130, 23130, 23130, 23130)
+Q1 F 3x4x5 isz4: (4, 12, 48, 23130, 23130, 23130, 23130, 23130)
+Q1 C 1d7 isz7: (7, 23130, 23130, 23130, 23130, 23130, 23130, 23130)
+Q1 F 1d7 isz7: (7, 23130, 23130, 23130, 23130, 23130, 23130, 23130)
+Q1 badfort Q: (16, 4, 23130, 23130, 23130, 23130, 23130, 23130)
+Q1 nd0: (23130, 23130, 23130, 23130, 23130, 23130, 23130, 23130)
+Q2 2dC{16,4}: (1, 0, 1, 0)
+Q2 2dF{4,8}: (0, 1, 1, 0)
+Q2 2dJ{20,4}: (0, 0, 0, 0)
+Q2 2d nullstrides: (1, 0, 1, 0)
+Q2 1d itemstrides: (1, 1, 1, 0)
+Q2 1d nullstrides: (1, 1, 1, 0)
+Q2 0d: (1, 1, 1, 0)
+Q2 len0: (1, 1, 1, 0)
+Q2 suboffsets: (0, 0, 0, 0)
+Q2 shape<=1 {4,4}: (1, 1, 1, 0)
+Q2 isz1 {4,1}: (1, 0, 1, 0)
+Q2 isz1 {1,2}: (0, 1, 1, 0)
+Q3 C RECORDS_RO: (0, 2, 8, 4, 0, 'i', 'set', 2, 4, 'set', 16, 4, 'NULL', 1, 0, 1, 0, 207)
+Q3 C ND only: (0, 2, 8, 4, 0, 'NULL', 'set', 2, 4, 'set', 16, 4, 'NULL', 1, 0, 1, 0, 207)
+Q3 C STRIDED_RO: (0, 2, 8, 4, 0, 'NULL', 'set', 2, 4, 'set', 16, 4, 'NULL', 1, 0, 1, 0, 207)
+Q3 C SIMPLE: (0, 1, 32, 1, 0, 'NULL', 'NULL', -1, -1, 'NULL', -1, -1, 'NULL', 1, 1, 1, 0, 207)
+Q3 F RECORDS_RO: (0, 2, 8, 4, 0, 'i', 'set', 2, 4, 'set', 4, 8, 'NULL', 0, 1, 1, 0, 207)
+Q3e C-contig BufferError: memory view would not be C-contiguous
+Q3e F-contig no-raise (0, 2, 8, 4, 0, 'NULL', 'set', 2, 4, 'set', 4, 8, 'NULL', 0, 1, 1, 0, 207)
+Q3e ANY no-raise (0, 2, 8, 4, 0, 'NULL', 'set', 2, 4, 'set', 4, 8, 'NULL', 0, 1, 1, 0, 207)
+Q3eC C-contig no-raise (0, 2, 8, 4, 0, 'NULL', 'set', 2, 4, 'set', 16, 4, 'NULL', 1, 0, 1, 0, 207)
+Q3eC F-contig BufferError: memory view would not be F-contiguous
+Q3eC ANY no-raise (0, 2, 8, 4, 0, 'NULL', 'set', 2, 4, 'set', 16, 4, 'NULL', 1, 0, 1, 0, 207)
+Q4 bytes RECORDS_RO: (1, 8, 1, 'B', 'set', 'set', 1, 1)
+Q4 bytearray CONTIG: (1, 4, 1, 'NULL', 'set', 'NULL', 1, 1)
+Q5 nullview BufferError: PyBuffer_FillInfo: view==NULL argument is obsolete
+Q5 readflag SystemError: Objects/abstract.c:775: bad argument to internal function
+Q5 writeflag SystemError: Objects/abstract.c:775: bad argument to internal function
+Q6 check mv: 1
+Q6 check bytes: 0
+Q6 check int: 0
+Q6 getbuf mv(B): (1, 12, 1, 0, 'set', 12, 'set', 1, 'NULL', 'B', 3158322)
+Q6 getbuf ro: (1, 5, 1, 1, 'set', 5, 'set', 1, 'NULL', 'B', 6841708)
+Q6 getbuf slice: (1, 3, 1, 1, 'set', 3, 'set', 1, 'NULL', 'B', 6646892)
+Q6 getbuf non-mv TypeError: not a memoryview
+Q7 live type: T True
+Q7 dead is None: True
+Q7 non-weakref SystemError: Objects/weakrefobject.c:972: bad argument to internal function
+Q7 None SystemError: Objects/weakrefobject.c:972: bad argument to internal function
+Q8 unnamed: unnamed field
+END
