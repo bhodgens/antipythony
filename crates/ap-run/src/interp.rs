@@ -4081,7 +4081,23 @@ fn lookup_name(interp: &Arc<Interpreter>, frame: &Arc<Frame>, name: &str) -> ERe
             }
             // Real exception classes shadow nothing (installed separately);
             // `except ValueError` name reads resolve through them (S-03-32).
-            if let Some(v) = crate::classes::exc_class_value(interp, name) {
+            // gh #463: consult ONLY the exception-class table here — NOT
+            // exc_class_value's user_class_values fallthrough. Every
+            // module-level class definition registers its BARE name in
+            // user_class_values process-wide (classes.rs step 8), so the old
+            // arm made any imported module's class (`email.header.Header`,
+            // `leakb.Header`) visible as a bare name in EVERY scope — the
+            // forward-ref eval leak (pydantic resolved models.py's later-
+            // defined 'Header' to the stdlib class instead of NameError).
+            // CPython bare-name resolution is strictly locals -> globals ->
+            // builtins; a class is visible only through ITS module's dict.
+            if let Some(v) = interp
+                .exc_classes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(name)
+                .cloned()
+            {
                 return Ok(v);
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SfcDbg)
@@ -26737,6 +26753,44 @@ pub fn call_value_pub2(f: &Value, args: &[Value], kwargs: &[(String, Value)]) ->
 
 pub fn eval_expr_public(interp: &Arc<Interpreter>, e: &ap_ir::Expr) -> EResult {
     let frame = Arc::new(Frame::new_module(interp.globals.clone()));
+    let reg = current_registry(interp);
+    eval_expr(interp, &frame, e, &reg)
+}
+
+/// gh #463 (closure-cell arm): eval over a CALLER-SNAPSHOT frame (built by
+/// builtin_eval from the innermost live python frame) rather than a bare
+/// module frame over interp.globals.
+pub fn eval_expr_pub_frame(
+    interp: &Arc<Interpreter>,
+    frame: &Arc<Frame>,
+    e: &ap_ir::Expr,
+    reg: &Arc<FnRegistry>,
+) -> EResult {
+    eval_expr(interp, frame, e, reg)
+}
+
+/// gh #463: expression evaluation over an EXPLICIT globals dict (the
+/// `eval(src, globals)` seam). Names resolve strictly: frame locals ->
+/// explicit globals -> builtins. The namespace is never folded into
+/// interp.globals (the old builtin_eval fold leaked every supplied name into
+/// every later module-scope lookup — pydantic's ForwardRef.evaluate passing
+/// models.py globals made `Header` visible process-wide as email.header's).
+pub fn eval_expr_in_ns(
+    interp: &Arc<Interpreter>,
+    e: &ap_ir::Expr,
+    globals: Gc<PyDict>,
+    locals: Option<Gc<PyDict>>,
+) -> EResult {
+    let mut frame = Frame::new_module(globals);
+    // CPython eval(expr, g, l): the locals dict is consulted BEFORE globals
+    // for bare names — park it in the class_ns slot (Frame.lookup reads
+    // class_ns before globals, same shape as the exec-locals pin above).
+    if let Some(l) = locals {
+        if !Gc::ptr_eq(&l, &frame.globals) {
+            frame.class_ns = Some(l);
+        }
+    }
+    let frame = Arc::new(frame);
     let reg = current_registry(interp);
     eval_expr(interp, &frame, e, &reg)
 }
