@@ -420,6 +420,10 @@ pub fn init_tier(explicit: Option<&str>) {
     ap_codegen_native::region::set_fused_forloop_kill_switch(
         std::env::var("APX_NO_FUSED_FORLOOP").as_deref() == Ok("1"),
     );
+    // gh #428: wire the tier-1/adaptive explicit-raise converter so a JIT
+    // raise chains the interpreter's in-flight exception exactly like the
+    // tree Raise arm (see install_inflight_chain / raise_with_context_impl).
+    install_inflight_chain();
     // 02.05g (gate-run finding): the baseline JIT's subscript read was a
     // fail-closed stub — any JIT-routed body reading info["..."] /
     // seq[i] SystemError'd. Route it through the exact tree-walker
@@ -1145,6 +1149,13 @@ thread_local! {
 /// D7: the RuntimeError text — byte-identical to the boxed pull sites'
 /// conversion (interp.rs pull_iter_inner / the dict_cursor pins).
 const DICT_MUTATED_MSG: &str = "RuntimeError: dictionary changed size during iteration";
+
+// gh #428: the tier-1 raise-chaining converter installs exactly once per
+// process (init_tier is called once per run; the flag makes a re-init
+// harmless rather than double-swapping the seam).
+thread_local! {
+    static INFLIGHT_CHAIN_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// D7: the raw seam body — classify one pull for h_iter_next_t's raw
 /// first-try. Claimed shape: an EVEN table id (odd = generator, boxed no
@@ -2666,6 +2677,117 @@ pub fn aot_rebuild(ev: PyException) -> crate::exc_hier::ExceptionValue {
     rebuild(ev)
 }
 
+/// gh #428: build the chained exception VALUE for a JIT-routed explicit
+/// raise. Byte-exact discipline mirrors the tree Raise arm (interp.rs
+/// fp-exceptions block) and the bytecode raise_op:
+/// 1. build the raised exception's own EV via `exception_value_of_instance`
+///    (the SAME conversion jit_call_body already ran — identity, args and
+///    the user `__str__` pickle stay byte-identical);
+/// 2. if neither context nor cause is set yet, chain the IN-FLIGHT
+///    candidate (`in_flight` — the exception instance a region dispatch
+///    staged, i.e. the exception the handler body / finally is handling;
+///    CPython holds it current through that body) under the tree arm's
+///    exact self-chain guard — a bare re-raise of the in-flight exception
+///    must not chain itself (CPython keeps the chain empty there);
+/// 3. materialize `__context__` / `__cause__` / `__suppress_context__` on
+///    the carried instance so every Python-visible read arm sees the chain.
+/// A non-exception payload (defensive: a body raising a non-exception
+/// value) passes through untouched — the boundary conversion reports it
+/// exactly as the pre-fix path did.
+fn raise_with_context_impl(raw: &Value, in_flight: Option<Value>) -> Value {
+    let Ok(mut ev) = crate::interp::exception_value_of_instance_pub(raw) else {
+        return raw.clone();
+    };
+    if ev.context.is_none() && ev.cause.is_none() {
+        if let Some(candidate) = in_flight {
+            let prev = match crate::interp::exception_value_of_instance_pub(&candidate) {
+                Ok(p) => p,
+                Err(_) => return finish_raise_instance(ev, raw),
+            };
+            // Self-chain guard: a bare/named RE-RAISE of the in-flight
+            // exception must NOT chain it to itself (identical to the tree
+            // Raise arm: same carried instance object, or BOTH instance-less
+            // with same class + raise_line + arity).
+            let same_inst = ev
+                .instance
+                .as_ref()
+                .zip(prev.instance.as_ref())
+                .map(|(a, b)| match (a, b) {
+                    (Value::Obj(x), Value::Obj(y)) => std::sync::Arc::ptr_eq(x, y),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            let is_same = same_inst
+                || (ev.instance.is_none()
+                    && prev.instance.is_none()
+                    && ev.class == prev.class
+                    && ev.raise_line == prev.raise_line
+                    && ev.args.len() == prev.args.len());
+            if !is_same && (prev.class != "StopIteration" || !prev.args.is_empty()) {
+                ev.context = Some(Box::new(prev));
+            }
+        }
+    }
+    finish_raise_instance(ev, raw)
+}
+
+/// Materialize the chain dunders on the raised instance and return the
+/// instance VALUE the boundary parks (identity-preserving for an
+/// instance-form raise; the tree route's exception_instance fallback for
+/// a class-form raise).
+fn finish_raise_instance(ev: crate::exc_hier::ExceptionValue, raw: &Value) -> Value {
+    if ev.context.is_some() || ev.cause.is_some() {
+        if let Some(Value::Obj(io)) = &ev.instance {
+            let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ctx_v) = &ev.context {
+                let _ = a.set(
+                    Value::Str(ap_obj::PyString::new("__context__")),
+                    crate::interp::exception_instance_pub(ctx_v),
+                );
+            }
+            if let Some(cause) = &ev.cause {
+                let _ = a.set(
+                    Value::Str(ap_obj::PyString::new("__cause__")),
+                    crate::interp::exception_instance_pub(cause),
+                );
+            }
+            let _ = a.set(
+                Value::Str(ap_obj::PyString::new("__suppress_context__")),
+                Value::Bool(ev.cause.is_some()),
+            );
+        }
+    }
+    // The raise surface: keep the raised instance's IDENTITY when the raise
+    // came from one (the boundary conversion reads the instance back), or
+    // mint one via the tree route's exception_instance fallback so the
+    // materialized chain attrs are Python-visible on the object the handler
+    // binds. exception_instance_pub is total (always an Obj for an EV).
+    match &ev.instance {
+        Some(v @ Value::Obj(_)) => v.clone(),
+        _ => {
+            let _ = raw;
+            crate::interp::exception_instance_pub(&ev)
+        }
+    }
+}
+
+/// gh #428: install the tier-1/adaptive raise chaining into
+/// ap-codegen-native (the chain semantics live HERE with the interpreter's
+/// exception machinery; the codegen helper calls back through the
+/// host-installed fn pointer — ap-codegen-native cannot depend on ap-run).
+/// Called from `init_tier` (once per process, next to the other runtime
+/// seam installs); a second call is a no-op (the flag is idempotent).
+pub fn install_inflight_chain() {
+    INFLIGHT_CHAIN_INSTALLED.with(|c| {
+        if c.get() {
+            return;
+        }
+        c.set(true);
+        ap_codegen_native::runtime::set_raise_with_context(Some(raise_with_context_impl));
+        ap_codegen_native::clif::set_raise_helper_name("apjit_raise_with_context");
+    });
+}
+
 /// Read the HostState out of an ExecCtx (raw-pointer seam).
 fn host(ctx: &mut ExecCtx) -> &mut HostState {
     // SAFETY: ctx.host_data was set to the raw pointer of the caller's live
@@ -2866,6 +2988,20 @@ fn jit_call(
             ctx.slots[dst_slot as usize] = v;
             Ok(())
         }
+        Err(crate::Flow::Raise(ev)) => {
+            // gh #428: keep the raised exception's INSTANCE Value alive on
+            // the ctx (ret) when one exists — a JIT'd callee's raise
+            // terminator materialized the chain dunders on it, and the
+            // PyException channel (class + str args) cannot carry them.
+            // The dispatch's StageExc prefers a non-None ret, so the
+            // staged slot (and the gh #428 staged-slot trace) then names
+            // the real instance and an enclosing handler/finally raise
+            // chains it byte-exactly across the frame boundary.
+            if let Some(inst) = &ev.instance {
+                ctx.ret = inst.clone();
+            }
+            Err(flow_to_py(crate::Flow::Raise(ev)))
+        }
         Err(f) => Err(flow_to_py(f)),
     }
 }
@@ -2949,6 +3085,20 @@ fn jit_call_mono(
         Ok(v) => {
             ctx.slots[dst_slot as usize] = v;
             Ok(())
+        }
+        Err(crate::Flow::Raise(ev)) => {
+            // gh #428: keep the raised exception's INSTANCE Value alive on
+            // the ctx (ret) when one exists — a JIT'd callee's raise
+            // terminator materialized the chain dunders on it, and the
+            // PyException channel (class + str args) cannot carry them.
+            // The dispatch's StageExc prefers a non-None ret, so the
+            // staged slot (and the gh #428 staged-slot trace) then names
+            // the real instance and an enclosing handler/finally raise
+            // chains it byte-exactly across the frame boundary.
+            if let Some(inst) = &ev.instance {
+                ctx.ret = inst.clone();
+            }
+            Err(flow_to_py(crate::Flow::Raise(ev)))
         }
         Err(f) => Err(flow_to_py(f)),
     }
@@ -3426,7 +3576,19 @@ pub fn jit_call_body(
             }
             Ok(Some(r))
         }
-        Err(py) => Err(crate::Flow::Raise(rebuild(py))),
+        Err(py) => {
+            // gh #428: a Parked outcome may still carry the raised
+            // exception's INSTANCE in ret (jit_call's Raise arm kept it
+            // alive across the JIT frame boundary — the PyException
+            // channel cannot carry the chain dunders). Carry it into the
+            // EV so the handler binds the instance WITH its chain attrs.
+            let inst = std::mem::replace(&mut ctx.ret, Value::None);
+            let mut ev = rebuild(py);
+            if ev.instance.is_none() && matches!(inst, Value::Obj(_)) {
+                ev.instance = Some(inst);
+            }
+            Err(crate::Flow::Raise(ev))
+        }
     }
 }
 

@@ -90,6 +90,15 @@ pub struct ExecCtx {
     pub saved_pending_exc: Option<PyException>,
     /// The exception object bound by MatchExc (host reads for `as n`).
     pub matched_exc: Option<PyException>,
+    /// gh #428: the slot id h_stage_exc staged the in-flight exception
+    /// instance into (the region dispatch's exc_slot). The explicit-raise
+    /// converter chains __context__ from it — CPython holds the in-flight
+    /// exception current through the handler body / finally, and on the
+    /// JIT route the STAGED RECORD is that exception (the region
+    /// bookkeeping pops the record before the dispatch runs, so there is
+    /// no surviving region record to read at raise time). Cleared by
+    /// h_clear_exc (a completing handler pops the exception state).
+    pub staged_exc_slot: Option<u32>,
     /// stdout accumulator (h_print writes; the host drains).
     pub out: Vec<u8>,
     /// Host callbacks (see [`HostCallbacks`]).
@@ -133,6 +142,7 @@ impl ExecCtx {
             saved_exc_stack: Vec::new(),
             saved_pending_exc: None,
             matched_exc: None,
+            staged_exc_slot: None,
             out: Vec::new(),
             host,
             host_data: std::ptr::null_mut(),
@@ -322,6 +332,31 @@ pub extern "C" fn h_unaryop(ctx: &mut ExecCtx, op: i64, a: u32, dst: u32) -> Hel
 type HostContains = fn(&ap_obj::value::Value, &ap_obj::value::Value) -> Result<bool, String>;
 
 static CONTAINS_FN: std::sync::RwLock<Option<HostContains>> = std::sync::RwLock::new(None);
+
+/// gh #428: the tier-1/adaptive explicit-raise converter (host-installed,
+/// ap-run owns the impl — the chain semantics live with the interpreter's
+/// exception machinery). The helper hands the host BOTH the raised VALUE
+/// and the JIT ctx's in-flight candidate (the staged exception instance
+/// from the region dispatch, or the helper-represented pending record
+/// rebuilt as a Value is impossible here — so pending_exc rides the
+/// second argument as None and the host reads nothing for it; the staged
+/// slot covers the explicit-raise class of the bug). None = the baseline
+/// h_raise semantics (the pre-#428 behavior; tests and host binaries
+/// installed before the seam keep compiling unchanged).
+static RAISE_CTX_FN: std::sync::RwLock<
+    Option<fn(&ap_obj::value::Value, Option<ap_obj::value::Value>) -> ap_obj::value::Value>,
+> = std::sync::RwLock::new(None);
+
+/// gh #428: install the raise-chaining converter. `f` receives the raised
+/// VALUE the terminator parks plus the in-flight candidate VALUE (the
+/// staged exception instance, when one is being handled), and returns the
+/// chained instance VALUE to park instead; it must preserve the
+/// `CallOutcome::Raised` exit contract (ret = instance, status 1).
+pub fn set_raise_with_context(
+    f: Option<fn(&ap_obj::value::Value, Option<ap_obj::value::Value>) -> ap_obj::value::Value>,
+) {
+    *RAISE_CTX_FN.write().unwrap() = f;
+}
 
 /// Install the host membership reader (ap-run calls once at entry).
 pub fn set_host_contains(f: HostContains) {
@@ -585,7 +620,14 @@ pub extern "C" fn h_call(
 ) -> HelperStatus {
     match (ctx.host.call)(ctx, slot, callee, arg_start, argc, dst) {
         Ok(()) => 0,
-        Err(e) => park_exc(ctx, e),
+        Err(e) => {
+            // gh #428: jit_call's Raise arm kept the raised exception's
+            // INSTANCE in ctx.ret (the PyException channel cannot carry
+            // the chain dunders). park_exc only touches pending_exc, so
+            // the instance stays parked in ret — h_stage_exc stages it
+            // (preference arm) and the staged-slot trace names it.
+            park_exc(ctx, e)
+        }
     }
 }
 
@@ -724,13 +766,25 @@ pub extern "C" fn h_pop_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
 ///   what a bare `raise` (and the frame boundary) then propagates.
 #[export_name = "apjit_h_stage_exc"]
 pub extern "C" fn h_stage_exc(ctx: &mut ExecCtx, dst: u32) -> HelperStatus {
-    let staged = if ctx.pending_exc.is_some() {
+    // gh #428: a non-None ret is the raised exception INSTANCE the host
+    // boundary kept alive across a JIT frame boundary (jit_call's Raise
+    // arm) — it carries the chain dunders, so it stages in preference to
+    // the empty placeholder the helper-record form stages.
+    let staged = if !matches!(ctx.ret, Value::None) {
+        std::mem::replace(&mut ctx.ret, Value::None)
+    } else if ctx.pending_exc.is_some() {
         Value::None
     } else {
         std::mem::replace(&mut ctx.ret, Value::None)
     };
     ctx.ret = Value::None;
     ctx.slots[dst as usize] = staged;
+    // gh #428: record WHERE the in-flight exception instance lives — the
+    // explicit-raise converter chains __context__ from it (CPython holds
+    // the in-flight exception current through the handler body / finally;
+    // the region bookkeeping pops the record before the dispatch runs, so
+    // the staged slot is the only surviving trace of it).
+    ctx.staged_exc_slot = Some(dst);
     0
 }
 
@@ -753,6 +807,9 @@ pub extern "C" fn h_clear_exc(ctx: &mut ExecCtx) -> HelperStatus {
     ctx.pending_exc = ctx.saved_pending_exc.take();
     ctx.ret = Value::None;
     ctx.matched_exc = None;
+    // gh #428: a completing handler pops the exception state — nothing is
+    // in flight any more, so the staged-slot trace clears with it.
+    ctx.staged_exc_slot = None;
     0
 }
 
@@ -3053,6 +3110,36 @@ pub extern "C" fn h_raise(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
     // the instance in ret (a free temp-shaped slot the raise edge never
     // reads as a return value) for the host boundary to convert.
     ctx.ret = ctx.slots[v as usize].clone();
+    1
+}
+
+/// gh #428: the tier-1/adaptive boundary for explicit user raises. The
+/// baseline's h_raise parks the INSTANCE; jit_call_body converts through
+/// `exception_value_of_instance` (which reads the RAISED instance's OWN
+/// attrs, never the interpreter's in-flight latch), so the implicit
+/// `__context__` chain the tree Raise arm wires at raise time was lost on
+/// every JIT-routed raise — a finally-raise printed `__context__ = None`
+/// where CPython 3.14 chains the unwound exception. The host installs this
+/// converter (jit_hook::install_inflight_chain); codegen cannot reach the
+/// latch itself (cross-crate rule: Interpreter lives in ap-run).
+#[export_name = "apjit_raise_with_context"]
+pub extern "C" fn raise_with_context(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+    let raw = ctx.slots[v as usize].clone();
+    // gh #428: the in-flight candidate — the exception instance a region
+    // dispatch staged (the handler body / finally is running "while
+    // handling" it). Read BEFORE the converter (the slot read needs the
+    // ctx borrow; the converter gets an owned clone).
+    let in_flight = ctx
+        .staged_exc_slot
+        .and_then(|s| ctx.slots.get(s as usize))
+        .filter(|c| !matches!(c, Value::None))
+        .cloned();
+    let chained = RAISE_CTX_FN
+        .read()
+        .unwrap()
+        .map(|f| f(&raw, in_flight))
+        .unwrap_or(raw);
+    ctx.ret = chained;
     1
 }
 
