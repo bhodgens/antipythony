@@ -285,6 +285,114 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
     ap_obj::ops::repr(v)
 }
 
+/// gh #456 (PEP 585): mint the `types.GenericAlias` for a builtin `type`
+/// subscription (`dict[str, int]`, `type[int]`, …) — CPython semantics:
+/// __args__ FLATTENED (the subscript args are the elements, not the arg
+/// tuple wrapped as one element), Namespace name "GenericAlias" (CPython
+/// type(a).__name__), __parameters__ ALWAYS present (() for concrete
+/// args), and repr `dict[str, int]` (module-qualified origin via
+/// arg_type_repr; builtins stripped). Shared by the Type arm AND the
+/// UserClass arm for the builtin `type` ROOT (classes are UserClass-kind
+/// in this engine). typing.Dict and the _GenericAlias placeholders are
+/// untouched.
+pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value {
+    let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "GenericAlias");
+    let args_vec: Vec<Value> = match key {
+        Value::Tuple(tp) => tp.0.clone(),
+        one => vec![one.clone()],
+    };
+    {
+        let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = attrs.set(
+            Value::Str(PyString::new("__origin__")),
+            Value::Obj(o.clone()),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("__args__")),
+            Value::Tuple(Gc::new(Tuple(args_vec.clone()))),
+        );
+        // T1-d: typing._GenericAlias.__getitem__ needs __parameters__
+        // (TypeVar members of __args__) to compute substitutions for
+        // re-subscription (defer.py
+        // (_DeferredListResultListT = list[_DeferredListResultItemT[T]]).
+        let mut tvs: Vec<Value> = Vec::new();
+        let collect_tvs = |v: &Value, tvs: &mut Vec<Value>| {
+            if let Value::Obj(vo) = v {
+                if let Some(Value::Str(flag)) = vo
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .first()
+                    .cloned()
+                {
+                    if flag.as_str() == "__ap_typevar__" {
+                        tvs.push(v.clone());
+                    }
+                }
+            }
+        };
+        for av in &args_vec {
+            collect_tvs(av, &mut tvs);
+        }
+        let _ = attrs.set(
+            Value::Str(PyString::new("__parameters__")),
+            Value::Tuple(Gc::new(Tuple(tvs))),
+        );
+    }
+    // CPython GenericAlias.__repr__: `origin[arg, arg]` with _type_repr
+    // (module.qualname, builtins stripped). Empty args -> `list[()]`
+    // (CPython prints the empty tuple form).
+    {
+        let args_txt = args_vec
+            .iter()
+            .map(arg_type_repr)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_default()
+            .join(", ");
+        let inner = if args_vec.is_empty() {
+            "()".to_string()
+        } else {
+            args_txt
+        };
+        // Origin display: builtin interned Types (dict/list/…) strip the
+        // module; a USER-root shape (the builtin `type` here) is bare
+        // "type" in CPython too (arg_type_repr defaults module-less
+        // Type payloads to __main__, which is WRONG for the PEP 585
+        // origin — CPython reprs type[int] as 'type[int]').
+        let origin_txt = match o {
+            oo if oo.kind == ap_obj::ObjKind::Type || oo.kind == ap_obj::ObjKind::UserClass =>
+            {
+                let module = {
+                    let attrs = oo.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    match attrs.get(&Value::Str(PyString::new("__module__"))) {
+                        Some(Value::Str(s)) => Some(s.as_str().to_string()),
+                        _ => None,
+                    }
+                }
+                .or_else(|| {
+                    oo.class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|t| match t.dict.get_str("__module__") {
+                            Some(Value::Str(s)) => Some(s.as_str().to_string()),
+                            _ => None,
+                        })
+                });
+                match module {
+                    Some(m) if m != "builtins" => format!("{}.{}", m, oo.name),
+                    _ => oo.name.clone(),
+                }
+            }
+            _ => ap_obj::ops::repr(&Value::Obj(o.clone()))
+                .unwrap_or_else(|_| "object".to_string()),
+        };
+        *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(format!("{}[{}]", origin_txt, inner));
+    }
+    Value::Obj(ga)
+}
+
 /// obj[key] read.
 pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
     let k = subscript_key(key)?;
@@ -657,16 +765,26 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
         // T1-d: re-subscription of a _GenericAlias alias (list[T][int]) —
         // substitute __parameters__ with the new args (v0 identity sub).
         (Value::Obj(o), _k)
-            if o.kind == ap_obj::ObjKind::Namespace && o.name == "_GenericAlias" =>
+            if o.kind == ap_obj::ObjKind::Namespace
+                && (o.name == "_GenericAlias" || o.name == "GenericAlias") =>
         {
-            let has_params = o
+            // gh #456: PEP 585 aliases ALWAYS carry __parameters__ (empty
+            // when concrete) — only TypeVar-bearing aliases re-substitute;
+            // gate on NON-EMPTY, and keep the source alias's name (the
+            // PEP 585 mint is "GenericAlias", the placeholder legacy is
+            // "_GenericAlias").
+            let params_nonempty = o
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&Value::Str(PyString::new("__parameters__")))
-                .is_some();
-            if has_params {
-                let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
+                .map(|pv| match pv {
+                    Value::Tuple(t) => !t.0.is_empty(),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if params_nonempty {
+                let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, &o.name);
                 {
                     let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     let origin = o
@@ -703,6 +821,28 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                             }
                         }
                     }
+                    // gh #456: the substituted alias reprs like a fresh
+                    // mint (list[T][int] -> `list[int]` in CPython) —
+                    // re-park repr_text from the new args (the source
+                    // alias's parked repr still names the TypeVars).
+                    // Built BEFORE new_args moves into the attrs write.
+                    let substituted_repr = o
+                        .repr_text
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .and_then(|txt| {
+                            txt.find('[').map(|pos| {
+                                let origin = txt[..pos].to_string();
+                                let args_txt = new_args
+                                    .iter()
+                                    .map(arg_type_repr)
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .unwrap_or_default()
+                                    .join(", ");
+                                format!("{}[{}]", origin, args_txt)
+                            })
+                        });
                     let _ = attrs.set(
                         Value::Str(PyString::new("__args__")),
                         Value::Tuple(Gc::new(Tuple(new_args))),
@@ -712,15 +852,21 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                         Value::Str(PyString::new("__parameters__")),
                         Value::Tuple(Gc::new(Tuple(Vec::new()))),
                     );
+                    if let Some(txt) = substituted_repr {
+                        *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
+                    }
                 }
                 return Ok(Value::Obj(ga));
             }
-            // No __parameters__ (fully-substituted alias): v0 inert —
-            // return a fresh alias carrying the same origin/args.
-            let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
+            // No non-empty __parameters__ (fully-substituted / concrete
+            // alias): v0 inert — return a fresh alias carrying the same
+            // origin/args (gh #456: keep the source name and carry
+            // __parameters__ + the parked repr so dict[str,int][int]-style
+            // re-subscription stays CPython-flat in shape).
+            let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, &o.name);
             {
                 let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                for src_key in ["__origin__", "__args__"] {
+                for src_key in ["__origin__", "__args__", "__parameters__"] {
                     if let Some(vv) = o
                         .attrs
                         .lock()
@@ -731,49 +877,25 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                 }
             }
+            // gh #456: carry the source alias's parked repr so the inert
+            // re-subscription product still renders (oracle raises
+            // "not a generic class" here; ours stays v0-inert, but the
+            // GENERIC-OBJECT repr must not leak back).
+            if let Some(txt) = o
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
+            }
             Ok(Value::Obj(ga))
         }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::Type => {
-            let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
-            {
-                let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = attrs.set(
-                    Value::Str(PyString::new("__origin__")),
-                    Value::Obj(o.clone()),
-                );
-                let _ = attrs.set(
-                    Value::Str(PyString::new("__args__")),
-                    Value::Tuple(Gc::new(Tuple(vec![key.clone()]))),
-                );
-                // T1-d: typing._GenericAlias.__getitem__ needs
-                // __parameters__ (TypeVar members of __args__) to compute
-                // substitutions for re-subscription (defer.py
-                // (_DeferredListResultListT = list[_DeferredListResultItemT[T]]).
-                let mut tvs: Vec<Value> = Vec::new();
-                let collect_tvs = |v: &Value, tvs: &mut Vec<Value>| {
-                    if let Value::Obj(vo) = v {
-                        if let Some(Value::Str(flag)) = vo
-                            .slice_parts
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .first()
-                            .cloned()
-                        {
-                            if flag.as_str() == "__ap_typevar__" {
-                                tvs.push(v.clone());
-                            }
-                        }
-                    }
-                };
-                collect_tvs(key, &mut tvs);
-                if !tvs.is_empty() {
-                    let _ = attrs.set(
-                        Value::Str(PyString::new("__parameters__")),
-                        Value::Tuple(Gc::new(Tuple(tvs))),
-                    );
-                }
-            }
-            Ok(Value::Obj(ga))
+            // gh #456 (PEP 585): the builtin `type.__getitem__` mint —
+            // shared helper (the UserClass arm routes the builtin `type`
+            // ROOT through it too).
+            Ok(mint_pep585_alias(o, key))
         }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::UserClass => {
             // 02.03b: metaclass __getitem__ (enum: Color["GREEN"]).
@@ -798,6 +920,23 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 &[obj.clone(), key.clone()],
                             );
                         }
+                    }
+                }
+                // gh #456: the builtin `type` ROOT is a UserClass-kind
+                // value in this engine — CPython type[int] is a real
+                // GenericAlias, not the inert placeholder. Gate on the
+                // ROOT identity (metaclass of `type` is `type` itself)
+                // so a user-defined `class type:` keeps the placeholder.
+                if o.name == "type" {
+                    let meta_is_self = t
+                        .metaclass
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|m| std::ptr::eq(m, &t) || m.name == "type")
+                        .unwrap_or(true);
+                    if meta_is_self {
+                        return Ok(mint_pep585_alias(o, key));
                     }
                 }
                 // T1 (scrapy fix pass): __class_getitem__ (PEP 560) —
