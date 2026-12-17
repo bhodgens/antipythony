@@ -31471,8 +31471,26 @@ pub fn call_native(
         "weakref" => crate::gcsupport::call_weakref(fname, args, kwargs),
         "weakref.finalize" => crate::gcsupport::call_weakref_finalize(args, kwargs),
         // 10.02: registered C-extension modules (PyModule_AddFunctions
-        // route) dispatch through the ap-ce bridge.
-        _ => crate::ce_bridge::call_ce_module_fn(mod_name, fname, args),
+        // route) dispatch through the ap-ce bridge. gh #454 (restore of
+        // e4914d55, lost in fa6093c7 revert collateral): Python kwargs
+        // ride a TRAILING dict positional (the bridge contract; C reads
+        // it via the kwd_dict helper). Scoped like the original landing:
+        // only the pydantic seam rows consume the trailing dict, so
+        // other ce modules keep their current (kwargs-less) shape.
+        _ => {
+            let call_args: Vec<Value> = if mod_name.contains("pydantic") && !kwargs.is_empty() {
+                let mut v2 = args.to_vec();
+                let d = PyDict::new();
+                for (k, val) in kwargs {
+                    let _ = d.set(Value::Str(PyString::new(k.clone())), val.clone());
+                }
+                v2.push(Value::Dict(d));
+                v2
+            } else {
+                args.to_vec()
+            };
+            crate::ce_bridge::call_ce_module_fn(mod_name, fname, &call_args)
+        }
     }
 }
 
