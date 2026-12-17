@@ -150,10 +150,11 @@ byte-exact battery covering regression.
 | 439-survey | COMPLETE (retitled #439) | 551dfe72 | S2-CORE BAND LANDED; residual slices A bf_getbuffer slots / B N-D / C tokens; real head wall -> #444 (PyInit multiphase) |
 | 01-verify-s2 | COMPLETE (closed #437) | a94d63f2 | S2 pure-py GREEN end-to-end on trunk; probe-.so residual -> #438 |
 | 02-staging-pure | COMPLETE (branch) | dab15f07 -> c0e3d4dc merged | gates 13/0 + 60/0 run first-hand by orchestrator; close #440 at main-merge |
-| 03-pc-shim-import | IN_PROGRESS | - | wave-1 lane A = stages 0+1 only; stage 2 folds into leaf 04 |
+| 03-pc-shim-import | COMPLETE (branch) | 79f4e86d -> 2ee57fb9 | stage0 pin + nested shim landed; E2E gated by NEW gh #450 (set\|=frozenset rebind) - sl-ior lane running |
 | 04-pc-shim-validator | PENDING | - | stage 2+3 per enum build order |
-| 05-t4-gate | IN_PROGRESS | - | prep landed (13a200c5); head wall moved to W7 -> gh #447, impl lane sl-w7 running; leaf 05 gate re-dispatch after 447+438 |
-| NEW: 447-w7 | IN_PROGRESS | - | importlib off-by-one fix lane /Volumes/tmp/apwt/sl-w7 (pins + levels matrix) |
+| 05-t4-gate | IN_PROGRESS | - | prep landed (13a200c5); W7 FIXED+merged (29d2c2b9); gate re-run now unblocked past S1/S3, next stop = pure-init wall -> sl-ior/#450 |
+| NEW: 447-w7 | COMPLETE (branch) | sl-w7 tip -> 29d2c2b9 | landed + evidence comment; closes at main-merge |
+| NEW: 450-set-ior | IN_PROGRESS | - | sl-ior lane /Volumes/tmp/apwt/sl-ior (fix + truth-table pins + #438 stage-1 E2E) |
 | 06-traceback-attr | QUEUED | - | wave 2 (ap-run build lane) |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
 | NEW: 448-numpyband | PENDING | - | numpy legacy-wrap band crash lane (R52-class, word-offset re-derivation) - now T5 head after #447 |
