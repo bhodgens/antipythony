@@ -5062,6 +5062,15 @@ fn class_attr_get(
                     return Ok(Value::Str(PyString::new("collections.abc")));
                 }
             }
+            // gh #434: the process-global object/type ROOT handles (classes.rs
+            // object_class/type_class) carry NO dict __module__ — the old
+            // fall-through answered the __main__ default and every MRO tuple
+            // that embeds the root rendered `<class '__main__.object'>`
+            // (mro-i/mro-e pins, binascii.Incomplete et al). CPython: the
+            // root is a builtins type (`object.__module__ == 'builtins'`).
+            if t.name == "object" || t.name == "type" {
+                return Ok(Value::Str(PyString::new("builtins")));
+            }
             return Ok(t
                 .dict
                 .get(&Value::Str(PyString::new("__module__")))
