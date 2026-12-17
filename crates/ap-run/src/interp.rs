@@ -19060,6 +19060,12 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                         if m != "builtins" {
                             disp = format!("{}.{}", m, o.name);
                         }
+                    } else if o.name == "object" || o.name == "type" {
+                        // gh #434: the process-global object/type roots carry
+                        // NO dict __module__ (nothing ever stamps it) — the
+                        // dynamic-class default below rendered
+                        // <class '__main__.object'> into every MRO tuple.
+                        // CPython: the roots are builtins (bare).
                     } else {
                         // No payload __module__ (dynamic class): CPython's
                         // heap-type default is the __main__ qualifier.
