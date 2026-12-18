@@ -937,12 +937,15 @@ apx_PyObject *apx_PyExc_BufferError(void);
    SAME names in apx_cpython_compat.h so one source compiles both ways. */
 static inline int apx_iter_next_impl(PyObject *it, PyObject **out) {
     /* This header's PyIter_NextItem stores has_next in the out-slot;
-       fetch the item via the return and mirror CPython's (item, rc)
-       contract for the diff driver: rc==0 (has_next==1), *out = item. */
+       fetch the item via the return and mirror CPython 3.14's rc contract
+       for the diff driver: rc==1 with an item, rc==0 on exhaustion
+       (probed live: r=1,1,0). gh #475 (pydantic_diff X3/X5/X7 rows): the
+       previous (0=item, 1=done) mapping was INVERTED vs the oracle — the
+       pins X3 0 / X5 0 / X7 "1 1" are the CPython rc values. */
     int has = 0;
     PyObject *v = PyIter_NextItem(it, &has);
     *out = v;
-    return has == 1 ? 0 : 1;
+    return has == 1 ? 1 : 0;
 }
 #define apx_iter_next(it, out)   apx_iter_next_impl((it), (out))
 #define apx_unicode_maxchar()    PyUnicode_FromString("") /* maxchar token */

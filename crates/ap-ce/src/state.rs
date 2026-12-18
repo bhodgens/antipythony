@@ -2551,6 +2551,42 @@ pub fn is_type_token(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
+/// gh #475 (battery leg pydantic_diff) — the TYPE-TOKEN NAME registry:
+/// the `apx_type!` accessor tokens are Str handles whose payload IS the
+/// type name (the W4 token type_name family), but PyType_GetName can only
+/// prove a handle IS a token through a registry, not through the Str
+/// payload alone (an ordinary string handle would otherwise answer its
+/// text as a type name). note_type_token_name records the (address, name)
+/// pair at every apx_type! mint; PyType_GetName / PyCallable_Check /
+/// PyType_GenericAlloc consult it. Kept SEPARATE from `type_tokens` (the
+/// errtb/buffer shape set): adding the 15 builtin tokens there would flip
+/// unrelated is_type_token arms — this registry is name-answer only.
+pub fn type_token_names(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, &'static str>> {
+    static N: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, &'static str>>,
+    > = std::sync::OnceLock::new();
+    N.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Register a minted `_Type` token handle under its CPython type name.
+pub fn note_type_token_name(addr: usize, name: &'static str) {
+    type_token_names()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr, name);
+}
+
+/// The registered name of a minted `_Type` token (None for every other
+/// handle shape).
+pub fn type_token_name(addr: usize) -> Option<&'static str> {
+    type_token_names()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&addr)
+        .copied()
+}
+
 /// True iff `h` was minted by this runtime (a genuine CeObject pointer).
 pub fn is_minted(h: CeHandle) -> bool {
     minted_handles()

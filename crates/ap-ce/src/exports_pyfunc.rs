@@ -410,7 +410,11 @@ fn leak_cstr(s: &str) -> *const std::ffi::c_char {
 pub fn mint_layout_pycfunc(
     name: &str,
     flags: i32,
-    meth: crate::ffi_types::PyCFunctionRaw,
+    // gh #475 (pydantic_diff X9 row): CPython 3.14's PyCFunction_NewEx /
+    // PyCMethod_New BUILD the method object even with a NULL ml_meth (it
+    // faults only at CALL time); the def is copied into a leaked
+    // runtime-owned RawMethodDef, so Option mirrors the ABI field exactly.
+    meth: Option<crate::ffi_types::PyCFunctionRaw>,
     self_: *mut c_void,
     meth_index: usize,
 ) -> *mut c_void {
@@ -419,7 +423,7 @@ pub fn mint_layout_pycfunc(
     // assigns; free(NULL) is a defined no-op).
     let def: &'static mut RawMethodDef = Box::leak(Box::new(RawMethodDef {
         ml_name: leak_cstr(name),
-        ml_meth: Some(meth),
+        ml_meth: meth,
         ml_flags: flags,
         _pad: 0,
         ml_doc: std::ptr::null(),
@@ -655,7 +659,7 @@ pub fn mint_pycfunc_block_for(module: &str, name: &str) -> CeHandle {
     let block = mint_layout_pycfunc(
         name,
         1, /* METH_VARARGS */
-        foreign_fn_noop,
+        Some(foreign_fn_noop),
         donor,
         usize::MAX,
     );
