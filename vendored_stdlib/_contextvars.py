@@ -8,10 +8,18 @@
 # "'NoneType' object has no attribute 'rounding'". get(default) also must
 # distinguish "default given" from "default=None" — CPython returns the
 # CALLER's default verbatim, including None.
+#
+# gh #482: the CONSTRUCTOR side of the same distinction. default=None in the
+# signature conflated "no default supplied" with "explicit default=None":
+# ContextVar('x', default=None).get() wrongly raised LookupError (live
+# CPython 3.14.7 returns None). _MISSING is the sentinel CPython uses; an
+# unset var raises LookupError only when no default was supplied.
+
+_MISSING = object()
 
 
 class ContextVar:
-    def __init__(self, name, default=None):
+    def __init__(self, name, default=_MISSING):
         self._name = name
         self._default = default
         self._value = default
@@ -30,7 +38,7 @@ class ContextVar:
             return self._value
         if args:
             return args[0]
-        if self._set is False and self._default is not None:
+        if self._default is not _MISSING:
             return self._default
         raise LookupError(f"no context value set for {self._name!r}")
 
