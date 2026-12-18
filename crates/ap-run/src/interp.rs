@@ -23194,6 +23194,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             {
                 "builtin_function_or_method"
             }
+            // gh #496: W110-5 real coroutine/async_generator objects are
+            // Namespace payloads — x.__class__ must answer the interned
+            // CPython class face (CPython: coro.__class__ is
+            // types.CoroutineType; the object.type_name() flattening
+            // degenerated it to <class 'object'>, splitting __class__ from
+            // type(c) and poisoning every `x.__class__.__name__` probe
+            // along the anyio TaskStatus path).
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Namespace
+                    && matches!(o.name.as_str(), "coroutine" | "async_generator") =>
+            {
+                o.name.as_str()
+            }
             other => other.type_name(),
         };
         let interp = interp;
@@ -23211,6 +23224,8 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         if matches!(
             tname,
             "dict_keys" | "dict_values" | "dict_items" | "function" | "method"
+                // gh #496: coroutine/async_generator protocol-dict faces.
+                | "coroutine" | "async_generator"
         ) {
             return Ok(Some(crate::builtins::interned_type(&interp, tname)));
         }
