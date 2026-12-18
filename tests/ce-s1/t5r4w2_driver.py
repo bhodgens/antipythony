@@ -18,4 +18,5 @@ print(w.probe9())
 def q(a=3):
     pass
 print(w.probe10(q))
+print(w.probe11())
 print("DONE")
