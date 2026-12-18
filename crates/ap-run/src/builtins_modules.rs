@@ -11073,6 +11073,45 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 l.clear();
                 Ok(Value::None)
             }
+            // gh #497 (T4): deque.remove(value) — first matching item,
+            // ValueError miss (CPython text: 'X is not in deque'); the
+            // comparison rides py_eq like deque.index above.
+            "deque.remove" => {
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let target = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "remove() requires exactly one argument"))?;
+                let (items, _) = deque_state(recv)?;
+                let mut hit = None;
+                for (idx, x) in items.iter().enumerate() {
+                    if py_eq(x, target) {
+                        hit = Some(idx);
+                        break;
+                    }
+                }
+                match hit {
+                    Some(idx) => {
+                        let l = deque_items_list(recv)
+                            .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                        l.remove_at(idx);
+                        Ok(Value::None)
+                    }
+                    None => Err(raise("ValueError", "deque.remove(x): x not in deque")),
+                }
+            }
+            "deque.count" => {
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let target = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "count() requires exactly one argument"))?;
+                let (items, _) = deque_state(recv)?;
+                let n = items.iter().filter(|x| py_eq(x, target)).count();
+                Ok(i(n as i64))
+            }
             "deque.__iter__" => {
                 let recv = args
                     .first()
@@ -21747,21 +21786,25 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     let interp = current_interp().ok_or_else(|| {
                         raise("SystemError", "_random method outside an interpreter")
                     })?;
-                    let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-                    let n = st.len();
-                    // builtin_super's zero-arg shape: skip one __plain_fn__
-                    // sentinel when a real method ctx sits beneath.
-                    let ctx = match st.last() {
-                        Some((t, _, _))
-                            if t.name == "__plain_fn__" && t.qualname == "__mcap__" && n >= 2 =>
-                        {
-                            Some(&st[n - 2])
+                    let ctx = interp.with_super_stack(|st| {
+                        let n = st.len();
+                        // builtin_super's zero-arg shape: skip one
+                        // __plain_fn__ sentinel when a real method ctx
+                        // sits beneath. Clone (cheap) inside the borrow.
+                        match st.last() {
+                            Some((t, _, _))
+                                if t.name == "__plain_fn__"
+                                    && t.qualname == "__mcap__"
+                                    && n >= 2 =>
+                            {
+                                Some(st[n - 2].clone())
+                            }
+                            Some(other) => Some(other.clone()),
+                            None => None,
                         }
-                        Some(other) => Some(other),
-                        None => None,
-                    };
+                    });
                     let obj = ctx
-                        .map(|(_, obj, _)| obj.clone())
+                        .map(|(_, obj, _)| obj)
                         .ok_or_else(|| {
                             raise(
                                 "TypeError",
@@ -33261,7 +33304,12 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     }
                     let mname = match name {
                         "append" | "appendleft" | "pop" | "popleft" | "extend" | "clear"
-                        | "rotate" | "index" | "__iter__" => {
+                        | "rotate" | "index" | "__iter__"
+                        // gh #497 (T4): anyio's WorkerThread.stop does
+                        // idle_workers.remove(self) — deque.remove was
+                        // missing from the surface AND the dispatch.
+                        | "remove" | "count" =>
+                        {
                             format!("collections.deque.{name}")
                         }
                         _ => return None,

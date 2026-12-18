@@ -4434,11 +4434,7 @@ pub fn store_name(
                             // bound-method dispatch does.
                             let owner_t = t.lookup_with_owner("__setitem__").map(|(_, ow)| ow);
                             if let Some(ow) = &owner_t {
-                                *interp
-                                    .pending_super_ctx
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner()) =
-                                    Some((ow.clone(), inst.clone(), false));
+                                interp.set_pending_super(((ow.clone(), inst.clone(), false)));
                             }
                             call_value(
                                 &interp,
@@ -5282,11 +5278,7 @@ pub(crate) fn eval_expr(
                                         if matches!(&sf,
                                             Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function)
                                         {
-                                            *interp
-                                                .pending_super_ctx
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner()) =
-                                                Some((owner, recv.clone(), true));
+                                            interp.set_pending_super(((owner, recv.clone(), true)));
                                         }
                                     }
                                 }
@@ -13724,7 +13716,19 @@ fn call_value_inner_impl(
                         return Ok(crate::gcsupport::weakref_call(o));
                     }
                     // __call__ protocol (S-03-23): type lookup, not instance.
-                    if let Some((cf, _)) = crate::classes::special_lookup(interp, f, "__call__") {
+                    // gh #497: stage the zero-arg-super ctx like bound-method
+                    // dispatch does — CPython's b(1) runs type(b).__call__(b)
+                    // in a frame carrying the __class__ cell, so a bare
+                    // super() inside a user __call__ resolves (fastapi's
+                    // `app=super().__call__` at applications.py:1230 died
+                    // with 'object' has no attribute '__call__' because the
+                    // raw-function route here left super() contextless).
+                    if let Some((cf, cowner)) =
+                        crate::classes::special_lookup(interp, f, "__call__")
+                    {
+                        if matches!(&cf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
+                            interp.set_pending_super((cowner, f.clone(), false));
+                        }
                         let mut full = vec![f.clone()];
                         full.extend_from_slice(args);
                         return call_value(interp, caller, &cf, &full, kwargs);
@@ -13850,10 +13854,7 @@ fn call_value_inner_impl(
                         // classmethod receivers carry the class itself. Staged:
                         // call_function's sentinel lands first, ctx above it.
                         let is_cls = matches!(recv, Value::Obj(ref ro) if ro.kind == ap_obj::ObjKind::UserClass);
-                        *interp
-                            .pending_super_ctx
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner()) = Some((owner_t, recv, is_cls));
+                        interp.set_pending_super(((owner_t, recv, is_cls)));
                         return call_value(interp, caller, &func, &full, kwargs);
                     }
                     call_value(interp, caller, &func, &full, kwargs)
@@ -15149,12 +15150,7 @@ pub(crate) fn call_function(
         // — zero-arg super() inside `async def ... yield` methods (scrapy
         // DepthMiddleware.process_spider_output_async) resolves against the
         // fiber's resume-time stack, NOT the driver's.
-        let super_ctx = interp
-            // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
-            .pending_super_ctx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let super_ctx = interp.take_pending_super();
         interp
             .generators
             .lock()
@@ -15211,12 +15207,7 @@ pub(crate) fn call_function(
     // -> routing.py:2714 `super(): no arguments`). The ctx now rides a
     // local across the bind, immune to re-entrancy; the push below still
     // lands it above this call's sentinel exactly as before.
-    let pushed_plain_ctx = interp
-        // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
-        .pending_super_ctx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    let pushed_plain_ctx = interp.take_pending_super();
 
     let (locals, my_cells, free_cells) =
         bind_params(interp, &entry, &def, o, lambda_body.is_some(), args, kwargs)?;
@@ -15310,17 +15301,9 @@ pub(crate) fn call_function(
     } else {
         interp.plain_super_ctx.0.clone()
     };
-    interp
-        .super_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push((plain_sentinel, Value::None, false));
+    interp.super_push((plain_sentinel, Value::None, false));
     if let Some(ctx) = pushed_plain_ctx.clone() {
-        interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(ctx);
+        interp.super_push(ctx);
     }
     // instantiate() (or a staging arm) may have staged a context for THIS
     // call AFTER the early take — e.g. between bind_params and here. It
@@ -15332,18 +15315,10 @@ pub(crate) fn call_function(
     // call, and the yield-lambda early return below leaked the whole set).
     // 02.09b P7: Mutex take (the staged ctx is THIS call's own — no race).
     let staged_extra = {
-        let staged = interp
-            .pending_super_ctx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let staged = interp.take_pending_super();
         match staged {
             Some(ctx) => {
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(ctx);
+                interp.super_push(ctx);
                 true
             }
             None => false,
@@ -15370,14 +15345,13 @@ pub(crate) fn call_function(
             // normal exit pops, so drop them here (an un-popped sentinel
             // shifted every later builtin_super skip-one-sentinel peek).
             {
-                let mut st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
                 if staged_extra {
-                    st.pop();
+                    interp.super_pop();
                 }
                 if pushed_plain_ctx.is_some() {
-                    st.pop();
+                    interp.super_pop();
                 }
-                st.pop();
+                interp.super_pop();
             }
             return start_generator(interp, entry, o, args, kwargs);
         }
@@ -15464,31 +15438,15 @@ pub(crate) fn call_function(
     // pushed ABOVE the taken ctx, which sits above the sentinel.
     if staged_extra {
         // The staged context sits above the taken ctx/sentinel pair.
-        interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop();
+        interp.super_pop();
     }
     if pushed_plain_ctx.is_some() {
         // The staged __new__/__init__ context sits above the sentinel.
-        interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop();
+        interp.super_pop();
     }
-    interp
-        .super_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pop();
+    interp.super_pop();
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
-        let depth = interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len();
+        let depth = interp.super_len();
         let fname = def.name.as_str();
         eprintln!("SUPER-RET {} depth={}", fname, depth);
     }
@@ -16276,12 +16234,7 @@ fn start_generator(
     // call_value; a GENERATOR function returns here without the sentinel
     // path ever consuming it. Take it for the fiber (zero-arg super()
     // inside a sync generator method, e.g. DepthMiddleware).
-    let super_ctx = interp
-        // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
-        .pending_super_ctx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    let super_ctx = interp.take_pending_super();
     interp
         .generators
         .lock()
@@ -19359,10 +19312,7 @@ fn user_repr(interp: &Arc<Interpreter>, v: &Value, which: &str) -> Result<Option
             // bodies with super() died with "super(): no arguments". Stage
             // (defining class, receiver) like the method-call path does.
             if matches!(&f, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
-                *interp
-                    .pending_super_ctx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some((owner, v.clone(), false));
+                interp.set_pending_super(((owner, v.clone(), false)));
             }
             let r = call_value(
                 interp,
@@ -21334,11 +21284,7 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                             // the raw-function call (BoundMethod staging
                             // never runs for this shape).
                             let owner_v = crate::classes::class_value_for_public(&owner);
-                            *interp
-                                .pending_super_ctx
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) =
-                                Some((owner, t.clone(), true));
+                            interp.set_pending_super(((owner, t.clone(), true)));
                             let _ = owner_v;
                             let r = call_value(
                                 interp,
@@ -21347,10 +21293,7 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                                 &[t.clone(), v.clone()],
                                 &[],
                             );
-                            *interp
-                                .pending_super_ctx
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) = None;
+                            interp.clear_pending_super();
                             return r.map(|r| Value::Bool(r.is_truthy()));
                         }
                     }
@@ -21952,9 +21895,8 @@ fn builtin_super(
             // beneath — the pure plain-fn case (c021) has nothing
             // beneath, so zero-arg super() still errors there.
             let ctx = {
-                let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-                let n = st.len();
-                let top = st.last().cloned();
+                let n = interp.super_len();
+                let top = interp.with_super_stack(|st| st.last().cloned());
                 match top {
                     // Skip the sentinel only for a METHOD-CAPABLE frame
                     // (first param self/cls, marked at push). A nested
@@ -21965,7 +21907,7 @@ fn builtin_super(
                     Some(t)
                         if t.0.name == "__plain_fn__" && t.0.qualname == "__mcap__" && n >= 2 =>
                     {
-                        let below = st[n - 2].clone();
+                        let below = interp.with_super_stack(|st| st[n - 2].clone());
                         if below.0.name != "__plain_fn__" {
                             Some(below)
                         } else {
@@ -21979,20 +21921,21 @@ fn builtin_super(
             match ctx {
                 None => {
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
-                        let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-                        let depth = st.len();
-                        let pend = interp
-                            .pending_super_ctx
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .is_some();
-                        let tops: Vec<String> = st
-                            .iter()
-                            .rev()
-                            .take(6)
-                            .map(|(t, _, c)| format!("{}{}:{}|", t.name, t.qualname, c))
-                            .collect();
-                        drop(st);
+                        let depth = interp.super_len();
+                        let taken = interp.take_pending_super();
+                        let pend = taken.is_some();
+                        if let Some(p) = taken {
+                            interp.set_pending_super(p);
+                        }
+                        let tops: Vec<String> = {
+                            let mut v = Vec::new();
+                            interp.with_super_stack(|st| {
+                                for (t, _, c) in st.iter().rev().take(6) {
+                                    v.push(format!("{}{}:{}|", t.name, t.qualname, c));
+                                }
+                            });
+                            v
+                        };
                         eprintln!(
                             "SUPER-NOCTX super_stack={} pending_some={} tops={}",
                             depth,
@@ -25054,11 +24997,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                             // (call_function's pushed-ctx pop
                                             // balances it).
                                             let recv = crate::classes::class_value_for_public(cls);
-                                            *interp
-                                                .pending_super_ctx
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner()) =
-                                                Some((cls.clone(), recv, true));
+                                            interp.set_pending_super(((cls.clone(), recv, true)));
                                             return Ok(Some(entry.clone()));
                                         }
                                     }
@@ -25153,11 +25092,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                         // Stage the defining-class ctx (see
                                         // the metaclass-chain arm above).
                                         let recv = crate::classes::class_value_for_public(cls);
-                                        *interp
-                                            .pending_super_ctx
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner()) =
-                                            Some((cls.clone(), recv, true));
+                                        interp.set_pending_super(((cls.clone(), recv, true)));
                                         return Ok(Some(entry.clone()));
                                     }
                                 }
@@ -25202,6 +25137,26 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     }
                                     _ => {}
                                 }
+                            }
+                        }
+                        // gh #497: a seeded Thread-base surface marker
+                        // ("__ap_threading__.start|run|join|ThreadInit")
+                        // reached through super() must bind to the SUBJECT
+                        // (CPython: super().__init__ is the base method
+                        // bound to self) — raw BuiltinFn would call with no
+                        // receiver and the thread state could never park.
+                        if let Value::Obj(eo) = &entry {
+                            if eo.kind == ap_obj::ObjKind::BuiltinFn
+                                && eo.name.starts_with("__ap_threading__.")
+                            {
+                                let bm = ap_obj::PyObject::with_self(
+                                    ap_obj::ObjKind::BoundMethod,
+                                    name.to_string(),
+                                    subject.clone(),
+                                );
+                                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(entry.clone());
+                                return Ok(Some(Value::Obj(bm)));
                             }
                         }
                         return Ok(Some(entry));

@@ -1206,11 +1206,7 @@ pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
     // imbalance is detectable by count alone, and the restore is a truncate
     // back to the recorded depth (the entries below it are the caller's own,
     // still live and unmutated — nothing writes through the stack).
-    let saved_super_len = interp
-        .super_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .len();
+    let saved_super_len = interp.super_len();
     let _super_guard = SuperStackGuard {
         interp: std::sync::Arc::downgrade(interp),
         saved: saved_super_len,
@@ -1288,10 +1284,7 @@ struct SuperStackGuard {
 impl Drop for SuperStackGuard {
     fn drop(&mut self) {
         if let Some(rc) = self.interp.upgrade() {
-            let mut st = rc.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-            if st.len() != self.saved {
-                st.truncate(self.saved);
-            }
+            rc.super_truncate(self.saved);
         }
     }
 }
