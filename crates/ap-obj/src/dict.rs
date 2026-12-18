@@ -3549,12 +3549,21 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
             }
         }
         (Value::List(x), Value::List(y)) => {
+            // gh #492 lock-discipline: CPython list richcompare identity
+            // short-circuits (v == w -> True) BEFORE elementwise recursion;
+            // we lacked it, so `l == l` on a self-referential list recursed
+            // into the same items Mutex -> same-thread deadlock.
+            if std::sync::Arc::ptr_eq(x, y) {
+                return true;
+            }
             let (x, y) = (&**x, &**y);
-            x.len() == y.len()
-                && x.items()
-                    .iter()
-                    .zip(y.items().iter())
-                    .all(|(a, b)| values_eq(a, b))
+            // Snapshot the element vectors UNDER each items lock, then
+            // release the guards before recursing (the 02.09c ItemsRef
+            // guard spans the whole `.all(...)` — held across reentry, the
+            // same mutex-across-accessor class as the gh #468 descr fix).
+            let xs = x.items().to_vec();
+            let ys = y.items().to_vec();
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(a, b)| values_eq(a, b))
         }
         (Value::Tuple(x), Value::Tuple(y)) => {
             x.len() == y.len() && x.0.iter().zip(y.0.iter()).all(|(a, b)| values_eq(a, b))
@@ -3572,7 +3581,8 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                 .get_str("<values>")
             {
                 Some(Value::List(l)) => {
-                    let items = l.items();
+                    // gh #492 lock-discipline: snapshot before recursing.
+                    let items = l.items().to_vec();
                     items.len() == t.0.len()
                         && items.iter().zip(t.0.iter()).all(|(a, b)| values_eq(a, b))
                 }
@@ -4036,7 +4046,16 @@ pub fn values_cmp(a: &Value, b: &Value) -> Result<std::cmp::Ordering, PyExceptio
         }
         (Value::Bytes(x), Value::Bytes(y)) => Ok((**x).cmp(&**y)),
         (Value::List(x), Value::List(y)) => {
-            let (xi, yi) = (x.items(), y.items());
+            // gh #492 lock-discipline: same class as values_eq — CPython
+            // list comparison identity/memo short-circuits cycles (oracle:
+            // `l < l` on a self-referential list returns False, no lock
+            // reentry); snapshot both storages and drop the ItemsRef
+            // guards before recursing into seq_cmp.
+            if std::sync::Arc::ptr_eq(x, y) {
+                return Ok(std::cmp::Ordering::Equal);
+            }
+            let xi = x.items().to_vec();
+            let yi = y.items().to_vec();
             seq_cmp(&xi, &yi)
         }
         (Value::Tuple(x), Value::Tuple(y)) => seq_cmp(&x.0, &y.0),
