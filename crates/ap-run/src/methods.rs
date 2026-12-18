@@ -1087,11 +1087,11 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                     arms.push(v);
                 }
-                return Ok(crate::interp::make_union_pub(
+                return crate::interp::make_union_pub(
                     ap_obj::ObjKind::Namespace,
                     "_Union",
                     arms,
-                ));
+                );
             }
             let g = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing._GenericAlias");
             *g.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =

@@ -7073,7 +7073,7 @@ fn other_display_name(o: &ap_obj::PyObject) -> String {
 /// (`Union[int, int]` -> int, `Union['X']` -> ForwardRef('X')); while a
 /// BARE `'X' | int` still TypeErrors (the str arm only joins when a union
 /// operand is already present — handled by the is_union flatten path).
-pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
+pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> EResult {
     // 1. str -> ForwardRef (typing._make_forward_ref posture; the factory
     // is lazy-resolved once per build and only when a str arm exists — the
     // common all-types path pays nothing and never re-enters the importer).
@@ -7094,26 +7094,65 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
     }
     // 2. dedup-by-== (CPython Union constructor semantics: `Union[int,
     // 'X', int]` -> (int, ForwardRef('X'))). Python-level == so vendored
-    // ForwardRef.__eq__ governs the forward-ref rows. None stays Value::None
-    // in the arms (isinstance posture); it only normalizes for __args__.
+    // ForwardRef.__eq__ governs the forward-ref rows.
+    //
+    // gh #484: CPython's _type_check converts None -> NoneType BEFORE the
+    // collapse decision, so `Union[None]` collapses to the NoneType CLASS
+    // (repr `<class 'NoneType'>`, `type(...) is type`), never the raw
+    // value. Normalize every None arm to the interned NoneType Type face
+    // at ENTRY — both the collapse and the marker then carry the type
+    // face, and the __args__ mapping below is a no-op for those arms.
+    // Downstream union-arm consumers (isinstance/issubclass walks in
+    // interp.rs/classes.rs) already recognize a NoneType Type-object arm
+    // and match Value::None subjects against it (the 02.08f posture).
+    //
+    // gh #485: the dedup compare must PROPAGATE a member __eq__ raise
+    // (CPython: `Union[int, Weird()]` with a raising __eq__ exits with
+    // that exception — measured 3.14.7, .scratch/oracleA.py). The old
+    // `.unwrap_or(false)` actively discarded the Flow, which both built a
+    // union the oracle rejects and risked stranding engine error state.
+    // make_union_pub now returns EResult and every arm of the dedup walk
+    // returns the Err through.
     let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
+    if args.iter().any(|v| matches!(v, Value::None)) {
+        if let Some(i) = &interp {
+            let nt = crate::builtins::interned_type(i, "NoneType");
+            for v in args.iter_mut() {
+                if matches!(v, Value::None) {
+                    *v = nt.clone();
+                }
+            }
+        }
+    }
     // gh #467: a lone arg collapses immediately — CPython `Union['X']` IS
     // the ForwardRef (type name 'ForwardRef', __forward_arg__ readable),
     // not a one-armed marker (the len>1 gate below would never see it).
+    // gh #484: with the entry normalization above, `Union[None]` now
+    // collapses to the NoneType CLASS exactly like `Union[int]` -> int.
     if args.len() == 1 {
-        return args.pop().unwrap();
+        return Ok(args.pop().unwrap());
     }
     if args.len() > 1 {
         let mut unique: Vec<Value> = Vec::with_capacity(args.len());
         for v in args.drain(..) {
-            let dup = unique.iter().any(|u| match (&interp, u, &v) {
-                (Some(_), Value::Obj(a), Value::Obj(b)) if std::ptr::eq(&**a, &**b) => true,
-                (Some(i), _, _) => {
-                    crate::interp::compare_values_pub(i, u, ap_ir::expr::CmpOp::Eq, &v)
-                        .unwrap_or(false)
+            // Sequential walk (was `.any(|u| ...unwrap_or(false))`): the
+            // first EQUAL earlier arm marks a duplicate and short-circuits,
+            // exactly like any(); a member __eq__ raise now propagates out
+            // of the seam (gh #485) instead of being dropped.
+            let mut dup = false;
+            for u in unique.iter() {
+                let eq = match (u, &v) {
+                    (Value::Obj(a), Value::Obj(b)) if std::ptr::eq(&**a, &**b) => true,
+                    _ => match &interp {
+                        Some(i) => crate::interp::compare_values_pub(i, u, ap_ir::expr::CmpOp::Eq, &v)?,
+                        None => false,
+                    },
+                };
+                if eq {
+                    dup = true;
+                    break;
                 }
-                (None, _, _) => false,
-            });
+            }
             if !dup {
                 unique.push(v);
             }
@@ -7122,8 +7161,10 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
         // 3. single-arm collapse: CPython returns the sole member, not a
         // one-armed union (Union[int, int] IS int; Union['X'] IS the
         // ForwardRef — reprs/args/eval all follow the collapsed value).
+        // gh #484: after the entry normalization, `Union[None, None]`
+        // dedups to one NoneType arm and collapses to the NoneType CLASS.
         if args.len() == 1 {
-            return args.pop().unwrap();
+            return Ok(args.pop().unwrap());
         }
     }
     let u = ap_obj::PyObject::new(kind, name);
@@ -7187,7 +7228,7 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
     };
     let txt = args.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
     *u.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
-    Value::Obj(u)
+    Ok(Value::Obj(u))
 }
 
 /// gh #467: is this union/isinstance member a ForwardRef (the vendored
@@ -7408,10 +7449,11 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     /// CPython types.UnionType surfaces: __args__ (tuple of the member types),
     /// __origin__ (typing.Union), and the `A | B` repr text. `args` are the
     /// flattened arms in source order.
-    fn make_union(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
+    fn make_union(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> EResult {
         // gh #467: identical posture to make_union_pub (str->ForwardRef
         // conversion, None normalization, dedup, single collapse) — the two
-        // builders must not diverge; delegate.
+        // builders must not diverge; delegate. gh #485: the EResult return
+        // carries a member __eq__ raise out of the seam.
         make_union_pub(kind, name, args)
     }
 
@@ -7463,15 +7505,15 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             } else {
                 parts.push(b.clone());
             }
-            return Ok(make_union(ap_obj::ObjKind::Namespace, "_Union", parts));
+            return make_union(ap_obj::ObjKind::Namespace, "_Union", parts);
         }
         let is_type = |v: &Value| matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type);
         if is_type(a) && is_type(b) {
-            return Ok(make_union(
+            return make_union(
                 ap_obj::ObjKind::Namespace,
                 "_Union",
                 vec![a.clone(), b.clone()],
-            ));
+            );
         }
     }
     // 02.03 user operator slots (S-03-25) — before every builtin path.
@@ -7563,7 +7605,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                     }
                     arms.push(v.clone());
                 }
-                return Ok(make_union(ap_obj::ObjKind::Opaque, "__union__", arms));
+                return make_union(ap_obj::ObjKind::Opaque, "__union__", arms);
             }
         }
         if let Some(r) = user_binop(&interp, op_name, rop_name, sym, a, b) {
@@ -21577,6 +21619,47 @@ fn user_compare_value(
     let a_is_type = is_class(a);
     let b_is_type = is_class(b);
     if a_is_type || b_is_type {
+        // gh #485 (measured 3.14.7): a TYPE-vs-INSTANCE compare still
+        // dispatches the INSTANCE side's own __eq__/__ne__ — CPython's
+        // type.__eq__(int, w) returns NotImplemented and the reflected
+        // w.__eq__(int) runs (raising when it raises: `int == Weird()`
+        // exits with Weird's ValueError). The A-1 identity posture is
+        // only for the CUSTOMIZE-FREE case: no instance-side slot means
+        // plain type-vs-anything equality is identity (never serve the
+        // class's own __eq__ with self=type).
+        if a_is_type != b_is_type {
+            let (inst, other) = if a_is_type { (b, a) } else { (a, b) };
+            let want_eq = matches!(op, CmpOp::Eq);
+            let mut f = crate::classes::special_lookup(
+                interp,
+                inst,
+                if want_eq { "__eq__" } else { "__ne__" },
+            );
+            // != derives from __eq__ when __ne__ is absent (CPython's
+            // inherited BaseException/object default).
+            let neg = f.is_none() && !want_eq;
+            if neg {
+                f = crate::classes::special_lookup(interp, inst, "__eq__");
+            }
+            if let Some((cf, _)) = f {
+                let r = call_value(
+                    interp,
+                    &module_frame_pub(),
+                    &cf,
+                    &[inst.clone(), other.clone()],
+                    &[],
+                );
+                // A raise from the instance's __eq__ propagates (gh #485:
+                // this is the exact flow make_union_pub's dedup relies on).
+                let v = match r {
+                    Ok(v) => v,
+                    Err(fl) => return Some(Err(fl)),
+                };
+                if !is_not_implemented_value(&v) {
+                    return Some(Ok(Value::Bool(v.is_truthy() != neg)));
+                }
+            }
+        }
         // Identity semantics (Value::is for Obj is Arc::ptr_eq).
         // 02.08f (s026): NotEq must be the NEGATION (typing.py is_protocol's
         // (tp != Protocol) gate reads this; the shared path below returned
@@ -25491,13 +25574,21 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // traceback.print_exc lost the chained section entirely
                 // (f2_seq: bc rendered 1 section, oracle 2). Default to
                 // None (CPython: unchained exc) but honor a stored value.
+                // gh #489: __suppress_context__ is a BOOL — CPython's
+                // unchained default is False, not None (measured 3.14.7:
+                // ValueError('x').__suppress_context__ is False). The
+                // __cause__/__context__ None defaults stay correct.
                 "__cause__" | "__context__" | "__suppress_context__" => {
                     let stored = o
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .get(&Value::Str(PyString::new(name)));
-                    Ok(Some(stored.unwrap_or(Value::None)))
+                    Ok(Some(stored.unwrap_or(if name == "__suppress_context__" {
+                        Value::Bool(false)
+                    } else {
+                        Value::None
+                    })))
                 }
                 // 02.04a (interp bug #6): exceptions carry __traceback__ —
                 // types.py probes it at import (TracebackType/FrameType).
@@ -25630,10 +25721,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // 02.04: exception-chain dunders on real exception-class
                 // instances (unittest.result._clean_tracebacks walks
                 // __cause__/__context__; raise-from stores __cause__).
+                // gh #489: __suppress_context__ defaults False (CPython
+                // bool flag), __cause__/__context__ default None.
                 if o.kind == ap_obj::ObjKind::UserInstance
                     && matches!(name, "__cause__" | "__context__" | "__suppress_context__")
                 {
-                    return Ok(Some(Value::None));
+                    return Ok(Some(if name == "__suppress_context__" {
+                        Value::Bool(false)
+                    } else {
+                        Value::None
+                    }));
                 }
                 if o.kind == ap_obj::ObjKind::UserInstance && name == "__traceback__" {
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
