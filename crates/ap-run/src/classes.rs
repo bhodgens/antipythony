@@ -3258,6 +3258,9 @@ pub fn bind_function_owned(f: &Value, receiver: Value, owner: Option<&Arc<TypeRe
                 descr_kind: std::sync::Mutex::new(None),
                 method_owner: std::sync::Mutex::new(owner.map(std::sync::Arc::downgrade)),
                 native_state: std::sync::Mutex::new(None),
+                // gh #470: BoundMethod mirrors (never renamed).
+                name_slot: std::sync::RwLock::new(None),
+                qualname_slot: std::sync::RwLock::new(None),
             };
             let mo = ap_obj::int::Gc::new(m);
             return Value::Obj(mo);
@@ -5502,9 +5505,13 @@ fn class_attr_get(
             if t.name == "typing._GenericAlias" {
                 return Ok(Value::Str(PyString::new("_GenericAlias")));
             }
-            return Ok(Value::Str(PyString::new(t.name.clone())));
+            // gh #470: the LIVE slot (a post-mint C.__name__ = s write wins
+            // over the mint-time field).
+            return Ok(Value::Str(PyString::new(t.eff_name())));
         }
-        "__qualname__" => return Ok(Value::Str(PyString::new(t.qualname.clone()))),
+        // gh #470: live __qualname__ slot (CPython type.__setattr__ keeps
+        // the two slots independent).
+        "__qualname__" => return Ok(Value::Str(PyString::new(t.eff_qualname()))),
         // 02.08f (s026): CPython 3.14 classes carry __type_params__ (PEP 695,
         // () for non-generic classes); typing.get_type_hints reads it
         // UNCONDITIONALLY on every base class (`base.__type_params__` at
@@ -6213,6 +6220,52 @@ fn type_class_value(interp: &Interpreter) -> Value {
 // Attribute SET / DELETE (S-03-10/11)
 // ===========================================================================
 
+/// gh #470: type.__setattr__ `C.__name__ = s` / `C.__qualname__ = s` are
+/// SLOT writes (CPython typeobject.c special_cases them), NOT dict entries:
+/// no dict key appears (`'__name__' in vars(C)` stays False), the non-str
+/// value raises "can only assign string to {C.__name__}.__name__, not
+/// '{type}'", and both class-version counters bump (AttrIC discipline —
+/// dict-keyed identity surfaces recompute off the payload name). Writes
+/// land on BOTH faces: the TypeObject payload (slot read arms:
+/// class_attr_get, type_of) and the class PyObject mirror (repr, union
+/// arm_repr, and every `o.name` identity read via PyObject::eff_name).
+/// 3.14 oracle truth (Q1/Q2/R2/R3): the two slots are INDEPENDENTLY live —
+/// repr/instance-repr follow __qualname__, __name__ reads follow __name__.
+fn gh470_name_slot_set(
+    t: &std::sync::Arc<ap_obj::classes::TypeRef>,
+    name: &str,
+    v: Value,
+) -> Result<(), Flow> {
+    let s = match &v {
+        Value::Str(sv) => sv.as_str().to_string(),
+        other => {
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "can only assign string to {}.{}, not '{}'",
+                    t.eff_name(),
+                    name,
+                    other.type_name()
+                ),
+            ));
+        }
+    };
+    let is_name = name == "__name__";
+    t.set_name_slot(&s, is_name);
+    if let Some(cv) = t
+        .class_value
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        if let Value::Obj(o) = cv {
+            o.set_name_slot(&s, is_name);
+        }
+    }
+    t.bump_class_versions();
+    Ok(())
+}
+
 pub fn attr_set_protocol(
     interp: &Arc<Interpreter>,
     obj: &Value,
@@ -6379,6 +6432,16 @@ pub fn attr_set_protocol(
                 }
             };
             if let Some(t) = t {
+                // gh #470: `C.__name__ = s` / `C.__qualname__ = s` are type
+                // SLOTS (CPython type.__setattr__ special-cases them), NOT
+                // dict entries. The metaclass post-mint rename (typing_extensions.
+                // _TypedDictMeta: `type.__new__(..., 'Protocol', ...)` then
+                // `tp_dict.__name__ = name`) parked in the dict while every
+                // identity face kept answering the mint-time 'Protocol' —
+                // pydantic's TypedDict-in-union dispatch missed (T4 wall).
+                if matches!(name, "__name__" | "__qualname__") {
+                    return gh470_name_slot_set(&t, name, v);
+                }
                 let _ = t.dict.set(Value::Str(PyString::new(name.to_string())), v);
                 t.bump_class_versions();
                 return Ok(());
@@ -6585,6 +6648,12 @@ pub fn attr_set_protocol(
             else {
                 return Err(raise("SystemError", "class without payload"));
             };
+            // gh #470: slot-write posture (see the live intercept in the
+            // UserClass block of attr_set_protocol above; this late arm is
+            // only reached when that block early-returns).
+            if matches!(name, "__name__" | "__qualname__") {
+                return gh470_name_slot_set(&t, name, v);
+            }
             t.dict
                 .set(Value::Str(PyString::new(name)), v)
                 .map_err(Flow::from_py)?;
