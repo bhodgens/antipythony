@@ -2753,8 +2753,11 @@ fn exec_stmt(
                 )
             } else {
                 // Nested def: CPython qualname chain.
+                // gh #469(c): the qualname joins with <locals> (oracle:
+                // def k inside j -> "j.<locals>.k"); the scope_path tail
+                // already embeds the marker for the lowerer's table.
                 (
-                    format!("{}.{}", sp, f.name),
+                    format!("{}.<locals>.{}", sp, f.name),
                     format!("{}.<locals>.{}", sp, f.name),
                 )
             };
@@ -2846,6 +2849,13 @@ fn exec_stmt(
                         Value::Str(mn.clone()),
                     );
                 }
+                // gh #469(c): the def's CPython qualname chain (j.<locals>.k
+                // for a function-local def, Outer.m for a method) rides the
+                // attrs dict the __qualname__ read face consults FIRST.
+                let _ = fo.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                    Value::Str(PyString::new("__qualname__")),
+                    Value::Str(PyString::new(qual.clone())),
+                );
             }
             // T1-d: park the annotation SOURCE strings on the function
             // (functools singledispatch register(func) reads
@@ -3597,6 +3607,18 @@ fn exception_instance(exc: &ExceptionValue) -> Value {
             Value::Str(PyString::new("__suppress_context__")),
             Value::Bool(exc.cause.is_some()),
         );
+        // gh #469(b): materialize the structured AttributeError face the
+        // raise site knew (None default when it didn't — matches CPython).
+        if let Some(face) = &exc.attr_name_obj {
+            let _ = a.set(
+                Value::Str(PyString::new("__ap_attr_name")),
+                face.name.clone().unwrap_or(Value::None),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("__ap_attr_obj")),
+                face.obj.clone().unwrap_or(Value::None),
+            );
+        }
     }
     // V016/B7/#60: UnicodeEncodeError/UnicodeDecodeError carry CPython's
     // five fields — `.args` IS (encoding, object, start, end, reason) and
@@ -5488,9 +5510,15 @@ pub(crate) fn eval_expr(
                     // gh #344: a user __getattr__ that RAISED for this name
                     // must propagate ITS message (CPython semantics) — the
                     // ctypes CDLL face pins the dlsym/dunder dialect here.
+                    // gh #469(b): the USER raise stays name/obj-less (a
+                    // bare AttributeError('msg') — CPython's own raise path).
                     raise("AttributeError", m)
                 } else {
-                    raise("AttributeError", msg)
+                    // gh #469(b)/(c): the builtin lookup miss carries the
+                    // failing id + the subject, and the member-descriptor
+                    // unset-slot read uses the QUALIFIED name (the shared
+                    // attr_miss_raise emitter — the tree-tier twin).
+                    crate::classes::attr_miss_raise(&o, name)
                 }
             })
         }
@@ -6060,8 +6088,7 @@ fn eval_compare_body(
                     .clone();
                 let eq = pa.len() == pb.len()
                     && pa.iter().zip(pb.iter()).all(|(x, y)| {
-                        crate::interp::compare_values_pub(interp, x, CmpOp::Eq, y)
-                            .unwrap_or(false)
+                        crate::interp::compare_values_pub(interp, x, CmpOp::Eq, y).unwrap_or(false)
                     });
                 return Ok(if op == CmpOp::Eq { eq } else { !eq });
             }
@@ -12652,10 +12679,12 @@ fn call_value_inner_impl(
                                             .unwrap_or_else(|p| p.into_inner())
                                             .clone()
                                             .unwrap_or_else(|| "object".to_string());
-                                        let tn = if tn == "member" {
-                                            "member_descriptor".to_string()
-                                        } else {
-                                            tn
+                                        let tn = match tn.as_str() {
+                                            // gh #469(a): _tuplegetter's type
+                                            // face carries the underscore.
+                                            "member" => "member_descriptor".to_string(),
+                                            "tuplegetter" => "_tuplegetter".to_string(),
+                                            _ => tn,
                                         };
                                         return Ok(builtins::interned_type(interp, &tn));
                                     }
@@ -13884,9 +13913,12 @@ fn call_type_ctor(
     }
     // gh #276: _collections._tuplegetter(index, doc) — CPython's C
     // tuplegetter type CALLS as a property factory (namedtuple's generated
-    // class body calls it per field). Mint the property descriptor whose
-    // fget is the operator itemgetter face (descriptor reads route through
-    // the instance __getitem__ the generated namedtuple class carries).
+    // class body calls it per field). Mint the descriptor whose fget is the
+    // operator itemgetter face (descriptor reads route through the instance
+    // __getitem__ the generated namedtuple class carries).
+    // gh #469(a): the descr_kind is "tuplegetter" (NOT "property") — a
+    // READ-ONLY data descriptor: __get__ only, writes/deletes reject with
+    // the CPython texts, type face and __class__ report _tuplegetter.
     if name == "_tuplegetter" {
         let index = args.first().cloned().unwrap_or(Value::None);
         let doc = kwargs
@@ -13897,8 +13929,9 @@ fn call_type_ctor(
             .unwrap_or(Value::None);
         let ig = crate::builtins_modules::call_operator("itemgetter", &[index], &[])
             .unwrap_or_else(|| Ok(Value::None))?;
-        let prop = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "property");
-        *prop.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) = Some("property".to_string());
+        let prop = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "_tuplegetter");
+        *prop.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("tuplegetter".to_string());
         *prop.self_value.lock().unwrap_or_else(|p| p.into_inner()) = Some(ig.clone());
         if !matches!(&doc, Value::None) {
             prop.attrs
@@ -14182,6 +14215,26 @@ fn call_type_ctor(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .set(Value::Str(PyString::new("name")), nv.clone());
+            }
+        }
+        // gh #469(b): AttributeError('m', name='n') — CPython 3.14 accepts
+        // the structured name/obj constructor kwargs (NOT joined into args;
+        // oracle-verified). Parked under the same keys the raise-site
+        // materializer uses, read by the Exception-arm face.
+        if name == "AttributeError" {
+            if let Some((_, nv)) = kwargs.iter().find(|(k, _)| k == "name") {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new("__ap_attr_name")), nv.clone());
+            }
+            if let Some((_, ov)) = kwargs.iter().find(|(k, _)| k == "obj") {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new("__ap_attr_obj")), ov.clone());
             }
         }
         // gh #41: CPython's OSError.__new__ applies the errno->subclass
@@ -21894,10 +21947,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .unwrap_or_else(|p| p.into_inner())
                     .clone()
                     .unwrap_or_else(|| "object".to_string());
-                let tn = if tn == "member" {
-                    "member_descriptor".to_string()
-                } else {
-                    tn
+                let tn = match tn.as_str() {
+                    // gh #469(a): _tuplegetter's type face carries the underscore.
+                    "member" => "member_descriptor".to_string(),
+                    "tuplegetter" => "_tuplegetter".to_string(),
+                    _ => tn,
                 };
                 return Ok(Some(crate::builtins::interned_type(interp, &tn)));
             }
@@ -23249,6 +23303,27 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             if let Some(v) = builtins_modules::exception_attr(&o.name, name) {
                 return Ok(Some(v));
+            }
+            // gh #469(b): AttributeError carries CPython 3.14's .name/.obj.
+            // attrs FIRST (a user `e.name = 'w'` write is authoritative),
+            // else the values exception_instance materialized from the
+            // raise site (None when it knew neither — matches CPython).
+            // The None-default is gated on the EXACT builtin name so the
+            // ModuleNotFoundError.name face above stays untouched.
+            if (name == "name" || name == "obj") && o.name == "AttributeError" {
+                let key = if name == "name" {
+                    "__ap_attr_name"
+                } else {
+                    "__ap_attr_obj"
+                };
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(v) = a.get(&Value::Str(PyString::new(name))) {
+                    return Ok(Some(v));
+                }
+                if let Some(v) = a.get(&Value::Str(PyString::new(key))) {
+                    return Ok(Some(v));
+                }
+                return Ok(Some(Value::None));
             }
         }
     }

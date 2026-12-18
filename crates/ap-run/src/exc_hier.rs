@@ -171,6 +171,15 @@ pub struct UnicodeErrorValue {
     pub message: String,
 }
 
+/// gh #469(b): the structured AttributeError face a raise site knows (the
+/// failing identifier + the subject). Boxed INTO ExceptionValue so the
+/// evaluator's per-frame Flow size stays at its pre-#469 footprint.
+#[derive(Debug, Clone)]
+pub struct AttrErrorFace {
+    pub name: Option<ap_obj::value::Value>,
+    pub obj: Option<ap_obj::value::Value>,
+}
+
 /// A raised exception in flight: class name, args tuple, and chaining
 /// slots. Traceback frames accumulate on the interpreter's current
 /// exception while it propagates (C-25).
@@ -213,6 +222,20 @@ pub struct ExceptionValue {
     /// arm returns it verbatim instead of repr-ing again (which
     /// double-quoted every JIT-carried miss).
     pub prerendered_str: bool,
+    /// gh #469(b): CPython 3.14 AttributeError carries the failing
+    /// identifier and the subject instance (None unless the raise site
+    /// knows them — oracle matrix in .scratch/469-truth.md: attribute
+    /// miss/setattr-reject NO__DICT dialect get both; the descriptor
+    /// rejects ("can't set attribute"), property no-setter/deleter and
+    /// the bare member-del texts get neither). Structured fields on the
+    /// in-flight EV, materialized onto the Python instance by
+    /// exception_instance (same pattern as gh #458's NameError .name).
+    /// BOXED as a pair: ExceptionValue rides inline in EVERY Flow/Result
+    /// across the recursive evaluator — two inline Value fields inflate
+    /// every eval frame and the deep-recursion pins SIGSEGV at the fiber
+    /// stack ceiling (gh #79's unicode_error lesson, re-learned the hard
+    /// way by this leaf's issue179 recursion-task regression).
+    pub attr_name_obj: Option<Box<AttrErrorFace>>,
     /// gh #338 deep band: the instance's real class derives from OSError
     /// (walked off the live TypeRef MRO at instance-recovery time — a
     /// USER subclass `class E(OSError)` has no tree entry, so the
@@ -263,6 +286,9 @@ impl ExceptionValue {
             raise_line: 0,
             tb: Vec::new(),
             prerendered_str: false,
+            // gh #469(b): default no structured name/obj (CPython: only
+            // the lookup raise sites fill them).
+            attr_name_obj: None,
             // Name-table default: the builtin OSError family IS derived;
             // unknown names resolve at instance-recovery time (interp.rs
             // walks the real TypeRef MRO and overwrites this).
