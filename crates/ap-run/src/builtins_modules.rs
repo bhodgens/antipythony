@@ -1209,6 +1209,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("_abc", crate::abc_mod::build_abc),
         ("base64", build_base64),
         ("binascii", build_binascii),
+        // gh #483 (T4 S5): the native array module face (anyio/_backends/
+        // _asyncio.py imports it at module scope; S-05-19 cext family).
+        ("array", crate::array::build_array),
         ("io", build_io),
         ("importlib._abc", build_importlib__abc),
         ("importlib", build_importlib),
@@ -31117,6 +31120,9 @@ pub fn call_native(
         // A-4 item 1: bytearray method markers ("bytearray.append" etc; the
         // receiver rides args[0], same convention as the deque markers).
         "bytearray" => call_bytearray_method(fname, args, kwargs),
+        // gh #483: array.array bound markers ("array.append" etc; receiver
+        // rides args[0]) — the face dispatch lives in array.rs.
+        "array" => crate::array::call_array(fname, args, kwargs),
         // gh #249 (S2 restore): memoryview bound markers ("memoryview.tobytes"
         // etc; receiver rides args[0]) — the full consumer dispatch in
         // buffers.rs.
@@ -32388,6 +32394,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
             return crate::buffers::memoryview_attr(obj, o, name);
         }
+        // gh #483: the array.array Opaque surface — .typecode/.itemsize
+        // plain values, methods bind as "array.<m>" dotted markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            return crate::array::array_attr(obj, name);
+        }
         // Issue #16: `with select.epoll() as ep:` — special_call consults
         // native_attr for Opaque objects before the type-MRO path, so the
         // context dunders bind as dotted markers here (x86_64-linux-gnu).
@@ -32425,6 +32436,10 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
         // plain values, methods (tobytes/release/cast/...) as bound markers.
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
             return crate::buffers::memoryview_attr(obj, o, name);
+        }
+        // gh #483: array.array Opaque surface (second native_attr site).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            return crate::array::array_attr(obj, name);
         }
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" {
             if matches!(name, "is_file" | "is_dir" | "is_symlink" | "stat") {
@@ -39270,6 +39285,17 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 ));
             }
         }
+        // gh #483: array iterates its DECODED elements (ints/floats/chars).
+        if o.name == "array.array" {
+            if let Ok(st) = crate::array::arr_state(v) {
+                let elems = crate::array::element_values(&st);
+                return Some(crate::iter::PyIterator::new(
+                    crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
+                        elems.into_iter(),
+                    ))),
+                ));
+            }
+        }
         // gh #249: memoryview iterates its window bytes as ints (CPython
         // memoryview.__iter__ over format 'B'); released views raise the
         // ValueError at iter() time.
@@ -39281,9 +39307,16 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             if st.released {
                 return None; // attr gate raises the ValueError before iter
             }
-            let start = st.start.max(0) as usize;
-            let end = (start + st.len.max(0) as usize).min(st.data.len());
-            let ints: Vec<Value> = st.data[start..end].iter().map(|b| i(*b as i64)).collect();
+            // gh #483: a non-byte-format view iterates its DECODED
+            // ELEMENTS (memoryview(A('i',[7,8])) -> 7, 8 — probe11), not
+            // the raw window bytes; byte views keep the per-byte ints.
+            let ints: Vec<Value> = if st.itemsize > 1 {
+                crate::buffers::mv_elements(&st)
+            } else {
+                let start = st.start.max(0) as usize;
+                let end = (start + st.len.max(0) as usize).min(st.data.len());
+                st.data[start..end].iter().map(|b| i(*b as i64)).collect()
+            };
             return Some(crate::iter::PyIterator::new(
                 crate::iter::IterState::Native(Box::new(NativeIterState::Seq(ints.into_iter()))),
             ));

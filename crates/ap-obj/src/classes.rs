@@ -189,8 +189,11 @@ impl TypeObject {
         if is_name {
             *self.slots.name.write().unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
         } else {
-            *self.slots.qualname.write().unwrap_or_else(|p| p.into_inner()) =
-                Some(s.to_string());
+            *self
+                .slots
+                .qualname
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
         }
     }
 

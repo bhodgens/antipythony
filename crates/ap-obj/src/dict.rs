@@ -1324,6 +1324,8 @@ impl PyDict {
             ObjKind::Opaque => matches!(
                 o.name.as_str(),
                 "bytearray" | "memoryview" | "_weakref_token" | "_weakref_proxy" | "__union__"
+                    // gh #483: array == reads <tc>/<data> attrs.
+                    | "array.array"
             ),
             ObjKind::Namespace => o.name == "_Union",
             _ => false,
@@ -3729,6 +3731,11 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
             // PAYLOAD — HTTPStatus.OK == HTTPStatus.OK (same value).
             if let (Some(a), Some(b)) = (bytearray_data(x), bytearray_data(y)) {
                 a == b
+            } else if let (Some(xs), Some(ys)) = (array_elems(x), array_elems(y)) {
+                // gh #483: array == array compares DECODED ELEMENTS
+                // cross-typecode (CPython: array('i',[1]) == array('B',[1])
+                // is True; f == d same values True), length first.
+                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(a, b)| values_eq(a, b))
             } else if let (Some(pa), Some(pb)) = (int_payload(a), int_payload(b)) {
                 pa.eq_int(&pb)
             } else if let (Some(a), Some(b)) = (
@@ -3887,6 +3894,164 @@ pub(crate) fn bytearray_data(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>>
     }
 }
 
+/// gh #483: the array.array Opaque state (typecode, itemsize, buffer).
+/// The ap-run face (crates/ap-run/src/array.rs) is the implementation;
+/// this is the read-only view for the equality/ordering/hash/repr protocol
+/// arms below (the same inline-state posture as ap_run_kevent_fields).
+pub(crate) fn array_view(o: &crate::object::PyObject) -> Option<(char, i64, Gc<Vec<u8>>)> {
+    if o.kind == crate::object::ObjKind::Opaque && o.name == "array.array" {
+        let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let tc = match ab.get_str("<tc>") {
+            Some(Value::Str(x)) => x.as_str().chars().next()?,
+            _ => return None,
+        };
+        let isz = ab.get_str("<isz>")?.as_int()?.to_i64()?;
+        let data = match ab.get_str("<data>") {
+            Some(Value::Bytes(b)) => b.clone(),
+            _ => return None,
+        };
+        Some((tc, isz, data))
+    } else {
+        None
+    }
+}
+
+/// gh #483: decode the array elements to comparable Python values (the
+/// cross-typecode ==/< ordering band — CPython compares CONTENT, so
+/// array('i',[1]) == array('B',[1]) is True).
+pub(crate) fn array_elems(o: &crate::object::PyObject) -> Option<Vec<Value>> {
+    let (tc, isz, data) = array_view(o)?;
+    let isz = isz.max(1) as usize;
+    let n = data.len() / isz;
+    let le = |off: usize, k: usize| -> u64 {
+        let mut v: u64 = 0;
+        for j in 0..k.min(8) {
+            v |= (data.get(off + j).copied().unwrap_or(0) as u64) << (8 * j);
+        }
+        v
+    };
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let off = k * isz;
+        let v = match tc {
+            'b' => Value::Int(crate::int::Int::from_i64(le(off, 1) as u8 as i8 as i64)),
+            'B' => Value::Int(crate::int::Int::from_i64(le(off, 1) as i64)),
+            'h' => Value::Int(crate::int::Int::from_i64(le(off, 2) as u16 as i16 as i64)),
+            'H' | 'i' => {
+                if tc == 'H' {
+                    Value::Int(crate::int::Int::from_i64(le(off, 2) as i64))
+                } else {
+                    Value::Int(crate::int::Int::from_i64(le(off, 4) as u32 as i32 as i64))
+                }
+            }
+            'I' => Value::Int(crate::int::Int::from_i64(le(off, 4) as i64)),
+            'l' | 'q' => Value::Int(crate::int::Int::from_i64(le(off, 8) as i64)),
+            'L' | 'Q' => {
+                let raw = le(off, 8);
+                if raw <= i64::MAX as u64 {
+                    Value::Int(crate::int::Int::from_i64(raw as i64))
+                } else {
+                    Value::Int(crate::int::Int::from_big(num_bigint::BigInt::from(raw)))
+                }
+            }
+            'f' => {
+                let mut b4 = [0u8; 4];
+                b4.copy_from_slice(&data[off..off + 4]);
+                Value::Float(f32::from_le_bytes(b4) as f64)
+            }
+            'd' => {
+                let mut b8 = [0u8; 8];
+                b8.copy_from_slice(&data[off..off + 8]);
+                Value::Float(f64::from_le_bytes(b8))
+            }
+            'u' | 'w' => {
+                let mut b4 = [0u8; 4];
+                b4.copy_from_slice(&data[off..off + 4]);
+                let cp = u32::from_le_bytes(b4);
+                match char::from_u32(cp) {
+                    Some(c) => {
+                        let cs = c.to_string();
+                        Value::Str(crate::PyString::new(cs.as_str()))
+                    }
+                    None => {
+                        let mut w = Vec::with_capacity(3);
+                        w.push(0xED);
+                        w.push(0x80 | (((cp >> 6) & 0xF) as u8));
+                        w.push(0x80 | (cp & 0x3F) as u8);
+                        Value::Str(crate::PyString::from_wtf8(w))
+                    }
+                }
+            }
+            _ => Value::None,
+        };
+        out.push(v);
+    }
+    Some(out)
+}
+
+/// gh #483: the array repr text (truth.md byte-exact: ints list-form,
+/// 'u'/'w' payload rendered as a STR, floats via CPython float repr after
+/// the f32 round-trip). Shared by object.rs default_repr and the ap-run
+/// repr path.
+pub(crate) fn array_repr_text(tc: char, data: &[u8], isz: i64) -> String {
+    let isz = isz.max(1) as usize;
+    let n = data.len() / isz;
+    if tc == 'u' || tc == 'w' {
+        if n == 0 {
+            return format!("array('{tc}')");
+        }
+        let mut out = String::new();
+        for k in 0..n {
+            let mut b4 = [0u8; 4];
+            b4.copy_from_slice(&data[k * isz..k * isz + 4]);
+            out.push(char::from_u32(u32::from_le_bytes(b4)).unwrap_or('\u{FFFD}'));
+        }
+        return format!(
+            "array('{tc}', {})",
+            crate::str_repr::str_repr(out.as_bytes())
+        );
+    }
+    if n == 0 {
+        return format!("array('{tc}')");
+    }
+    let mut parts = Vec::with_capacity(n);
+    let le = |off: usize, k: usize| -> u64 {
+        let mut v: u64 = 0;
+        for j in 0..k.min(8) {
+            v |= (data.get(off + j).copied().unwrap_or(0) as u64) << (8 * j);
+        }
+        v
+    };
+    for k in 0..n {
+        let off = k * isz;
+        let t = match tc {
+            'b' => (le(off, 1) as u8 as i8).to_string(),
+            'B' | 'h' | 'H' | 'i' | 'I' | 'l' | 'q' => match tc {
+                'h' => (le(off, 2) as u16 as i16).to_string(),
+                'H' => (le(off, 2) as u16).to_string(),
+                'i' => (le(off, 4) as u32 as i32).to_string(),
+                'I' => (le(off, 4) as u32).to_string(),
+                'l' | 'q' => (le(off, 8) as i64).to_string(),
+                _ => (le(off, 1) as u8).to_string(),
+            },
+            'L' | 'Q' => (le(off, 8) as u64).to_string(),
+            'f' => {
+                let mut b4 = [0u8; 4];
+                b4.copy_from_slice(&data[off..off + 4]);
+                crate::float_repr::py_float_repr(f32::from_le_bytes(b4) as f64)
+            }
+            'd' => {
+                let mut b8 = [0u8; 8];
+                b8.copy_from_slice(&data[off..off + 8]);
+                crate::float_repr::py_float_repr(f64::from_le_bytes(b8))
+            }
+            _ => String::new(),
+        };
+        parts.push(t);
+    }
+    format!("array('{tc}', [{}])", parts.join(", "))
+}
+
 /// Plan 10 S2: the memoryview Opaque object's window bytes (None for
 /// non-views, released views, or views without a buffer).
 pub(crate) fn memoryview_bytes(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>> {
@@ -4040,6 +4205,15 @@ pub fn values_cmp(a: &Value, b: &Value) -> Result<std::cmp::Ordering, PyExceptio
             seq_cmp(&xi, &yi)
         }
         (Value::Tuple(x), Value::Tuple(y)) => seq_cmp(&x.0, &y.0),
+        // gh #483: array ordering compares DECODED elements elementwise
+        // (CPython: array('i',[1,2]) < array('i',[1,3]); cross-typecode
+        // numeric pairs compare like their coerced values).
+        (Value::Obj(x), Value::Obj(y)) if array_elems(x).is_some() && array_elems(y).is_some() => {
+            match (array_elems(x), array_elems(y)) {
+                (Some(xs), Some(ys)) => seq_cmp(&xs, &ys),
+                _ => Err(type_err()),
+            }
+        }
         // T1-d fix (sys.version_info chained compares): NamedTuple compares
         // as its <values> tuple against tuples/lists ((3,13,8)<=vi<(3,14) in
         // typing_extensions gates the deprecated class body).
