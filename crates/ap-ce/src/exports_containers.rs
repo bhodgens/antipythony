@@ -959,7 +959,17 @@ unsafe fn contains_answer(d: ap_obj::int::Gc<PyDict>, key: PyObjPtr) -> c_int {
         return 0;
     };
     if dict_key_hash(&kv).is_err() {
-        return 0;
+        // gh #472: CPython-exact raise face for the UNHASHABLE key (the
+        // TypeError is set by dict_key_hash; rc -1 lets the ce bridge's
+        // handle_to_result NULL path surface it as the real exception —
+        // returning 0 here with the indicator SET was the uncleared-error
+        // leak: the next call-boundary check wrapped it in SystemError).
+        // The t5-scalar R19 MISS(0) posture is KEPT for the null/non-dict
+        // receiver and unconsummated-handle arms above (numpy's cbz
+        // polarity never passes an unhashable key — its dedupe keys are
+        // live dtype objects); CPython's own PyDict_Contains raises for
+        // unhashable, so this arm is strictly more faithful.
+        return -1;
     }
     let hit = d.contains_key(&kv);
     if hit {
@@ -1602,7 +1612,15 @@ pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
             err_set("IndexError", "list index out of range");
             return std::ptr::null_mut();
         }
-        ce_newref(r);
+        // gh #472 (R1 row): the new-reference bump must be OBSERVABLE
+        // through Py_Refcnt even on layout-BLOCK faces — the generic
+        // ce_newref no-ops on a str block (the pybind immortal-encoding
+        // posture), which silently swallowed the GetItemRef +1 contract.
+        // CPython's GetItemRef is REFCNT(op)+=1 on the real object; mirror
+        // that on the block's own refcnt word (word 0 of the CPython
+        // layout head; never drives reclamation here — the GC owns
+        // lifetime — so the bump is purely the observable contract).
+        ce_newref_refcnt_observable(r);
         return r as PyObjPtr;
     }
     let Some(items) = list_items_of(h) else {
@@ -1614,8 +1632,25 @@ pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
         return std::ptr::null_mut();
     }
     let r = items[i as usize];
-    ce_newref(r);
+    ce_newref_refcnt_observable(r);
     r as PyObjPtr
+}
+
+/// gh #472: the GetItemRef new-reference bump with the refcnt word kept
+/// observable on layout-BLOCK faces (str blocks carry their refcount in
+/// word 0 of the CPython head — the same field Py_REFCNT reads). Plain
+/// CeObject handles ride the normal ce_newref.
+fn ce_newref_refcnt_observable(h: CeHandle) {
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        // SAFETY: h passed is_pystr_block — a live minted block; word 0 is
+        // the mint's own refcnt field (the minter wrote 1 there).
+        unsafe {
+            let w = h as *mut std::sync::atomic::AtomicIsize;
+            (*w).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
+    ce_newref(h);
 }
 
 /// PyList_SetItem: STEALS on success (no INCREF — the item handle moves

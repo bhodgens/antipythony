@@ -110,12 +110,15 @@ weakdict|weakdict|
 # (attached to gh #465); the crash/hang cluster (longgc, t5r4w2, t5r4w3,
 # t5small) shares the dict/error-state corruption family reproduced
 # standalone in .scratch/465/minigc.c.
+# gh #471/#472/#477/#480 fix wave (leaf sl-dictface, 2026-12-18): capsule,
+# containers, t5mddict, t5small re-verified byte-exact vs their pins and
+# REMOVED. With sl-minigc (#474/#478/#479), sl-t5efh (#476) and sl-typename
+# (#473/#475) also landed, ALL TEN gh #465 triaged legs are now enforcing:
+# the known-red table is EMPTY. Set CE_S1_ENFORCE_ALL=1 is now the default
+# behavior; keep it as an explicit guard against future row additions.
 known_red_reason() {
   case "$1" in
-    capsule)        echo "gh465 LIVE-BUG: PyCapsule subclass/weakref/type-name faces drifted vs documented posture (crates/ap-run/src/capsules.rs:14-16); draft capsule-issue-draft.md"; return 0;;
-    containers)     echo "gh465 LIVE-BUG: uncleared-error leak turns one unhashable dict_contains row into SystemError + R1 refcount row; draft containers-issue-draft.md"; return 0;;
-    t5mddict)       echo "gh465 LIVE-BUG: M1 manageddict stable=0 (dict block identity unstable); draft t5mddict-issue-draft.md"; return 0;;
-    t5small)        echo "gh465 LIVE-BUG: tokens stable=0/none-is-macro=0 + probe_objcore SystemError '_PyType_Lookup: object has no type dict'; draft t5small-issue-draft.md"; return 0;;
+    # (empty - every gh #465 leg landed fixed 2026-12-18)
   esac
   return 1
 }
