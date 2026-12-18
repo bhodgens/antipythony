@@ -6666,6 +6666,64 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             .insert(name.to_string(), v.clone());
         return v;
     }
+    // gh #496: the coroutine/async_generator C-type faces carry the REAL
+    // tp_dict protocol members (CPython 3.14.7 probe: coroutine.__dict__
+    // has __await__/send/throw/close; async_generator.__dict__ has
+    // __aiter__/__anext__/asend/athrow/aclose). collections.abc's
+    // _check_methods walks `method in B.__dict__` over the MRO, so the
+    // structural Awaitable/Coroutine/AsyncGenerator hooks answer True
+    // rather than NotImplemented (the registry entries from
+    // Coroutine.register(coroutine) carry the same rows, but the bare
+    // hook probe must match the oracle too — typing._TypedDict-style
+    // getattr-based awaitable checks ride this face). NO __aiter__/
+    // __anext__ on the coroutine face (oracle row: coroutine objects are
+    // NOT AsyncIterable/AsyncIterator). The dict_keys seeding precedent
+    // (s016) — markers are presence-only; the instance method surface
+    // already rides the W110-5 fiber arms in interp.rs.
+    if matches!(name, "coroutine" | "async_generator") {
+        let t = ap_obj::classes::TypeObject::create(
+            name.to_string(),
+            name.to_string(),
+            vec![crate::classes::object_class(interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        )
+        .expect("coroutine family mro");
+        let slots: &[&str] = if name == "coroutine" {
+            &["__await__", "send", "throw", "close"]
+        } else {
+            &["__aiter__", "__anext__", "asend", "athrow", "aclose"]
+        };
+        for m in slots {
+            let _ = t.dict.set(
+                Value::Str(PyString::new(*m)),
+                Value::Obj(ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("{}.{}", name, m),
+                )),
+            );
+        }
+        // CPython builtin-type dict: __module__ == "builtins".
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__module__")),
+            Value::Str(PyString::new("builtins")),
+        );
+        let v = ap_obj::classes::make_class_value(t);
+        // CPython reprs both faces bare (<class 'coroutine'>).
+        if let Value::Obj(to) = &v {
+            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+            if rep.is_none() {
+                *rep = Some(format!("<class '{name}'>"));
+            }
+        }
+        interp
+            .type_objects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), v.clone());
+        return v;
+    }
     // s016 (KeysView/ItemsView/ValuesView subclasshook): dict-view types
     // (dict_keys/dict_values/dict_items) carry the len/iter/contains protocol
     // markers in their type dicts — CPython registers these types as virtual
