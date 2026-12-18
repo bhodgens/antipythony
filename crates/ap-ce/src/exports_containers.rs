@@ -49,6 +49,11 @@ fn dict_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
         // SAFETY: h passed is_pydict_block (a live minted block).
         return unsafe { crate::exports_pyfunc::pydict_block_ns(h) };
     }
+    // gh #478: every other layout-BLOCK face is not a dict either (its
+    // +0x10 word is a head field, borrowing it as an RwLock wedges).
+    if crate::exports_pyfunc::is_non_ce_layout_block(h) {
+        return None;
+    }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
@@ -58,6 +63,13 @@ fn dict_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
             _ => None,
         }
     }
+}
+
+/// gh #478: the block-aware dict gate, published for the sibling band
+/// (exports_t5r4's PyMapping_Keys route) so no caller re-implements the
+/// raw payload borrow on a DICT-BLOCK face.
+pub fn dict_of_pub(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
+    dict_of(h)
 }
 
 fn list_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyList>> {
@@ -216,7 +228,29 @@ fn v_of(h: CeHandle) -> Option<Value> {
 /// mutation family works on the runtime list then syncs back).
 fn sync_list_from_value(h: CeHandle, l: &ap_obj::int::Gc<PyList>) {
     let items: Vec<CeHandle> = l.items().iter().map(h_from_value).collect();
-    // SAFETY: h is the live minted list handle this sync targets (the caller
+    sync_list_items(h, items);
+}
+
+/// gh #479: the list write-back face shared by the in-place mutators.
+/// LIST-BLOCK receivers (the PyList_New mint) carry their items in the
+/// registry cell — writing their +0x10 region as a PayloadSlot RwLock
+/// corrupted the block (measured SIGSEGV inside std rwlock unlock_queue
+/// on PyList_SetSlice over a PyList_New'd list). Plain CePayload::List
+/// handles keep the payload write.
+fn sync_list_items(h: CeHandle, items: Vec<CeHandle>) {
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        unsafe {
+            crate::exports_pyfunc::pylist_block_replace(
+                h,
+                items.iter().map(|x| *x as usize).collect(),
+            );
+            // ob_size@0x10 stays macro-consistent with the registry Vec.
+            std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, items.len() as u64);
+        }
+        return;
+    }
+    // SAFETY: h is a live minted CeObject handle (never freed); short write.
     unsafe {
         if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
             *slot = items;
@@ -1528,6 +1562,11 @@ fn list_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
         // SAFETY: h passed is_pylist_block (the mint gate).
         return unsafe { crate::exports_pyfunc::pylist_block_items(h) };
     }
+    // gh #479: other layout-BLOCK faces are not CePayload::List receivers —
+    // their +0x10 word is a head field; the borrow below would park/corrupt.
+    if crate::exports_pyfunc::is_non_ce_layout_block(h) {
+        return None;
+    }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
@@ -1627,10 +1666,7 @@ pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr
         return -1;
     }
     items[i as usize] = newitem as CeHandle;
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1738,10 +1774,7 @@ pub unsafe extern "C" fn PyList_SetSlice(
     // keeps the tail from lo, giving the measured insert shape.
     let tail_from = lo.max(hi) as usize;
     out.extend_from_slice(&items[tail_from..]);
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = out;
-    }
+    sync_list_items(o as CeHandle, out);
     0
 }
 
@@ -1808,10 +1841,7 @@ pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr)
     let len = items.len() as isize;
     let idx = if i < 0 { (len + i).max(0) } else { i.min(len) } as usize;
     items.insert(idx, newitem as CeHandle);
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1852,10 +1882,7 @@ pub unsafe extern "C" fn PyList_Extend(o: PyObjPtr, iterable: PyObjPtr) -> c_int
         }
     };
     items.extend(add.iter().map(|v| h_from_value(v)));
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1874,10 +1901,7 @@ pub unsafe extern "C" fn PyList_Clear(o: PyObjPtr) -> c_int {
         return -1;
     };
     items.clear();
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1936,10 +1960,7 @@ pub unsafe extern "C" fn PyList_Sort(o: PyObjPtr) -> c_int {
         }
         sorted.push(pool.remove(pick));
     }
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = sorted;
-    }
+    sync_list_items(o as CeHandle, sorted);
     0
 }
 
@@ -1958,10 +1979,7 @@ pub unsafe extern "C" fn PyList_Reverse(o: PyObjPtr) -> c_int {
         return -1;
     };
     items.reverse();
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 

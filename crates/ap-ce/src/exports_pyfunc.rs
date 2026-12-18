@@ -848,6 +848,25 @@ pub fn is_pystr_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
+/// gh #474/#478/#479: the layout-BLOCK face gate — TRUE when `h` is NOT a
+/// CeObject (its +0x10 region carries a plain CPython head word, not the
+/// PayloadSlot RwLock). Every payload borrow in the export layer must sit
+/// behind this gate: borrowing a block's head words as an RwLock either
+/// parks the worker forever (contended queue on a garbage state word) or
+/// corrupts the block on unlock (the measured SIGSEGV inside
+/// std rwlock::unlock_queue). Mirrors the bump_refcnt/ce_xdecrec no-op
+/// population exactly (state.rs).
+pub fn is_non_ce_layout_block(h: CeHandle) -> bool {
+    is_pystr_block(h)
+        || is_pymodule_block(h)
+        || is_pyfunc_block(h)
+        || is_funcrec_block(h)
+        || is_pytuple_block(h)
+        || is_pylist_block(h)
+        || is_pydict_block(h)
+        || crate::state::is_heaptype_block(h)
+}
+
 /// The byte length of a str block's inline data (exact, not NUL-scanned).
 /// gh #108 (CE-09): the pre-fix reader strlen'd the data, so a string
 /// minted through `PyUnicode_FromStringAndSize("a\0b", 3)` reported byte
