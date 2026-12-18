@@ -2733,6 +2733,46 @@ pub fn is_data_descriptor(interp: &Interpreter, v: &Value) -> bool {
     }
 }
 
+/// gh #468 (setattr side): is the value a descriptor with a WRITABLE face?
+/// CPython's setattr test is tp_descr_set (data descriptor), NOT the
+/// getattr-side __set__-or-__delete__ test: a __delete__-only descriptor
+/// (functools.cached_property) is NON-data for writes — `x.cp = v` over-
+/// shadows in the instance dict, and on a slots class it REJECTS with the
+/// read-only text (3.14 oracle probe4 row A/B).
+pub fn is_settable_descriptor(interp: &Interpreter, v: &Value) -> bool {
+    match v {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => matches!(
+            o.descr_kind
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_deref(),
+            Some("property") | Some("member")
+        ),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            matches!(instance_class(interp, o), Some(t) if t.lookup("__set__").is_some())
+        }
+        _ => false,
+    }
+}
+
+/// gh #468: is the MRO-first class-dict entry this class's own slot MEMBER
+/// descriptor (descr_kind "member" minted in exec_class_def's slot pass)?
+/// Replaces the raw `t.is_slot(name)` write test: a child-class property
+/// shadowing an inherited slot must route through descr_set, not the slot
+/// storage (3.14 oracle T5/T6 rows: the most-derived descriptor wins).
+pub fn entry_is_member_descriptor(entry: &Option<Value>) -> bool {
+    matches!(
+        entry,
+        Some(Value::Obj(o))
+            if o.kind == ap_obj::ObjKind::Descriptor
+                && o.descr_kind
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_deref()
+                    == Some("member")
+    )
+}
+
 /// The class payload of a UserInstance PyObject.
 pub fn instance_class(_interp: &Interpreter, o: &Gc<ap_obj::PyObject>) -> Option<Arc<TypeRef>> {
     o.type_ref
@@ -2760,12 +2800,19 @@ pub fn descr_get(interp: &Arc<Interpreter>, v: &Value, obj: &Value, owner: &Valu
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
                 .unwrap_or(Value::None);
-            match o
+            // gh #468: clone the kind BEFORE matching — the old
+            // `match o.descr_kind.lock()...as_deref()` kept the Mutex
+            // guard alive for the whole match block (scrutinee temporary),
+            // so a property accessor body that re-reads/re-writes THROUGH
+            // the same descriptor (rich's Text.spans setter reads
+            // self.spans) deadlocked the non-reentrant std Mutex the
+            // moment setters actually ran.
+            let dkind = o
                 .descr_kind
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_deref()
-            {
+                .clone();
+            match dkind.as_deref() {
                 Some("staticmethod") => Ok(f),
                 Some("classmethod") => call_value(
                     interp,
@@ -2872,12 +2919,15 @@ pub fn descr_set(
 ) -> Result<(), Flow> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => {
-            match o
+            // gh #468: clone-before-match (see descr_get): a setter body
+            // that touches the SAME descriptor must not deadlock the
+            // descr_kind Mutex held across the match arm.
+            let dkind = o
                 .descr_kind
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_deref()
-            {
+                .clone();
+            match dkind.as_deref() {
                 Some("property") | Some("member") => {
                     let fset = o
                         .func
@@ -2933,12 +2983,14 @@ pub fn descr_delete(
 ) -> Result<(), Flow> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => {
-            match o
+            // gh #468: clone-before-match (see descr_get) — an fdel body
+            // touching the same descriptor must not deadlock descr_kind.
+            let dkind = o
                 .descr_kind
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_deref()
-            {
+                .clone();
+            match dkind.as_deref() {
                 Some("property") | Some("member") => {
                     let fdel = o
                         .dunders
@@ -4474,6 +4526,10 @@ fn instance_attr(
     name: &str,
 ) -> EResult {
     // Dunder bookkeeping names answer from the class before everything.
+    // gh #468: a fresh lookup of THIS name invalidates any pending
+    // descriptor-raise mark from a previous miss (the mark only spans the
+    // consumer chain of the lookup that set it).
+    crate::interp::desc_raise_clear(name);
     if name == "__class__" {
         return Ok(class_value_for(t));
     }
@@ -4533,8 +4589,13 @@ fn instance_attr(
                 .get(&Value::Str(PyString::new(name)))
         }
     };
+    // gh #468: the MRO-FIRST class-dict entry decides routing (CPython
+    // _PyObject_GenericGetAttrWithDict). Computed before the slot fast path:
+    // a child-class property shadowing an INHERITED slot must dispatch its
+    // fget, not read the raw slot storage (3.14 oracle T5 row).
+    let class_entry = t.lookup_with_owner(name).map(|(e, _)| e);
     if let Some(v) = slot_read(name) {
-        if t.is_slot(name) {
+        if t.is_slot(name) && entry_is_member_descriptor(&class_entry) {
             return Ok(v);
         }
     }
@@ -4602,19 +4663,50 @@ fn instance_attr(
         }
     }
     // 1. First MRO entry: data descriptor wins over the instance dict.
+    // gh #468: the slot suppression applies only when the member
+    // descriptor itself IS the MRO-first entry; a property shadowing an
+    // inherited slot dispatches its fget (CPython MRO-first dispatch).
+    // A descriptor __get__ that raises AttributeError is CPython's
+    // not-found SIGNAL: the instance dict is NOT consulted afterwards
+    // (the descriptor already beat it), but __getattr__ still runs, and
+    // the DESCRIPTOR'S message survives any generic miss rewrite
+    // (3.14 oracle P1/P5/probe6 rows).
+    let mut descr_miss: Option<String> = None;
     if let Some((entry, _owner)) = t.lookup_with_owner(name) {
-        if is_data_descriptor(interp, &entry) && !t.is_slot(name) {
-            return descr_get(interp, &entry, obj, &class_value_for(t));
+        if is_data_descriptor(interp, &entry)
+            && !(t.is_slot(name) && entry_is_member_descriptor(&Some(entry.clone())))
+        {
+            crate::interp::desc_raise_clear(name);
+            let r = descr_get(interp, &entry, obj, &class_value_for(t));
+            match r {
+                Ok(v) => return Ok(v),
+                Err(Flow::Raise(ref e)) if e.class == "AttributeError" => {
+                    let msg = e
+                        .args
+                        .first()
+                        .and_then(|v| match v {
+                            Value::Str(st) => Some(st.as_str().to_string()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    crate::interp::desc_raise_mark(name, &msg);
+                    descr_miss = Some(msg);
+                }
+                Err(other) => return Err(other),
+            }
         }
     }
-    // 2. Instance dict.
-    if let Some(v) = o
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&Value::Str(PyString::new(name)))
-    {
-        return Ok(v);
+    // 2. Instance dict (skipped once a data descriptor claimed the name —
+    // gh #468: CPython never falls back to the dict after a descriptor).
+    if descr_miss.is_none() {
+        if let Some(v) = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(PyString::new(name)))
+        {
+            return Ok(v);
+        }
     }
     // gh #458: NameError-family instances (UserInstance flavor — Python-level
     // construction and raise through the class table) answer the `name`
@@ -4687,29 +4779,72 @@ fn instance_attr(
                 // 02.03b-fix: slot members on an UNSET slot must raise
                 // AttributeError (try/except AttributeError lazy-init in
                 // pathlib relies on it); the member descriptor has no real
-                // fget and descr_get would call None.
-                if t.is_slot(name) {
-                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
-                        let dict_keys: Vec<String> = t
-                            .dict
-                            .items()
-                            .iter()
-                            .map(|(k, _)| match k {
-                                Value::Str(s2) => s2.as_str().to_string(),
-                                _ => format!("{:?}", k).chars().take(20).collect(),
-                            })
-                            .collect();
-                        eprintln!(
-                            "[APSLOT-MISS] t.name={} t.qualname={} name={} dict-keys={:?}",
-                            t.name, t.qualname, name, dict_keys
-                        );
+                // fget and descr_get would call None. gh #468: CPython
+                // treats that miss as the not-found SIGNAL — when the
+                // class defines __getattr__ and we are not inside the
+                // slot-read (no-hook) context, the hook still runs (3.14
+                // oracle P4: unset slot + __getattr__ -> the fallback
+                // answers). Without a hook, the classic raise stands.
+                if t.is_slot(name) && entry_is_member_descriptor(&Some(entry.clone())) {
+                    let hook_fires = t.lookup_with_owner("__getattr__").is_some()
+                        && !crate::interp::getattribute_no_hook_active();
+                    if !hook_fires {
+                        if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
+                            let dict_keys: Vec<String> = t
+                                .dict
+                                .items()
+                                .iter()
+                                .map(|(k, _)| match k {
+                                    Value::Str(s2) => s2.as_str().to_string(),
+                                    _ => format!("{:?}", k).chars().take(20).collect(),
+                                })
+                                .collect();
+                            eprintln!(
+                                "[APSLOT-MISS] t.name={} t.qualname={} name={} dict-keys={:?}",
+                                t.name, t.qualname, name, dict_keys
+                            );
+                        }
+                        crate::interp::desc_raise_clear(name);
+                        return Err(raise(
+                            "AttributeError",
+                            format!("'{}' object has no attribute '{}'", t.name, name),
+                        ));
                     }
-                    return Err(raise(
-                        "AttributeError",
-                        format!("'{}' object has no attribute '{}'", t.name, name),
-                    ));
+                    let msg = format!("'{}' object has no attribute '{}'", t.name, name);
+                    crate::interp::desc_raise_mark(name, &msg);
+                    descr_miss = Some(msg);
+                } else if descr_miss.is_some() {
+                    // gh #468: the step-1 data-descriptor dispatch already
+                    // claimed this name (and raised) — re-dispatching here
+                    // would run fget a SECOND time. Fall to __getattr__.
+                } else {
+                    match descr_get(interp, &entry, obj, &class_value_for(t)) {
+                        Ok(v) => return Ok(v),
+                        Err(Flow::Raise(e)) => {
+                            // gh #468: a NON-data user descriptor whose
+                            // __get__ raises AttributeError is likewise the
+                            // not-found signal (CPython falls to
+                            // __getattr__; without one the inner message
+                            // propagates, never the rewritten top-level
+                            // text).
+                            if e.class == "AttributeError" {
+                                let msg = e
+                                    .args
+                                    .first()
+                                    .and_then(|v| match v {
+                                        Value::Str(st) => Some(st.as_str().to_string()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                crate::interp::desc_raise_mark(name, &msg);
+                                descr_miss = Some(msg);
+                            } else {
+                                return Err(Flow::Raise(e));
+                            }
+                        }
+                        Err(other) => return Err(other),
+                    }
                 }
-                return descr_get(interp, &entry, obj, &class_value_for(t));
             }
             None => {
                 if is_user_function(&entry) {
@@ -4983,6 +5118,16 @@ fn instance_attr(
         if !msg.is_empty() {
             return Err(raise("AttributeError", msg));
         }
+    }
+    // gh #468: a data-descriptor __get__ that raised for this name — the
+    // DESCRIPTOR'S message is the AttributeError CPython propagates (the
+    // top-level miss rewrite must NOT replace it). The mark stays PENDING
+    // (set on descriptor fire this lookup, cleared at the top of every
+    // fresh UserInstance lookup of the name) so the attr_get_opt
+    // consumers' swallow arms propagate the Err instead of degrading to
+    // a generic miss; the first consumer consumes.
+    if let Some(msg) = descr_miss {
+        return Err(raise("AttributeError", msg));
     }
     // gh #379: `instance.__doc__` on a class with NO docstring anywhere in
     // its MRO resolves through object to None (CPython: instances inherit
@@ -6039,26 +6184,24 @@ pub fn attr_set_protocol(
                 }
                 return instance_dict_rebind(o, v);
             }
-            // Slots with no dict: only declared names settable (S-03-13).
-            if !t.has_instance_dict() && !t.is_slot(name) {
-                return Err(raise(
-                    "AttributeError",
-                    format!(
-                        "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
-                        t.name, name
-                    ),
-                ));
-            }
-            // Slot member: the slot storage is a member descriptor's backing
-            // value — NOT the instance dict. When the class ALSO has an
-            // instance dict (a __dict__ slot or a dict-carrying base,
-            // c018 class B shape), the value parks in the SLOT_STORAGE
-            // registry keyed by instance address: CPython vars(b) shows only
-            // dict entries ('y'), never slot members ('x'). The no-dict case
-            // keeps the legacy attrs layout (storage IS o.attrs; reads route
-            // through instance_attr's slot arm, and __dict__/vars() are
-            // unreachable — c018 class A).
-            if t.is_slot(name) {
+            // gh #468: CPython _PyObject_GenericSetAttrWithDict order —
+            // the MRO-FIRST class-dict entry is the descriptor; a data
+            // descriptor (__set__ present: property with setter, slot
+            // member descriptor, user __set__ class) is dispatched BEFORE
+            // the __slots__ membership check and BEFORE the no-__dict__
+            // rejection. (gh #445's __dict__ rebind branch intercepts
+            // above, before this whole block.)
+            let entry = t.lookup_with_owner(name).map(|(e, _)| e);
+            // Slot member write: CPython's memberdescr __set__ storage —
+            // only when the member descriptor IS the MRO-first hit (a
+            // child-class property shadowing an inherited slot wins the
+            // descriptor dispatch instead, 3.14 oracle T5 row). The
+            // storage layout is unchanged from #445/c018: with an
+            // instance dict the value parks in the SLOT_STORAGE registry
+            // keyed by instance address (vars() stays slot-free — c018
+            // class B); the no-dict case keeps the legacy attrs layout
+            // (storage IS o.attrs — c018 class A).
+            if entry_is_member_descriptor(&entry) {
                 if t.has_instance_dict() {
                     use crate::runtime_state as rs;
                     let key = std::sync::Arc::as_ptr(o) as *const u8 as usize;
@@ -6084,19 +6227,44 @@ pub fn attr_set_protocol(
                     .set(Value::Str(PyString::new(name)), v)
                     .map_err(Flow::from_py);
             }
-            // Data descriptor __set__ (instance dict NOT consulted).
-            // (gh #445's __dict__ rebind branch intercepts above, before
-            // the slot arm.)
-            if let Some((entry, _)) = t.lookup_with_owner(name) {
-                if is_data_descriptor(interp, &entry) {
-                    return descr_set(interp, &entry, obj, v, &t.name, name);
+            // Data descriptor __set__ (instance dict NOT consulted):
+            // property/member (member handled above) or a user class with
+            // __set__. is_settable_descriptor is the setattr-side test
+            // (CPython checks tp_descr_set, not __delete__); a
+            // __delete__-only descriptor (functools.cached_property) is
+            // NON-data for writes and falls to the dict/reject tail.
+            if let Some(e) = entry.as_ref() {
+                if is_settable_descriptor(interp, e) {
+                    return descr_set(interp, e, obj, v, &t.name, name);
                 }
             }
-            o.attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .set(Value::Str(PyString::new(name)), v)
-                .map_err(Flow::from_py)
+            // Non-descriptor (or non-data descriptor) value: the instance
+            // dict answers it when the class carries one…
+            if t.has_instance_dict() {
+                return o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new(name)), v)
+                    .map_err(Flow::from_py);
+            }
+            // …and a slots-only class rejects with CPython's TWO dialects
+            // (3.14 oracle): a shadowed class-dict entry reads as
+            // "'T' object attribute 'n' is read-only"; an unknown name
+            // keeps the classic no-__dict__ text (S-03-13).
+            if entry.is_some() {
+                return Err(raise(
+                    "AttributeError",
+                    format!("'{}' object attribute '{}' is read-only", t.name, name),
+                ));
+            }
+            Err(raise(
+                "AttributeError",
+                format!(
+                    "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
+                    t.name, name
+                ),
+            ))
         }
         // 02.03b: module-attribute writes (warnings: `_wm._filters_version
         // += 1` where _wm is the warnings module object).
@@ -6330,14 +6498,21 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                     ),
                 ));
             }
-            // Data descriptor with __delete__ (S-03-11).
+            // Data descriptor with __delete__ (S-03-11) — gh #468: the
+            // MRO-FIRST class entry decides (a child property shadowing an
+            // inherited slot deletes through its fdel, not the slot).
             if let Some((entry, _)) = t.lookup_with_owner(name) {
                 // c018: slot members ARE deletable (CPython member descriptors
                 // define __delete__ — `del c.y` clears the slot; a later read
                 // raises AttributeError). Dispatch BEFORE the is_data_descriptor
                 // property arm, which would report "no deleter".
                 if t.is_slot(name)
-                    && matches!(&entry, Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor)
+                    && matches!(&entry, Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor
+                        && d.descr_kind
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_deref()
+                            == Some("member"))
                 {
                     // No-dict class: slot value lives in attrs; has-dict
                     // class: in the SLOT_STORAGE registry.
@@ -6359,34 +6534,67 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                             .is_some()
                     };
                     if !removed {
-                        return Err(raise(
-                            "AttributeError",
-                            format!("'{}' object has no attribute '{}'", t.name, name),
-                        ));
+                        // gh #468 (3.14 oracle probe9): member_descriptor
+                        // __delete__ on an UNSET slot raises the BARE-name
+                        // AttributeError (AttributeError('b')), unlike the
+                        // read-side "'Q' object has no attribute 'b'".
+                        return Err(raise("AttributeError", name.to_string()));
                     }
                     return Ok(());
                 }
-                if is_data_descriptor(interp, &entry) {
-                    let has_del = match &entry {
-                        Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor => d
-                            .dunders
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .contains(&Value::Str(PyString::new("fdel"))),
-                        Value::Obj(d) if d.kind == ap_obj::ObjKind::UserInstance => {
-                            instance_class(interp, d)
-                                .is_some_and(|dt| dt.lookup("__delete__").is_some())
-                        }
-                        _ => false,
-                    };
+                // gh #468: __delete__-bearing entry (property fdel or a user
+                // class defining __delete__) dispatches BEFORE any dict/miss
+                // handling (CPython object.c delattr descriptor route).
+                let entry_is_data_del = is_data_descriptor(interp, &entry);
+                let has_del = match &entry {
+                    Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor => d
+                        .dunders
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains(&Value::Str(PyString::new("fdel"))),
+                    Value::Obj(d) if d.kind == ap_obj::ObjKind::UserInstance => {
+                        instance_class(interp, d)
+                            .is_some_and(|dt| dt.lookup("__delete__").is_some())
+                    }
+                    _ => false,
+                };
+                if entry_is_data_del {
                     if has_del {
                         return descr_delete(interp, &entry, obj, &t.name, name);
+                    }
+                    // 3.14 oracle (probe2 row D): a USER data descriptor
+                    // (class with __set__, no __delete__) answers the bare
+                    // "__delete__" text; property keeps its property-specific
+                    // message.
+                    if matches!(&entry, Value::Obj(d) if d.kind == ap_obj::ObjKind::UserInstance) {
+                        return Err(raise("AttributeError", "__delete__".to_string()));
                     }
                     return Err(raise(
                         "AttributeError",
                         format!("property '{name}' of '{}' object has no deleter", t.name),
                     ));
                 }
+                // Non-data class entry (function/classmethod/staticmethod/
+                // plain class var): on a dict class, del removes only an
+                // INSTANCE-dict shadow (the class attr itself is undeletable
+                // via instances — the dict-pop miss below reports exactly
+                // that). On a slots-only class CPython answers the read-only
+                // dialect (3.14 oracle probe5 row C/E); an unknown name on a
+                // slots class keeps the setattr-dialect suffix (row B).
+                if !t.has_instance_dict() {
+                    return Err(raise(
+                        "AttributeError",
+                        format!("'{}' object attribute '{}' is read-only", t.name, name),
+                    ));
+                }
+            } else if !t.has_instance_dict() {
+                return Err(raise(
+                    "AttributeError",
+                    format!(
+                        "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
+                        t.name, name
+                    ),
+                ));
             }
             // Instance dict must hold the name (deleting an INHERITED attr
             // reports the instance class — S-03-11).

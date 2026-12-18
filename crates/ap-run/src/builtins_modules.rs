@@ -6303,15 +6303,38 @@ pub fn call_itertools(name: &str, args: &[Value], kwargs: &[(String, Value)]) ->
                                 "islice expected at least 2 arguments, got 0",
                             ));
                         }
-                        2 => (0, Some(as_int_i64(&args[1])?), 1),
+                        2 => (
+                            0,
+                            match args.get(1) {
+                                Some(Value::None) => None,
+                                Some(v) => Some(as_int_i64(v)?),
+                                None => None,
+                            },
+                            1,
+                        ),
                         _ => (
-                            as_int_i64(&args[1])?,
+                            match args.get(1) {
+                                // gh #468 T3 follow: CPython islice accepts
+                                // None for start AND stop (islice(it, None,
+                                // N) == islice(it, 0, N) — rich's
+                                // render_lines crop). The old arm died
+                                // "TypeError: 'NoneType' object cannot be
+                                // interpreted as an integer".
+                                Some(Value::None) | None => 0,
+                                Some(v) => as_int_i64(v)?,
+                            },
                             match args.get(2) {
                                 Some(Value::None) => None,
                                 Some(v) => Some(as_int_i64(v)?),
                                 None => None,
                             },
-                            args.get(3).map(as_int_i64).transpose()?.unwrap_or(1),
+                            match args.get(3) {
+                                // CPython islice(it, s, e, None): a
+                                // present-but-None step is step=1 (only a
+                                // ZERO/negative step errors).
+                                None | Some(Value::None) => 1,
+                                Some(v) => as_int_i64(v)?,
+                            },
                         ),
                     };
                     if step < 1 {
