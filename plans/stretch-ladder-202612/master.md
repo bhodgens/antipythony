@@ -167,7 +167,7 @@ byte-exact battery covering regression.
 | NEW: 470-unionident | COMPLETE (branch) | e3dba4a5 | H1: real type name/qualname SLOTS + dir(None) allowlist; S1 fastapi import GREEN 2x |
 | NEW: 481-super | COMPLETE (branch) | f2b77aff | super() ctx theft fixed; T4 S4 PASSES |
 | NEW: 482-ctxvar | COMPLETE (branch) | abd4e9ac | _MISSING sentinel; T4 stop -> #483 |
-| NEW: 483-array | RE-DISPATCHED | - | first lane died post-research pre-code (completed-truncated); sl-array2 building on .scratch/arr/truth.md + prebuilt target dir |
+| NEW: 483-array | CONTINUATION | - | sl-array2 died at 2h24m WIP-in-hand (1878-line array.rs + 11 files, no pins); inherit-and-review lane auditing salvage in sl-array worktree |
 | NEW: 471-480-batterylegs | LANDED (branch) | a85f93c7 | known-red table EMPTY; tip battery 32/1/0 - pydantic_diff X3/X5/X7 composition flip under sl-battletail investigation |
 | AUDIT-TAILS | IN_PROGRESS | - | sl-audit (10 blast-radius commits, vacuity checks) + sl-t12re (T1/T2/corpus re-gate at tip) |
 | NEW: 469-faces | COMPLETE (branch) | merged post-cfe46936 | 18/0 first-hand; qualname write-flip -> sl-super task |
