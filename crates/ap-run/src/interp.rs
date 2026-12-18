@@ -6037,6 +6037,37 @@ fn eval_compare_body(
         // (CPython namedtuple inherits tuple.__eq__); the identity default
         // answers False for distinct instances of equal value.
         if let (Value::Obj(a), Value::Obj(b)) = (left, right) {
+            let is_union_marker = |o: &ap_obj::PyObject| -> bool {
+                (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+                    || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__")
+            };
+            // gh #467: union == compares the ARM LISTS elementwise through
+            // interp-level == (CPython Union.__eq__ = tuple(__args__) ==
+            // tuple(other.__args__), so vendored ForwardRef.__eq__ governs
+            // the forward-ref rows: Union[int,'X'] == Union[int,ForwardRef
+            // ('X')] is True). The old identity/ptr fallthrough answered
+            // False for equal-value distinct markers.
+            if is_union_marker(a) && is_union_marker(b) {
+                let pa = a
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let pb = b
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let eq = pa.len() == pb.len()
+                    && pa.iter().zip(pb.iter()).all(|(x, y)| {
+                        crate::interp::compare_values_pub(interp, x, CmpOp::Eq, y)
+                            .unwrap_or(false)
+                    });
+                return Ok(if op == CmpOp::Eq { eq } else { !eq });
+            }
+            // gh #309: NamedTuple == NamedTuple compares the <values> elementwise
+            // (CPython namedtuple inherits tuple.__eq__); the identity default
+            // answers False for distinct instances of equal value.
             if a.kind == ap_obj::ObjKind::NamedTuple && b.kind == ap_obj::ObjKind::NamedTuple {
                 let vals_of = |o: &ap_obj::PyObject| -> Option<Vec<Value>> {
                     o.attrs
@@ -7006,19 +7037,78 @@ fn other_display_name(o: &ap_obj::PyObject) -> String {
 /// the exact marker eval_binop builds — s026 repr/origin parity). make_union
 /// itself is a private assoc-fn of eval_binop's impl block; this free fn
 /// re-implements the minimal build (same surfaces) for the one external caller.
+///
+/// gh #467: this is THE str->ForwardRef conversion site for engine-built
+/// unions (the native `Union[...]` marker subscript and the PEP 604 BitOr
+/// arms bypass the vendored typing._type_check entirely). CPython truth
+/// (measured 3.14.7): `Union['X', int].__args__` holds ForwardRef('X') —
+/// never the raw str — with dedup-by-equality and single-arm collapse
+/// (`Union[int, int]` -> int, `Union['X']` -> ForwardRef('X')); while a
+/// BARE `'X' | int` still TypeErrors (the str arm only joins when a union
+/// operand is already present — handled by the is_union flatten path).
 pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
+    // 1. str -> ForwardRef (typing._make_forward_ref posture; the factory
+    // is lazy-resolved once per build and only when a str arm exists — the
+    // common all-types path pays nothing and never re-enters the importer).
+    let mut args = args;
+    if args.iter().any(|v| matches!(v, Value::Str(_))) {
+        if let Some(fr_ctor) = union_forward_ref_ctor() {
+            for v in args.iter_mut() {
+                if let Value::Str(s) = v {
+                    if let Ok(frv) = crate::interp::call_value_pub3(
+                        &fr_ctor,
+                        &[Value::Str(PyString::new(s.as_str().to_string()))],
+                    ) {
+                        *v = frv;
+                    }
+                }
+            }
+        }
+    }
+    // 2. dedup-by-== (CPython Union constructor semantics: `Union[int,
+    // 'X', int]` -> (int, ForwardRef('X'))). Python-level == so vendored
+    // ForwardRef.__eq__ governs the forward-ref rows. None stays Value::None
+    // in the arms (isinstance posture); it only normalizes for __args__.
+    let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
+    // gh #467: a lone arg collapses immediately — CPython `Union['X']` IS
+    // the ForwardRef (type name 'ForwardRef', __forward_arg__ readable),
+    // not a one-armed marker (the len>1 gate below would never see it).
+    if args.len() == 1 {
+        return args.pop().unwrap();
+    }
+    if args.len() > 1 {
+        let mut unique: Vec<Value> = Vec::with_capacity(args.len());
+        for v in args.drain(..) {
+            let dup = unique.iter().any(|u| match (&interp, u, &v) {
+                (Some(_), Value::Obj(a), Value::Obj(b)) if std::ptr::eq(&**a, &**b) => true,
+                (Some(i), _, _) => {
+                    crate::interp::compare_values_pub(i, u, ap_ir::expr::CmpOp::Eq, &v)
+                        .unwrap_or(false)
+                }
+                (None, _, _) => false,
+            });
+            if !dup {
+                unique.push(v);
+            }
+        }
+        args = unique;
+        // 3. single-arm collapse: CPython returns the sole member, not a
+        // one-armed union (Union[int, int] IS int; Union['X'] IS the
+        // ForwardRef — reprs/args/eval all follow the collapsed value).
+        if args.len() == 1 {
+            return args.pop().unwrap();
+        }
+    }
     let u = ap_obj::PyObject::new(kind, name);
     *u.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = args.clone();
+    // __args__: normalized surface (None arm -> NoneType type object).
     let arg_values: Vec<Value> = args
         .iter()
         .map(|v| match v {
-            Value::None => {
-                let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
-                match &interp {
-                    Some(i) => crate::builtins::interned_type(i, "NoneType"),
-                    None => v.clone(),
-                }
-            }
+            Value::None => match &interp {
+                Some(i) => crate::builtins::interned_type(i, "NoneType"),
+                None => v.clone(),
+            },
             other => other.clone(),
         })
         .collect();
@@ -7059,6 +7149,13 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
                         .unwrap_or_else(|| "__main__".to_string());
                     format!("{}.{}", m, o.name)
                 }
+                // gh #467: ForwardRef arms (UserInstance of the vendored
+                // annotationlib class) repr via the user __repr__
+                // (`ForwardRef('X')`), not the object-at default_repr the
+                // marker shape used to fall to. Other opaque/marker kinds
+                // keep default_repr (repr_text-aware, no interp reentry).
+                ap_obj::ObjKind::UserInstance => crate::builtins::py_str_of(v)
+                    .unwrap_or_else(|_| o.default_repr(ap_obj::value::addr_of(o))),
                 _ => o.default_repr(ap_obj::value::addr_of(o)),
             },
             other => other.type_name().to_string(),
@@ -7067,6 +7164,36 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
     let txt = args.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
     *u.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
     Value::Obj(u)
+}
+
+/// gh #467: is this union/isinstance member a ForwardRef (the vendored
+/// annotationlib ForwardRef UserInstance)? Non-type members make CPython's
+/// sequential isinstance member walk raise the arg-2 TypeError the moment
+/// the member is reached.
+pub fn is_forward_ref_arm(v: &Value) -> bool {
+    matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance && o.name == "ForwardRef")
+}
+
+/// gh #467: resolve the str->ForwardRef factory. The vendored
+/// `typing._make_forward_ref` (typing.py:972) is the exact CPython seam
+/// (_type_check -> _type_convert -> _make_forward_ref: wraps the str,
+/// eagerly compiles __forward_code__, forwards module/owner kwargs). Only
+/// called when a union build actually carries a str arm; typing is already
+/// a loaded module in every engine path that produced a Union marker
+/// (methods.rs BuiltinFn name=="Union" comes from the vendored/stub import).
+fn union_forward_ref_ctor() -> Option<Value> {
+    if let Some(Value::Obj(tm)) = crate::importer::sys_modules_get("typing") {
+        if let Some(f) = tm
+            .module_ns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|ns| ns.get(&Value::Str(PyString::new("_make_forward_ref"))))
+        {
+            return Some(f.clone());
+        }
+    }
+    None
 }
 
 /// Live key list of a dict_keys VIEW object (the Opaque view minted by
@@ -7258,73 +7385,10 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     /// __origin__ (typing.Union), and the `A | B` repr text. `args` are the
     /// flattened arms in source order.
     fn make_union(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
-        let u = ap_obj::PyObject::new(kind, name);
-        *u.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = args.clone();
-        // __args__: a real tuple of the arm values. CPython normalizes the
-        // None arm to the NoneType type object; keep the Value::None form in
-        // slice_parts (isinstance arms) but surface NoneType in __args__.
-        let arg_values: Vec<Value> = {
-            let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
-            args.iter()
-                .map(|v| match v {
-                    Value::None => match &interp {
-                        Some(i) => crate::builtins::interned_type(i, "NoneType"),
-                        None => v.clone(),
-                    },
-                    other => other.clone(),
-                })
-                .collect()
-        };
-        {
-            let at = u.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = at.set(
-                Value::Str(PyString::new("__args__")),
-                Value::Tuple(ap_obj::int::Gc::new(ap_obj::value::Tuple(
-                    arg_values.clone(),
-                ))),
-            );
-            // __origin__: CPython types.UnionType instances report
-            // typing.Union (getattr on the instance). The vendored typing
-            // module's Union marker is a BuiltinFn "Union".
-            if let Some(Value::Obj(tm)) = crate::importer::sys_modules_get("typing") {
-                if let Some(uv) = tm
-                    .module_ns
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-                    .and_then(|ns| ns.get(&Value::Str(PyString::new("Union"))))
-                {
-                    let _ = at.set(Value::Str(PyString::new("__origin__")), uv.clone());
-                }
-            }
-        }
-        // repr: `A | B` (CPython types.UnionType repr).
-        let arm_repr = |v: &Value| -> String {
-            match v {
-                Value::None => "None".to_string(),
-                Value::Obj(o) => match o.kind {
-                    ap_obj::ObjKind::Type => o.name.clone(),
-                    ap_obj::ObjKind::UserClass => {
-                        let m = o
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&Value::Str(PyString::new("__module__")))
-                            .and_then(|mv| match mv {
-                                Value::Str(s) => Some(s.as_str().to_string()),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| "__main__".to_string());
-                        format!("{}.{}", m, o.name)
-                    }
-                    _ => o.default_repr(ap_obj::value::addr_of(o)),
-                },
-                other => other.type_name().to_string(),
-            }
-        };
-        let txt = args.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
-        *u.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
-        Value::Obj(u)
+        // gh #467: identical posture to make_union_pub (str->ForwardRef
+        // conversion, None normalization, dedup, single collapse) — the two
+        // builders must not diverge; delegate.
+        make_union_pub(kind, name, args)
     }
 
     // 02.04a (interp bug #7b): PEP 604 union `int | str` — types.py reads
@@ -7441,6 +7505,16 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__" => true,
                 // The Type|Type stub shape (types.py UnionType probe).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union" => true,
+                // gh #467: `ForwardRef('X') | int` is valid PEP 604 in
+                // 3.14 (annotationlib.ForwardRef.__or__/__ror__ ->
+                // types.UnionType) — the vendored stub declares no __or__,
+                // so the class-like posture lives engine-side: a
+                // ForwardRef UserInstance joins unions like a type.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::UserInstance && o.name == "ForwardRef" =>
+                {
+                    true
+                }
                 // `X | None` (PEP 604): None is a valid union arm.
                 Value::None => true,
                 _ => false,
@@ -20369,6 +20443,23 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                         }
                         continue;
                     }
+                    // gh #467 (measured 3.14.7): CPython checks union
+                    // members SEQUENTIALLY and a non-type member (the
+                    // ForwardRef posture) raises the arg-2 TypeError the
+                    // MOMENT it is reached — `isinstance(5, int|ForwardRef
+                    // ('X'))` is True (int matched first) but
+                    // `isinstance('a', int|fr)` and every
+                    // `isinstance(x, Union['X', ...])` (ForwardRef arm
+                    // first) raise. Short-circuiting False through a
+                    // ForwardRef arm (the old posture) let pydantic-
+                    // style "is it a str field?" probes silently
+                    // mis-answer instead of deferring.
+                    if is_forward_ref_arm(m) {
+                        return Err(raise(
+                            "TypeError",
+                            "isinstance() arg 2 must be a type, a tuple of types, or a union",
+                        ));
+                    }
                     if crate::classes::value_isinstance(interp, v, m)? {
                         return Ok(Value::Bool(true));
                     }
@@ -20389,6 +20480,13 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                             return Ok(Value::Bool(true));
                         }
                         continue;
+                    }
+                    // gh #467: same sequential non-type-member posture.
+                    if is_forward_ref_arm(m) {
+                        return Err(raise(
+                            "TypeError",
+                            "isinstance() arg 2 must be a type, a tuple of types, or a union",
+                        ));
                     }
                     if crate::classes::value_isinstance(interp, v, m)? {
                         return Ok(Value::Bool(true));
@@ -20657,13 +20755,26 @@ fn class_issubclass(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                         }
                         r
                     }
-                    Value::Tuple(parts) => parts.0.iter().any(|p| {
-                        if let Value::Obj(y) = p {
-                            one(&x.name, &y.name)
-                        } else {
-                            false
+                    // gh #467: sequential posture — a ForwardRef element
+                    // reached raises (loop replaces the non-raising .any).
+                    Value::Tuple(parts) => {
+                        let mut acc = false;
+                        for p in parts.0.iter() {
+                            if crate::interp::is_forward_ref_arm(p) {
+                                return Err(raise(
+                                    "TypeError",
+                                    "issubclass() arg 2 must be a class, a tuple of classes, or a union",
+                                ));
+                            }
+                            if let Value::Obj(y) = p {
+                                if one(&x.name, &y.name) {
+                                    acc = true;
+                                    break;
+                                }
+                            }
                         }
-                    }),
+                        acc
+                    }
                     _ => false,
                 };
                 return Ok(Value::Bool(result));
