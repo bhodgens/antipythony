@@ -1096,6 +1096,8 @@ impl Interpreter {
                         // audit: "nothing mutates a sentinel") — counters
                         // stay at seed and never guard an IC.
                         type_version: std::sync::atomic::AtomicU64::new(1),
+                        // gh #470: sentinel slots never rename.
+                        slots: ap_obj::classes::NameSlots::default(),
                         surgery_version: std::sync::atomic::AtomicU64::new(1),
                     });
                     // Seed the write-once MRO = [self] BEFORE any observer

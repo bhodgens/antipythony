@@ -272,7 +272,16 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
                 return Ok(o.name.clone());
             }
             let tmp = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing._GenericAlias");
-            park_generic_alias_repr(&tmp, v, &Value::None);
+            // gh #470: EMPTY-TUPLE key = the "no args" sentinel: the old
+            // None key rendered repr(None) = 'None' -> 'X[None]' (the []
+            // trim below missed it; CPython _type_repr(type) is just
+            // module.qualname). A real `C[None]` subscript keeps its None
+            // arg and renders 'None' through the normal path.
+            park_generic_alias_repr(
+                &tmp,
+                v,
+                &Value::Tuple(Gc::new(Tuple(Vec::new()))),
+            );
             let txt = tmp
                 .repr_text
                 .lock()

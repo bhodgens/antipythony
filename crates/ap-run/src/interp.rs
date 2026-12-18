@@ -7164,17 +7164,14 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
                 ap_obj::ObjKind::Type if o.name == "NoneType" => "None".to_string(),
                 ap_obj::ObjKind::Type => o.name.clone(),
                 ap_obj::ObjKind::UserClass => {
-                    let m = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("__module__")))
-                        .and_then(|mv| match mv {
-                            Value::Str(s) => Some(s.as_str().to_string()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "__main__".to_string());
-                    format!("{}.{}", m, o.name)
+                    // gh #470: the union arm renders the class's FULL
+                    // display face — module-qualified, builtins dropped,
+                    // QUALNAME-driven tail (CPython Union repr uses
+                    // repr(member) minus the <class '...'> wrap; a
+                    // metaclass post-mint rename must show through, and
+                    // the __module__ source is the CLASS DICT/payload,
+                    // not the value attrs the old arm probed).
+                    o.class_display_name_pub()
                 }
                 // gh #467: ForwardRef arms (UserInstance of the vendored
                 // annotationlib class) repr via the user __repr__
@@ -19937,7 +19934,9 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                 // the same rule CPython's type.__repr__ follows. "builtins"
                 // and "__main__" stay bare.
                 let cls_display = {
-                    let mut disp = o.name.clone();
+                    // gh #470: the tail is the LIVE repr face (payload
+                    // qualname + post-mint slot), not the frozen Gc name.
+                    let mut disp = o.class_repr_tail_pub();
                     let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
                     let is_exc_payload = table.values().any(|cv| match cv {
                         Value::Obj(cvo) => std::ptr::eq(
@@ -19963,7 +19962,8 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                         // bare" carve-out diverged (class C: ... ->
                         // <class 'C'> vs the oracle's __main__.C form).
                         if m != "builtins" {
-                            disp = format!("{}.{}", m, o.name);
+                            // gh #470: qualname-driven tail (see above).
+                            disp = format!("{}.{}", m, o.class_repr_tail_pub());
                         }
                     } else if o.name == "object" || o.name == "type" {
                         // gh #434: the process-global object/type roots carry
@@ -21082,17 +21082,26 @@ fn builtin_super(
             match ctx {
                 None => {
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
-                        let depth = interp
-                            .super_stack
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .len();
+                        let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
+                        let depth = st.len();
                         let pend = interp
                             .pending_super_ctx
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .is_some();
-                        eprintln!("SUPER-NOCTX super_stack={} pending_some={}", depth, pend);
+                        let tops: Vec<String> = st
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .map(|(t, _, c)| format!("{}{}:{}|", t.name, t.qualname, c))
+                            .collect();
+                        drop(st);
+                        eprintln!(
+                            "SUPER-NOCTX super_stack={} pending_some={} tops={}",
+                            depth,
+                            pend,
+                            tops.join("")
+                        );
                     }
                     Err(raise("RuntimeError", "super(): no arguments"))
                 }
@@ -22289,59 +22298,49 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // module placeholder), and _not_given/_auto_null repr plumbing probes
     // None dunders too. Without this the import died with
     // AttributeError: 'NoneType' object has no attribute '__repr__'.
+    //
+    // gh #470 (T4 typing.py:459 crash): the arm's DENY-list shape was a
+    // whack-a-mole — every un-listed dunder (the crash witness:
+    // `getattr(None, "__type_params__", None)` answering a truthy marker
+    // inside pydantic's dict handler) poisoned a getattr-with-default.
+    // Inverted to CPython's exact dir(None) allowlist (3.14.7 probe):
+    // __bool__, __class__, __delattr__, __dir__, __doc__, __eq__,
+    // __format__, __ge__, __getattribute__, __getstate__, __gt__,
+    // __hash__, __init__, __init_subclass__, __le__, __lt__, __ne__,
+    // __new__, __reduce__, __reduce_ex__, __repr__, __setattr__,
+    // __sizeof__, __str__, __subclasshook__. Everything else raises
+    // AttributeError so getattr-with-default falls to the default.
+    // (__class__/__dict__/__doc__/__new__ keep their dedicated serves
+    // above — they are NOT marker-served here either: __dict__ is not on
+    // None in CPython (the exclusion below preserves the legacy serves).)
     if matches!(obj, Value::None)
         && name.starts_with("__")
         && name.ends_with("__")
         && name.len() > 4
-        && !matches!(
+        && matches!(
             name,
-            "__class__" | "__dict__" | "__doc__" | "__new__"
-            // gh #464: NoneType carries NO typing-protocol surface in
-            // CPython (dir(None) has no __orig_bases__/__bases__/
-            // __parameters__) — serving the virtual marker made
-            // pydantic's get_bases-style scans (getattr(tp,
-            // "__orig_bases__") over every MRO entry, None-typed
-            // placeholders included) read a truthy builtin instead of
-            // falling to the AttributeError default, poisoning the
-            // base walk.
-            | "__orig_bases__" | "__bases__" | "__parameters__"
-                // A-1 fix (attrs _create_slots_class): getattr(item,
-                // "__closure__", None) over the class dict hits a None value
-                // (an erased cell slot); CPython raises AttributeError so the
-                // default None kicks in. Serving a callable marker made the
-                // closure-rewrite loop iterate a function ->
-                // "'function' object is not iterable" (scrapy gate blocker).
-                | "__closure__" | "__code__" | "__defaults__" | "__kwdefaults__"
-                | "__globals__" | "__module__" | "__qualname__" | "__annotations__"
-                | "__wrapped__" | "__self__" | "__func__" | "__text_signature__"
-                // 02.08 (s031/s016): getattr(x, "__isabstractmethod__",
-                // False) must fall to the DEFAULT for non-abstract values —
-                // Mapping.__reversed__ = None (concrete!) was probed with
-                // getattr and our virtual marker made it truthy-abstract,
-                // keeping __reversed__ in __abstractmethods__ (MyMap
-                // uninstantiable; abc abstract enforcement regression).
-                | "__isabstractmethod__"
-                // T2 fix (pytest 9 python.py:173): pytest probes
-                // hasattr(result, "__await__") or hasattr(result,
-                // "__aiter__") on the test's return value (None for a sync
-                // test) and calls async_fail when either is found. CPython's
-                // NoneType has NO async/iter/context dunder surface. Serving
-                // a virtual marker here made every sync test raise
-                // Failed("async def functions are not natively supported").
-                //
-                // CPython NoneType surface: __bool__, __class__, __delattr__,
-                // __doc__, __eq__, __format__, __ge__, __getattribute__,
-                // __gt__, __hash__, __init__, __le__, __lt__, __ne__,
-                // __new__, __reduce__, __reduce_ex__, __repr__, __setattr__,
-                // __sizeof__, __str__, __subclasshook__. Everything else
-                // raises AttributeError. Keep enum's None-placeholder probes
-                // working: __new__/__class__/__doc__ stay served above.
-                | "__await__" | "__aiter__" | "__anext__" | "__asend__"
-                | "__call__" | "__iter__" | "__next__"
-                | "__enter__" | "__exit__" | "__get__" | "__set__" | "__delete__"
-                | "__index__" | "__int__" | "__float__" | "__bytes__"
-                | "__length_hint__" | "__getitem__" | "__setitem__"
-                | "__delitem__" | "__len__" | "__contains__"
+            "__bool__"
+                | "__delattr__"
+                | "__dir__"
+                | "__eq__"
+                | "__format__"
+                | "__ge__"
+                | "__getattribute__"
+                | "__getstate__"
+                | "__gt__"
+                | "__hash__"
+                | "__init__"
+                | "__init_subclass__"
+                | "__le__"
+                | "__lt__"
+                | "__ne__"
+                | "__reduce__"
+                | "__reduce_ex__"
+                | "__repr__"
+                | "__setattr__"
+                | "__sizeof__"
+                | "__str__"
+                | "__subclasshook__"
         )
     {
         // Same marker shape the object-virtual path answers with (classes.rs
@@ -25641,10 +25640,18 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         )));
                     }
                     // __name__/__qualname__: the bare last-dot component
-                    // (CPython type __name__ is never dotted).
-                    let bare = match o.name.rsplit_once('.') {
+                    // (CPython type __name__ is never dotted). gh #470:
+                    // route through the LIVE slot mirror first — a
+                    // post-mint `C.__name__ = s` write updates it, the
+                    // mint-time Gc name field is frozen.
+                    let src = if name == "__name__" {
+                        o.eff_name().to_string()
+                    } else {
+                        o.eff_qualname()
+                    };
+                    let bare = match src.rsplit_once('.') {
                         Some((_, b)) => b.to_string(),
-                        None => o.name.clone(),
+                        None => src,
                     };
                     return Ok(Some(Value::Str(PyString::new(bare))));
                 }
