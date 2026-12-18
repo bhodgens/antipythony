@@ -18539,6 +18539,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // (_type_aliases: `dtype(longdouble_type).itemsize`;
     // numerictypes._scalar_type_key: `dtype(typ).kind`).
     let r44_trace = std::env::var_os("APX_CE_R44_TRACE").is_some();
+    // t5-scalar R52: the A/B gate for the instance-attr band face - set
+    // APX_CE_R52_OFF=1 to restore the parent-exact declines (the R49
+    // DOTTEDNAME flip pattern: every new answer shape must be flippable).
+    let r52_off = std::env::var_os("APX_CE_R52_OFF").is_some();
     let r43_descr_from: Option<(usize, bool)> = match obj {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque => {
             let is_shell = o.name.starts_with("numpy.walk_descr_");
@@ -18744,6 +18748,125 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         }
                         "ndim" => {
                             return Ok(Some(Value::Int(ap_obj::Int::from_i64(0))));
+                        }
+                        // t5-scalar R52 — the dtype INSTANCE-attr band face
+                        // (the R48 stop: AttributeError 'numpy.dtype' object
+                        // has no attribute 'char', _dtype.py on the instance
+                        // token). Ground truth FIRST-HAND this round:
+                        //   * header compile (numpy 2.4.3
+                        //     _PyArray_LegacyDescr against live 3.14.7
+                        //     headers): kind@0x18, type@0x19 (the legacy
+                        //     single-char TYPE code — NOT the kind byte),
+                        //     byteorder@0x1a. char == the 'type' BYTE.
+                        //   * live oracle: dtype('f8').char == 'd' but kind
+                        //     == 'f'; dtype('g').char == 'g' name 'float64';
+                        //     dtype('c16').char == 'D' (capitalized family
+                        //     head); bool char '?' kind 'b'; O/S/U/V
+                        //     char == kind (same letter); U15 char 'U'.
+                        // APX_CE_R52_OFF=1 flips the face off (A/B arm; the
+                        // R49 gate pattern — every answer-shape change must
+                        // be flippable and A/B'd against the parent tip).
+                        "char" if !r52_off => {
+                            let c = (rd(0x19) & 0xff) as u8;
+                            if c == 0 {
+                                return Ok(None);
+                            }
+                            return Ok(Some(Value::Str(PyString::new((c as char).to_string()))));
+                        }
+                        // R52 family rows (band-safe by omission — every
+                        // answer below is oracle-exact vs the live 3.14.7
+                        // surface capture in r52logs/oracle_capture.txt;
+                        // rows numpy never reads on the instance stay
+                        // unserved):
+                        "num" if !r52_off => {
+                            // dtype('g').num == 13 even though char=='g'
+                            // and name=='float64' (the legacy codepoint,
+                            // not the canonical one).
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(
+                                rd(0x1c) as i32 as i64
+                            ))));
+                        }
+                        "flags" if !r52_off => {
+                            return Ok(Some(Value::Int(ap_obj::Int::from_i64(
+                                rd(0x20) as i32 as i64
+                            ))));
+                        }
+                        "hasobject" if !r52_off => {
+                            // NPY_NEEDS_PYAPI = flags bit 0x01: live oracle
+                            // hasobject True EXACTLY on dtype('O') whose
+                            // flags read 63 (& 1 == 1). Bit-test, never the
+                            // raw word.
+                            return Ok(Some(Value::Bool(rd(0x20) as u32 & 0x1 != 0)));
+                        }
+                        // R52 + .ips 164202: the metadata->to_value
+                        // arm drove ap_ce::exports_pyfunc::
+                        // foreign_type_name through a NULL/block+0 page
+                        // (~7.5% of face-live runs) - the R48 lesson
+                        // repeated one band later. DROPPED: None on every
+                        // descr (numpy's legacy getset itself returns the
+                        // c_metadata dict; the import band never reads
+                        // .metadata on the instance).
+                        "metadata" if !r52_off => {
+                            return Ok(Some(Value::None));
+                        }
+                        "str" if !r52_off => {
+                            // the DATA-descriptor '<f8' shape: byteorder
+                            // char + kind + little-endian elsize. Non-native
+                            // byteorder keeps its char (numpy's own layout;
+                            // only '=' and '|' get the '<'/'|' spell).
+                            let k = (rd(0x18) & 0xff) as u8 as char;
+                            let b = (rd(0x1a) & 0xff) as u8 as char;
+                            let es = (rd(0x28) as u32) as u64;
+                            let pfx = match b {
+                                '=' => '<',
+                                other => other,
+                            };
+                            if k.is_ascii_graphic() {
+                                return Ok(Some(Value::Str(PyString::new(format!(
+                                    "{pfx}{k}{es}"
+                                )))));
+                            }
+                            return Ok(None);
+                        }
+                        "name" if !r52_off => {
+                            // R49 lesson: match the consumer's USE before
+                            // choosing the shape. The band's consumer is
+                            // numpy/_core/_dtype.py __reduce__ whose
+                            // `getattr(numpy.core.multiarray, name)` lookup
+                            // keys the LEGACY name ('float64' for 'g' — the
+                            // round oracle capture row; 'c128' for 'G').
+                            // Derived from .str by the documented _name_get
+                            // contract; the A/B gate (APX_CE_R49_DOTTEDNAME
+                            // is untouched) plus the dtypes-band A/B proves
+                            // the registration band stays 17==17.
+                            let s = (rd(0x1a) & 0xff) as u8 as char;
+                            let k = (rd(0x18) & 0xff) as u8 as char;
+                            let es = (rd(0x28) as u32) as u64;
+                            if k.is_ascii_graphic() {
+                                return Ok(Some(Value::Str(PyString::new(format!(
+                                    "{}{}{}",
+                                    if s == '|' { "" } else { "<" },
+                                    k,
+                                    es
+                                )))));
+                            }
+                            return Ok(None);
+                        }
+                        "newbyteorder" if !r52_off => {
+                            // METHOD row (numpy's legacy descr f-cache):
+                            // d.newbyteorder() answers a NEW descr — the
+                            // R46 BuiltinFn-marker kind (a descriptor-kind
+                            // marker crossing numpy's C add_docstring
+                            // Py_TYPE dispatch was the 3/3 SIGSEGV there).
+                            let bm = ap_obj::PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                "numpy.descr.newbyteorder".to_string(),
+                                obj.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                                crate::builtins_modules::marker_pub("numpy.descr.newbyteorder"),
+                            );
+                            return Ok(Some(Value::Obj(bm)));
                         }
                         _ => {}
                     }
