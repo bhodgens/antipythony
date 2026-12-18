@@ -74,7 +74,9 @@ PyObject *PyLong_FromSize_t(size_t);
 PyObject *PyLong_FromVoidPtr(void *);
 int PyIndex_Check(PyObject *);
 PyObject *PyErr_NoMemory(void);
+#ifndef PyErr_Print  /* apx_python.h: PyError_Print is a function-like macro post fa6093c7 */
 void PyErr_Print(void);
+#endif
 void PyErr_SetNone(PyObject *);
 int PyErr_WarnExplicit(PyObject *, const char *, const char *, int,
                        const char *, PyObject *);
