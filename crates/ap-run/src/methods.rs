@@ -1049,6 +1049,15 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     Key::Other(Value::Tuple(t)) => t.0.clone(),
                     _ => vec![key.clone()],
                 };
+                // gh #467: CPython raises for an empty union subscription
+                // (Union[()] -> "Cannot take a Union of no types.") before
+                // any marker build.
+                if parts.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "Cannot take a Union of no types.",
+                    ));
+                }
                 // Flatten nested unions ((X|Y)|Z -> [X, Y, Z]), CPython
                 // Union-constructor semantics.
                 let mut arms: Vec<Value> = Vec::new();

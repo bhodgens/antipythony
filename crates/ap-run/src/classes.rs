@@ -3182,6 +3182,28 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
     }
     // Union marker (X | Y lowered by the executor): any arm matches.
     if let Value::Obj(o) = t {
+        // gh #467: isinstance(union_value, Union-marker) must be TRUE —
+        // the vendored typing._eval_type dispatches on
+        // `isinstance(t, (_GenericAlias, GenericAlias, Union))`
+        // (typing.py:464) and only recurses into a _Union marker's arms
+        // when that probe answers True. The builtin-isinstance fast path
+        // (interp.rs) has an arm for it; value_isinstance (the classes
+        // path the vendored code reaches via builtins.isinstance -> the
+        // target-metaclass hook) fell through to
+        // "arg 2 must be a type" / False. Mirror the s026 posture.
+        let t_is_union_marker = matches!(
+            o.kind,
+            ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
+        ) && (o.name == "Union" || o.name == "_typing.Union");
+        if t_is_union_marker {
+            if let Value::Obj(vo) = x {
+                if (vo.kind == ap_obj::ObjKind::Namespace && vo.name == "_Union")
+                    || (vo.kind == ap_obj::ObjKind::Opaque && vo.name == "__union__")
+                {
+                    return Ok(true);
+                }
+            }
+        }
         // Both union shapes: the executor's Opaque "__union__" marker AND
         // the binop arm's Namespace "_Union" (interp.rs). T2 gate finding
         // 1: only the Opaque shape matched here, so isinstance(user_inst,
@@ -3195,6 +3217,14 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                 .unwrap_or_else(|p| p.into_inner())
                 .iter()
             {
+                // gh #467: sequential non-type-member posture (ForwardRef
+                // arm reached -> CPython raises the arg-2 TypeError).
+                if crate::interp::is_forward_ref_arm(arm) {
+                    return Err(raise(
+                        "TypeError",
+                        "isinstance() arg 2 must be a type, a tuple of types, or a union",
+                    ));
+                }
                 // PEP 604: `X | None` parks None as a Value::None arm —
                 // the arm matches NoneType (isinstance(None, int|None)).
                 if matches!(arm, Value::None) {
@@ -3213,6 +3243,16 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
     match t {
         Value::Tuple(parts) => {
             for p in &parts.0 {
+                // gh #467: same sequential non-type-member posture as the
+                // union walk — a ForwardRef element reached raises the
+                // arg-2 TypeError (isinstance(x, (fr, int)) raises,
+                // (int, fr) short-circuits True before reaching it).
+                if crate::interp::is_forward_ref_arm(p) {
+                    return Err(raise(
+                        "TypeError",
+                        "isinstance() arg 2 must be a type, a tuple of types, or a union",
+                    ));
+                }
                 if value_isinstance(interp, x, p)? {
                     return Ok(true);
                 }
@@ -3790,9 +3830,51 @@ fn type_for_check(interp: &Interpreter, x: &Value) -> Option<Arc<TypeRef>> {
 
 /// issubclass(A, B) over class payloads.
 pub fn value_issubclass(interp: &Interpreter, a: &Value, b: &Value) -> Result<bool, Flow> {
+    // gh #467 (measured 3.14.7): a union target walks members SEQUENTIALLY
+    // like isinstance — `issubclass(int, int|ForwardRef('X'))` is True
+    // (int matched first), every walk that REACHES the ForwardRef member
+    // raises the arg-2 TypeError (issubclass(str, int|fr), issubclass(
+    // int, Union['Q',int])).
+    if let Value::Obj(o) = b {
+        if (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+            || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__")
+        {
+            let members: Vec<Value> = o
+                .slice_parts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            for m in &members {
+                if crate::interp::is_forward_ref_arm(m) {
+                    return Err(raise(
+                        "TypeError",
+                        "issubclass() arg 2 must be a class, a tuple of classes, or a union",
+                    ));
+                }
+                let m_is_none = matches!(m, Value::None)
+                    || matches!(m, Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Type && mo.name == "NoneType");
+                if m_is_none {
+                    continue;
+                }
+                if value_issubclass(interp, a, m)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+    }
     match b {
         Value::Tuple(parts) => {
             for p in &parts.0 {
+                // gh #467: sequential non-type-member posture (mirrors the
+                // isinstance tuple walk — a ForwardRef element reached
+                // raises the arg-2 TypeError, short-circuit wins first).
+                if crate::interp::is_forward_ref_arm(p) {
+                    return Err(raise(
+                        "TypeError",
+                        "issubclass() arg 2 must be a class, a tuple of classes, or a union",
+                    ));
+                }
                 if value_issubclass(interp, a, p)? {
                     return Ok(true);
                 }
