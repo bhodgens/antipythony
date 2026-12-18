@@ -652,7 +652,34 @@ fn check_except(interp: &Arc<Interpreter>, ty: &Value) -> Result<Value, Flow> {
     };
     let matches = crate::interp::exc_matches_pub(interp, ty, &exc)?;
     if matches {
-        Ok(exception_instance_value(&exc))
+        let bound = exception_instance_value(&exc);
+        // gh #466: the handler binds THIS instance — point the parked EV
+        // (and the current latch) at it so a bare `raise` in the handler
+        // re-propagates the SAME attrs the user mutates (add_note writes
+        // __notes__ into the bound object's attrs; the render reads them
+        // off ev.instance). Identity no-op when the EV already carried an
+        // instance (Python-level raises).
+        if let Value::Obj(_) = &bound {
+            BC_PARKED_EXC.with(|c| {
+                if let Some(slot) = &mut *c.borrow_mut() {
+                    slot.0.instance = Some(bound.clone());
+                }
+            });
+            let prev = interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(cur) = prev {
+                let mut cur = (*cur).clone();
+                cur.instance = Some(bound.clone());
+                *interp
+                    .current_exception
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(cur));
+            }
+        }
+        Ok(bound)
     } else {
         Ok(Value::None) // filler: the dispatch arm discards it (no-match arc)
     }
@@ -662,7 +689,20 @@ fn check_except(interp: &Arc<Interpreter>, ty: &Value) -> Result<Value, Flow> {
 fn check_except_bare() -> Value {
     let parked = BC_PARKED_EXC.with(|c| c.borrow().as_ref().map(|(e, _, _)| e.clone()));
     match parked {
-        Some(exc) => exception_instance_value(&exc),
+        Some(exc) => {
+            let bound = exception_instance_value(&exc);
+            // gh #466: same bind write-back as check_except (the bare
+            // handler mutates the bound object; a later bare raise must
+            // re-propagate those attrs).
+            if let Value::Obj(_) = &bound {
+                BC_PARKED_EXC.with(|c| {
+                    if let Some(slot) = &mut *c.borrow_mut() {
+                        slot.0.instance = Some(bound.clone());
+                    }
+                });
+            }
+            bound
+        }
         None => Value::None,
     }
 }

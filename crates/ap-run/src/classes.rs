@@ -6196,6 +6196,11 @@ pub fn attr_set_protocol(
                 || matches!(
                     name,
                     "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
+                        // gh #466 (PEP 678): __notes__ is a plain instance-
+                        // dict attribute — CPython exceptions carry a
+                        // __dict__ and `e.__notes__ = [...]` is legal (and
+                        // what add_note itself does lazily).
+                        | "__notes__"
                 )
                 || name.starts_with("__ap_")
             {
