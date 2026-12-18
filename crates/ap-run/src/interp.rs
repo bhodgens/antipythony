@@ -7167,7 +7167,9 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> ER
                 let eq = match (u, &v) {
                     (Value::Obj(a), Value::Obj(b)) if std::ptr::eq(&**a, &**b) => true,
                     _ => match &interp {
-                        Some(i) => crate::interp::compare_values_pub(i, u, ap_ir::expr::CmpOp::Eq, &v)?,
+                        Some(i) => {
+                            crate::interp::compare_values_pub(i, u, ap_ir::expr::CmpOp::Eq, &v)?
+                        }
                         None => false,
                     },
                 };
@@ -7370,10 +7372,12 @@ fn dict_view_setop(a: &Value, op: BinOp, b: &Value) -> Option<EResult> {
     // gh #481/#20: the legacy dict_keys arms below keep their exact rows
     // (op ∈ &, |, - with ALL sides dict_keys-or-plain-set) — untouched.
     let legacy_covered = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::Sub)
-        && [ak, bk].iter().all(|k| matches!(k, Some("dict_keys") | None))
-        && [a, b].iter().all(|v| {
-            dict_view_kind(v).is_some() || matches!(v, Value::Set(_) | Value::Frozen(_))
-        });
+        && [ak, bk]
+            .iter()
+            .all(|k| matches!(k, Some("dict_keys") | None))
+        && [a, b]
+            .iter()
+            .all(|v| dict_view_kind(v).is_some() || matches!(v, Value::Set(_) | Value::Frozen(_)));
     if legacy_covered {
         return None;
     }
@@ -7385,8 +7389,8 @@ fn dict_view_setop(a: &Value, op: BinOp, b: &Value) -> Option<EResult> {
         // and view-vs-view pairs get CPython's byte-exact refusal here
         // (ValuesView carries no bitwise slots — even int/None partners
         // see the operand TypeError, not the not-iterable conversion).
-        let nonview_obj_partner =
-            (matches!(a, Value::Obj(_)) && ak.is_none()) || (matches!(b, Value::Obj(_)) && bk.is_none());
+        let nonview_obj_partner = (matches!(a, Value::Obj(_)) && ak.is_none())
+            || (matches!(b, Value::Obj(_)) && bk.is_none());
         if nonview_obj_partner {
             return None;
         }
@@ -7531,6 +7535,20 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
         BinOp::BitAnd | BinOp::BitOr | BinOp::Sub | BinOp::BitXor
     ) {
         if let Some(r) = dict_view_setop(a, op, b) {
+            return r;
+        }
+    }
+    // gh #483: array + array / array * int ride the array module face with
+    // CPython's exact dialects (bad argument type for built-in operation,
+    // can only append array (not "list") to array, can't multiply sequence
+    // by non-int of type 'float'). Only Add/Mul when an array side exists.
+    if matches!(op, BinOp::Add | BinOp::Mul)
+        && (crate::array::is_array(a) || crate::array::is_array(b))
+    {
+        if let Some(r) = match op {
+            BinOp::Add => crate::array::array_add_pub(a, b),
+            _ => crate::array::array_mul_pub(a, b),
+        } {
             return r;
         }
     }
@@ -8916,9 +8934,7 @@ fn call_value_inner_impl(
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner())
                                             .iter()
-                                            .flat_map(|b| {
-                                                b.flags.slots.clone().unwrap_or_default()
-                                            })
+                                            .flat_map(|b| b.flags.slots.clone().unwrap_or_default())
                                             .filter(|s| s != "__dict__" && s != "__weakref__")
                                             .collect()
                                     })
@@ -8938,9 +8954,8 @@ fn call_value_inner_impl(
                                         let _ = d.set(k.clone(), v.clone());
                                     }
                                 }
-                                let has_dict = t_slot
-                                    .as_ref()
-                                    .is_some_and(|t| t.has_instance_dict());
+                                let has_dict =
+                                    t_slot.as_ref().is_some_and(|t| t.has_instance_dict());
                                 let state = if slot_count > 0 && !has_dict {
                                     Value::Tuple(Gc::new(Tuple(vec![
                                         Value::None,
@@ -11391,21 +11406,22 @@ fn call_value_inner_impl(
                                     // class's slot names: dict-state holds
                                     // the NON-slot attrs, slotstate the slot
                                     // attrs (re-applied via setattr).
-                                    let slot_names: Vec<String> = crate::classes::class_of_value(
-                                        interp, &recv,
-                                    )
-                                    .map(|t| {
-                                        t.mro
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .iter()
-                                            .flat_map(|b| {
-                                                b.flags.slots.clone().unwrap_or_default()
+                                    let slot_names: Vec<String> =
+                                        crate::classes::class_of_value(interp, &recv)
+                                            .map(|t| {
+                                                t.mro
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .iter()
+                                                    .flat_map(|b| {
+                                                        b.flags.slots.clone().unwrap_or_default()
+                                                    })
+                                                    .filter(|s| {
+                                                        s != "__dict__" && s != "__weakref__"
+                                                    })
+                                                    .collect()
                                             })
-                                            .filter(|s| s != "__dict__" && s != "__weakref__")
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
+                                            .unwrap_or_default();
                                     let mut d = PyDict::new();
                                     let mut slots_d = PyDict::new();
                                     let mut slot_count = 0usize;
@@ -12150,9 +12166,9 @@ fn call_value_inner_impl(
                                                 .unwrap_or_else(|p| p.into_inner())
                                                 .as_ref()
                                                 .and_then(|w| w.upgrade());
-                                            if t.as_ref().is_some_and(|t| {
-                                                crate::classes::sn_readonly_mro(t)
-                                            }) {
+                                            if t.as_ref()
+                                                .is_some_and(|t| crate::classes::sn_readonly_mro(t))
+                                            {
                                                 return Err(raise(
                                                     "AttributeError",
                                                     "readonly attribute".to_string(),
@@ -12486,9 +12502,9 @@ fn call_value_inner_impl(
                                             .unwrap_or_else(|p| p.into_inner())
                                             .as_ref()
                                             .and_then(|w| w.upgrade());
-                                        let sn_readonly = t.as_ref().is_some_and(|t| {
-                                            crate::classes::sn_readonly_mro(t)
-                                        });
+                                        let sn_readonly = t
+                                            .as_ref()
+                                            .is_some_and(|t| crate::classes::sn_readonly_mro(t));
                                         let ok = match &t {
                                             Some(t) => {
                                                 (t.has_instance_dict() || t.is_slot("__dict__"))
@@ -13004,6 +13020,13 @@ fn call_value_inner_impl(
                     call_type_ctor(interp, &o.name, args, kwargs)
                 }
                 ap_obj::ObjKind::UserClass => {
+                    // gh #483: array.array (a UserClass payload via
+                    // make_class_value) CALLS as the ctor — route to the
+                    // array module face BEFORE the generic instantiate
+                    // path. Pointer identity vs the process-global TypeRef.
+                    if crate::array::is_array_class(f) {
+                        return crate::array::array_ctor(args, kwargs);
+                    }
                     // 02.03 instantiation (S-03-05..08) — except `type` itself,
                     // which CALLS as the metaclass: type(x) -> metaclass of x
                     // (S-03-31 x.__class__ surface).
@@ -13106,6 +13129,17 @@ fn call_value_inner_impl(
                                     if so.kind == ap_obj::ObjKind::Opaque && so.name == "memoryview"
                                     {
                                         return Ok(builtins::interned_type(interp, "memoryview"));
+                                    }
+                                    // gh #483: type(array_instance) IS the
+                                    // array.array class VALUE (identity with
+                                    // the module slots; __name__ "array").
+                                    // The builtin_type/class_protocol arms
+                                    // never see this route (the UserClass
+                                    // `type` call handled it inline).
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "array.array"
+                                    {
+                                        return Ok(crate::array::array_class_value(interp));
                                     }
                                     // gh #281: datetime.datetime_CAPI is a
                                     // PyCapsule in CPython — type(c).__name__
@@ -18883,6 +18917,11 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
                 .unwrap_or(0);
             return Ok(Some(n > 0));
         }
+        // gh #483: bool(array) = element count > 0 (truth.md line 78).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            let n = crate::array::arr_state(v).map(|st| st.n()).unwrap_or(0);
+            return Ok(Some(n != 0));
+        }
         // Issue #20 follow-up (T3 S2.5): dict VIEW objects (dict_keys /
         // dict_values / dict_items) size truthiness from the live payload —
         // CPython views are sized containers (`if serializers:` over an
@@ -19750,6 +19789,13 @@ fn class_protocol_builtin(
             // creation — routes through the full class machinery.
             if args.len() >= 3 {
                 return Some(builtins::call_builtin(interp, "type", args, kwargs));
+            }
+            // gh #483: type(array_instance) IS the array.array class VALUE
+            // (identity with array.ArrayType/array.array module slots).
+            if let Some(Value::Obj(mo)) = args.first() {
+                if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "array.array" {
+                    return Some(Ok(crate::array::array_class_value(interp)));
+                }
             }
             // gh #371: type(struct_time instance) — resolve through the
             // LIVE time module slot's payload (the identity source the

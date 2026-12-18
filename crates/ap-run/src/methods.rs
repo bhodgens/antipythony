@@ -277,11 +277,7 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
             // trim below missed it; CPython _type_repr(type) is just
             // module.qualname). A real `C[None]` subscript keeps its None
             // arg and renders 'None' through the normal path.
-            park_generic_alias_repr(
-                &tmp,
-                v,
-                &Value::Tuple(Gc::new(Tuple(Vec::new()))),
-            );
+            park_generic_alias_repr(&tmp, v, &Value::Tuple(Gc::new(Tuple(Vec::new()))));
             let txt = tmp
                 .repr_text
                 .lock()
@@ -1062,10 +1058,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 // (Union[()] -> "Cannot take a Union of no types.") before
                 // any marker build.
                 if parts.is_empty() {
-                    return Err(raise(
-                        "TypeError",
-                        "Cannot take a Union of no types.",
-                    ));
+                    return Err(raise("TypeError", "Cannot take a Union of no types."));
                 }
                 // Flatten nested unions ((X|Y)|Z -> [X, Y, Z]), CPython
                 // Union-constructor semantics.
@@ -1238,6 +1231,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 Value::Bytes(b) => Ok(crate::builtins_modules::make_bytearray(b.as_ref().clone())),
                 other => Ok(other),
             }
+        }
+        // gh #483: array subscripts — a[i] → element, a[x:y] → same-kind
+        // array (the array.rs protocol op carries the exact dialects).
+        (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
+            let st = crate::array::arr_state(obj)?;
+            crate::array::arr_getitem(obj, &st, key)
         }
         // Plan 10 S2: memoryview subscripts — m[i] → element int,
         // m[a:b] → NEW view windowing the same buffer; released views
@@ -1657,6 +1656,12 @@ fn normalize_index(i: i64, len: i64) -> Option<i64> {
 /// obj[key] = v store.
 pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
     match obj {
+        // gh #483: array item/slice assignment (array.rs ops; CPython
+        // coercion + dialects).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
+            let st = crate::array::arr_state(obj)?;
+            crate::array::arr_setitem(obj, &st, key, &v)
+        }
         // Plan 10 S2: memoryview item assignment — read-only views raise
         // the CPython TypeError; writable views are v0-rejected.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
@@ -2002,6 +2007,11 @@ impl<T> Tap for T {}
 /// del obj[key].
 pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
     match obj {
+        // gh #483: array item/slice deletion (array.rs op).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
+            let st = crate::array::arr_state(obj)?;
+            crate::array::arr_delitem(obj, &st, key)
+        }
         Value::List(l) => {
             let k = subscript_key(key)?;
             let i = match k {

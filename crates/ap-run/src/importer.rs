@@ -2976,8 +2976,49 @@ pub fn import_star(_interp: &Arc<Interpreter>, frame: &Arc<Frame>, mv: &Value) -
         }
         _ => Vec::new(),
     };
+    // gh #483 T4-S5 follow (asyncio wall): CPython's star-import respects
+    // the module's __all__ when defined (asyncio/subprocess.py carries
+    // `import subprocess` at top + an __all__ that EXCLUDES it; without the
+    // filter, the star leaked `subprocess` into the asyncio package ns and
+    // shadowed the asyncio.subprocess SUBMODULE attribute -> anyio:2570
+    // "module 'subprocess' has no attribute 'SubprocessStreamProtocol'").
+    let all_names: Option<Vec<String>> = match mv {
+        Value::Obj(o) => {
+            let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+            let raw = match &*ns {
+                Some(ns) => ns.get_str("__all__"),
+                None => None,
+            };
+            drop(ns);
+            raw.and_then(|v| match v {
+                Value::List(l) => Some(
+                    l.items()
+                        .iter()
+                        .filter_map(|x| match x {
+                            Value::Str(sp) => Some(sp.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                Value::Tuple(t) => Some(
+                    t.0.iter()
+                        .filter_map(|x| match x {
+                            Value::Str(sp) => Some(sp.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    let names = match &all_names {
+        Some(a) => a.clone(),
+        None => names,
+    };
     for name in names {
-        if name.starts_with('_') {
+        if all_names.is_none() && name.starts_with('_') {
             continue;
         }
         if let Some(v) = attr_on_module(_interp, mv, &name) {

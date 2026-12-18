@@ -856,6 +856,18 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                     }
                 }
             }
+            ap_obj::ObjKind::Opaque if o.name == "array.array" => {
+                // gh #483: len(array) = the ELEMENT count (data/itemsize).
+                match crate::array::arr_state(v) {
+                    Ok(st) => st.n(),
+                    Err(_) => {
+                        return Err(raise(
+                            "TypeError",
+                            "object of type 'array.array' has no len()",
+                        ));
+                    }
+                }
+            }
             ap_obj::ObjKind::Opaque if o.name == "memoryview" => {
                 // gh #249 (S2 restore): len(view) = the window length;
                 // released views raise the CPython ValueError.
@@ -1765,6 +1777,13 @@ pub fn builtin_bool(args: &[Value]) -> BResult {
                 })
                 .unwrap_or(false);
             return Ok(Value::Bool(n));
+        }
+        // gh #483: bool(array) = len > 0 (truth.md line 78).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            let n = crate::array::arr_state(&Value::Obj(o.clone()))
+                .map(|st| st.n())
+                .unwrap_or(0);
+            return Ok(Value::Bool(n != 0));
         }
         // collections.deque: live truthiness from the <items> backing list
         // (contextlib.ExitStack does `while self._exit_callbacks:`).
@@ -3137,6 +3156,12 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         }
                     }
                     return Ok(t);
+                }
+                // gh #483: array.array instances type as the shared class
+                // VALUE (identity: type(x) is array.array; the class is the
+                // make_class_value payload, NOT an interned Type wrapper).
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+                    return Ok(crate::array::array_class_value(interp));
                 }
                 // gh #315: string._TemplatePattern is an INSTANCE of the
                 // _TemplatePattern class (CPython 3.14); type(x).__name__
@@ -7359,6 +7384,17 @@ fn dir_surface(v: &Value) -> Vec<String> {
                 .collect();
         }
     }
+    // gh #483: array.array instances (and the class value — dir(array.array)
+    // == dir(array.array('i')) on CPython 3.14.7, 62 names) answer the
+    // pinned ARRAY_INSTANCE_DIR table.
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            return dir_table(crate::array::ARRAY_INSTANCE_DIR);
+        }
+        if crate::array::is_array_class(v) {
+            return dir_table(crate::array::ARRAY_INSTANCE_DIR);
+        }
+    }
     // gh #365 F2 (W5): hashlib HASH instances answer CPython's public face
     // (dir(hashlib.sha256()) minus dunders == these seven names, probed
     // 3.14.7). Without the arm the generic Opaque fallthrough lists nothing
@@ -9546,6 +9582,12 @@ pub fn call_builtin(
                 }
                 Ok(Value::Bytes(Gc::new(crate::buffers::view_bytes_pub(&st))))
             }
+            // gh #483: bytes(array) -> the raw buffer (PyObject_Bytes rides
+            // the buffer export; probe: bytes(A('B',[1,2])) == b'\x01\x02').
+            Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
+                let st = crate::array::arr_state(&Value::Obj(o.clone()))?;
+                Ok(Value::Bytes(Gc::new(st.data.as_ref().clone())))
+            }
             // gh #303: bytes(PickleBuffer) — the buffer protocol face; the
             // Opaque shell carries the bytes under <buf>.
             Some(Value::Obj(o))
@@ -9811,6 +9853,14 @@ pub fn call_builtin(
                 }
                 Some(Value::Bytes(b)) => Ok(bytearray_value(b.as_ref().clone())),
                 Some(Value::Str(sv)) => Ok(bytearray_value(sv.as_str().as_bytes().to_vec())),
+                // gh #483: bytearray(array) rides the BUFFER protocol (the
+                // raw C bytes, not the decoded-element iteration).
+                Some(Value::Obj(bo))
+                    if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "array.array" =>
+                {
+                    let st = crate::array::arr_state(&args[0])?;
+                    Ok(bytearray_value(st.data.as_ref().clone()))
+                }
                 // CPython bytearray(iterable_of_ints): per-element 0..=255
                 // (int(f, base) report: int-fixture list ctor is a corpus
                 // family; ValueError text matches bytes too).
