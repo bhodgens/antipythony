@@ -110,18 +110,18 @@ weakdict|weakdict|
 # (attached to gh #465); the crash/hang cluster (longgc, t5r4w2, t5r4w3,
 # t5small) shares the dict/error-state corruption family reproduced
 # standalone in .scratch/465/minigc.c.
+# gh #471/#472/#477/#480 fix wave (leaf sl-dictface, 2026-12-18): capsule,
+# containers, t5mddict, t5small re-verified byte-exact vs their pins on the
+# post-#455 tip and REMOVED from the table (6 legs remain: g6_dynexc,
+# longgc, pydantic_diff, t5efh, t5r4w2, t5r4w3).
 known_red_reason() {
   case "$1" in
-    capsule)        echo "gh465 LIVE-BUG: PyCapsule subclass/weakref/type-name faces drifted vs documented posture (crates/ap-run/src/capsules.rs:14-16); draft capsule-issue-draft.md"; return 0;;
-    containers)     echo "gh465 LIVE-BUG: uncleared-error leak turns one unhashable dict_contains row into SystemError + R1 refcount row; draft containers-issue-draft.md"; return 0;;
     g6_dynexc)      echo "gh465 LIVE-BUG: exception-class roundtrip identity False on BOTH shapes vs pin True (state.rs is_exception_class arm not holding post-gh93 heaptype); draft g6_dynexc-issue-draft.md"; return 0;;
     longgc)         echo "gh465 LIVE-BUG: PyLong_Export(str) wedges + PySequence_DelItem(oob) SIGSEGV (minigc.c repro); draft longgc-issue-draft.md"; return 0;;
     pydantic_diff)  echo "gh465 LIVE-BUG: ce-face type-name rows answer 'object' (same cluster as capsule P8) + M11/U5/X-rows; NOT stale (#445/#467-era hint disproven: live twin == pin); draft pydantic_diff-issue-draft.md"; return 0;;
     t5efh)          echo "gh465 LOST-FIX: PyLong_FromString export dropped from ap-ce between 87692c68 and tip (8af9b9f7 lineage) — import fails; restore per draft t5efh-issue-draft.md"; return 0;;
-    t5mddict)       echo "gh465 LIVE-BUG: M1 manageddict stable=0 (dict block identity unstable); draft t5mddict-issue-draft.md"; return 0;;
     t5r4w2)         echo "gh465 LIVE-BUG: probe2 HANGs at PyMapping_Keys on a plain dict (minigc repro); draft t5r4w2-issue-draft.md"; return 0;;
     t5r4w3)         echo "gh465 LIVE-BUG: probe5 SIGSEGV at PySequence_DelItem (minigc repro, gh420 list-block family); draft t5r4w3-issue-draft.md"; return 0;;
-    t5small)        echo "gh465 LIVE-BUG: tokens stable=0/none-is-macro=0 + probe_objcore SystemError '_PyType_Lookup: object has no type dict'; draft t5small-issue-draft.md"; return 0;;
   esac
   return 1
 }
