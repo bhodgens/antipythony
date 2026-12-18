@@ -521,8 +521,21 @@ fn abc_instancecheck(
     // CPython: subclass = instance.__class__. Primitive subjects (3, "x",
     // 1.0) have no Obj payload — derive the class from the runtime type
     // name and resolve its interned class value.
+    //
+    // gh #496: the fallback must read PyObject::type_name() (the NAME-aware
+    // face) for Obj subjects, not Value::type_name() (the static kind
+    // table). Namespace-kind coroutine/async_generator objects answer
+    // "coroutine"/"async_generator" through the name-aware face but flatten
+    // to "object" in the static arm (obj_static_type_name: Namespace =>
+    // "object"), so the ABC instance walk derived the object class for
+    // every one of them: isinstance(coro, collections.abc.Coroutine)
+    // answered False while issubclass(type(coro), Coroutine) was already
+    // True (the registry/name walk sees the registered class face by name).
     let inst_cls = crate::classes::class_of_value(interp, instance).or_else(|| {
-        let tn = instance.type_name().to_string();
+        let tn = match instance {
+            Value::Obj(o) => o.type_name(),
+            other => other.type_name().to_string(),
+        };
         // CPython primitive __class__ names (bool IS int's subclass face —
         // the MRO walk answers the bool->int edge via the registry walk's
         // name-based fallback below).
