@@ -9767,11 +9767,34 @@ fn call_value_inner_impl(
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
+                        // gh #468: the clone must PRESERVE the untouched
+                        // accessors (CPython property.setter returns a new
+                        // property carrying fget/OTHER slots). The old
+                        // deleter arm dropped fset (the setter vanished →
+                        // "no setter" on later sets) and the getter arm
+                        // never replaced fget.
+                        *no.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                            po.func.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        if let Some(fd) = po
+                            .dunders
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("fdel")))
+                        {
+                            let _ = no
+                                .dunders
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .set(Value::Str(PyString::new("fdel")), fd.clone());
+                        }
                         let accessor = args.first().cloned();
                         let kind = o.name.rsplit('.').next().unwrap_or("");
                         match kind {
                             "setter" => {
                                 *no.func.lock().unwrap_or_else(|p| p.into_inner()) = accessor
+                            }
+                            "getter" => {
+                                *no.self_value.lock().unwrap_or_else(|p| p.into_inner()) = accessor
                             }
                             "deleter" => {
                                 if let Some(f) = accessor {
@@ -20731,6 +20754,86 @@ pub fn getattr_raised_take(name: &str) -> bool {
 pub fn getattr_raised_message(name: &str) -> Option<String> {
     GETATTR_RAISED.with(|m| m.borrow_mut().remove(name))
 }
+
+// gh #468: a DATA DESCRIPTOR's __get__ that raises AttributeError is
+// CPython's 'not found' signal for THAT name: the __getattr__ hook (when
+// present) still gets its turn (3.14 oracle P1/P5 rows), and when nothing
+// answers, the descriptor's OWN message propagates — never the rewritten
+// top-level \"'T' object has no attribute '<attr>'\" (probe6: fget's unset
+// storage-slot read surfaces '_x', not 'x'). instance_attr records the
+// pending raise per (name); the attr_get_opt consumer at the permissive
+// walk (interp 24870 family) propagates the Err instead of swallowing it
+// while one is pending, and instance_attr's tail consumes it into the
+// raise text. Cleared at every fresh UserInstance lookup of the name.
+thread_local! {
+    static DESC_RAISE: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+pub fn desc_raise_mark(name: &str, message: &str) {
+    DESC_RAISE.with(|c| *c.borrow_mut() = Some((name.to_string(), message.to_string())));
+}
+/// True when a descriptor raise is pending for THIS name (the swallow-site
+/// gate). Non-consuming: the tail consume happens in instance_attr.
+pub fn desc_raise_pending(name: &str) -> bool {
+    DESC_RAISE.with(|c| c.borrow().as_ref().is_some_and(|(n, _)| n == name))
+}
+/// The pending message WITHOUT consuming (the instance_attr tail re-raises
+/// with it; the generic raise sites consume).
+pub fn desc_raise_peek(name: &str) -> Option<String> {
+    DESC_RAISE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(n, _)| n == name)
+            .map(|(_, m)| m.clone())
+    })
+}
+pub fn desc_raise_consume(name: &str) -> Option<String> {
+    DESC_RAISE.with(|c| {
+        let hit = c
+            .borrow()
+            .as_ref()
+            .filter(|(n, _)| n == name)
+            .map(|(_, m)| m.clone());
+        if hit.is_some() {
+            *c.borrow_mut() = None;
+        }
+        hit
+    })
+}
+/// Consumer-arm guard: true (and CLEAR) when a descriptor raise is pending
+/// for this name — the swallow sites propagate the Err instead of
+/// degrading it to a generic miss.
+pub fn desc_raise_take(name: &str) -> bool {
+    DESC_RAISE.with(|c| {
+        let hit = c.borrow().as_ref().is_some_and(|(n, _)| n == name);
+        if hit {
+            *c.borrow_mut() = None;
+        }
+        hit
+    })
+}
+/// Strict gate: pending mark for THIS name AND the raise carries the exact
+/// marked message (the tail re-raise does). Prevents a stale mark from a
+/// previous lookup making an unrelated same-name miss propagate.
+pub fn desc_raise_matches(name: &str, msg: &str) -> bool {
+    DESC_RAISE.with(|c| {
+        let hit = c
+            .borrow()
+            .as_ref()
+            .is_some_and(|(n, m)| n == name && m == msg);
+        if hit {
+            *c.borrow_mut() = None;
+        }
+        hit
+    })
+}
+pub fn desc_raise_clear(name: &str) {
+    DESC_RAISE.with(|c| {
+        if c.borrow().as_ref().is_some_and(|(n, _)| n == name) {
+            *c.borrow_mut() = None;
+        }
+    });
+}
 /// interp-internal caller variant (the raw-attr path at ~L4600 lives in the
 /// same crate but a different closure-inference domain; same storage).
 pub fn getattr_raised_message_pub(name: &str) -> Option<String> {
@@ -21667,6 +21770,27 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // __class__ on any builtin value (V045: fs.__class__ is frozenset).
     // Type objects are INTERNED so `x.__class__ is frozenset` holds.
     if name == "__class__" {
+        // gh #468: property/member descriptors answer __class__ with their
+        // interned type (CPython: P.x.__class__ is property; the generic
+        // walk degenerated to <class 'object'>). The type(x) arm at
+        // ~12346 already maps descr_kind — mirror it. Placed FIRST so no
+        // earlier __class__ answer shadows it.
+        if let Value::Obj(so) = obj {
+            if so.kind == ap_obj::ObjKind::Descriptor {
+                let tn = so
+                    .descr_kind
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "object".to_string());
+                let tn = if tn == "member" {
+                    "member_descriptor".to_string()
+                } else {
+                    tn
+                };
+                return Ok(Some(crate::builtins::interned_type(interp, &tn)));
+            }
+        }
         // 02.03: user classes/instances answer from the real class table
         // (identity: x.__class__ is C, type(A) is A.__class__).
         if matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass
@@ -25112,6 +25236,13 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // below.
                 let proto_hit = match crate::classes::attr_get_opt(interp, obj, name) {
                     Ok(v) => v,
+                    // gh #468: a data-descriptor __get__ that raised left a
+                    // pending mark — the tail re-raise carries the
+                    // DESCRIPTOR'S message (CPython propagates it), so
+                    // propagate the Err instead of degrading to the
+                    // generic permissive-walk miss (the rewrite that
+                    // turned fget's '_x' error into a top-level 'x' miss).
+                    Err(f) if crate::interp::desc_raise_take(name) => return Err(f),
                     Err(Flow::Raise(e)) if e.class == "AttributeError" => None,
                     Err(other) => return Err(other),
                 };
