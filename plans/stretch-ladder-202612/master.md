@@ -167,7 +167,8 @@ byte-exact battery covering regression.
 | NEW: 470-unionident | COMPLETE (branch) | e3dba4a5 | H1: real type name/qualname SLOTS + dir(None) allowlist; S1 fastapi import GREEN 2x |
 | NEW: 481-super | COMPLETE (branch) | f2b77aff | super() ctx theft fixed; T4 S4 PASSES |
 | NEW: 482-ctxvar | COMPLETE (branch) | abd4e9ac | _MISSING sentinel; T4 stop -> #483 |
-| NEW: 483-array | CONTINUATION | - | sl-array2 died at 2h24m WIP-in-hand (1878-line array.rs + 11 files, no pins); inherit-and-review lane auditing salvage in sl-array worktree |
+| NEW: 483-array | CONTINUATION | - | sl-array2 died WIP-in-hand (1878-line array.rs, no pins); continuation lane auditing salvage in /Volumes/tmp/apwt/sl-array |
+| NEW: 492-deadlock | COMPLETE (branch) | 4b320575 | cyclic-compare lock fix (latent b553be60 class); scrapy hang->fail-fast first-hand; next wall -> #494 |
 | NEW: 471-480-batterylegs | LANDED (branch) | a85f93c7 | known-red table EMPTY; tip battery 32/1/0 - pydantic_diff X3/X5/X7 composition flip under sl-battletail investigation |
 | AUDIT-TAILS | LANDED | 227a996e + d69c1511 | sl-auditA (#484/#485/#489, closes #491 corpus s026) + sl-auditB (#486/#487/#488/#490) merged; composition 93/0 union family first-hand; #493 union-hash disclosed -> filed |
 | NEW: 487-sn-regression | CLOSED via lane B | d69c1511 | campaign regression fixed (identity check, not name) |
