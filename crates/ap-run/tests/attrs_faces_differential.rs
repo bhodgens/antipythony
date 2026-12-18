@@ -323,9 +323,10 @@ except AttributeError as e:
 /// LIVE, so `Cls.__qualname__ = "REWRITTEN"` changes the unset-slot text.
 /// Our UserClass __qualname__ write parks in the class dict without
 /// rewriting the TypeRef qualname slot — the __name__/__qualname__
-/// stickiness seam owned by the sl-470 lane (gh #470). Pinned against OUR
-/// current answer so the flip is visible the moment #470 lands; the
-/// oracle-side truth is in .scratch/469-truth.md (rewritten row).
+/// stickiness seam owned by the sl-470 lane (gh #470). FLIPPED to the
+/// oracle truth once #470 landed (e3dba4a5): the NameSlots face answers
+/// BOTH the AttributeError message (member-descriptor miss renders the
+/// live QUALNAME) and the __qualname__ read.
 #[test]
 fn qualname_rewrite_pending_470() {
     common::interpreter_gate();
@@ -341,16 +342,13 @@ print("slot read:", RW.__qualname__)
 "#;
     let (ap_out, ap_err, ap_rc) = common::run_aprun_eval(src);
     assert_eq!(ap_rc, 0, "qual-rewrite pin must exit 0: {ap_err:?}");
-    // OUR CURRENT (pre-#470) answer: the message keeps the minted chain
-    // (bare name at module level) and the __qualname__ READ still answers
-    // the TypeRef slot (the class-dict write is shadowed — the stickiness
-    // seam #470 owns). Update BOTH lines when #470 lands: the CPython
-    // truth is "rewritten 'REWRITTEN' object has no attribute 'z'" +
-    // "slot read: REWRITTEN" (oracle row in .scratch/469-truth.md).
+    // ORACLE TRUTH (gh #470 landed — .scratch/469-truth.md rewritten row):
+    // CPython's member-descriptor miss name is the live __qualname__ slot
+    // and the read follows the write.
     assert_eq!(
         String::from_utf8_lossy(&ap_out),
-        "rewritten 'RW' object has no attribute 'z'\nslot read: RW\n",
-        "qualname-rewrite pin changed (did #470 land? update this row and the issue comment)"
+        "rewritten 'REWRITTEN' object has no attribute 'z'\nslot read: REWRITTEN\n",
+        "qualname-rewrite row diverged from the post-#470 oracle truth"
     );
 }
 

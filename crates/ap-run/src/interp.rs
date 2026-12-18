@@ -7767,6 +7767,36 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             }
             return Ok(Value::Set(out));
         }
+        // gh #481 chain (T4 S4, pydantic/v1/main.py:268
+        // `fields | private_attributes.keys()`): dict | dict_keys —
+        // CPython's dict.__or__ declines the non-mapping RHS, so
+        // KeysView.__ror__ answers with a SET union (oracle: `{'a':1} |
+        // {'b':2}.keys()` -> {'a','b'}). Same elementwise rule as the arms
+        // above; the (Dict, Dict) PEP-584 arm never matches a view.
+        (Value::Dict(x), BinOp::BitOr, Value::Obj(bo))
+            if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "dict_keys" =>
+        {
+            let out = ap_obj::PySet::new();
+            for (k, _v) in x.items() {
+                let _ = out.add(k.clone());
+            }
+            for k in view_keys(bo) {
+                let _ = out.add(k);
+            }
+            return Ok(Value::Set(out));
+        }
+        (Value::Obj(ao), BinOp::BitOr, Value::Dict(y))
+            if ao.kind == ap_obj::ObjKind::Opaque && ao.name == "dict_keys" =>
+        {
+            let out = ap_obj::PySet::new();
+            for k in view_keys(ao) {
+                let _ = out.add(k);
+            }
+            for (k, _v) in y.items() {
+                let _ = out.add(k.clone());
+            }
+            return Ok(Value::Set(out));
+        }
         (Value::Set(x) | Value::Frozen(x), BinOp::Sub, Value::Obj(bo))
             if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "dict_keys" =>
         {
@@ -7823,6 +7853,20 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             }
             for k in view_keys(bvo) {
                 let _ = out.add(k);
+            }
+            return Ok(Value::Set(out));
+        }
+        (Value::Obj(ao), BinOp::Sub, Value::Set(y) | Value::Frozen(y))
+            if ao.kind == ap_obj::ObjKind::Opaque && ao.name == "dict_keys" =>
+        {
+            // gh #481 chain (T4 S4, pydantic.v1 class_validators.py:184):
+            // `d.keys() - some_set` — the mirror of the set - dict_keys arm
+            // above. CPython: KeysView is set-like, result is a set.
+            let out = ap_obj::PySet::new();
+            for k in view_keys(ao) {
+                if !y.contains(&k).unwrap_or(false) {
+                    let _ = out.add(k);
+                }
             }
             return Ok(Value::Set(out));
         }
@@ -8617,14 +8661,63 @@ fn call_value_inner_impl(
                         // etc. must round-trip as their own type).
                         if let Value::Obj(io) = &recv {
                             if io.kind == ap_obj::ObjKind::UserInstance {
+                                // gh #481 chain (T4 S4, pydantic _generate_schema
+                                // copy(FieldInfo)): a slots-only class (no
+                                // instance dict) must reduce with the CPython
+                                // protocol-2+ two-part state (None, slotstate) —
+                                // copy._reconstruct's y.__dict__.update(state)
+                                // (copy.py:264) otherwise dies AttributeError on
+                                // the slot-only receiver. Partition attrs by the
+                                // MRO's slot names.
+                                let t_slot = crate::classes::class_of_value(interp, &recv);
+                                let slot_names: Vec<String> = t_slot
+                                    .as_ref()
+                                    .map(|t| {
+                                        t.mro
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .iter()
+                                            .flat_map(|b| {
+                                                b.flags.slots.clone().unwrap_or_default()
+                                            })
+                                            .filter(|s| s != "__dict__" && s != "__weakref__")
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
                                 let d = PyDict::new();
+                                let slots_d = PyDict::new();
+                                let mut slot_count = 0usize;
                                 for (k, v) in
                                     io.attrs.lock().unwrap_or_else(|p| p.into_inner()).items()
                                 {
-                                    let _ = d.set(k.clone(), v.clone());
+                                    let is_slot = matches!(&k, Value::Str(ks)
+                                        if slot_names.iter().any(|s| s.as_str() == ks.as_str()));
+                                    if is_slot {
+                                        let _ = slots_d.set(k.clone(), v.clone());
+                                        slot_count += 1;
+                                    } else {
+                                        let _ = d.set(k.clone(), v.clone());
+                                    }
                                 }
-                                let cls_v = crate::classes::class_of_value(interp, &recv)
-                                    .map(|t| crate::classes::class_value_for_public(&t))
+                                let has_dict = t_slot
+                                    .as_ref()
+                                    .is_some_and(|t| t.has_instance_dict());
+                                let state = if slot_count > 0 && !has_dict {
+                                    Value::Tuple(Gc::new(Tuple(vec![
+                                        Value::None,
+                                        Value::Dict(slots_d),
+                                    ])))
+                                } else if slot_count > 0 {
+                                    Value::Tuple(Gc::new(Tuple(vec![
+                                        Value::Dict(d),
+                                        Value::Dict(slots_d),
+                                    ])))
+                                } else {
+                                    Value::Dict(d)
+                                };
+                                let cls_v = t_slot
+                                    .as_ref()
+                                    .map(|t| crate::classes::class_value_for_public(t))
                                     .unwrap_or(Value::None);
                                 let newm = ap_obj::PyObject::new(
                                     ap_obj::ObjKind::BuiltinFn,
@@ -8635,7 +8728,7 @@ fn call_value_inner_impl(
                                 return Ok(Value::Tuple(Gc::new(Tuple(vec![
                                     Value::Obj(newm),
                                     Value::Tuple(Gc::new(Tuple(vec![cls_v]))),
-                                    Value::Dict(d),
+                                    state,
                                 ]))));
                             }
                         }
@@ -11084,14 +11177,66 @@ fn call_value_inner_impl(
                             // -> deepcopy -> attributes gone).
                             None => {
                                 if let Value::Obj(io) = &recv {
-                                    let d = PyDict::new();
+                                    // gh #481 chain (T4 S4, pydantic v1 +
+                                    // _generate_schema copy(annotation)):
+                                    // a slots-only class (no instance dict)
+                                    // must reduce with the CPython PROTOCOL
+                                    // 2+ two-part state (None, slotstate) —
+                                    // copy._reconstruct's y.__dict__.update
+                                    // (copy.py:264) otherwise dies
+                                    // AttributeError on the slot-only
+                                    // receiver. Partition o.attrs by the
+                                    // class's slot names: dict-state holds
+                                    // the NON-slot attrs, slotstate the slot
+                                    // attrs (re-applied via setattr).
+                                    let slot_names: Vec<String> = crate::classes::class_of_value(
+                                        interp, &recv,
+                                    )
+                                    .map(|t| {
+                                        t.mro
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .iter()
+                                            .flat_map(|b| {
+                                                b.flags.slots.clone().unwrap_or_default()
+                                            })
+                                            .filter(|s| s != "__dict__" && s != "__weakref__")
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                    let mut d = PyDict::new();
+                                    let mut slots_d = PyDict::new();
+                                    let mut slot_count = 0usize;
                                     for (k, v) in
                                         io.attrs.lock().unwrap_or_else(|p| p.into_inner()).items()
                                     {
-                                        let _ = d.set(k.clone(), v.clone());
+                                        let is_slot = matches!(&k, Value::Str(ks)
+                                            if slot_names.iter().any(|s| s.as_str() == ks.as_str()));
+                                        if is_slot {
+                                            let _ = slots_d.set(k.clone(), v.clone());
+                                            slot_count += 1;
+                                        } else {
+                                            let _ = d.set(k.clone(), v.clone());
+                                        }
                                     }
-                                    if d.items().is_empty() {
+                                    let has_dict = crate::classes::class_of_value(interp, &recv)
+                                        .is_some_and(|t| t.has_instance_dict());
+                                    if slot_count > 0 && !has_dict {
+                                        // pure slots-only: (None, slotstate)
+                                        Value::Tuple(Gc::new(Tuple(vec![
+                                            Value::None,
+                                            Value::Dict(slots_d),
+                                        ])))
+                                    } else if d.items().is_empty() && slot_count == 0 {
                                         Value::None
+                                    } else if slot_count > 0 {
+                                        // mixed dict+slots: CPython state =
+                                        // __dict__ only; ours keeps both via
+                                        // (dict-state, slotstate)
+                                        Value::Tuple(Gc::new(Tuple(vec![
+                                            Value::Dict(d),
+                                            Value::Dict(slots_d),
+                                        ])))
                                     } else {
                                         Value::Dict(d)
                                     }
@@ -14806,6 +14951,22 @@ pub(crate) fn call_function(
         b.get(&fn_id).cloned()
     };
 
+    // gh #481: take the staged zero-arg-super context BEFORE bind_params.
+    // Default-parameter expressions are evaluated INSIDE bind_params
+    // (eval_default -> eval_expr -> call_function re-entrancy); taking the
+    // pending ctx only AFTER bind_params let the FIRST default-expr call
+    // steal the ctx the caller had staged for THIS callee (fastapi's
+    // `Default(...)` signature defaults ate APIRouter.__init__'s staged ctx
+    // -> routing.py:2714 `super(): no arguments`). The ctx now rides a
+    // local across the bind, immune to re-entrancy; the push below still
+    // lands it above this call's sentinel exactly as before.
+    let pushed_plain_ctx = interp
+        // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
+        .pending_super_ctx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+
     let (locals, my_cells, free_cells) =
         bind_params(interp, &entry, &def, o, lambda_body.is_some(), args, kwargs)?;
 
@@ -14867,18 +15028,9 @@ pub(crate) fn call_function(
     }
     // Plain (non-method) function frame: zero-arg super() inside it (even
     // nested) sees NO method context -> RuntimeError (c021).
-    // Whether instantiate() staged a context for THIS call (the sentinel is
-    // unconditional; the staged ctx pops with it).
-    // 02.04: a GC auto-collect can fire INSIDE this window (dict alloc in
-    // the TypeObject literal below) and re-enter call_function through a
-    // weakref callback; a contended ctx borrow means an outer frame is
-    // staging — treat as no staged ctx (the outer frame consumes it).
-    let pushed_plain_ctx = interp
-        // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
-        .pending_super_ctx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    // pushed_plain_ctx was taken BEFORE bind_params (gh #481 — see the take
+    // site above; default-expression calls re-enter call_function and would
+    // otherwise STEAL the context staged for this callee).
     // Build the sentinel BEFORE borrowing super_stack: the literal's dict
     // alloc can trigger a GC auto-collect whose weakref callbacks re-enter
     // call_function (which borrows super_stack).
@@ -14919,24 +15071,33 @@ pub(crate) fn call_function(
             .unwrap_or_else(|p| p.into_inner())
             .push(ctx);
     }
-    // instantiate() staged a __new__/__init__ context for THIS call; it
+    // instantiate() (or a staging arm) may have staged a context for THIS
+    // call AFTER the early take — e.g. between bind_params and here. It
     // sits ABOVE the sentinel, so super() sees the method context, and the
     // sentinel still guards plain nested frames.
+    // gh #481: the push is TRACKED so the exit pops balance it exactly (the
+    // old exit only popped the extra entry when pushed_plain_ctx was also
+    // Some — a staged-after-empty-take call leaked one stack entry per
+    // call, and the yield-lambda early return below leaked the whole set).
     // 02.09b P7: Mutex take (the staged ctx is THIS call's own — no race).
-    {
+    let staged_extra = {
         let staged = interp
             .pending_super_ctx
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if let Some(ctx) = staged {
-            interp
-                .super_stack
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(ctx);
+        match staged {
+            Some(ctx) => {
+                interp
+                    .super_stack
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(ctx);
+                true
+            }
+            None => false,
         }
-    }
+    };
 
     // 02.04a fix pass (BUG-A follow-on): `lambda: (yield)` is a GENERATOR
     // function in CPython (_collections_abc: generator = type((lambda:
@@ -14953,6 +15114,20 @@ pub(crate) fn call_function(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .pop();
+            // gh #481: the sentinel (+ staged ctx) pushed above belong to
+            // THIS call — the start_generator route never reaches the
+            // normal exit pops, so drop them here (an un-popped sentinel
+            // shifted every later builtin_super skip-one-sentinel peek).
+            {
+                let mut st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
+                if staged_extra {
+                    st.pop();
+                }
+                if pushed_plain_ctx.is_some() {
+                    st.pop();
+                }
+                st.pop();
+            }
             return start_generator(interp, entry, o, args, kwargs);
         }
     }
@@ -15034,11 +15209,16 @@ pub(crate) fn call_function(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .pop();
-    interp
-        .super_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pop();
+    // gh #481: pop EXACTLY what this call pushed, LIFO: staged_extra was
+    // pushed ABOVE the taken ctx, which sits above the sentinel.
+    if staged_extra {
+        // The staged context sits above the taken ctx/sentinel pair.
+        interp
+            .super_stack
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop();
+    }
     if pushed_plain_ctx.is_some() {
         // The staged __new__/__init__ context sits above the sentinel.
         interp
@@ -15047,6 +15227,11 @@ pub(crate) fn call_function(
             .unwrap_or_else(|p| p.into_inner())
             .pop();
     }
+    interp
+        .super_stack
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pop();
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
         let depth = interp
             .super_stack

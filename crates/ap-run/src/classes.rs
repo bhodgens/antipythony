@@ -355,11 +355,15 @@ pub fn attr_miss_raise(obj: &Value, name: &str) -> Flow {
                 .as_ref()
                 .and_then(|w| w.upgrade());
             if let Some(t) = owned {
-                tname = t.name.clone();
+                tname = t.eff_name();
                 let entry = t.lookup_with_owner(name).map(|(e, _)| e);
                 qual_miss = t.is_slot(name) && entry_is_member_descriptor(&entry);
                 if qual_miss {
-                    tname = t.qualname.clone();
+                    // gh #481/#469 flip: CPython's member-descriptor miss
+                    // renders the LIVE qualname face (oracle: post
+                    // `RW.__qualname__ = "REWRITTEN"`, RW().z ->
+                    // "'REWRITTEN' object has no attribute 'z'").
+                    tname = t.eff_qualname();
                 }
             } else {
                 tname = o.name.clone();
