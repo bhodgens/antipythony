@@ -2973,6 +2973,26 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // Int64DType class round-trips through this arm).
                     note_type_token(h as usize);
                     note_minted_tag(h as usize, "type_token");
+                    // gh #455 FACE 2: park the ORIGINAL class Value under the
+                    // block address. to_value's foreign-type arm then
+                    // round-trips the REAL runtime class (not a fresh same-
+                    // named mint), so a shim's PyObject_Call on a Python-
+                    // defined EXCEPTION class reaches call_value's UserClass
+                    // arm and classes::instantiate — which dispatches the
+                    // user __init__ (the raiseprobe7b gap: C couldn't even
+                    // build the error object to raise). Identity economy:
+                    // the block, the Value, and the class C holds are one
+                    // object. SCOPED to exception classes: non-exception
+                    // no-spec classes keep the pre-fix token face byte-for-
+                    // byte (parking EVERY class Value would also flip
+                    // is_foreign_type_class_value and hijack the t5 foreign-
+                    // class __value__ ctor arm for plain Python classes).
+                    if is_exception_class {
+                        block_class_values()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(h as usize, Value::Obj(o.clone()));
+                    }
                     h
                 }
             }
@@ -3339,6 +3359,12 @@ pub struct ErrState {
     pub set: bool,
     pub class: String,
     pub msg: String,
+    /// gh #455 FACE 1: the ORIGINAL exception instance parked by a
+    /// PyErr_SetObject-style raise (class, message stay as the string
+    /// projection for every existing consumer). err_take_instance MOVES
+    /// this out; any plain err_set/errtb_set raise clears it, so a
+    /// string-shaped error can never inherit a stale instance.
+    pub instance: Option<ap_obj::value::Value>,
 }
 
 thread_local! {
@@ -3360,7 +3386,24 @@ pub fn err_set(class: &str, msg: impl Into<String>) {
             set: true,
             class: class.to_string(),
             msg: m,
+            // gh #455 FACE 1: a string-shaped raise has NO instance — any
+            // previously parked one is stale by construction here.
+            instance: None,
         };
+    });
+}
+
+/// gh #455 FACE 1: park the ORIGINAL exception instance on the S0 machine
+/// (call AFTER err_set — the pair class/msg stays the string projection so
+/// every existing err_take consumer is byte-identical). A plain err_set
+/// clears the field, so only an instance-carrying raise (PyErr_SetObject /
+/// SetRaisedException / errtb_set_instance) reaches the bridge.
+pub fn err_park_instance(v: &ap_obj::value::Value) {
+    ERR.with(|e| {
+        let mut b = e.borrow_mut();
+        if b.set {
+            b.instance = Some(v.clone());
+        }
     });
 }
 
@@ -3369,7 +3412,32 @@ pub fn err_take() -> Option<(String, String)> {
         let mut b = e.borrow_mut();
         if b.set {
             b.set = false;
+            // The instance rides the FULL take (err_take_full); the pair
+            // face drops it — a consumer that only reads (class, msg)
+            // must not strand a parked instance for the next raise.
+            let _ = b.instance.take();
             Some((std::mem::take(&mut b.class), std::mem::take(&mut b.msg)))
+        } else {
+            None
+        }
+    })
+}
+
+/// gh #455 FACE 1: take (class, msg, Option<original instance>) from the
+/// S0 machine. The ap-run bridge's raise paths use THIS so a
+/// PyErr_SetObject(instance) from a C extension arrives at `except` as the
+/// SAME object (attrs, identity, attached methods), while every string-only
+/// error keeps the (class, msg) shape it always had.
+pub fn err_take_full() -> Option<(String, String, Option<ap_obj::value::Value>)> {
+    ERR.with(|e| {
+        let mut b = e.borrow_mut();
+        if b.set {
+            b.set = false;
+            Some((
+                std::mem::take(&mut b.class),
+                std::mem::take(&mut b.msg),
+                b.instance.take(),
+            ))
         } else {
             None
         }
