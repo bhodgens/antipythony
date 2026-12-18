@@ -168,7 +168,8 @@ byte-exact battery covering regression.
 | NEW: 481-super | COMPLETE (branch) | f2b77aff | super() ctx theft fixed; T4 S4 PASSES |
 | NEW: 482-ctxvar | COMPLETE (branch) | abd4e9ac | _MISSING sentinel; T4 stop -> #483 |
 | NEW: 483-array | COMPLETE (branch) | a29d7c6e | continuation lane landed: 22/22 first-hand, eval_binop conflict = UNION resolution, T4 S5-array cleared |
-| NEW: 495-asyncwith | IN_PROGRESS | - | sl-asyncwith - FINAL T4 gate item (async with unimplemented; anyio BlockingPortal wall) |
+| NEW: 495-asyncwith | COMPLETE (branch) | d1bc482a | landed 24/24 both tiers first-hand + athrow/acm + fcntl pre-existing fixes; corpus 244 s026 green; T4 -> #496 |
+| NEW: 496-corohook | IN_PROGRESS | - | sl-corohook - Coroutine ABC instance hook (current T4 item, priced half-day; likely last before TestClient-200) |
 | NEW: 492-deadlock | COMPLETE (branch) | 4b320575 | cyclic-compare lock fix (latent b553be60 class); scrapy hang->fail-fast first-hand; next wall -> #494 |
 | NEW: 471-480-batterylegs | LANDED (branch) | a85f93c7 | known-red table EMPTY; tip battery 32/1/0 - pydantic_diff X3/X5/X7 composition flip under sl-battletail investigation |
 | AUDIT-TAILS | LANDED | 227a996e + d69c1511 | sl-auditA (#484/#485/#489, closes #491 corpus s026) + sl-auditB (#486/#487/#488/#490) merged; composition 93/0 union family first-hand; #493 union-hash disclosed -> filed |
