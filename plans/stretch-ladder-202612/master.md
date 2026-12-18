@@ -164,11 +164,15 @@ byte-exact battery covering regression.
 | NEW: 463-fwdns | COMPLETE (branch) | eb28a9db | 14/0; T4 stop -> #464 |
 | NEW: 460-memview | COMPLETE (branch) | e02bd897 | slot-registry ctor + N-D face; 9/0 |
 | NEW: 453-ciwire | COMPLETE (branch) | c6175283 | battery in CI, g10/weakdict enforcing; 11 reds -> #465 |
-| NEW: 464-origbases | COMPLETE (branch) | cfe46936 | landed 13/0; T4 -> #466 add_note |
-| NEW: 466-addnote | IN_PROGRESS | - | sl-466 (exception face; T4 current head) |
-| NEW: 467-unionfwd | IN_PROGRESS | - | sl-467 (Union str->ForwardRef posture) |
-| NEW: 468-proptype | IN_PROGRESS | - | sl-468 (slots descriptor precedence + T3 S5 re-score) |
-| NEW: 465-batterytriage | QUEUED | - | post-integration disposition pass (2 crash + 1 hang priority) |
+| NEW: 470-unionident | COMPLETE (branch) | e3dba4a5 | H1: real type name/qualname SLOTS + dir(None) allowlist; S1 fastapi import GREEN 2x |
+| NEW: 481-super | IN_PROGRESS | - | sl-super lane (sole T4 blocker; also flips #469 pending row) |
+| NEW: 469-faces | COMPLETE (branch) | merged post-cfe46936 | 18/0 first-hand; qualname write-flip -> sl-super task |
+| NEW: 455-ceexc | COMPLETE (branch) | 05f9b0d7 | dual-arm ceexc pin enforcing (23/0 battery base) |
+| NEW: 465-batterytriage | COMPLETE (branch) | 8ec8d531 | 10 legs triaged: 0 stale-pin, fixes filed #471-480, 4 fix lanes live |
+| NEW: 466-addnote | COMPLETE (branch) | 751852ca-chain | 22/0 first-hand at composition tip |
+| NEW: 467-unionfwd | COMPLETE (branch) | a2139038 | 15/0 first-hand at composition tip |
+| NEW: 468-proptype | COMPLETE (branch) | merged 751852ca | T3 S0-S5 CLOSED (identical shas) |
+| NEW: 465-batterytriage | COMPLETE (branch) | 8ec8d531 | 10 legs triaged: 0 stale-pin, fixes filed #471-480, 4 fix lanes live |
 | 07-t5-prewalls | COMPLETE (closed #442) | a94d63f2 | walls 1+2(GONE); head moved -> #448 numpy band crash (masks #444), #449 getargs gap |
 | NEW: 448-numpyband | COMPLETE (branch) | 1be28928 | landed; 10/0 first-hand; #444 unmasked at named pybind stop |
 | NEW: 449-getargs | COMPLETE (branch) | 3736516c | folded into sl-small row above (dup row cleaned) |
