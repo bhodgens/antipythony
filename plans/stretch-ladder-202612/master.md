@@ -165,7 +165,11 @@ byte-exact battery covering regression.
 | NEW: 460-memview | COMPLETE (branch) | e02bd897 | slot-registry ctor + N-D face; 9/0 |
 | NEW: 453-ciwire | COMPLETE (branch) | c6175283 | battery in CI, g10/weakdict enforcing; 11 reds -> #465 |
 | NEW: 470-unionident | COMPLETE (branch) | e3dba4a5 | H1: real type name/qualname SLOTS + dir(None) allowlist; S1 fastapi import GREEN 2x |
-| NEW: 481-super | IN_PROGRESS | - | sl-super lane (sole T4 blocker; also flips #469 pending row) |
+| NEW: 481-super | COMPLETE (branch) | f2b77aff | super() ctx theft fixed; T4 S4 PASSES |
+| NEW: 482-ctxvar | COMPLETE (branch) | abd4e9ac | _MISSING sentinel; T4 stop -> #483 |
+| NEW: 483-array | IN_PROGRESS | - | sl-array - TestClient-200 = T4 CLOSED target |
+| NEW: 471-480-batterylegs | LANDED (branch) | a85f93c7 | known-red table EMPTY; tip battery 32/1/0 - pydantic_diff X3/X5/X7 composition flip under sl-battletail investigation |
+| AUDIT-TAILS | IN_PROGRESS | - | sl-audit (10 blast-radius commits, vacuity checks) + sl-t12re (T1/T2/corpus re-gate at tip) |
 | NEW: 469-faces | COMPLETE (branch) | merged post-cfe46936 | 18/0 first-hand; qualname write-flip -> sl-super task |
 | NEW: 455-ceexc | COMPLETE (branch) | 05f9b0d7 | dual-arm ceexc pin enforcing (23/0 battery base) |
 | NEW: 465-batterytriage | COMPLETE (branch) | 8ec8d531 | 10 legs triaged: 0 stale-pin, fixes filed #471-480, 4 fix lanes live |
