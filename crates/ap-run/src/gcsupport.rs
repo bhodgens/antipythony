@@ -117,6 +117,11 @@ fn weakrefable(v: &Value) -> bool {
             }
             true
         }
+        // Plan 10 S2 slice 2 (gh #471 restore — wiring lost in a later
+        // merge): capsules are NOT weakrefable (probed CPython 3.14.7:
+        // `cannot create weak reference to 'PyCapsule' object`; the
+        // capsules.rs:14-16 documented posture).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => false,
         Value::Obj(o) => !matches!(o.kind, ap_obj::ObjKind::Iterator),
     }
 }
@@ -1977,6 +1982,12 @@ pub fn install(interp: &Arc<Interpreter>) {
         weakbridge_callback,
         fire_dead_weakrefs_pub,
     );
+    // Plan 10 S2 slice 2 (gh #471 restore — wiring lost in a later merge):
+    // the capsule-destructor seam (has_dtor + fire; gcsupport owns the
+    // capsule finalizer surface like bridge_del). Without this, ap-gc's
+    // has_del never sees a capsule dtor and the destructor never fires at
+    // GC (the pin's P10 row).
+    ap_gc::set_capsule_bridge(capsule_has_dtor_pub, capsule_fire_dtor_pub);
     ap_gc::clear_roots();
     ap_gc::clear_safepoints();
     ap_gc::add_root_dict(&interp.globals);
@@ -1991,6 +2002,16 @@ pub fn install(interp: &Arc<Interpreter>) {
 
 fn fire_dead_weakrefs_pub() {
     fire_dead_weakrefs();
+}
+
+// Plan 10 S2 slice 2 (gh #471 restore — wiring lost in a later merge):
+// the capsule-destructor seam impls (ap_gc::set_capsule_bridge targets).
+fn capsule_has_dtor_pub(v: &Value) -> bool {
+    crate::capsules::capsule_has_dtor(v)
+}
+
+fn capsule_fire_dtor_pub(v: &Value) {
+    crate::capsules::fire_capsule_destructor(v);
 }
 
 fn weakbridge_sys_modules() -> Vec<Value> {

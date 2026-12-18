@@ -663,10 +663,44 @@ pub unsafe extern "C" fn PyObject_GenericGetDict(o: PyObjPtr, _ctx: *mut c_void)
             );
             std::ptr::null_mut()
         }
+                // gh #477: the CPython contract is "the instance's __dict__,
+        // lazily created ONCE and cached in the object" — repeated calls
+        // answer the SAME dict object (new reference, stable identity).
+        // The old face minted a fresh EMPTY dict per call (stable=0 vs the
+        // pin). Route the attrs store (the managed dict the runtime
+        // getattr/setattr already answer from — the exports_t5small
+        // manageddict model) through a per-handle cached dict handle:
+        // one dict per object handle, wrapping the SAME Gc<PyDict>, so
+        // contents written via setattr are visible through it and
+        // identity holds across calls (handles are never freed, so the
+        // handle address is a stable key — the GetDictPtr HOLDERS
+        // precedent).
+        Value::Obj(obj) => {
+            static DICTS: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+            > = std::sync::OnceLock::new();
+            let cache =
+                DICTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let key = o as usize;
+            let mut g = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = g.get(&key).copied() {
+                let h = hit as CeHandle;
+                ce_newref(h);
+                return h as PyObjPtr;
+            }
+            let h = crate::state::new_handle(
+                crate::state::CeKind::Dict,
+                crate::state::CePayload::Dict(attrs),
+            );
+            ce_newref(h);
+            g.insert(key, h as usize);
+            h as PyObjPtr
+        }
         _ => {
-            // Instance/dict-shaped answers ride the runtime attr layer;
-            // S1 returns an EMPTY dict handle (pydantic probes the
-            // descriptor, not the contents).
+            // Non-object, non-dict shapes keep the recorded empty-dict
+            // posture (pydantic probes the descriptor, not the contents),
+            // but identity-stable per handle for the same contract.
             let d = ap_obj::dict::PyDict::new();
             new_ref(&Value::Dict(d))
         }

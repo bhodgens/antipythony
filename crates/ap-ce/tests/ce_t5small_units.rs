@@ -94,9 +94,16 @@ fn object_core_subset_routes() {
         )
     };
     assert!(!o2.is_null());
-    // GetDictPtr on the bare mint: non-null (the attrs store exists).
+    // GetDictPtr on the bare mint: NULL — gh #480 (the t5small battery
+    // leg). CPython ground truth (the oracle-verified pin, triage gh #465):
+    // an object of the bare `object` type has NO __dict__ slot, so
+    // _PyObject_GetDictPtr answers NULL. The old assertion pinned OUR
+    // divergence (attrs store always exists) rather than the oracle; the
+    // battery pin tests/ce-s1/expected/t5small_cpython314_stdout.txt row
+    // `getdict-null=1` is the contract. Non-object Namespace shapes
+    // (SimpleNamespace etc.) keep the attrs-store answer.
     let dp = unsafe { ap_ce::exports_t5small::_PyObject_GetDictPtr(o1) };
-    assert!(!dp.is_null());
+    assert!(dp.is_null(), "bare object mint is dict-less per CPython");
     // GetDictPtr NULL on null input.
     let dp2 = unsafe {
         ap_ce::exports_t5small::_PyObject_GetDictPtr(

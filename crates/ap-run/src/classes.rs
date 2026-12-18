@@ -1252,6 +1252,17 @@ pub fn exec_class_def(
             }
         }
         if !replaced {
+            // Plan 10 S2 slice 2 (gh #471 restore — the wiring was lost in
+            // a later merge): PyCapsule is not subclassable (probed CPython
+            // 3.14.7: `type 'PyCapsule' is not an acceptable base type` —
+            // the layout-locked extension type; capsules.rs:14-16 posture).
+            if matches!(&v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type && o.name == "PyCapsule")
+            {
+                return Err(raise(
+                    "TypeError",
+                    "type 'PyCapsule' is not an acceptable base type",
+                ));
+            }
             bases_v.push(v);
         }
     }
@@ -8626,6 +8637,13 @@ pub fn display_type_name(v: &Value) -> String {
             if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::Exception =>
         {
             o.name.clone()
+        }
+        // Plan 10 S2 slice 2 (gh #471 restore — wiring lost in a later
+        // merge): capsule instances report "PyCapsule" (the Opaque name IS
+        // the CPython type name; the generic fallback says "object" — the
+        // P8 attr-miss + P7 weakref-miss dialect rows).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
+            "PyCapsule".to_string()
         }
         // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report their
         // CPython class name — `weakref.RefType` in the type() surface

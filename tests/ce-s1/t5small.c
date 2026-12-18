@@ -89,8 +89,9 @@ const char *probe_tokens(void) {
                   (PyObject *)&_Py_TrueStruct == Py_True &&
                   (PyObject *)&_Py_FalseStruct == Py_False);
 #else
-    int stable = (_Py_NoneStruct == Py_None && _Py_TrueStruct == Py_True &&
-                  _Py_FalseStruct == Py_False);
+    int stable = (APX_NONE_OBJ == Py_None &&
+                  APX_TRUE_OBJ == Py_True &&
+                  APX_FALSE_OBJ == Py_False);
 #endif
     /* INCREF/DECREF on the immortal singleton must not move it (and must
      * not crash). */
@@ -99,7 +100,7 @@ const char *probe_tokens(void) {
 #ifdef T5SMALL_CPYTHON
     int macroface = (PyObject *)&_Py_NoneStruct == Py_None;
 #else
-    int macroface = (_Py_NoneStruct == apx_Py_None());
+    int macroface = APX_NONE_OBJ == apx_Py_None();
 #endif
     snprintf(out, sizeof(out), "tokens nonnull=%d stable=%d none-is-macro=%d",
              ok, stable, macroface);

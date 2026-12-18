@@ -107,6 +107,42 @@ fn object_root_ref() -> Arc<TypeRef> {
     .clone()
 }
 
+/// gh #480: the object-type face for the t5small _PyType_Lookup fallback
+/// (a bare `object` instance — CPython walks PyBaseObject_Type, whose
+/// dict holds the C slot wrappers). NOT the shared `object_root_ref`
+/// A/B-PROVEN: seeding __init__ into the shared root leaks into ap-run's
+/// class machinery (FromSpec specs inherit this root; the BuiltinFn
+/// marker named "object.__init__" reaches call_value's name dispatch and
+/// NameErrors the bufferslot/nd legs). A PRIVATE root for the lookup
+/// face keeps the object dict seeded without touching anyone's MRO.
+pub fn object_root_type_ref() -> Arc<TypeRef> {
+    static ROOT: std::sync::OnceLock<Arc<TypeRef>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let t = TypeObject::create(
+            "object".to_string(),
+            "object".to_string(),
+            Vec::new(),
+            PyDict::new(),
+            TypeFlags::default(),
+            None,
+        )
+        .expect("object lookup root mro");
+        // CPython's object type dict carries __init__ (the slot wrapper;
+        // _PyType_Lookup(t, "__init__") finds it even though calling bare
+        // object.__init__ raises). The pin's objcore row probes exactly
+        // that presence face.
+        let _ = t.dict.set(
+            ap_obj::value::Value::Str(ap_obj::value::PyString::new("__init__")),
+            ap_obj::value::Value::Obj(PyObject::new(
+                ap_obj::ObjKind::BuiltinFn,
+                "object.__init__".to_string(),
+            )),
+        );
+        t
+    })
+    .clone()
+}
+
 /// Register a spec and build the heap type. Returns the spec index.
 /// `tp_new`/`tp_init`/`tp_dealloc` arrive as raw C fns; methods/getsets as
 /// normalized triples. `bases` are class Values (None => object).

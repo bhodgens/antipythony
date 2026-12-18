@@ -433,6 +433,31 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         // read-back (and every later attr walk) saw a different one. Cache
         // one class Value per block address; every face (setattr, getattr,
         // the interp walk) resolves to the SAME object from here on.
+        // gh #480 (the t5small typelookup rows): a from_value-MINTED no-spec
+        // type token (mint_type_token_block_no_spec) carries the REAL
+        // runtime class Arc in its co-allocated CeObject Opaque payload —
+        // read it back BEFORE the synthesis below. Pre-fix the synthesis
+        // minted a class_ref-less UserClass for our own tokens (the pin-era
+        // rows were masked by the earlier objcore crash and never reached
+        // this face), so _PyType_Lookup SystemError'd on a perfectly live
+        // Python class. Reading the mint's own payload restores the
+        // identity economy for OUR tokens; #455's exception-only
+        // block_class_values park stays untouched (synthesis keeps serving
+        // genuinely foreign blocks exactly as before).
+        if crate::state::is_type_token(h) {
+            // SAFETY: h passed is_heaptype_block — the token mints register
+            // the heaptype face and their allocation covers the tail
+            // CeObject at ht_off::BLOCK_BYTES (the mint's own layout math).
+            let ce = unsafe {
+                (h as *mut u8).add(crate::exports_pyfunc::ht_off::BLOCK_BYTES)
+                    as *mut crate::state::CeObject
+            };
+            // SAFETY: live minted block's tail CeObject; short payload borrow.
+            let borrowed = unsafe { (*ce).payload.borrow() };
+            if let Some(crate::state::CePayload::Opaque(v)) = borrowed.as_ref() {
+                return Some(Value::Obj(v.clone()));
+            }
+        }
         if let Some(v) = crate::state::block_class_values()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
