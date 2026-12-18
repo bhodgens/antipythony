@@ -29,7 +29,10 @@ fn assert_differential(src: &str, tag: &str) {
     };
     let tmp = std::env::temp_dir().join(format!("ap_gh490_{}_{}.py", std::process::id(), tag));
     std::fs::write(&tmp, src).expect("write temp case");
-    let expected = Command::new(py).arg(&tmp).output().expect("spawn python3.14");
+    let expected = Command::new(py)
+        .arg(&tmp)
+        .output()
+        .expect("spawn python3.14");
     let actual = common::fenced_output(Command::new(common::ap_run_eval_bin()).arg(&tmp));
     std::fs::remove_file(&tmp).ok();
     assert!(

@@ -89,10 +89,7 @@ fn cyclic_list_self_ne() {
 fn cyclic_list_self_lt() {
     // ordering arm: the interp.rs user-elem snapshot site and ap-obj
     // values_cmp both held guards across recursion pre-fix.
-    assert_differential(
-        "cyclic_list_self_lt",
-        "l = []\nl.append(1)\nprint(l < l)\n",
-    );
+    assert_differential("cyclic_list_self_lt", "l = []\nl.append(1)\nprint(l < l)\n");
 }
 
 #[test]
