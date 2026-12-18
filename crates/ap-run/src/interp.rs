@@ -20376,6 +20376,15 @@ fn class_protocol_builtin(
                     let t = crate::builtins::interned_type(interp, "typing._GenericAlias");
                     return Some(Ok(t));
                 }
+                // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report
+                // weakref.RefType (the interned "ref" Type — its __name__
+                // reads ReferenceType; CPython: type(weakref.ref(x))).
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                {
+                    let t = crate::builtins::interned_type(interp, "ref");
+                    return Some(Ok(t));
+                }
                 // gh #315: string._TemplatePattern is an INSTANCE of the
                 // _TemplatePattern class (CPython 3.14); type(x).__name__
                 // must read _TemplatePattern, not the Opaque fallback.
