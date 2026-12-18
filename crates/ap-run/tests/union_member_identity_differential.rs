@@ -282,3 +282,84 @@ print('noneType-tp:', repr(tp))
         "nonesurf",
     );
 }
+
+#[test]
+fn gh486_static_type_name_set_rejects() {
+    // gh #486: the #470 name-slot intercept must carry CPython's
+    // immutable-type gate — static/builtin type faces REFUSE
+    // __name__/__qualname__ writes with the byte-exact TypeError (the
+    // non-str value check comes AFTER the gate: `str.__name__ = 5` names
+    // the immutable type, not the int). `del int.__name__` answers the
+    // SET-shape text (type_set_name has no del arm; CPython renders
+    // slotdeallocated's set message).
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+def t(label, fn):
+    try:
+        r = fn()
+        print(label, '->', repr(r))
+    except Exception as ex:
+        print(label, '-> ' + type(ex).__name__ + ': ' + str(ex))
+def a():
+    int.__name__ = 'NotInt'
+    return int.__name__
+def b():
+    int.__qualname__ = 'NotInt'
+def c():
+    str.__name__ = 5
+def d():
+    del int.__name__
+    return int.__name__
+def e():
+    del str.__qualname__
+def f():
+    list.__name__ = 'NotList'
+t('int set', a)
+t('int qual set', b)
+t('str set nonstr', c)
+t('int del', d)
+t('str qual del', e)
+t('list set', f)
+print('names:', int.__name__, str.__name__, list.__name__)
+"#,
+        "static_name_set",
+    );
+}
+
+#[test]
+fn gh486_heap_type_del_and_builtin_exc_gate() {
+    // gh #486 del-shape rows: heap types ARE renamable but NOT deletable —
+    // `del E.__name__` raises TypeError "cannot delete" with the LIVE
+    // (post-rename) name face. Builtin exception classes are static in
+    // CPython (ValueError rejects) while their Python SUBCLASSES stay
+    // renamable heap types (the _TypedDictMeta repair path).
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+def t(label, fn):
+    try:
+        r = fn()
+        print(label, '->', repr(r))
+    except Exception as ex:
+        print(label, '-> ' + type(ex).__name__ + ': ' + str(ex))
+class E:
+    pass
+E.__name__ = 'W'
+t('del name', lambda: delattr(E, '__name__'))
+print('after del:', E.__name__, E.__qualname__)
+t('del qual', lambda: delattr(E, '__qualname__'))
+print('qual after:', E.__qualname__)
+t('set nonstr', lambda: setattr(E, '__name__', 5))
+t('rename again ok', lambda: (setattr(E, '__name__', 'Z'), E.__name__))
+t('ValueError set', lambda: setattr(ValueError, '__name__', 'NV'))
+t('ValueError del', lambda: delattr(ValueError, '__name__'))
+print('ve name:', ValueError.__name__)
+class MyErr(Exception):
+    pass
+t('user exc rename', lambda: (setattr(MyErr, '__name__', 'OK'), MyErr.__name__))
+t('user exc del', lambda: delattr(MyErr, '__name__'))
+"#,
+        "heap_name_del",
+    );
+}

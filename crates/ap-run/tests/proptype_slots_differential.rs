@@ -621,3 +621,43 @@ fn islice_accepts_none_start_and_stop() {
         ),
     );
 }
+
+#[test]
+fn gh487_user_simple_namespace_rebinds_normally() {
+    // gh #487: the #445 readonly-__dict__ reject was gated on the bare MRO
+    // NAME 'SimpleNamespace' — a USER class named SimpleNamespace got
+    // CPython's builtin-only AttributeError. The gate is now the TYPE
+    // identity pair (__name__ == 'SimpleNamespace' minted in module
+    // 'types'): the user class rebinds AND deletes __dict__ normally, the
+    // vendored types.SimpleNamespace (and every subclass of it) still
+    // rejects with "readonly attribute".
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import types
+def t(label, fn):
+    try:
+        r = fn()
+        print(label, '->', repr(r))
+    except Exception as ex:
+        print(label, '-> ' + type(ex).__name__ + ': ' + str(ex))
+class SimpleNamespace:
+    pass
+t('user rebind', lambda: (lambda n: (setattr(n, '__dict__', {'a': 1}), n.a, dict(vars(n))))(SimpleNamespace()))
+t('user del', lambda: (lambda n: (setattr(n, '__dict__', {'a': 1}), delattr(n, '__dict__'), getattr(n, 'a', 'GONE')))(SimpleNamespace()))
+t('vendored set', lambda: setattr(types.SimpleNamespace(), '__dict__', {'a': 1}))
+t('vendored del', lambda: delattr(types.SimpleNamespace(), '__dict__'))
+t('vendored nondict', lambda: setattr(types.SimpleNamespace(), '__dict__', 5))
+class Sub(types.SimpleNamespace):
+    pass
+t('subclass set', lambda: setattr(Sub(), '__dict__', {'a': 1}))
+t('subclass del', lambda: delattr(Sub(), '__dict__'))
+t('subclass attr ok', lambda: (lambda n: (setattr(n, 'z', 9), n.z))(Sub()))
+t('setattr builtin route', lambda: setattr(types.SimpleNamespace(), '__dict__', {'a': 1}))
+t('user setattr route', lambda: (lambda n: (setattr(n, '__dict__', {'a': 1}), n.a))(SimpleNamespace()))
+t('objsetattr marker user', lambda: (lambda n: (object.__setattr__(n, '__dict__', {'a': 1}), n.a))(SimpleNamespace()))
+t('objsetattr marker vendored', lambda: object.__setattr__(types.SimpleNamespace(), '__dict__', {'a': 1}))
+"#,
+        "user_sn_identity",
+    );
+}

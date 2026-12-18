@@ -14112,6 +14112,13 @@ pub(crate) fn get_or_make_module_cached(name: &str) -> Option<Value> {
     get_or_make_module(&interp, name)
 }
 
+/// gh #487: cache-ONLY module lookup (never triggers a build — the SN
+/// identity probe runs inside attr-set paths where re-entrant module
+/// materialization could recurse).
+pub(crate) fn module_from_cache(name: &str) -> Option<Value> {
+    module_cache_get(name)
+}
+
 // ===========================================================================
 // T5 forkexec (gh #62): native _posixsubprocess — the REAL fork/exec face.
 //

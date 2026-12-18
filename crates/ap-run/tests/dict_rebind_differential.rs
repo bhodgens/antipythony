@@ -462,3 +462,75 @@ fn exception_dict_rebinds_and_is_delete_locked() {
         ),
     );
 }
+
+#[test]
+fn gh488_module_object_setattr_marker_rejects() {
+    // gh #488: the #445 fix covered `m.__dict__ = d` (direct assignment)
+    // but the object.__setattr__ MARKER arm kept the old plain store — the
+    // write parked under '__dict__' in io.attrs where module_ns reads never
+    // look, so the assignment silently evaporated (no error, no effect).
+    // The marker route now matches the direct-assignment semantics: module
+    // receivers reject with CPython's AttributeError "readonly attribute",
+    // and object.__delattr__ likewise refuses (the old silent-Ok shape).
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import types
+m = types.ModuleType('mm')
+try:
+    object.__setattr__(m, '__dict__', {'x': 1})
+    print('ASSIGNED?!')
+except AttributeError as ex:
+    print('marker set:', type(ex).__name__ + ': ' + str(ex))
+print('readback:', getattr(m, 'x', 'MISSING'))
+try:
+    object.__delattr__(m, '__dict__')
+    print('DELETED?!')
+except AttributeError as ex:
+    print('marker del:', type(ex).__name__ + ': ' + str(ex))
+try:
+    m.__dict__ = {'y': 2}
+    print('ASSIGNED2?!')
+except AttributeError as ex:
+    print('direct set:', type(ex).__name__ + ': ' + str(ex))
+try:
+    del m.__dict__
+    print('DELETED2?!')
+except AttributeError as ex:
+    print('direct del:', type(ex).__name__ + ': ' + str(ex))
+print('module alive:', m.__name__)
+m.z = 3
+print('normal attr still works:', m.z)
+"#,
+        "module_marker_reject",
+    );
+}
+
+#[test]
+fn gh487_vendored_vs_user_simple_namespace_rows() {
+    // gh #487 acceptance: dict_rebind's SimpleNamespace rows pin the
+    // VENDORED types.SimpleNamespace (readonly on set/del/nondict) and a
+    // same-named USER class rebinds freely (3.14 oracle).
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import types
+def t(label, fn):
+    try:
+        r = fn()
+        print(label, '->', repr(r))
+    except Exception as ex:
+        print(label, '-> ' + type(ex).__name__ + ': ' + str(ex))
+t('vendored set', lambda: setattr(types.SimpleNamespace(), '__dict__', {'a': 1}))
+t('vendored nondict', lambda: setattr(types.SimpleNamespace(), '__dict__', 5))
+class SimpleNamespace:
+    pass
+n = SimpleNamespace()
+n.__dict__ = {'a': 1}
+print('user rebind:', n.a, dict(vars(n)))
+del n.__dict__
+print('user del:', getattr(n, 'a', 'GONE'))
+"#,
+        "sn_identity_rows",
+    );
+}
