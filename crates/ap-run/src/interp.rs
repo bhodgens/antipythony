@@ -557,6 +557,14 @@ fn render_exc_section(
         out.push_str(&format!("{}: {}", exc_display, msg));
     }
     out.push('\n');
+    // gh #466 (PEP 678): notes render AFTER the exception footer line, one
+    // line per note (multi-line notes split). The truth rides the carried
+    // instance attrs (add_note writes there), so it survives re-raise and
+    // the EV rebuild paths that preserve `instance`.
+    for note in exc_note_render_lines(exc) {
+        out.push_str(&note);
+        out.push('\n');
+    }
     out
 }
 
@@ -630,6 +638,212 @@ fn is_context_suppressed(exc: &ExceptionValue) -> bool {
             .is_some_and(|b| matches!(b, Value::Bool(true)));
     }
     false
+}
+
+/// gh #466 (PEP 678): BaseException.add_note(note) — the shared impl the
+/// `__ap_add_note__` marker arms dispatch to. Truth table probed LIVE on
+/// CPython 3.14.7 (.scratch/probe*.py):
+///   * arity: exactly one positional arg; the TypeError prefix is the
+///     DEFINING class ("BaseException.add_note() takes exactly one
+///     argument (N given)") for the direct-call form (the star-call form
+///     uses the receiver class — recorded divergence, not pinned).
+///   * non-str arg: TypeError "add_note() argument must be str, not T"
+///     (no prefix), T = the argument's class name.
+///   * lazily creates a list in the INSTANCE DICT ONLY (class-level
+///     __notes__ is not consulted and not appended to; a del/dict-absent
+///     attr recreates fresh).
+///   * present-but-not-a-list (incl. None): TypeError "Cannot add note:
+///     __notes__ is not a list".
+///   * returns None; str(exc) and repr(exc) never show notes — only the
+///     traceback render does (see exc_note_render_lines).
+pub(crate) fn add_note_impl(recv: &Value, args: &[Value]) -> Result<Value, Flow> {
+    if args.len() != 1 {
+        return Err(raise(
+            "TypeError",
+            format!(
+                "BaseException.add_note() takes exactly one argument ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let Value::Obj(o) = recv else {
+        return Err(raise(
+            "AttributeError",
+            "'object' object has no attribute 'add_note'",
+        ));
+    };
+    let note: Option<String> = match &args[0] {
+        Value::Str(s) => Some(s.as_str().to_string()),
+        other => {
+            // str SUBCLASSES carry real text in the payload — CPython
+            // accepts them (isinstance check on str).
+            if let Some(p) = crate::classes::str_derived_payload_pystr(other) {
+                Some(String::from_utf8_lossy(p.as_bytes()).into_owned())
+            } else {
+                None
+            }
+        }
+    };
+    let Some(note) = note else {
+        // CPython renders None's type as "None" (not "NoneType") in this
+        // message (3.14.7 probe); every other value reports its class name.
+        let tname = match &args[0] {
+            Value::None => "None".to_string(),
+            other => crate::classes::display_type_name(other),
+        };
+        return Err(raise(
+            "TypeError",
+            format!("add_note() argument must be str, not {}", tname),
+        ));
+    };
+    let key = Value::Str(PyString::new("__notes__"));
+    // CPython's add_note uses the FULL attribute lookup (instance dict,
+    // then class MRO): a class-level list is appended IN PLACE (no
+    // instance-dict entry); an absent attr lazily creates the list.
+    if let Some(existing) = lookup_notes_attr(recv) {
+        return append_note_to(&existing, note);
+    }
+    // Lazy creation: a fresh single-element list in the instance dict.
+    // (Drop the guard BEFORE set — std Mutex is non-reentrant.)
+    let _ = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+        key,
+        Value::List(PyList::from_vec(vec![Value::Str(PyString::new(note))])),
+    );
+    Ok(Value::None)
+}
+
+/// gh #466: append `note` to a found __notes__ value. Lists (raw and
+/// list-derived instances) accept the append; anything else raises
+/// CPython's "Cannot add note: __notes__ is not a list" TypeError.
+fn append_note_to(existing: &Value, note: String) -> Result<Value, Flow> {
+    match existing {
+        Value::List(l) => {
+            l.append(Value::Str(PyString::new(note)));
+            Ok(Value::None)
+        }
+        other if crate::classes::is_list_derived_instance(other) => {
+            let backing = crate::classes::list_backing_or_new(other);
+            backing.append(Value::Str(PyString::new(note)));
+            Ok(Value::None)
+        }
+        _ => Err(raise(
+            "TypeError",
+            "Cannot add note: __notes__ is not a list",
+        )),
+    }
+}
+
+/// gh #466: the CPython getattr resolution of __notes__ on an exception
+/// receiver: instance dict first, then the class MRO.
+pub(crate) fn lookup_notes_attr(recv: &Value) -> Option<Value> {
+    let Value::Obj(o) = recv else {
+        return None;
+    };
+    let key = Value::Str(PyString::new("__notes__"));
+    if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return Some(v);
+    }
+    let interp = current_interp_for_bindings();
+    let t = match o.kind {
+        ap_obj::ObjKind::UserInstance => o
+            .type_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|w| w.upgrade()),
+        ap_obj::ObjKind::Exception => o
+            .class_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .or_else(|| {
+                interp
+                    .exc_classes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(o.name.as_str())
+                    .cloned()
+                    .and_then(|cv| match cv {
+                        Value::Obj(co) => co
+                            .class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone(),
+                        _ => None,
+                    })
+            }),
+        _ => None,
+    }?;
+    for m in t.mro.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        if let Some(v) = m.dict.get_str("__notes__") {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// gh #466 (PEP 678): the rendered note LINES for an exception section —
+/// CPython appends them after the `ExcType: msg` footer line, one output
+/// line per newline-split segment of each note (multi-line notes render
+/// every line; an empty note renders a blank line). Sequence-typed
+/// __notes__ (list/tuple) iterate per-item; a non-None, non-sequence
+/// value renders its repr as ONE line (traceback.py posture, probes D4/D5);
+/// absent/None renders nothing. str items pass through verbatim, other
+/// items through repr.
+fn exc_note_render_lines(exc: &ExceptionValue) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(Value::Obj(io)) = &exc.instance else {
+        return out;
+    };
+    let Some(stored) = io
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&Value::Str(PyString::new("__notes__")))
+    else {
+        return out;
+    };
+    let push_text = |out: &mut Vec<String>, text: &str| {
+        for l in text.split('\n') {
+            out.push(l.to_string());
+        }
+    };
+    match &stored {
+        Value::List(l) => {
+            for it in l.items().iter() {
+                match it {
+                    Value::Str(s) => push_text(&mut out, s.as_str()),
+                    other => {
+                        let r = ap_obj::ops::repr(other)
+                            .ok()
+                            .unwrap_or_else(|| "???".to_string());
+                        push_text(&mut out, &r);
+                    }
+                }
+            }
+        }
+        Value::Tuple(t) => {
+            for it in t.0.iter() {
+                match it {
+                    Value::Str(s) => push_text(&mut out, s.as_str()),
+                    other => {
+                        let r = ap_obj::ops::repr(other)
+                            .ok()
+                            .unwrap_or_else(|| "???".to_string());
+                        push_text(&mut out, &r);
+                    }
+                }
+            }
+        }
+        Value::None => {}
+        other => {
+            let r = ap_obj::ops::repr(other)
+                .ok()
+                .unwrap_or_else(|| "???".to_string());
+            out.push(r);
+        }
+    }
+    out
 }
 
 // ===========================================================================
@@ -9332,6 +9546,21 @@ fn call_value_inner_impl(
                             .cloned()
                             .unwrap_or(Value::None);
                         return Ok(recv);
+                    }
+                    // gh #466 (PEP 678): BaseException.add_note(note) — the
+                    // shared impl in exc_hier enforces the oracle truth
+                    // table (arity TypeError, non-str TypeError, the
+                    // non-list __notes__ TypeError, lazy list creation,
+                    // returns None).
+                    if o.name == "__ap_add_note__" {
+                        let recv = o
+                            .slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .first()
+                            .cloned()
+                            .unwrap_or(Value::None);
+                        return add_note_impl(&recv, args);
                     }
                     // W110 (PEP 649): fn.__annotate__ → the function's
                     // annotation dict (functools.singledispatch
@@ -24843,6 +25072,17 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         vec![Value::Obj(o.clone())];
                     Ok(Some(Value::Obj(m)))
                 }
+                // gh #466 (PEP 678): add_note on the BASE exception face —
+                // every Exception-kind instance answers the marker; the
+                // __notes__ list itself lazily materializes in attrs (the
+                // strict `other` arm below then reads it back, and a miss
+                // answers CPython's AttributeError text).
+                "add_note" => {
+                    let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_add_note__");
+                    *m.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
+                        vec![Value::Obj(o.clone())];
+                    Ok(Some(Value::Obj(m)))
+                }
                 // W112: instance-stored attrs are readable. Python-level
                 // writes (attr_set_protocol's Exception arm) park values in
                 // o.attrs; the strict name match above returned None for
@@ -24961,6 +25201,20 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 if o.kind == ap_obj::ObjKind::UserInstance && name == "with_traceback" {
                     let m =
                         ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_with_traceback__");
+                    *m.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![obj.clone()];
+                    return Ok(Some(Value::Obj(m)));
+                }
+                // gh #466 (PEP 678): add_note on EXCEPTION-DERIVED user
+                // instances (class MyE(Exception)). The __notes__ list rides
+                // the instance attrs — the MRO/attrs read path above already
+                // answers it once materialized; a miss falls to the normal
+                // AttributeError ('MyE' object has no attribute '__notes__',
+                // oracle-pinned text via display_type_name).
+                if o.kind == ap_obj::ObjKind::UserInstance
+                    && name == "add_note"
+                    && crate::classes::is_exception_value(obj)
+                {
+                    let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_add_note__");
                     *m.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![obj.clone()];
                     return Ok(Some(Value::Obj(m)));
                 }
@@ -26557,6 +26811,14 @@ fn exec_try_unwind(
             }
             if let Some(name) = &h.name {
                 let exc_obj = exception_instance(&exc);
+                // gh #466: once the handler binds an instance, EVERYTHING
+                // the user mutates (add_note -> __notes__ in attrs) lives on
+                // THAT object. Point the in-flight EV at it so a bare
+                // re-raise (`raise`, which clones the in-flight EV) renders
+                // the notes — previously a fallback-materialized EV (no
+                // carried instance) re-raised without any link to the
+                // bound object.
+                exc.instance = Some(exc_obj.clone());
                 // CPython scope rule (aadc0ae3, restored): at MODULE
                 // scope the except-as name is a GLOBAL binding; the
                 // post-handler unbind must not leave a dead locals
