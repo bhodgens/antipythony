@@ -7068,10 +7068,9 @@ pub fn builtin_getattr(interp: &Interpreter, args: &[Value]) -> BResult {
         Ok(Some(v)) => Ok(v),
         Ok(None) => match dflt {
             Some(d) => Ok(d),
-            None => Err(raise(
-                "AttributeError",
-                format!("'{}' object has no attribute '{}'", obj.type_name(), name),
-            )),
+            // gh #469(b)/(c): the getattr miss carries name/obj and the
+            // member-descriptor unset-slot dialect (shared emitter).
+            None => Err(crate::classes::attr_miss_raise(&obj, &name)),
         },
         Err(e) => match dflt {
             Some(d) => Ok(d),
@@ -8771,7 +8770,17 @@ pub fn builtin_delattr(_interp: &Interpreter, args: &[Value]) -> BResult {
     if let Value::Obj(o) = obj {
         if o.kind == ap_obj::ObjKind::Module {
             if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-                let _ = ns.pop(&Value::Str(PyString::new(name.clone())));
+                // gh #469(b): a missing module name RAISES with name/obj
+                // (oracle delattr-mod row: "'module' object has no
+                // attribute 'x'" + e.name + e.obj is the module) — the old
+                // silent-pop shape answered Ok for absent names.
+                if ns.pop(&Value::Str(PyString::new(name.clone()))).is_none() {
+                    return Err(crate::classes::raise_attr_full(
+                        format!("'module' object has no attribute '{name}'"),
+                        Some(Value::Str(PyString::new(name.clone()))),
+                        Some(obj.clone()),
+                    ));
+                }
                 return Ok(Value::None);
             }
         }
@@ -8782,6 +8791,9 @@ pub fn builtin_delattr(_interp: &Interpreter, args: &[Value]) -> BResult {
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::UserClass
                 || o.kind == ap_obj::ObjKind::UserInstance
+                // gh #469(a): namedtuple del routes through the protocol
+                // (field -> "can't delete attribute", extra -> dialect).
+                || o.kind == ap_obj::ObjKind::NamedTuple
                 || o.kind == ap_obj::ObjKind::Function =>
         {
             let interp_rc = crate::builtins_modules::current_interp()
@@ -8838,7 +8850,11 @@ pub fn builtin_setattr(_interp: &Interpreter, args: &[Value]) -> BResult {
             Ok(Value::None)
         }
         Value::Obj(o)
-            if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::UserClass =>
+            // gh #469(a): namedtuple FIELD setattr rejects through the
+            // protocol ("can't set attribute" — 3.14 oracle).
+            if o.kind == ap_obj::ObjKind::UserInstance
+                || o.kind == ap_obj::ObjKind::UserClass
+                || o.kind == ap_obj::ObjKind::NamedTuple =>
         {
             let interp_rc = crate::builtins_modules::current_interp()
                 .ok_or_else(|| raise("SystemError", "no interpreter for setattr"))?;
