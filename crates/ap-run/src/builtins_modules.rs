@@ -10300,12 +10300,27 @@ fn collections_namedtuple(
     // property descriptor whose fget is a native marker carrying the
     // field name; the instance read path (NamedTuple attr surface)
     // handles instance traffic, this covers C.field reads.
-    for f in &fields {
+    // gh #469(a): CPython mints _tuplegetter (a READ-ONLY data
+    // descriptor: __get__ present, no __set__/__delete__), NOT a plain
+    // property — `p.x = 5` on a namedtuple instance dies with
+    // AttributeError "can't set attribute" (3.14 oracle). The
+    // descr_kind "tuplegetter" rides the same fget-call read arm as
+    // property (descr_get), rejects in descr_set/descr_delete with the
+    // byte-exact texts, and reports __class__ as _tuplegetter. Riding
+    // the #468 MRO-first descr order (entry lookup unchanged), the
+    // proptype 31/0 member/property precedence seam is untouched
+    // (that pins only property|member kinds).
+    for (fi, f) in fields.iter().enumerate() {
         let getter = PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_namedtuple_getter__");
         *getter.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![s(f.clone())];
-        let prop = PyObject::new(ap_obj::ObjKind::Descriptor, "property");
-        *prop.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) = Some("property".to_string());
+        let prop = PyObject::new(ap_obj::ObjKind::Descriptor, "_tuplegetter");
+        *prop.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("tuplegetter".to_string());
         *prop.self_value.lock().unwrap_or_else(|p| p.into_inner()) = Some(Value::Obj(getter));
+        let _ = prop.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+            Value::Str(PyString::new("__doc__")),
+            s(format!("Alias for field number {fi}")),
+        );
         let _ = ns.set(s(f.clone()), Value::Obj(prop));
     }
     // __init__: positional + kw into per-field attrs.
@@ -10350,6 +10365,14 @@ fn collections_namedtuple(
                 s("__ap_namedtuple_fields__"),
                 list(fields.iter().map(|f| s(f.clone())).collect()),
             );
+            // gh #469(a): CPython's generated namedtuple class body carries
+            // __slots__ = () — instances have NO dict (field writes die in
+            // the tuplegetter, unknown-name writes with the no-__dict__
+            // dialect; a SUBCLASS of the NT gains the usual type() dict).
+            // The marker is set in the class's OWN dict only, never MRO-
+            // inherited by the read below (t.dict direct), so subclasses
+            // correctly answer has-dict.
+            let _ = t.dict.set(s("__ap_nt_no_dict__"), Value::Bool(true));
             let _ = t.dict.set(s("__tupleclass__"), Value::Bool(true));
             // CPython 3.14: namedtuple classes carry _replace(self, **changes)
             // AND the copy.replace protocol alias __replace__ = _replace (3.14
