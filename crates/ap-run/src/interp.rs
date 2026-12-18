@@ -22937,6 +22937,47 @@ fn user_compare_value(
     let a_is_type = is_class(a);
     let b_is_type = is_class(b);
     if a_is_type || b_is_type {
+        // gh #485 (measured 3.14.7): a TYPE-vs-INSTANCE compare still
+        // dispatches the INSTANCE side's own __eq__/__ne__ — CPython's
+        // type.__eq__(int, w) returns NotImplemented and the reflected
+        // w.__eq__(int) runs (raising when it raises: `int == Weird()`
+        // exits with Weird's ValueError). The A-1 identity posture is
+        // only for the CUSTOMIZE-FREE case: no instance-side slot means
+        // plain type-vs-anything equality is identity (never serve the
+        // class's own __eq__ with self=type).
+        if a_is_type != b_is_type {
+            let (inst, other) = if a_is_type { (b, a) } else { (a, b) };
+            let want_eq = matches!(op, CmpOp::Eq);
+            let mut f = crate::classes::special_lookup(
+                interp,
+                inst,
+                if want_eq { "__eq__" } else { "__ne__" },
+            );
+            // != derives from __eq__ when __ne__ is absent (CPython's
+            // inherited BaseException/object default).
+            let neg = f.is_none() && !want_eq;
+            if neg {
+                f = crate::classes::special_lookup(interp, inst, "__eq__");
+            }
+            if let Some((cf, _)) = f {
+                let r = call_value(
+                    interp,
+                    &module_frame_pub(),
+                    &cf,
+                    &[inst.clone(), other.clone()],
+                    &[],
+                );
+                // A raise from the instance's __eq__ propagates (gh #485:
+                // this is the exact flow make_union_pub's dedup relies on).
+                let v = match r {
+                    Ok(v) => v,
+                    Err(fl) => return Some(Err(fl)),
+                };
+                if !is_not_implemented_value(&v) {
+                    return Some(Ok(Value::Bool(v.is_truthy() != neg)));
+                }
+            }
+        }
         // Identity semantics (Value::is for Obj is Arc::ptr_eq).
         // 02.08f (s026): NotEq must be the NEGATION (typing.py is_protocol's
         // (tp != Protocol) gate reads this; the shared path below returned
@@ -27228,7 +27269,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 if o.kind == ap_obj::ObjKind::UserInstance
                     && matches!(name, "__cause__" | "__context__")
                 {
-                    return Ok(Some(Value::None));
+                    return Ok(Some(if name == "__suppress_context__" {
+                        Value::Bool(false)
+                    } else {
+                        Value::None
+                    }));
                 }
                 if o.kind == ap_obj::ObjKind::UserInstance && name == "__suppress_context__" {
                     return Ok(Some(Value::Bool(false)));

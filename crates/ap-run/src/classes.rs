@@ -5564,6 +5564,8 @@ fn instance_attr(
         {
             return Ok(v);
         }
+        // gh #489: __suppress_context__ is a bool (CPython unchained
+        // default False); __cause__/__context__ default None stays.
         return Ok(if name == "__suppress_context__" {
             Value::Bool(false)
         } else {
