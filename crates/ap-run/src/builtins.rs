@@ -8800,6 +8800,18 @@ pub fn builtin_delattr(_interp: &Interpreter, args: &[Value]) -> BResult {
                 .ok_or_else(|| raise("SystemError", "no interpreter for delattr"))?;
             crate::classes::attr_del_protocol(&interp_rc, obj, &name).map(|_| Value::None)
         }
+        // gh #486: delattr(int, '__name__') — Type-kind faces are static
+        // types; the delete answers the immutable-type TypeError (set-shape
+        // text per CPython slotdeallocated), not the generic miss.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            if let Some(f) = crate::classes::type_obj_name_slot_refusal("set", &name, &o.name) {
+                return Err(f);
+            }
+            Err(raise(
+                "TypeError",
+                format!("'{}' object has no attribute '{}'", obj.type_name(), name),
+            ))
+        }
         _ => Err(raise(
             "TypeError",
             format!("'{}' object has no attribute '{}'", obj.type_name(), name),
@@ -8868,6 +8880,22 @@ pub fn builtin_setattr(_interp: &Interpreter, args: &[Value]) -> BResult {
                 .ok_or_else(|| raise("SystemError", "no interpreter for setattr"))?;
             crate::classes::attr_set_protocol(&interp_rc, obj, &name, v.clone())
                 .map(|_| Value::None)
+        }
+        // gh #486: setattr(int, '__name__', ...) on a Type-kind face must
+        // answer the immutable-type TypeError (the generic v0-surface text
+        // stays for every other attr — minimal blast radius).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            if let Some(f) = crate::classes::type_obj_name_slot_refusal("set", &name, &o.name) {
+                return Err(f);
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "cannot set '{}' attribute of '{}' objects (v0 surface)",
+                    name,
+                    obj.type_name()
+                ),
+            ))
         }
         _ => Err(raise(
             "TypeError",

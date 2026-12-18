@@ -6239,11 +6239,224 @@ fn type_class_value(interp: &Interpreter) -> Value {
 /// arm_repr, and every `o.name` identity read via PyObject::eff_name).
 /// 3.14 oracle truth (Q1/Q2/R2/R3): the two slots are INDEPENDENTLY live —
 /// repr/instance-repr follow __qualname__, __name__ reads follow __name__.
+/// gh #486: the gh #470 seam lost CPython's Py_TPFLAGS_IMMUTABLETYPE gate
+/// — the intercept fires for NON-heap (static/builtin) type payloads too,
+/// so `int.__name__ = 'x'` lands on a slot nobody reads instead of
+/// raising. CPython's type_set_name/type_set_qualname refuse every static
+/// type: the object/type roots (empty bases — minted before `object`
+/// exists) and the builtin exception classes (flags.builtin_exc —
+/// ValueError et al. are C static; their Python SUBCLASSES are heap and
+/// stay renamable, the _TypedDictMeta repair path included).
+fn is_static_type_payload(
+    interp: &Interpreter,
+    t: &std::sync::Arc<ap_obj::classes::TypeRef>,
+) -> bool {
+    // Name-list matching is NOT used for payload faces: `class int: pass` /
+    // `type('D',(),{})` are renamable HEAP types in CPython (the name list
+    // guards payload-less Type Values only). The static faces are the
+    // cached object/type roots (ptr-eq — an empty-bases test would
+    // false-positive on bare type() mints) plus the builtin exception
+    // classes, restricted to __module__ == 'builtins' (CPython 3.14: the
+    // builtins exceptions are true static types — reject — while the
+    // FromSpec module exceptions json.JSONDecodeError / re.PatternError /
+    // binascii.Error / _hashlib.UnsupportedDigestmodError are heap and
+    // stay renamable, oracle-probed).
+    if std::sync::Arc::ptr_eq(t, &object_class(interp))
+        || std::sync::Arc::ptr_eq(t, &type_class(interp))
+    {
+        return true;
+    }
+    // Builtin exceptions are C static (reject); Python-defined module
+    // exceptions minted over the same flags (json.JSONDecodeError,
+    // struct.error, _IncompleteInputError) are heap in CPython 3.14 and
+    // stay renamable — the __module__ face separates them. PatternError
+    // is a true C static (re) despite its module face.
+    if t.name == "PatternError" {
+        return true;
+    }
+    t.flags.builtin_exc
+        && matches!(
+            t.dict.get(&Value::Str(PyString::new("__module__"))),
+            Some(Value::Str(s)) if s.as_str() == "builtins"
+        )
+}
+
+/// gh #486: the CPython-simple-namespace identity (the MRO-name match of
+/// gh #445 rejected USER classes named SimpleNamespace — CPython gates on
+/// the builtin TYPE, so match the interning pair the subclass check sees:
+/// __name__ == 'SimpleNamespace' minted in module 'types').
+fn is_cpython_simple_namespace_type(t: &ap_obj::classes::TypeRef) -> bool {
+    t.name == "SimpleNamespace"
+        && matches!(
+            t.dict.get(&Value::Str(PyString::new("__module__"))),
+            Some(Value::Str(s)) if s.as_str() == "types"
+        )
+}
+
+/// gh #487: MRO walk for the readonly-__dict__ C namespace (the builtin
+/// AND every subclass — CPython's getset descriptor is inherited).
+/// Identity per the issue: pointer-eq against the LIVE types.SimpleNamespace
+/// root from the module cache (the real CPython subclass check), with the
+/// __module__+'__name__' interning pair as the fallback when the cache
+/// hasn't materialized. A USER class named SimpleNamespace matches neither.
+pub fn sn_readonly_mro(t: &std::sync::Arc<ap_obj::classes::TypeRef>) -> bool {
+    let root = crate::builtins_modules::module_from_cache("types").and_then(|mv| {
+        let ns = match &mv {
+            Value::Obj(mo) => mo
+                .module_ns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        }?;
+        let sn = ns.get(&Value::Str(PyString::new("SimpleNamespace")))?;
+        match &sn {
+            Value::Obj(so) => so
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| {
+                    so.type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                }),
+            _ => None,
+        }
+    });
+    t.mro
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| {
+            root.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, m))
+                || is_cpython_simple_namespace_type(m)
+        })
+}
+
+/// gh #486: the name-slot DEL refusal (CPython type_set_name has NO del
+/// arm: static roots answer the set-shape text via slotdeallocated, heap
+/// types answer "cannot delete" with the LIVE __name__ face).
+pub fn name_slot_del_refusal(
+    interp: &Interpreter,
+    t: &std::sync::Arc<ap_obj::classes::TypeRef>,
+    name: &str,
+) -> Option<Flow> {
+    if !matches!(name, "__name__" | "__qualname__") {
+        return None;
+    }
+    Some(if is_static_type_payload(interp, t) {
+        immutable_name_refusal("set", name, &type_miss_name(&t.name))
+    } else {
+        immutable_name_refusal("delete", name, &t.eff_name())
+    })
+}
+
+/// gh #486: the SET-side immutable refusal for payload-less ObjKind::Type
+/// Values (interned static C-type faces) and the delattr builtin route.
+pub fn type_obj_name_slot_refusal(op: &str, attr: &str, t_name: &str) -> Option<Flow> {
+    if !matches!(attr, "__name__" | "__qualname__") || !is_static_type_obj_name(t_name) {
+        return None;
+    }
+    Some(immutable_name_refusal(op, attr, &type_miss_name(t_name)))
+}
+
+/// gh #486 (3.14 oracle): the byte-exact immutable-type refusals —
+/// SET (and DEL of a static root) print "cannot set" (type_set_name has no
+/// del arm for statics; slotdeallocated fires the set-shape text), DEL of
+/// a heap type prints "cannot delete". The name face: statics print their
+/// tp_name (dotted spec names per the type_miss_name dialect — CPython
+/// 3.14 `del collections.OrderedDict.__name__` shows the dotted tp_name);
+/// heap types print the LIVE __name__ slot (post-rename 'W' row).
+fn immutable_name_refusal(op: &str, attr: &str, eff: &str) -> Flow {
+    raise(
+        "TypeError",
+        format!("cannot {op} '{attr}' attribute of immutable type '{eff}'"),
+    )
+}
+
+/// gh #486: interned C-type names reachable as ObjKind::Type Values
+/// (pybind/typelayout faces — the payload-minted roots above cover the
+/// class-value faces). Every name here is a C static type in CPython, so
+/// the gate never rejects a renamable heap type.
+fn is_static_type_obj_name(name: &str) -> bool {
+    // Builtin exceptions are static C types; the three stdlib module
+    // exceptions minted over EXC_TREE flags are heap in CPython 3.14
+    // (renamable — keep them out of the static face list).
+    if crate::interp::is_builtin_exc_name_pub(name)
+        && !matches!(
+            name,
+            "JSONDecodeError" | "UnsupportedDigestmodError" | "_IncompleteInputError"
+        )
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "int"
+            | "float"
+            | "complex"
+            | "bool"
+            | "str"
+            | "bytes"
+            | "bytearray"
+            | "list"
+            | "tuple"
+            | "dict"
+            | "set"
+            | "frozenset"
+            | "range"
+            | "slice"
+            | "memoryview"
+            | "object"
+            | "type"
+            | "property"
+            | "classmethod"
+            | "staticmethod"
+            | "super"
+            | "function"
+            | "builtin_function_or_method"
+            | "method"
+            | "cell"
+            | "dict_keys"
+            | "dict_values"
+            | "dict_items"
+            | "mappingproxy"
+            | "NoneType"
+            | "coroutine"
+            | "generator"
+            | "BaseException"
+            | "Exception"
+            | "ValueError"
+            | "TypeError"
+            | "KeyError"
+            | "IndexError"
+            | "AttributeError"
+            | "NameError"
+            | "RuntimeError"
+            | "StopIteration"
+            | "OSError"
+    )
+}
+
 fn gh470_name_slot_set(
+    interp: &Interpreter,
     t: &std::sync::Arc<ap_obj::classes::TypeRef>,
     name: &str,
     v: Value,
 ) -> Result<(), Flow> {
+    // gh #486: immutable-type gate BEFORE the str-type check (CPython
+    // refuses `int.__name__ = 5` with the immutable text, not the
+    // non-string text).
+    if is_static_type_payload(interp, t) {
+        return Err(immutable_name_refusal(
+            "set",
+            name,
+            &type_miss_name(&t.name),
+        ));
+    }
     let s = match &v {
         Value::Str(sv) => sv.as_str().to_string(),
         other => {
@@ -6448,7 +6661,7 @@ pub fn attr_set_protocol(
                 // identity face kept answering the mint-time 'Protocol' —
                 // pydantic's TypedDict-in-union dispatch missed (T4 wall).
                 if matches!(name, "__name__" | "__qualname__") {
-                    return gh470_name_slot_set(&t, name, v);
+                    return gh470_name_slot_set(interp, &t, name, v);
                 }
                 let _ = t.dict.set(Value::Str(PyString::new(name.to_string())), v);
                 t.bump_class_versions();
@@ -6464,6 +6677,18 @@ pub fn attr_set_protocol(
     // reachable; the read path keys AttrICs on the payload counters).
     if let Value::Obj(o) = obj {
         if o.kind == ap_obj::ObjKind::Type {
+            // gh #486: Type-kind Values are interned STATIC C-type faces
+            // (every mint site names a CPython C static type) — CPython's
+            // type_set_name refuses them with the immutable-type TypeError
+            // BEFORE the str check; the old arm parked the write on
+            // o.attrs where a later read answered the live slot value.
+            if matches!(name, "__name__" | "__qualname__") {
+                return Err(immutable_name_refusal(
+                    "set",
+                    name,
+                    &type_miss_name(&o.name),
+                ));
+            }
             let _ = o
                 .attrs
                 .lock()
@@ -6521,18 +6746,15 @@ pub fn attr_set_protocol(
             // SLOT_STORAGE — CPython's __dict__ slot IS the namespace
             // (a getset descriptor), not member storage.
             if name == "__dict__" && (t.has_instance_dict() || t.is_slot("__dict__")) {
-                // gh #445 carve-out: CPython's SimpleNamespace (and every
+                // gh #445/#487: CPython's SimpleNamespace (and every
                 // subclass — the read-only getset descriptor is inherited)
                 // rejects __dict__ writes with AttributeError "readonly
-                // attribute" (3.14 oracle-verified). Our vendored
-                // types.SimpleNamespace is a plain UserInstance, so the
-                // MRO-name check gates the rebind.
-                if t.mro
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m.name == "SimpleNamespace")
-                {
+                // attribute" (3.14 oracle-verified). gh #487: the gate is
+                // the TYPE IDENTITY pair (__name__ == 'SimpleNamespace'
+                // minted in module 'types'), not the bare MRO name — a
+                // USER class named SimpleNamespace rebinds freely on the
+                // 3.14 oracle.
+                if sn_readonly_mro(&t) {
                     return Err(raise("AttributeError", "readonly attribute".to_string()));
                 }
                 return instance_dict_rebind(o, v);
@@ -6660,7 +6882,7 @@ pub fn attr_set_protocol(
             // UserClass block of attr_set_protocol above; this late arm is
             // only reached when that block early-returns).
             if matches!(name, "__name__" | "__qualname__") {
-                return gh470_name_slot_set(&t, name, v);
+                return gh470_name_slot_set(interp, &t, name, v);
             }
             t.dict
                 .set(Value::Str(PyString::new(name)), v)
@@ -6982,18 +7204,15 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 // readonly AttributeError (3.14 oracle-verified).
                 if t.mro
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|p| p.into_inner())
                     .iter()
                     .any(|m| m.name == "BaseException")
                 {
                     return Err(raise("TypeError", "cannot delete __dict__".to_string()));
                 }
-                if t.mro
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m.name == "SimpleNamespace")
-                {
+                // gh #487: identity-pair gate (see the set arm) — a USER
+                // class named SimpleNamespace deletes __dict__ normally.
+                if sn_readonly_mro(&t) {
                     return Err(raise("AttributeError", "readonly attribute".to_string()));
                 }
                 if t.has_instance_dict() || t.is_slot("__dict__") {
@@ -7153,6 +7372,13 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
             else {
                 return Err(raise("SystemError", "class without payload"));
             };
+            // gh #486: type_set_name has NO delete arm — `del C.__name__`
+            // is a TypeError on EVERY type (static roots answer the
+            // set-shape text, heap types "cannot delete" with the LIVE
+            // __name__ face), before any dict-pop miss.
+            if let Some(f) = name_slot_del_refusal(interp, &t, name) {
+                return Err(f);
+            }
             if t.dict.pop(&Value::Str(PyString::new(name))).is_none() {
                 // gh #469(b): class delattr miss carries name + the class.
                 return Err(raise_attr_full(
@@ -7221,6 +7447,18 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
             }
             *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = PyDict::new();
             Ok(())
+        }
+        // gh #486: Type-kind faces are interned static C types — a
+        // __name__/__qualname__ delete is a TypeError (set-shape text,
+        // CPython slotdeallocated), before the generic no-attr miss.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            if let Some(f) = type_obj_name_slot_refusal("set", name, &o.name) {
+                return Err(f);
+            }
+            Err(raise(
+                "AttributeError",
+                format!("'{}' object has no attribute '{}'", o.type_name(), name),
+            ))
         }
         other => Err(raise(
             "AttributeError",

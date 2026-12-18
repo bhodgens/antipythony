@@ -7261,6 +7261,218 @@ fn union_forward_ref_ctor() -> Option<Value> {
     None
 }
 
+/// gh #490: element list of ANY dict view object (keys → keys, values →
+/// values, items → (k, v) tuples). Live <dict> back-pointer wins over the
+/// creation snapshot — same resolution as view_keys.
+fn view_elements(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
+    let live = view
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&Value::Str(PyString::new("<dict>")));
+    if let Some(Value::Dict(d)) = live {
+        return match view.name.as_str() {
+            "dict_keys" => d.keys(),
+            "dict_values" => d.items().into_iter().map(|(_, v)| v).collect(),
+            _ => d
+                .items()
+                .into_iter()
+                .map(|(k, v)| Value::Tuple(Gc::new(Tuple(vec![k, v]))))
+                .collect(),
+        };
+    }
+    match view
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&Value::Str(PyString::new("<payload>")))
+    {
+        Some(Value::List(l)) => l.items().iter().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// gh #490: the view kind of a dict-view object (None for non-views).
+fn dict_view_kind(v: &Value) -> Option<&str> {
+    match v {
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Opaque
+                && matches!(o.name.as_str(), "dict_keys" | "dict_items" | "dict_values") =>
+        {
+            Some(o.name.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// gh #490: the CPython 3.14 dict-view set-op matrix (t6 probe, live
+/// byte-exact). dict_keys (KeysView) and dict_items (ItemsView) are
+/// FULLY set-like: & | - ^ dispatch elementwise across set/frozenset/
+/// dict/list/str/other views — positional operation over each side's
+/// element list (dict contributes KEYS, a view contributes its own kind:
+/// keys, values, or (k,v) tuples), result is always a plain set; a
+/// NON-iterable operand (int/None) raises "'<t>' object is not iterable"
+/// (CPython converts the operand inside the dunder). dict_values
+/// (ValuesView) is NOT set-like: every op against a non-view operand
+/// raises the generic operand TypeError naming the REAL view kinds, and
+/// it participates in view-op-view only passively through the
+/// keys/items side.
+///
+/// Returns None when NEITHER side is a dict view (the pre-#481 arms and
+/// the generic dunder walk keep their exact rows).
+fn dict_view_setop(a: &Value, op: BinOp, b: &Value) -> Option<EResult> {
+    let (ak, bk) = (dict_view_kind(a), dict_view_kind(b));
+    if ak.is_none() && bk.is_none() {
+        return None;
+    }
+    let sym = match op {
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::Sub => "-",
+        BinOp::BitXor => "^",
+        _ => return None,
+    };
+    let name_of = |v: &Value| -> String {
+        match v {
+            Value::Obj(o) => o.name.clone(),
+            Value::Set(_) => "set".to_string(),
+            Value::Frozen(_) => "frozenset".to_string(),
+            Value::Dict(_) => "dict".to_string(),
+            other => other.type_name().to_string(),
+        }
+    };
+    let view_setlike =
+        |k: Option<&str>| -> bool { matches!(k, Some("dict_keys") | Some("dict_items")) };
+    let setlike_view_side = view_setlike(ak) || view_setlike(bk);
+    // gh #481/#20: the legacy dict_keys arms below keep their exact rows
+    // (op ∈ &, |, - with ALL sides dict_keys-or-plain-set) — untouched.
+    let legacy_covered = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::Sub)
+        && [ak, bk].iter().all(|k| matches!(k, Some("dict_keys") | None))
+        && [a, b].iter().all(|v| {
+            dict_view_kind(v).is_some() || matches!(v, Value::Set(_) | Value::Frozen(_))
+        });
+    if legacy_covered {
+        return None;
+    }
+    if !setlike_view_side {
+        // Only dict_values views present. A NON-view Obj partner (user
+        // instance with __rand__/__ror__, generators, iterators) stays
+        // with the generic dunder walk — CPython DOES dispatch the
+        // partner's reflected slot against ValuesView. Concrete values
+        // and view-vs-view pairs get CPython's byte-exact refusal here
+        // (ValuesView carries no bitwise slots — even int/None partners
+        // see the operand TypeError, not the not-iterable conversion).
+        let nonview_obj_partner =
+            (matches!(a, Value::Obj(_)) && ak.is_none()) || (matches!(b, Value::Obj(_)) && bk.is_none());
+        if nonview_obj_partner {
+            return None;
+        }
+        return Some(Err(raise(
+            "TypeError",
+            format!(
+                "unsupported operand type(s) for {sym}: '{}' and '{}'",
+                name_of(a),
+                name_of(b)
+            ),
+        )));
+    }
+    // A set-like view side exists: CPython's dunder converts the partner
+    // with set(partner) — non-iterables raise before anything else.
+    let iterable = |v: &Value| -> bool {
+        matches!(
+            v,
+            Value::Set(_)
+                | Value::Frozen(_)
+                | Value::Dict(_)
+                | Value::List(_)
+                | Value::Tuple(_)
+                | Value::Str(_)
+                | Value::Bytes(_)
+        ) || dict_view_kind(v).is_some()
+    };
+    // A non-view Obj partner (user instance, generator, iterator) is
+    // decided by the generic dunder walk, not this matrix — same as the
+    // pre-#490 behavior for those rows.
+    let opaque_non_view =
+        |v: &Value| -> bool { matches!(v, Value::Obj(o) if dict_view_kind(v).is_none()) };
+    if (opaque_non_view(a) || opaque_non_view(b)) && !(iterable(a) && iterable(b)) {
+        return None;
+    }
+    if !iterable(a) {
+        return Some(Err(raise(
+            "TypeError",
+            format!("'{}' object is not iterable", name_of(a)),
+        )));
+    }
+    if !iterable(b) {
+        return Some(Err(raise(
+            "TypeError",
+            format!("'{}' object is not iterable", name_of(b)),
+        )));
+    }
+    let x = view_elements_of(a);
+    let y = view_elements_of(b);
+    let has = |xs: &[Value], e: &Value| -> bool {
+        xs.iter()
+            .any(|k| eval_compare(k, CmpOp::Eq, e).unwrap_or(false))
+    };
+    let out = ap_obj::PySet::new();
+    match op {
+        BinOp::BitAnd => {
+            for e in x.iter() {
+                if has(&y, e) {
+                    let _ = out.add(e.clone());
+                }
+            }
+        }
+        BinOp::BitOr => {
+            for e in x.iter().chain(y.iter()) {
+                let _ = out.add(e.clone());
+            }
+        }
+        BinOp::Sub => {
+            for e in x.iter() {
+                if !has(&y, e) {
+                    let _ = out.add(e.clone());
+                }
+            }
+        }
+        _ => {
+            for e in x.iter() {
+                if !has(&y, e) {
+                    let _ = out.add(e.clone());
+                }
+            }
+            for e in y.iter() {
+                if !has(&x, e) {
+                    let _ = out.add(e.clone());
+                }
+            }
+        }
+    }
+    Some(Ok(Value::Set(out)))
+}
+
+/// gh #490: positional element list for the view set-op matrix. Views
+/// ride view_elements (keys/values/(k,v) tuples by kind); dict
+/// contributes its KEYS (CPython set(d) == set(d.keys())); sets their
+/// members; the other common iterables their items.
+fn view_elements_of(v: &Value) -> Vec<Value> {
+    match v {
+        Value::Obj(o) if dict_view_kind(v).is_some() => view_elements(o),
+        Value::Set(s) | Value::Frozen(s) => s.iter().collect(),
+        Value::Dict(d) => d.items().into_iter().map(|(k, _)| k.clone()).collect(),
+        Value::List(l) => l.items().to_vec(),
+        Value::Tuple(t) => t.0.clone(),
+        Value::Str(s) => s
+            .as_str()
+            .chars()
+            .map(|c| Value::Str(PyString::new(c.to_string())))
+            .collect(),
+        other => vec![other.clone()],
+    }
+}
+
 /// Live key list of a dict_keys VIEW object (the Opaque view minted by
 /// methods.rs (Value::Dict, "keys")). Live `<dict>` back-pointer wins over
 /// the creation snapshot — same resolution native_iter's dict_keys arm
@@ -7287,6 +7499,18 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // gh #490: the dict-view set-op matrix (keys/items set-like, values
+    // NOT) resolves in ONE place before every legacy arm and the builtin
+    // fallback (the fallback names Opaque views 'object' in the operand
+    // TypeError — CPython names the real view kind).
+    if matches!(
+        op,
+        BinOp::BitAnd | BinOp::BitOr | BinOp::Sub | BinOp::BitXor
+    ) {
+        if let Some(r) = dict_view_setop(a, op, b) {
+            return r;
+        }
+    }
     // gh #312 (IntEnum semantics): int-derived instances delegate ALL binops
     // to their int payload — CPython's IntEnum members ARE ints
     // (signal.SIGTERM + 0 == 15, signal.SIGTERM == 15, etc.). Mirrors the
@@ -11850,6 +12074,84 @@ fn call_value_inner_impl(
                                 };
                             }
                             "delattr" => {
+                                // gh #488: object.__delattr__(module,
+                                // '__dict__') is the same slot the direct
+                                // `del m.__dict__` hits — reject with
+                                // CPython's AttributeError rather than the
+                                // silent Ok no-op (oracle t1/t3 rows).
+                                // Same for the C namespace faces.
+                                let subject = args
+                                    .first()
+                                    .cloned()
+                                    .or_else(|| {
+                                        o.slice_parts
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .first()
+                                            .cloned()
+                                    })
+                                    .unwrap_or(Value::None);
+                                let attr = args
+                                    .get(1)
+                                    .and_then(|v| match v {
+                                        Value::Str(s) => Some(s.as_str().to_string()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                if attr == "__dict__" {
+                                    if let Value::Obj(io) = &subject {
+                                        if io.kind == ap_obj::ObjKind::Module {
+                                            return Err(raise(
+                                                "AttributeError",
+                                                "readonly attribute".to_string(),
+                                            ));
+                                        }
+                                        if io.kind == ap_obj::ObjKind::Namespace
+                                            && matches!(
+                                                io.name.as_str(),
+                                                "SimpleNamespace" | "monitoring.events"
+                                            )
+                                        {
+                                            return Err(raise(
+                                                "AttributeError",
+                                                "readonly attribute".to_string(),
+                                            ));
+                                        }
+                                        // gh #487: the vendored SN instance
+                                        // is a UserInstance — same identity
+                                        // MRO gate as the direct route.
+                                        if io.kind == ap_obj::ObjKind::UserInstance {
+                                            let t = io
+                                                .type_ref
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_ref()
+                                                .and_then(|w| w.upgrade());
+                                            if t.as_ref().is_some_and(|t| {
+                                                crate::classes::sn_readonly_mro(t)
+                                            }) {
+                                                return Err(raise(
+                                                    "AttributeError",
+                                                    "readonly attribute".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                // gh #486-adjacent: object.__delattr__ is an
+                                // instance slot — class receivers refuse.
+                                if let Value::Obj(io) = &subject {
+                                    if matches!(
+                                        io.kind,
+                                        ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type
+                                    ) {
+                                        return Err(raise(
+                                            "TypeError",
+                                            "can't apply this __delattr__ to type object"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
                                 return Ok(Value::None);
                             }
                             // 02.08 gap: object.__eq__/__ne__/__hash__ virtual
@@ -12102,8 +12404,56 @@ fn call_value_inner_impl(
                                     // `inst.__dict__ = d` compiles to —
                                     // rebind (or TypeError) instead of
                                     // parking under the '__dict__' key.
-                                    // UserInstance receivers only; the
-                                    // pydantic store-dict shim shape.
+                                    // gh #488: the receiver set now matches
+                                    // attr_set_protocol — Module and C
+                                    // namespace receivers reject exactly
+                                    // like the direct-assignment route
+                                    // (the old UserInstance-only scope
+                                    // let the marker write evaporate into
+                                    // io.attrs, disagreeing with the
+                                    // classes.rs Module reject).
+                                    // gh #487: the readonly SN gate is the
+                                    // TYPE identity pair, not the bare MRO
+                                    // name — user classes named
+                                    // SimpleNamespace rebind normally.
+                                    // gh #486-adjacent (t3 rows): CPython's
+                                    // object.__setattr__ is an instance
+                                    // dict-descriptor slot — a CLASS
+                                    // receiver (UserClass or a Type face)
+                                    // refuses EVERY write with TypeError
+                                    // "can't apply this __setattr__ to
+                                    // type object" (the class dict route
+                                    // is type.__setattr__, reached via
+                                    // `C.attr = v`, not this unbound slot).
+                                    if matches!(
+                                        io.kind,
+                                        ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type
+                                    ) {
+                                        return Err(raise(
+                                            "TypeError",
+                                            "can't apply this __setattr__ to type object"
+                                                .to_string(),
+                                        ));
+                                    }
+                                    if attr == "__dict__" && io.kind == ap_obj::ObjKind::Module {
+                                        return Err(raise(
+                                            "AttributeError",
+                                            "readonly attribute".to_string(),
+                                        ));
+                                    }
+                                    if attr == "__dict__" && io.kind == ap_obj::ObjKind::Namespace {
+                                        if matches!(
+                                            io.name.as_str(),
+                                            "SimpleNamespace" | "monitoring.events"
+                                        ) {
+                                            return Err(raise(
+                                                "AttributeError",
+                                                "readonly attribute".to_string(),
+                                            ));
+                                        }
+                                        crate::classes::instance_dict_rebind_pub(io, val.clone())?;
+                                        return Ok(Value::None);
+                                    }
                                     let rebind = attr == "__dict__"
                                         && io.kind == ap_obj::ObjKind::UserInstance;
                                     if rebind {
@@ -12114,11 +12464,7 @@ fn call_value_inner_impl(
                                             .as_ref()
                                             .and_then(|w| w.upgrade());
                                         let sn_readonly = t.as_ref().is_some_and(|t| {
-                                            t.mro
-                                                .lock()
-                                                .unwrap()
-                                                .iter()
-                                                .any(|m| m.name == "SimpleNamespace")
+                                            crate::classes::sn_readonly_mro(t)
                                         });
                                         let ok = match &t {
                                             Some(t) => {
