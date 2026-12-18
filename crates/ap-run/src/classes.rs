@@ -5333,7 +5333,13 @@ fn instance_attr(
         {
             return Ok(v);
         }
-        return Ok(Value::None);
+        // gh #489: __suppress_context__ is a bool (CPython unchained
+        // default False); __cause__/__context__ default None stays.
+        return Ok(if name == "__suppress_context__" {
+            Value::Bool(false)
+        } else {
+            Value::None
+        });
     }
     if name == "_rawentry" && ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
         let bt = std::backtrace::Backtrace::force_capture().to_string();

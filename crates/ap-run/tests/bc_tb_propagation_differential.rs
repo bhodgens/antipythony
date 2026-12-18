@@ -302,3 +302,103 @@ m()
 "#,
     );
 }
+
+// ---------------------------------------------------------------- gh #489
+
+/// gh #489: `__suppress_context__` is a BOOL whose unchained default is
+/// False — the #451 arm answered None. Compare STDOUT (the dunder reads)
+/// across the oracle and all three AP legs, plus the print_exc chain
+/// shape on stderr that the flag gates.
+fn check_suppress_case(name: &str, src: &str) {
+    common::interpreter_gate();
+    let py = common::reference_or_skip().expect("reference_or_skip");
+    let dir = std::env::temp_dir().join(format!("gh489_tb_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("oracle probe dir");
+    let path = dir.join("probe.py");
+    std::fs::write(&path, src).expect("write oracle probe");
+    let mut cmd = common::diagnostic_env::clean_command(py);
+    cmd.arg("-S").arg(&path);
+    let out = common::fenced_output(&mut cmd);
+    let oracle_out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let oracle_err = normalize(&String::from_utf8_lossy(&out.stderr));
+    let oracle_rc = out.status.code().unwrap_or(-1);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(oracle_rc == 0, "{name}: oracle rc {oracle_rc}");
+
+    let legs: [(&str, &[(&str, &str)]); 3] = [
+        ("default", &[]),
+        ("tree", &[("APX_TIER", "tree")]),
+        ("bytecode", &[("APX_TIER", "bytecode")]),
+    ];
+    for (leg, env) in legs {
+        let (o, err, rc) = common::run_aprun_eval_with_env(src, env);
+        let ours_out = String::from_utf8_lossy(&o).into_owned();
+        let ours_err = normalize(&String::from_utf8_lossy(&err));
+        assert_eq!(oracle_rc, rc, "{name} [{leg}]: exit code mismatch");
+        assert_eq!(
+            oracle_out, ours_out,
+            "{name} [{leg}]: stdout mismatch\n--- oracle ---\n{oracle_out}\n--- ours ---\n{ours_out}"
+        );
+        assert_eq!(
+            oracle_err, ours_err,
+            "{name} [{leg}]: stderr mismatch\n--- oracle ---\n{}\n--- ours ---\n{}",
+            oracle_err.join("\n"),
+            ours_err.join("\n")
+        );
+    }
+}
+
+/// Default face: an unchained exception (fresh instance, bare raise caught,
+/// and sys.exception() inside a handler) answers False, NOT None. The
+/// `is False` row is the type-face the old arm broke (truthiness-only
+/// consumers masked it).
+#[test]
+fn suppress_context_default_is_false() {
+    check_suppress_case(
+        "default-false",
+        r#"
+import sys
+e = ValueError('x')
+print('bare:', e.__suppress_context__, e.__suppress_context__ is False)
+try:
+    1 / 0
+except ZeroDivisionError as ex:
+    print('caught:', ex.__suppress_context__, ex.__suppress_context__ is False)
+    print('exc_info:', sys.exc_info()[1].__suppress_context__)
+print('cause-none:', e.__cause__ is None, 'context-none:', e.__context__ is None)
+"#,
+    );
+}
+
+/// Parity rows for the flag's live transitions: implicit chaining leaves
+/// it False (context set, section renders), `raise X from None` sets True
+/// (context hidden from the render), `raise X from Y` sets True with a
+/// cause. None of these ride the default arm, but they pin the read arms
+/// against a stored value alongside the new default.
+#[test]
+fn suppress_context_transitions() {
+    check_suppress_case(
+        "transitions",
+        r#"
+try:
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        raise ValueError('v') from None
+except ValueError as e:
+    print('from-none:', e.__suppress_context__, e.__cause__ is None,
+          e.__context__ is not None)
+try:
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        raise ValueError('w')
+except ValueError as e:
+    print('implicit:', e.__suppress_context__, e.__context__ is not None)
+try:
+    raise KeyError('k') from IndexError('i')
+except KeyError as e:
+    print('from-exc:', e.__suppress_context__, type(e.__cause__).__name__)
+"#,
+    );
+}

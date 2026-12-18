@@ -298,3 +298,127 @@ print('model resolved:', repr(r))
         "eqrepr",
     );
 }
+
+#[test]
+fn t8_none_arm_collapse_normalization() {
+    // gh #484: CPython's _type_check converts None -> NoneType BEFORE the
+    // single-arm collapse decision, so `Union[None]` collapses to the
+    // NoneType CLASS (`<class 'NoneType'>`, a real type face), never the
+    // raw value None. RED on tip pre-fix: repr answered `None` and
+    // `type(Union[None])` answered NoneType (it WAS None). `Union[None,
+    // None]` dedups to one NoneType arm and collapses the same way.
+    assert_differential(
+        r#"
+import typing
+u = typing.Union[None]
+print('repr:', repr(u))
+# NOTE: `type(u) is type` stays un-pinned — AP has an engine-wide
+# pre-existing type(X) is type identity gap (type(int) is type is
+# False on tip pre-fix, unrelated to #484). The type-face check that
+# IS in-scope (u is a CLASS, not the value None) rides below.
+print('is NoneType:', u is type(None))
+print('metaname:', type(u).__name__)
+print('nn:', repr(typing.Union[None, None]))
+print('nn is NoneType:', typing.Union[None, None] is type(None))
+print('nn args:', typing.get_args(typing.Union[None, None]))
+print('nested none:', repr(typing.Union[None, typing.Union[int, None]]))
+c = typing.Union[int]
+print('collapse int is int:', c is int)
+f = typing.ForwardRef('X')
+print('collapse fr:', type(typing.Union[f]).__name__)
+print('get_args single:', typing.get_args(typing.Union[None]))
+print('mro visible:', type(typing.Union[None]).__mro__ is not None)
+print('None in Union[None]:', isinstance(None, typing.Union[None]))
+print('5 in Union[None]:', isinstance(5, typing.Union[None]))
+print('opt none:', repr(typing.Optional[None]))
+"#,
+        "nonecollapse",
+    );
+}
+
+#[test]
+fn t9_dedup_eq_raise_propagation() {
+    // gh #485: the dedup-by-== pass must PROPAGATE a member __eq__ raise
+    // (CPython exits `Union[int, Weird()]` with the member's exception —
+    // measured 3.14.7). Pre-fix, `.unwrap_or(false)` discarded the Flow:
+    // the union built silently. Both arm orders are pinned (int-first
+    // hits the reflected dispatch; Weird-first hits the direct slot).
+    assert_differential(
+        r#"
+import typing
+class Weird:
+    def __eq__(self, other): raise ValueError('eq-boom')
+    def __hash__(self): return 1
+class Weird2:
+    def __eq__(self, other): raise TypeError('type-boom')
+for label, thunk in (
+    ('int-first', lambda: typing.Union[int, Weird()]),
+    ('inst-first', lambda: typing.Union[Weird(), int]),
+    ('mid-arm', lambda: typing.Union[int, Weird2(), str]),
+):
+    try:
+        u = thunk()
+        print(label, 'NO RAISE', repr(u))
+    except Exception as e:
+        print(label, type(e).__name__, e)
+# non-raising dedup posture unchanged (Union[int,int] collapses,
+# ForwardRef arms still dedup by equality)
+print('dedup stays:', typing.Union[int, 'X', int].__args__)
+print('collapse stays:', typing.Union[int, int] is int)
+def probe(label, thunk):
+    try:
+        print(label, thunk())
+    except Exception as e:
+        print(label, type(e).__name__, e)
+class Normal:
+    def __eq__(self, other): return isinstance(other, Normal)
+    def __hash__(self): return 2
+n1, n2 = Normal(), Normal()
+probe('normal arms:', lambda: typing.Union[n1, n2])
+# bool-arm repr divergence (oracle `int | True` vs AP `int | bool`) is
+# PRE-EXISTING engine-wide (arm_repr renders primitives by type_name) and
+# out of #485's lane — pin only the dedup SHAPE, not the repr face.
+probe('bool arm args:', lambda: typing.Union[int, True].__args__)
+"#,
+        "eqraise",
+    );
+}
+
+#[test]
+fn t10_optional_vs_union_cross_mint_equality() {
+    // gh #491 (regression from the #467 union-eq early return):
+    // `typing.Optional[int] == typing.Union[int, None]` answers True on the
+    // oracle and on pre-#467 base, but the slice_parts-only union-eq arm
+    // compared an Optional-minted marker (arms parked under a different
+    // shape) against a marker-minted one and short-circuited to False.
+    // RED on tip a85f93c7 release binary (s026 corpus row went NEW-red);
+    // the same lane's #484/#485 union-eq work restores the comparison for
+    // both park shapes. Rows: cross-mint equality (both operand orders),
+    // Optional-vs-PEP604, the s026 discriminating matrix, and repr/args
+    // sanity on both mints.
+    assert_differential(
+        r#"
+import typing
+x = typing.Optional[int]
+y = typing.Union[int, None]
+z = int | None
+print('x==y:', x == y, 'y==x:', y == x)
+print('x==z:', x == z, 'y==z:', y == z)
+class C: pass
+a = typing.Union[C, None]
+b = typing.Optional[C]
+print('C rows:', a == b, b == a)
+print('opt of opt:', typing.Optional[typing.Optional[int]] == typing.Union[int, None])
+print('opt opt eq:', typing.Optional[int] == typing.Optional[int])
+print('args eq:', x.__args__ == y.__args__)
+print('args iseq:', all(p is q for p, q in zip(x.__args__, y.__args__)))
+print('origin eq:', x.__origin__ is y.__origin__)
+print('repr eq:', repr(x) == repr(y))
+print('repr:', repr(x))
+print('neq rows:', typing.Optional[int] == typing.Optional[str], typing.Optional[int] != typing.Union[int, None])
+print('get_args:', typing.get_args(x), typing.get_args(y))
+print('isinst:', isinstance(None, x), isinstance(None, y))
+"#,
+        "optunion-eq",
+    );
+}
