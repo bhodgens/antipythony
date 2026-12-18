@@ -105,22 +105,26 @@ weakdict|weakdict|
 # byte-exact vs the live oracle => zero stale pins) and the antipythony arm.
 # t5r4w1 was compile-drift ONLY in the C source (PyErr_Print is a
 # function-like macro in apx_python.h post fa6093c7) — fixed in place with
-# an #ifndef guard, leg now PASSES and left the table. The remaining 10 are
+# an #ifndef guard, leg now PASSES and left the table. The remaining 7 are
 # triaged LIVE-BUGS with repro evidence in .scratch/465/*-issue-draft.md
-# (attached to gh #465); the crash/hang cluster (longgc, t5r4w2, t5r4w3,
-# t5small) shares the dict/error-state corruption family reproduced
-# standalone in .scratch/465/minigc.c.
+# (attached to gh #465). The crash/hang cluster (longgc gh #474, t5r4w2
+# gh #478, t5r4w3 gh #479) is FIXED: the export faces borrowed a
+# layout-BLOCK face's CPython head word (+0x10: length/ma_used/ob_size) as
+# a PayloadSlot RwLock — park/hang (PyLong_Export(str), PyMapping_Keys on a
+# PyDict_New dict) or SIGSEGV in unlock_queue (PySequence_DelItem OOB,
+# PyList_SetSlice over a PyList_New list). Gate helpers
+# (is_non_ce_layout_block / dict_of / list_items_of / sync_list_items)
+# route block faces without ever touching a bogus RwLock; RED pins
+# delitem_probe/M3 added to the leg drivers, oracle-verified against the
+# live CPython 3.14.7 twin.
 known_red_reason() {
   case "$1" in
     capsule)        echo "gh465 LIVE-BUG: PyCapsule subclass/weakref/type-name faces drifted vs documented posture (crates/ap-run/src/capsules.rs:14-16); draft capsule-issue-draft.md"; return 0;;
     containers)     echo "gh465 LIVE-BUG: uncleared-error leak turns one unhashable dict_contains row into SystemError + R1 refcount row; draft containers-issue-draft.md"; return 0;;
     g6_dynexc)      echo "gh465 LIVE-BUG: exception-class roundtrip identity False on BOTH shapes vs pin True (state.rs is_exception_class arm not holding post-gh93 heaptype); draft g6_dynexc-issue-draft.md"; return 0;;
-    longgc)         echo "gh465 LIVE-BUG: PyLong_Export(str) wedges + PySequence_DelItem(oob) SIGSEGV (minigc.c repro); draft longgc-issue-draft.md"; return 0;;
     pydantic_diff)  echo "gh465 LIVE-BUG: ce-face type-name rows answer 'object' (same cluster as capsule P8) + M11/U5/X-rows; NOT stale (#445/#467-era hint disproven: live twin == pin); draft pydantic_diff-issue-draft.md"; return 0;;
     t5efh)          echo "gh465 LOST-FIX: PyLong_FromString export dropped from ap-ce between 87692c68 and tip (8af9b9f7 lineage) — import fails; restore per draft t5efh-issue-draft.md"; return 0;;
     t5mddict)       echo "gh465 LIVE-BUG: M1 manageddict stable=0 (dict block identity unstable); draft t5mddict-issue-draft.md"; return 0;;
-    t5r4w2)         echo "gh465 LIVE-BUG: probe2 HANGs at PyMapping_Keys on a plain dict (minigc repro); draft t5r4w2-issue-draft.md"; return 0;;
-    t5r4w3)         echo "gh465 LIVE-BUG: probe5 SIGSEGV at PySequence_DelItem (minigc repro, gh420 list-block family); draft t5r4w3-issue-draft.md"; return 0;;
     t5small)        echo "gh465 LIVE-BUG: tokens stable=0/none-is-macro=0 + probe_objcore SystemError '_PyType_Lookup: object has no type dict'; draft t5small-issue-draft.md"; return 0;;
   esac
   return 1

@@ -43,6 +43,9 @@ try:
 except TypeError as e:
     print("X3", type(e).__name__, e)
 print("F1", m.freeexport_twice())            # (0, 0)
+# gh #479 RED pin: PySequence_DelItem on the C-side list BLOCK face —
+# valid del, then OOB del must answer (-1, IndexError set), never crash.
+print("DI", m.delitem_probe())               # (0, -1, 1, 2)
 
 # ---- PyLong_AsNativeBytes ----
 # need-size (n=0)
