@@ -169,7 +169,9 @@ byte-exact battery covering regression.
 | NEW: 482-ctxvar | COMPLETE (branch) | abd4e9ac | _MISSING sentinel; T4 stop -> #483 |
 | NEW: 483-array | CONTINUATION | - | sl-array2 died at 2h24m WIP-in-hand (1878-line array.rs + 11 files, no pins); inherit-and-review lane auditing salvage in sl-array worktree |
 | NEW: 471-480-batterylegs | LANDED (branch) | a85f93c7 | known-red table EMPTY; tip battery 32/1/0 - pydantic_diff X3/X5/X7 composition flip under sl-battletail investigation |
-| AUDIT-TAILS | IN_PROGRESS | - | sl-audit (10 blast-radius commits, vacuity checks) + sl-t12re (T1/T2/corpus re-gate at tip) |
+| AUDIT-TAILS | LANDED | 227a996e + d69c1511 | sl-auditA (#484/#485/#489, closes #491 corpus s026) + sl-auditB (#486/#487/#488/#490) merged; composition 93/0 union family first-hand; #493 union-hash disclosed -> filed |
+| NEW: 487-sn-regression | CLOSED via lane B | d69c1511 | campaign regression fixed (identity check, not name) |
+| NEW: 493-unionhash | QUEUED | - | pre-existing, non-gate-blocking, post-merge pass |
 | NEW: 469-faces | COMPLETE (branch) | merged post-cfe46936 | 18/0 first-hand; qualname write-flip -> sl-super task |
 | NEW: 455-ceexc | COMPLETE (branch) | 05f9b0d7 | dual-arm ceexc pin enforcing (23/0 battery base) |
 | NEW: 465-batterytriage | COMPLETE (branch) | 8ec8d531 | 10 legs triaged: 0 stale-pin, fixes filed #471-480, 4 fix lanes live |
