@@ -2374,6 +2374,24 @@ pub fn check_isinstance_public(v: &Value, t: &Value) -> Result<Value, Flow> {
     check_isinstance(v, t)
 }
 
+/// gh #456: True for the PEP 585 builtin-alias mint (methods.rs Type arm:
+/// Namespace kind, name "GenericAlias"; the pre-fix name "_GenericAlias"
+/// rides the same identity). CPython isinstance/issubclass REFUSE these
+/// ("isinstance() argument 2 cannot be a parameterized generic").
+fn is_generic_alias_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Namespace
+                && (o.name == "GenericAlias" || o.name == "_GenericAlias")
+    )
+}
+
+/// Public wrapper for the interp-side isinstance/issubclass guards (gh #456).
+pub fn is_generic_alias_value_pub(v: &Value) -> bool {
+    is_generic_alias_value(v)
+}
+
 fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
     // T2 (inspect.isclass): an instance is never an instance of `type`.
     // Only UserClass/Type subjects can be. Guard here too — the
