@@ -2200,6 +2200,13 @@ fn exec_stmt(
             }
         }
         Stmt::With(items, body) => {
+            // gh #495: `async with` rides the same structural arm — the
+            // protocol is __aenter__/__aexit__ and BOTH results are driven
+            // like an await (CPython: SETUP_ASYNC_WITH stores the bound
+            // __aexit__ then GET_AWAITABLEs the __aenter__ result).
+            if items.iter().any(|i| i.is_async) {
+                return exec_async_with(interp, frame, items, body, reg);
+            }
             // Context-manager protocol (S-03-26/S-02-40..42): __enter__ then
             // body; __exit__(None, None, None) on normal exit, __exit__(exc)
             // on unwind — a truthy exit SUPPRESSES the exception.
@@ -16778,6 +16785,227 @@ fn coro_close(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
     }
 }
 
+/// gh #495: the type-name slot of the async/sync context-manager protocol
+/// error texts is CPython's *qualname* (probe10/probe8: a class nested in
+/// a function reports `'mk.<locals>.Sync' object ...`, a module-level class
+/// reports the bare name). Mirror of display_type_name with the qualname
+/// slot when the instance's class carries one.
+fn display_ctx_qualname(v: &Value) -> String {
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::Exception {
+            if let Some(t) = crate::classes::class_of_value(&current_interp_for_bindings(), v) {
+                let q = t.eff_qualname();
+                if !q.is_empty() {
+                    return q;
+                }
+            }
+            return o.name.clone();
+        }
+        // Opaque/native kinds: the Opaque name IS the tp_name (gh #223
+        // 'select.kqueue' row); same slot the old special_call read.
+        return o.name.clone();
+    }
+    v.type_name().to_string()
+}
+
+/// gh #495: __aenter__/__aexit__ dispatch mirroring special_call: the
+/// Opaque native_attr layer answers first (tempfile-style async protocols
+/// on native types), then the Python MRO lookup. The miss texts are raised
+/// by the executor arm itself (the CPython 3.14 async-protocol wording
+/// differs from the sync (missed __exit__) shape special_call emits).
+fn special_call_async_dunder(
+    interp: &Arc<Interpreter>,
+    obj: &Value,
+    dunder: &str,
+    args: &[Value],
+) -> EResult {
+    if matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque) {
+        if let Some(f) = crate::builtins_modules::native_attr(obj, dunder) {
+            let mut full = vec![obj.clone()];
+            full.extend_from_slice(args);
+            return call_value(interp, &module_frame_pub(), &f, &full, &[]);
+        }
+    }
+    let (f, _owner) = crate::classes::special_lookup(interp, obj, dunder)
+        .ok_or_else(|| raise("TypeError", format!("no {dunder}")))?;
+    let mut full = vec![obj.clone()];
+    full.extend_from_slice(args);
+    call_value(interp, &module_frame_pub(), &f, &full, &[])
+}
+
+fn exec_async_with(
+    interp: &Arc<Interpreter>,
+    frame: &Arc<Frame>,
+    items: &[ap_ir::item::WithItem],
+    body: &[Stmt],
+    reg: &Arc<FnRegistry>,
+) -> Result<StmtOut, Flow> {
+    // gh #495: CPython compiles `async with` only inside async functions;
+    // outside one it is a SyntaxError at COMPILE time (probe1: top-level
+    // `exec("async with ...")` -> "'async with' outside async function").
+    // The tree executor mirrors eval_await's runtime fiber check for the
+    // same dialect (pre-lowering scope analysis is the documented follow-
+    // up; corpus never hits the module-level form differently).
+    if !crate::generators::in_fiber() {
+        return Err(raise("SyntaxError", "'async with' outside async function"));
+    }
+    // GET_AWAITABLE miss inside an implicit await has the ASYNC-WITH
+    // wording, not the plain-await one (CPython ceval setup_async_with /
+    // do_post_cleanup: "'async with' received an object from __aenter__
+    // that does not implement __await__: <type>", probe12: the <type> is
+    // the bare qualname tail — CPython uses Py_TYPE(ob)->tp_name there).
+    fn await_phase(interp: &Arc<Interpreter>, v: Value, phase: &str) -> EResult {
+        // attr_get_opt on a USER instance misses with AttributeError (the
+        // sync get_awaitable arm predates async-with and only ever saw
+        // awaitables); the async-with existence probe must grade a miss as
+        // "not awaitable", so match on Ok(Some(_)) and swallow.
+        let has_await = matches!(&v, Value::Obj(_))
+            && matches!(
+                crate::classes::attr_get_opt(interp, &v, "__await__"),
+                Ok(Some(_))
+            );
+        let awaitable = is_coroutine_obj(&v)
+            || is_asyncgen_obj(&v)
+            || matches!(&v, Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Generator
+                    || o.kind == ap_obj::ObjKind::Namespace && o.name == "asend_handle")
+            || has_await;
+        if !awaitable {
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "'async with' received an object from {phase} that does not implement __await__: {}",
+                    crate::classes::display_type_name(&v)
+                ),
+            ));
+        }
+        eval_await(interp, v)
+    }
+
+    // gh #495: existence probes are native_attr-aware (the sync special_call
+    // dispatch answers Opaque protocols through that layer; an async
+    // protocol on an Opaque type would otherwise die at the probe).
+    let has_proto = |interp: &Arc<Interpreter>, obj: &Value, name: &str| -> bool {
+        crate::classes::special_lookup(interp, obj, name).is_some()
+            || (matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque)
+                && crate::builtins_modules::native_attr(obj, name).is_some())
+    };
+    let mut entered: Vec<Value> = Vec::new(); // managers successfully __aenter__ed
+    let tb_snapshot = interp
+        .tb_frames
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .len();
+    let result = (|| -> Result<(), Flow> {
+        for item in items {
+            let mgr = eval_expr(interp, frame, &item.expr, reg)?;
+            // LOAD_SPECIAL order (dis truth): __aexit__ resolves BEFORE
+            // __aenter__, so a miss aborts before either side-effect runs.
+            let aexit = has_proto(interp, &mgr, "__aexit__");
+            let aenter = has_proto(interp, &mgr, "__aenter__");
+            if !aexit || !aenter {
+                let missed = if !aexit { "__aexit__" } else { "__aenter__" };
+                let tn = display_ctx_qualname(&mgr);
+                // CPython 3.14 appends the 'did you mean with?' hint only
+                // when the FULL sync protocol is present (probe7:
+                // __enter__-only object gets no suffix).
+                let hint = crate::classes::special_lookup(interp, &mgr, "__enter__").is_some()
+                    && crate::classes::special_lookup(interp, &mgr, "__exit__").is_some();
+                let msg = if hint {
+                    format!(
+                        "'{tn}' object does not support the asynchronous context manager protocol (missed {missed} method) but it supports the context manager protocol. Did you mean to use 'with'?"
+                    )
+                } else {
+                    format!(
+                        "'{tn}' object does not support the asynchronous context manager protocol (missed {missed} method)"
+                    )
+                };
+                return Err(raise("TypeError", msg));
+            }
+            // __aenter__ CALL + implicit await (special_call mirrors the
+            // sync arm: type-level lookup, receiver prepended, Opaque
+            // native_attr fallthrough).
+            let enter = await_phase(
+                interp,
+                special_call_async_dunder(interp, &mgr, "__aenter__", &[])?,
+                "__aenter__",
+            )?;
+            if let Some(t) = &item.target {
+                assign_target(interp, frame, t, enter, reg)?;
+            }
+            entered.push(mgr);
+        }
+        exec_block(interp, frame, body, reg)
+    })();
+    // __aexit__ runs on EVERY path, in reverse (same rule as sync S-02-40).
+    let mut exit_err: Option<Flow> = None;
+    for mgr in entered.iter().rev() {
+        let (a, b, c) = match &result {
+            Ok(()) => (Value::None, Value::None, Value::None),
+            Err(Flow::Raise(e)) => (
+                exception_class_value(interp, &e.class),
+                exception_instance_value(e),
+                Value::None, // traceback object not modeled (v0, sync twin)
+            ),
+            Err(_) => (Value::None, Value::None, Value::None),
+        };
+        let suppress = {
+            // CPython installs the propagating exception as "current" for
+            // the duration of __aexit__ (sys.exc_info() sees it; sync-arm
+            // twin for the twisted-Failure shape), restored after.
+            let inflight = match &result {
+                Err(Flow::Raise(e)) => Some(Arc::new(e.clone())),
+                _ => None,
+            };
+            let prev = interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(ev) = inflight {
+                *interp
+                    .current_exception
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(ev);
+            }
+            let out = special_call_async_dunder(interp, mgr, "__aexit__", &[a, b, c])
+                .and_then(|v| await_phase(interp, v, "__aexit__"));
+            *interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = prev;
+            match out {
+                Ok(rv) => truthy(interp, &rv)?,
+                Err(f) => {
+                    // __aexit__ itself raising replaces the outcome.
+                    exit_err = Some(f);
+                    false
+                }
+            }
+        };
+        if exit_err.is_some() {
+            break;
+        }
+        if suppress {
+            if let Err(Flow::Raise(_)) = &result {
+                // Suppressed: the raising frames die with it (sync-arm
+                // twin, gh #441 front-drain rule).
+                {
+                    let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
+                    let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+                    d.drain(0..pushed);
+                }
+                return Ok(StmtOut::Next); // exception swallowed (S-02-41)
+            }
+        }
+    }
+    if let Some(f) = exit_err {
+        return Ok(StmtOut::Unwind(f));
+    }
+    result?;
+    Ok(StmtOut::Next)
+}
+
 /// What we can drive for an `await` (PEP 492 GET_AWAITABLE).
 enum AwaitTarget {
     /// A fiber-backed awaitable (our coroutine, a generator, or an
@@ -16819,13 +17047,39 @@ fn get_awaitable(interp: &Arc<Interpreter>, v: &Value) -> Result<AwaitTarget, Fl
                 if let Some(id) = coro_gen_id(&Value::Obj(agen.clone())) {
                     if let Value::Tuple(t) = input {
                         // athrow handle: raise the exception at the
-                        // suspension point.
+                        // suspension point. gh #495: the decode must mirror
+                        // __ap_coro_throw__'s — contextlib's
+                        // _AsyncGeneratorContextManager.__aexit__ throws the
+                        // Materialized instance (UserKind::UserInstance for
+                        // user classes, Exception for builtin materialized
+                        // ones); the old Exception-only arm turned every
+                        // acm-ride `await gen.athrow(value)` into
+                        // "throw() argument must be an exception, got
+                        // object" — the async-with exception handoff wall.
                         let ev = match t.0.first() {
                             Some(Value::Obj(eo)) if eo.kind == ap_obj::ObjKind::Exception => {
                                 crate::exc_hier::ExceptionValue::new(
                                     &eo.name,
                                     eo.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                                 )
+                            }
+                            Some(Value::Obj(eo)) if eo.kind == ap_obj::ObjKind::UserInstance => {
+                                crate::interp::exception_value_of_instance_pub(&t.0[0].clone())?
+                            }
+                            Some(Value::Obj(eo)) if eo.kind == ap_obj::ObjKind::UserClass => {
+                                crate::interp::raise_class_pub(interp, eo)?
+                            }
+                            Some(Value::Obj(eo)) if eo.kind == ap_obj::ObjKind::Type => {
+                                if crate::interp::is_builtin_exc_name_pub(&eo.name) {
+                                    let argv =
+                                        t.0.get(1).map(|v| vec![v.clone()]).unwrap_or_default();
+                                    crate::exc_hier::ExceptionValue::new(&eo.name, argv)
+                                } else {
+                                    crate::exc_hier::ExceptionValue::msg(
+                                        "TypeError",
+                                        "exceptions must derive from BaseException",
+                                    )
+                                }
                             }
                             Some(other) => crate::exc_hier::ExceptionValue::msg(
                                 "TypeError",
@@ -18803,10 +19057,11 @@ pub fn special_call(
             // Python-side __enter__ providers still answer above; this is
             // the fallthrough only.
             if matches!(dunder, "__enter__" | "__exit__") {
-                let tn = match obj {
-                    Value::Obj(o) => o.name.clone(),
-                    other => other.type_name().to_string(),
-                };
+                // gh #495 twin dialect: CPython's tp_name slot for the
+                // protocol-miss text is the QUALNAME of user classes
+                // (probe10: 'mk.<locals>.Sync' object ...). Opaque/native
+                // types keep their Opaque name (gh #223 kqueue row).
+                let tn = display_ctx_qualname(obj);
                 raise(
                     "TypeError",
                     format!(

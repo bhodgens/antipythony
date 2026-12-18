@@ -1212,6 +1212,18 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // gh #483 (T4 S5): the native array module face (anyio/_backends/
         // _asyncio.py imports it at module scope; S-05-19 cext family).
         ("array", crate::array::build_array),
+        // gh #495 (T4 S5): native fcntl band. The anyio BlockingPortal
+        // (start_blocking_portal) runs an asyncio loop in a worker thread;
+        // the loop's self-pipe wakeup rides socketpair()'s _nb() ->
+        // fcntl(F_SETFL, O_NONBLOCK). The inert vendored shim returned 0
+        // without setting the flag, so _read_from_self's drain recv(4096)
+        // blocked the loop thread forever after the FIRST wakeup byte
+        // (S5 hang, .scratch/aw/p_t25-27). Real fcntl(2)/flock(2)/lockf(2)
+        // over libc; the shim file remains the fallback on platforms
+        // outside the pinned table (values are darwin sys/fcntl.h,
+        // byte-verified vs CPython 3.14.7 on this host).
+        #[cfg(target_os = "macos")]
+        ("fcntl", build_fcntl),
         ("io", build_io),
         ("importlib._abc", build_importlib__abc),
         ("importlib", build_importlib),
@@ -25028,6 +25040,272 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
+// ---------------------------------------------------------------------------
+// gh #495 (T4 S5): native fcntl band (macOS). CPython's fcntl is the C
+// extension fcntl.c; the vendored shim (DEVIATIONS "inert fcntl()") could
+// not set O_NONBLOCK on the asyncio self-pipe, hanging the anyio
+// BlockingPortal loop thread (start_blocking_portal -> socketpair._nb).
+// This band is the real syscalls: fcntl(2) for F_GETFL/F_SETFL/F_GETFD/
+// F_SETFD/F_DUPFD(+CLOEXEC), flock(2), lockf(3); the ioctl/lockf names the
+// consumers touch (mailbox.lockf, pathlib FICLONE probe) ride the same
+// shapes. Constant table: darwin sys/fcntl.h values, dir()+values verified
+// live vs CPython 3.14.7 (probe: full dir(fcntl) name list + the 31 int
+// constants). Linux keeps the vendored shim (its F_* numbers differ; the
+// T4 gate hosts are darwin — no silent wrong-value band).
+// ---------------------------------------------------------------------------
+
+/// fcntl fd coercion (CPython `fildes` converter, epoll_fd_arg twin):
+/// int/bool (negative -> ValueError), else duck-typed fileno().
+fn fcntl_fd_arg(v: &Value) -> Result<i32, Flow> {
+    match v {
+        Value::Int(_) | Value::Bool(_) => {
+            let n = as_int_i64(v)?;
+            if n < 0 {
+                return Err(raise(
+                    "ValueError",
+                    format!("file descriptor cannot be a negative integer ({n})"),
+                ));
+            }
+            Ok(n as i32)
+        }
+        other => {
+            if current_interp().is_none() {
+                return Err(raise(
+                    "TypeError",
+                    "argument must be an int, or have a fileno() method.",
+                ));
+            }
+            match crate::builtins::call_method_pub(other, "fileno", &[]) {
+                Ok(r) => {
+                    let n = as_int_i64(&r)?;
+                    if n < 0 {
+                        return Err(raise(
+                            "ValueError",
+                            format!("file descriptor cannot be a negative integer ({n})"),
+                        ));
+                    }
+                    Ok(n as i32)
+                }
+                Err(Flow::Raise(ev))
+                    if matches!(
+                        ev.class.as_str(),
+                        "AttributeError" | "io.UnsupportedOperation"
+                    ) =>
+                {
+                    Err(raise(
+                        "TypeError",
+                        "argument must be an int, or have a fileno() method.",
+                    ))
+                }
+                Err(f) => Err(f),
+            }
+        }
+    }
+}
+
+fn build_fcntl(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("fcntl");
+    // darwin sys/fcntl.h + sys/lock.h constants (oracle dir(fcntl) band,
+    // values byte-verified 2026-12-18 vs CPython 3.14.7 on this host).
+    for (k, v) in [
+        ("F_DUPFD", 0i64),
+        ("F_GETFD", 1),
+        ("F_SETFD", 2),
+        ("F_GETFL", 3),
+        ("F_SETFL", 4),
+        ("F_GETOWN", 5),
+        ("F_SETOWN", 6),
+        ("F_GETLK", 7),
+        ("F_SETLK", 8),
+        ("F_SETLKW", 9),
+        ("FASYNC", 64),
+        ("F_FULLFSYNC", 51),
+        ("F_GETPATH", 50),
+        ("F_NOCACHE", 48),
+        ("F_RDAHEAD", 45),
+        ("F_DUPFD_CLOEXEC", 67),
+        ("F_OFD_GETLK", 92),
+        ("F_OFD_SETLK", 90),
+        ("F_OFD_SETLKW", 91),
+        ("F_GETLEASE", 107),
+        ("F_SETLEASE", 106),
+        ("F_GETNOSIGPIPE", 74),
+        ("F_SETNOSIGPIPE", 73),
+        ("FD_CLOEXEC", 1),
+        ("F_RDLCK", 1),
+        ("F_WRLCK", 3),
+        ("F_UNLCK", 2),
+        ("LOCK_SH", 1),
+        ("LOCK_EX", 2),
+        ("LOCK_UN", 8),
+        ("LOCK_NB", 4),
+    ] {
+        ns_const(&ns, k, i(v));
+    }
+    // (dir(fcntl) band is EXACTLY the oracle's 35 names — no O_* flags,
+    // no FGETOWN/FSETOWN aliases; the oracle fcntl module does not export
+    // them, verified live.)
+    cfn(&ns, "fcntl", "fcntl");
+    cfn(&ns, "fcntl", "ioctl");
+    cfn(&ns, "fcntl", "flock");
+    cfn(&ns, "fcntl", "lockf");
+    finish(m, ns)
+}
+
+pub fn call_fcntl_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
+    if !matches!(name, "fcntl" | "ioctl" | "flock" | "lockf") {
+        return None;
+    }
+    if std::env::var_os("APX_FCNTL_DEBUG").is_some() {
+        eprintln!(
+            "[fcdbg] name={name} nargs={} fd={:?} args={:?}",
+            args.len(),
+            args.first(),
+            &args[1..]
+        );
+    }
+    let r: BResult =
+        (|| -> BResult {
+            match name {
+                "fcntl" | "ioctl" => {
+                    // fcntl(fd, cmd [, arg]): arg forms CPython accepts:
+                    // int, bytes/str (buffer), or a writable bytearray
+                    // (in/out). The T-surface consumers only use the int form
+                    // (F_SETFL/F_SETFD) and pathlib's FICLONE probe is
+                    // name-ABSENT on the oracle (the vendored shim raises
+                    // OSError for ioctl; the real call gets a NameError first
+                    // in pathlib's try — pinned: no FICLONE constant, dir()
+                    // parity).
+                    let _ = kwargs;
+                    // NOTE: the shared `required()` helper always returns
+                    // args[0] (name is only for the error text) — positional
+                    // reads go through args.get().
+                    let fd = fcntl_fd_arg(args.first().ok_or_else(|| {
+                        raise("TypeError", "fcntl() requires at least 1 argument")
+                    })?)?;
+                    let cmd = as_int_i64(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "fcntl() requires at least 2 arguments")
+                    })?)? as libc::c_int;
+                    let has_arg = args.len() > 2;
+                    if matches!(name, "ioctl") && !has_arg {
+                        return Err(raise("TypeError", "ioctl() requires at least 2 arguments"));
+                    }
+                    if has_arg {
+                        let av = &args[2];
+                        // gh #495 slice: the INT arg form (F_SETFL/F_SETFD/
+                        // F_DUPFD) is what the stdlib consumers use (the
+                        // buffer/struct flock forms need the arg-parsing
+                        // buffer protocol and stay a filed follow-up).
+                        let arg = as_int_i64(av)?;
+                        // SAFETY: fcntl(2) int-arg form (F_SETFL/F_SETFD/
+                        // F_DUPFD...); fd validated non-negative, rc checked.
+                        let rc = unsafe { libc::fcntl(fd, cmd, arg as libc::c_long) };
+                        if std::env::var_os("APX_FCNTL_DEBUG").is_some() {
+                            eprintln!(
+                                "[fcdbg] set fd={fd} cmd={cmd} arg={arg} rc={rc} err={}",
+                                std::io::Error::last_os_error()
+                            );
+                        }
+                        if rc < 0 {
+                            return Err(io_flow(std::io::Error::last_os_error()));
+                        }
+                        return Ok(i(rc as i64));
+                    }
+                    // CPython: F_GETLK family (10..23 & darwin 7/8/9) require an
+                    // arg; everything else passes 0 implicitly.
+                    if (10..=23).contains(&cmd) || cmd == 7 || cmd == 8 || cmd == 9 {
+                        return Err(raise("ValueError", "fcntl.ioctl requires an argument"));
+                    }
+                    // SAFETY: fcntl(2) no-arg query (F_GETFL/F_GETFD); rc checked.
+                    let rc = unsafe { libc::fcntl(fd, cmd) };
+                    if std::env::var_os("APX_FCNTL_DEBUG").is_some() {
+                        eprintln!(
+                            "[fcdbg] query fd={fd} cmd={cmd} rc={rc} err={}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                    if rc < 0 {
+                        return Err(io_flow(std::io::Error::last_os_error()));
+                    }
+                    Ok(i(rc as i64))
+                }
+                "flock" => {
+                    let _ = kwargs;
+                    let fd = fcntl_fd_arg(required(args, "fd")?)?;
+                    let op = as_int_i64(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "flock() requires at least 2 arguments")
+                    })?)? as libc::c_int;
+                    // SAFETY: flock(2) on a validated fd; rc checked.
+                    let rc = unsafe { libc::flock(fd, op) };
+                    if rc < 0 {
+                        return Err(io_flow(std::io::Error::last_os_error()));
+                    }
+                    Ok(Value::None)
+                }
+                "lockf" => {
+                    let _ = kwargs;
+                    // CPython fcntl.lockf(fd, cmd, length, start=0, whence=0):
+                    // the LOCK_* mask maps onto POSIX record locks — LOCK_UN
+                    // unlocks, LOCK_NB selects F_SETLK over F_SETLKW. mailbox.py
+                    // calls lockf(f, LOCK_EX | LOCK_NB) / lockf(f, LOCK_UN).
+                    let fd = fcntl_fd_arg(required(args, "fd")?)?;
+                    let cmd = as_int_i64(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "lockf() requires at least 2 arguments")
+                    })?)? as libc::c_int;
+                    let len = as_int_i64(args.get(2).ok_or_else(|| {
+                        raise("TypeError", "lockf() requires at least 3 arguments")
+                    })?)? as libc::off_t;
+                    let start =
+                        args.get(3).map(as_int_i64).transpose()?.unwrap_or(0) as libc::off_t;
+                    let whence = args
+                        .get(4)
+                        .map(as_int_i64)
+                        .transpose()?
+                        .unwrap_or(libc::SEEK_SET as i64)
+                        as libc::c_int;
+                    let mut fl: libc::flock = unsafe {
+                        // SAFETY: POD struct zeroed before libc fills it.
+                        std::mem::zeroed()
+                    };
+                    fl.l_whence = whence as libc::c_short;
+                    fl.l_start = start;
+                    fl.l_len = len;
+                    let (cmd2, ltype) = if cmd & 8 /* LOCK_UN */ != 0 {
+                        (libc::F_SETLK, libc::F_UNLCK)
+                    } else if cmd & 4 /* LOCK_NB */ != 0 {
+                        (
+                            libc::F_SETLK,
+                            if cmd & 2 != 0 {
+                                libc::F_WRLCK
+                            } else {
+                                libc::F_RDLCK
+                            },
+                        )
+                    } else {
+                        (
+                            libc::F_SETLKW,
+                            if cmd & 2 != 0 {
+                                libc::F_WRLCK
+                            } else {
+                                libc::F_RDLCK
+                            },
+                        )
+                    };
+                    fl.l_type = ltype as libc::c_short;
+                    // SAFETY: fcntl(2) F_SETLK(F) struct form with a stack
+                    // pointer valid for the call; rc checked.
+                    let rc = unsafe { libc::fcntl(fd, cmd2, &mut fl as *mut libc::flock) };
+                    if rc < 0 {
+                        return Err(io_flow(std::io::Error::last_os_error()));
+                    }
+                    Ok(Value::None)
+                }
+                _ => unreachable!("guarded above"),
+            }
+        })();
+    Some(r)
+}
+
 pub fn call_select(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
     // Issue #16: on x86_64-linux-gnu the epoll attribute (built by
     // build_select under the same cfg) is the REAL select.epoll object
@@ -31118,6 +31396,8 @@ pub fn call_native(
         "lzma" => crate::bz2_lzma::call_lzma(fname, args, kwargs),
         // A-2 item 6: select surface (darwin-correct error taxonomy).
         "select" => call_select(fname, args, kwargs),
+        // gh #495 (T4 S5): the native fcntl band (macOS registry wins).
+        "fcntl" => call_fcntl_band(fname, args, kwargs),
         // gh #338 deep band: the real _socket face (getaddrinfo/getnameinfo/
         // if_nametoindex/if_indextoname over darwin libc; the vendored
         // socket.py rebinds these names onto cfn markers routed here).

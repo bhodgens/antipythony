@@ -496,7 +496,20 @@ impl Builder {
 
     /// One with item.
     pub fn with_item(&self, expr: Expr, target: Option<Target>) -> WithItem {
-        WithItem { expr, target }
+        WithItem {
+            expr,
+            target,
+            is_async: false,
+        }
+    }
+
+    /// gh #495: one `async with` item (awaited __aenter__/__aexit__).
+    pub fn async_with_item(&self, expr: Expr, target: Option<Target>) -> WithItem {
+        WithItem {
+            expr,
+            target,
+            is_async: true,
+        }
     }
 
     /// try statement from parts. Clauses: S-02-30..S-02-34.
