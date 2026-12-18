@@ -576,6 +576,7 @@ fn other_unsupported_statements_fall_back() {
                 vec![WithItem {
                     expr: name("x"),
                     target: None,
+                    is_async: false,
                 }],
                 vec![Stmt::Pass],
             )],
@@ -586,6 +587,21 @@ fn other_unsupported_statements_fall_back() {
                 vec![WithItem {
                     expr: name("y"),
                     target: None,
+                    is_async: false,
+                }],
+                vec![Stmt::Pass],
+            )],
+        ),
+        // gh #495: async with rides the same Unsupported("with statement")
+        // fallback (the item flag never reaches a separate lower arm) —
+        // pinned so the flag can't accidentally route into a half-lowering.
+        (
+            "with statement-3",
+            vec![Stmt::With(
+                vec![WithItem {
+                    expr: name("z"),
+                    target: None,
+                    is_async: true,
                 }],
                 vec![Stmt::Pass],
             )],

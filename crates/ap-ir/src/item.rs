@@ -225,6 +225,14 @@ pub struct WithItem {
     pub expr: Expr,
     /// `as` target, if written (ignored enter value when absent — S-02-42).
     pub target: Option<Target>,
+    /// gh #495: true for the items of `async with` — the protocol is
+    /// `__aenter__`/`__aexit__` and both results are driven like an await
+    /// (CPython lowers BEFORE_ASYNC_WITH/SETUP_ASYNC_WITH per item). The
+    /// flag rides the item (not a separate Stmt variant) so every consumer
+    /// of `Stmt::With` (walkers, verifiers, codegen Unsupported arms, the
+    /// bytecode-tier name scans) covers async-with unchanged; the tree
+    /// executor dispatches on `items.iter().any(is_async)`.
+    pub is_async: bool,
 }
 
 /// Components of a try statement (flattened for clarity).

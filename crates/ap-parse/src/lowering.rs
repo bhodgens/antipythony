@@ -1007,7 +1007,9 @@ impl<'s> Lowerer<'s> {
             ast::Stmt::With(w) => {
                 // Items evaluated in order, entered in order, exits reverse
                 // (S-02-40..42). `async with` differs only in protocol
-                // (S-05-13 area) — same structural shape.
+                // (S-05-13 area, gh #495) — same structural shape; the
+                // asyncness rides the item flag so the __aenter__/__aexit__
+                // (awaited) dispatch happens in the executor.
                 let mut items = Vec::with_capacity(w.items.len());
                 for item in &w.items {
                     let expr = self.lower_expr(&item.context_expr)?;
@@ -1015,7 +1017,11 @@ impl<'s> Lowerer<'s> {
                         Some(t) => Some(self.lower_target(t, true)?),
                         None => None,
                     };
-                    items.push(WithItem { expr, target });
+                    items.push(WithItem {
+                        expr,
+                        target,
+                        is_async: w.is_async,
+                    });
                 }
                 let body = self.lower_block(&w.body)?;
                 Ok(vec![Item::Stmt(self.b.with_(items, body))])
