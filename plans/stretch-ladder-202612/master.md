@@ -170,7 +170,8 @@ byte-exact battery covering regression.
 | NEW: 483-array | COMPLETE (branch) | a29d7c6e | continuation lane landed: 22/22 first-hand, eval_binop conflict = UNION resolution, T4 S5-array cleared |
 | NEW: 495-asyncwith | COMPLETE (branch) | d1bc482a | landed 24/24 both tiers first-hand + athrow/acm + fcntl pre-existing fixes; corpus 244 s026 green; T4 -> #496 |
 | NEW: 496-corohook | COMPLETE (branch) | c83f6b2f | landed; 15/15 both tiers + composition 57/0 re-run first-hand; root corrected (abc_mod instance-class derivation, not the hook walks) |
-| NEW: 497-t4race | IN_PROGRESS | - | sl-race497 lane - cross-thread portal race (pre-existing, successor of #481); LAST known T4 item to TestClient-200 |
+| NEW: 497-t4race | **T4 CLOSED** | ef79b284 | landed; root = interpreter-global super stacks (not per-frame scoping gap); Thread-subclass wall + 2 masked arms cleared; ladder 10/10 TestClient-200 byte-exact; residuals -> #498 |
+| 10c-Integration | IN_PROGRESS | - | final battery at tip (T3/T4/T5 legs + workspace suites release+debug + corpus + ce-s1 battery) before push/PR/merge |
 | NEW: 492-deadlock | COMPLETE (branch) | 4b320575 | cyclic-compare lock fix (latent b553be60 class); scrapy hang->fail-fast first-hand; next wall -> #494 |
 | NEW: 471-480-batterylegs | LANDED (branch) | a85f93c7 | known-red table EMPTY; tip battery 32/1/0 - pydantic_diff X3/X5/X7 composition flip under sl-battletail investigation |
 | AUDIT-TAILS | LANDED | 227a996e + d69c1511 | sl-auditA (#484/#485/#489, closes #491 corpus s026) + sl-auditB (#486/#487/#488/#490) merged; composition 93/0 union family first-hand; #493 union-hash disclosed -> filed |
