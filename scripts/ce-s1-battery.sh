@@ -37,7 +37,14 @@ set -u
 BIN="${1:?usage: ce-s1-battery.sh <antipythony-bin> [repo-root]}"
 ROOT="${2:-$(cd "$(dirname "$0")/.." && pwd)}"
 DIR="$ROOT/tests/ce-s1"
-export APX_INCLUDE="${APX_INCLUDE:-$ROOT/include}"
+# gh #475 tail (sl-battletail, 2026-12-18): HARD-PIN the shim include dir.
+# An inherited APX_INCLUDE pointing at a stale checkout silently bakes old
+# macro polarity (e.g. apx_iter_next rc) into the leg .so files at build-ext
+# time - the X3/X5/X7 'flip' was exactly this, not a product regression.
+export APX_INCLUDE="$ROOT/include"
+# PyErr_Print row ordering in merged-stream pins (weakdict) depends on stream
+# buffering; background shells inherit PYTHONUNBUFFERED=1 and interleave.
+unset PYTHONUNBUFFERED
 export LANG="${LANG:-C}"
 
 if command -v timeout >/dev/null 2>&1; then
