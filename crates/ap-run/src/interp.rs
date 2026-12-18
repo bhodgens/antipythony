@@ -6346,17 +6346,33 @@ fn eval_compare_body(
     if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
         let pairwise = match (left, right) {
             (Value::List(x), Value::List(y)) => {
-                let (a, b) = (x.items(), y.items());
-                a.len() == b.len() && {
-                    let pairs = a.iter().zip(b.iter());
-                    let mut all = true;
-                    for (ea, eb) in pairs {
-                        if !eval_compare(ea, CmpOp::Eq, eb)? {
-                            all = false;
-                            break;
+                // gh #492: the old shape held BOTH ItemsRef guards across
+                // the elementwise eval_compare recursion — a self-
+                // referential list (l.append(l)) or any element that re-
+                // reaches the same list locked its non-reentrant items
+                // Mutex on the same thread (deadlock: 0-CPU park in
+                // __psynch_mutexwait). CPython richcompare identity-
+                // shortcuts first; then we snapshot and DROP the guards
+                // before recursing (mutex-across-accessor class, the gh
+                // #468 precedent).
+                if std::sync::Arc::ptr_eq(x, y) {
+                    // identity: equal (the op negation below still applies,
+                    // so `l != l` answers False like CPython)
+                    true
+                } else {
+                    let a = x.items().to_vec();
+                    let b = y.items().to_vec();
+                    a.len() == b.len() && {
+                        let pairs = a.iter().zip(b.iter());
+                        let mut all = true;
+                        for (ea, eb) in pairs {
+                            if !eval_compare(ea, CmpOp::Eq, eb)? {
+                                all = false;
+                                break;
+                            }
                         }
+                        all
                     }
-                    all
                 }
             }
             (Value::Tuple(x), Value::Tuple(y)) => {
@@ -6511,15 +6527,22 @@ fn eval_compare_body(
             if matches!(left, Value::Tuple(_) | Value::List(_))
                 && matches!(right, Value::Tuple(_) | Value::List(_))
             {
-                let (xs, ys): (Vec<Value>, Vec<Value>) = match (left, right) {
-                    (Value::Tuple(t1), Value::Tuple(t2)) => (t1.0.clone(), t2.0.clone()),
-                    (Value::List(l1), Value::List(l2)) => {
-                        (l1.items().to_vec(), l2.items().to_vec())
+                let snap = |v: &Value| -> Vec<Value> {
+                    match v {
+                        Value::Tuple(t) => t.0.clone(),
+                        Value::List(l) => l.items().to_vec(),
+                        _ => Vec::new(),
                     }
-                    (Value::Tuple(t1), Value::List(l2)) => (t1.0.clone(), l2.items().to_vec()),
-                    (Value::List(l1), Value::Tuple(t2)) => (l1.items().to_vec(), t2.0.clone()),
-                    _ => unreachable!(),
                 };
+                // gh #492 lock-discipline: the old tuple-construction form
+                // `(l1.items().to_vec(), l2.items().to_vec())` kept BOTH
+                // ItemsRef guards alive until the end of the enclosing
+                // statement — for l1 and l2 sharing a PyList (a cycle, or
+                // even plain `l < l`), the second items() re-locked the
+                // same non-reentrant mutex and parked the worker forever.
+                // Sequential snapshots drop each guard before the next lock.
+                let xs = snap(left);
+                let ys = snap(right);
                 let has_user_elem = xs.iter().chain(ys.iter()).any(|e| {
                     matches!(e, Value::Obj(o)
                         if o.kind == ap_obj::ObjKind::UserInstance
