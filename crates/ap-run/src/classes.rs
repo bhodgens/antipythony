@@ -2212,11 +2212,7 @@ pub fn exec_class_def(
             // zero-arg super() inside the hook resolves (typing:
             // super().__init_subclass__() in Protocol.__init_subclass__).
             if let Some(parent_t) = base_types.first() {
-                *interp
-                    .pending_super_ctx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) =
-                    Some((parent_t.clone(), class_v.clone(), true));
+                interp.set_pending_super(((parent_t.clone(), class_v.clone(), true)));
             }
             call_value(
                 interp,
@@ -2262,11 +2258,7 @@ pub fn exec_class_def(
                     let kwargs: Vec<(String, Value)> = meta_init_kwargs.clone();
                     // Stage the super context: zero-arg super() inside the
                     // metaclass __init__ (typing: super().__init__()).
-                    *interp
-                        .pending_super_ctx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) =
-                        Some((minit_owner, class_v.clone(), true));
+                    interp.set_pending_super(((minit_owner, class_v.clone(), true)));
                     let _ = call_value(
                         interp,
                         &module_frame(interp),
@@ -2536,6 +2528,33 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                 let _ = t.dict.set(
                     Value::Str(PyString::new("__ap_builtin_base__")),
                     Value::Str(PyString::new(o.name.clone())),
+                );
+            }
+            // gh #497 (T4 final wall): `class WorkerThread(threading.Thread)`
+            // (anyio's asyncio threadpool — sync FastAPI endpoints run there)
+            // gets NO surface from the synthesized base: the native Thread
+            // methods live on the Opaque("thread") payload, so subclass
+            // instances had no .start and the portal hung forever in
+            // future.result(). Seed the base dict with the __ap_threading__.
+            // markers (the same bound-marker route the native face rides:
+            // classes.rs BindFunc arm + builtins.rs __ap_threading__ call
+            // dispatch) and park the instance thread-state at construction
+            // (instantiate checks __ap_thread_base__). `run` is the target-
+            // call default; a subclass OVERRIDE in its own dict wins (MRO).
+            if o.name == "Thread" {
+                for m in ["start", "join", "is_alive", "run", "getName", "setName"] {
+                    let _ = t.dict.set(
+                        Value::Str(PyString::new(m)),
+                        crate::builtins_modules::marker(&format!("__ap_threading__.{m}")),
+                    );
+                }
+                let _ = t.dict.set(
+                    Value::Str(PyString::new("__init__")),
+                    crate::builtins_modules::marker("__ap_threading__.ThreadInit"),
+                );
+                let _ = t.dict.set(
+                    Value::Str(PyString::new("__ap_thread_base__")),
+                    Value::Bool(true),
                 );
             }
             *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
@@ -5162,7 +5181,17 @@ fn instance_attr(
                             // empty slice_parts + empty args -> subject None ->
                             // rendered the string "None" (IntEnum member
                             // .__str__() diverged from CPython's "1").
-                            || mo.name.starts_with("__object_virtual_"))
+                            || mo.name.starts_with("__object_virtual_")
+                            // gh #497: the seeded Thread-subclass surface
+                            // markers ("__ap_threading__.start|join|run|...")
+                            // bind to the instance so call_threading_bound
+                            // receives the receiver (the unwrap routes to the
+                            // parked native Opaque state).
+                            || mo.name.starts_with("__ap_threading__."))
+                    // __ap_threading__.ThreadInit stays RAW: its args
+                    // carry self positionally from the super() scan (the
+                    // seeded base-dict __init__ is reached through
+                    // super().__init__ inside the subclass ctor).
                     {
                         let bm = ap_obj::PyObject::with_self(
                             ap_obj::ObjKind::BoundMethod,
@@ -6729,10 +6758,7 @@ pub fn attr_set_protocol(
                     // T1 (scrapy fix pass): stage the method super context so
                     // zero-arg super() inside __setattr__ works (typing.py's
                     // _BaseGenericAlias.__setattr__ calls super().__setattr__).
-                    *interp
-                        .pending_super_ctx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some((owner, obj.clone(), false));
+                    interp.set_pending_super(((owner, obj.clone(), false)));
                     let r = call_value(
                         interp,
                         &module_frame(interp),
@@ -7466,6 +7492,20 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 "AttributeError",
                 format!("'{}' object has no attribute '{}'", o.type_name(), name),
             ))
+        }
+        // gh #497 (T4 wall): `del threadlocals.current_token` in anyio's
+        // claim_worker_thread — the _local namespace is the attribute
+        // store; a miss raises CPython's '_thread._local' text.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "_local" => {
+            let addr = std::sync::Arc::as_ptr(o).addr();
+            if crate::threading::local_del(addr, name) {
+                Ok(())
+            } else {
+                Err(raise(
+                    "AttributeError",
+                    format!("'_thread._local' object has no attribute '{name}'"),
+                ))
+            }
         }
         other => Err(raise(
             "AttributeError",
@@ -8388,10 +8428,7 @@ pub fn instantiate(
             .as_ref()
             .map(|(_, o)| o.clone())
             .unwrap_or_else(|| t.clone());
-        *interp
-            .pending_super_ctx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some((new_start, cls.clone(), true));
+        interp.set_pending_super(((new_start, cls.clone(), true)));
         let obj = call_value(interp, &module_frame(interp), nf, &new_args, kwargs);
         let obj = qualify_newinit_error(obj, "__new__", &t.name)?;
         // B2/F1 (issue #48): a str-derived class whose __new__ built the
@@ -8463,10 +8500,7 @@ pub fn instantiate(
                     .as_ref()
                     .map(|(_, o)| o.clone())
                     .unwrap_or_else(|| t.clone());
-                *interp
-                    .pending_super_ctx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some((init_start, obj.clone(), false));
+                interp.set_pending_super(((init_start, obj.clone(), false)));
                 let r = call_value(interp, &module_frame(interp), inf, &init_args, kwargs);
                 // 02.03b: call_function balances the staged ctx itself; the
                 // extra pop here removed the ENCLOSING frame's context
@@ -8590,10 +8624,7 @@ pub fn instantiate(
                 .as_ref()
                 .map(|(_, o)| o.clone())
                 .unwrap_or_else(|| t.clone());
-            *interp
-                .pending_super_ctx
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some((init_start2, obj.clone(), false));
+            interp.set_pending_super(((init_start2, obj.clone(), false)));
             let r = call_value(interp, &module_frame(interp), inf, &a, kwargs);
             // 02.03b: call_function balances the staged ctx itself (see the
             // custom-__new__ path note).

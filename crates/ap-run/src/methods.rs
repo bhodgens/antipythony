@@ -1272,18 +1272,10 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
                     if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
                         if let Some(interp) = crate::builtins_modules::current_interp() {
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push((gowner, obj.clone(), false));
+                            interp.super_push((gowner, obj.clone(), false));
                             let r =
                                 crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .pop();
+                            interp.super_pop();
                             return r;
                         }
                         return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
@@ -1353,20 +1345,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                             if fo.kind == ap_obj::ObjKind::Function)
                         {
                             if let Some(interp) = crate::builtins_modules::current_interp() {
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push((gowner, obj.clone(), false));
+                                interp.super_push((gowner, obj.clone(), false));
                                 let r = crate::interp::call_value_pub3(
                                     &gf,
                                     &[obj.clone(), key.clone()],
                                 );
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .pop();
+                                interp.super_pop();
                                 return r;
                             }
                             return crate::interp::call_value_pub3(
@@ -1473,20 +1457,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                             // Wave-78: direct ctx push — CID.__getitem__ calls
                             // super().__getitem__ (same as the set/del paths).
                             if let Some(interp) = crate::builtins_modules::current_interp() {
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push((gowner, obj.clone(), false));
+                                interp.super_push((gowner, obj.clone(), false));
                                 let r = crate::interp::call_value_pub3(
                                     &gf,
                                     &[obj.clone(), key.clone()],
                                 );
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .pop();
+                                interp.super_pop();
                                 return r;
                             }
                             return crate::interp::call_value_pub3(
@@ -1516,20 +1492,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                         if let Some(interp) =
                                             crate::builtins_modules::current_interp()
                                         {
-                                            interp
-                                                .super_stack
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner())
-                                                .push((mowner, obj.clone(), false));
+                                            interp.super_push((mowner, obj.clone(), false));
                                             let r = crate::interp::call_value_pub3(
                                                 &mf,
                                                 &[obj.clone(), key.clone()],
                                             );
-                                            interp
-                                                .super_stack
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner())
-                                                .pop();
+                                            interp.super_pop();
                                             return r;
                                         }
                                         return crate::interp::call_value_pub3(
@@ -1554,18 +1522,10 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
                     if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
                         if let Some(interp) = crate::builtins_modules::current_interp() {
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push((gowner, obj.clone(), false));
+                            interp.super_push((gowner, obj.clone(), false));
                             let r =
                                 crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .pop();
+                            interp.super_pop();
                             return r;
                         }
                         return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
@@ -1926,11 +1886,7 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                     // contention, leaving it for the next nested call to
                     // steal. Direct push + builtin_super's skip-sentinel
                     // makes the ctx visible to super() inside __setitem__.
-                    interp
-                        .super_stack
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push((owner, obj.clone(), false));
+                    interp.super_push((owner, obj.clone(), false));
                     let r = crate::interp::call_value(
                         &interp,
                         &caller,
@@ -1944,11 +1900,7 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                     // super() chain running while a dict-subclass
                     // __setitem__ override dispatches (EnumDict pattern).
                     // One push pairs with exactly one pop.
-                    interp
-                        .super_stack
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .pop();
+                    interp.super_pop();
                     return r.map(|_| ());
                 }
                 if crate::classes::is_dict_derived(&t) {
@@ -2123,18 +2075,10 @@ pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
                 if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
                     eprintln!("SUPER-DELSTAGE owner={}", owner.name);
                 }
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((owner, obj.clone(), false));
+                interp.super_push((owner, obj.clone(), false));
                 let r =
                     crate::interp::call_value_pub(&interp, &f, &[obj.clone(), key.clone()], &[]);
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pop();
+                interp.super_pop();
                 return r.map(|_| ());
             }
             {
@@ -3586,6 +3530,20 @@ pub fn call_method(
                 Some((k, v)) => Some(Ok(Value::Tuple(Gc::new(Tuple(vec![k, v]))))),
                 None => Some(Err(raise("KeyError", "popitem(): dictionary is empty"))),
             }
+        }
+        // gh #497 (T4 residual face): dict-SUBCLASS instances bind the
+        // surface `copy` onto their backing dict (interp attr route), but
+        // call_method had no (Dict, "copy") arm — the bind list admitted
+        // the name, the dispatch fell through, and the callee resolved to
+        // None: opentelemetry Context.copy() died with "'NoneType' object
+        // is not callable" inside fastapi's NativeTelemetry.__call__.
+        // CPython dict.copy returns a PLAIN shallow copy (subclass ignored).
+        (Value::Dict(d), "copy") => {
+            let nd = ap_obj::dict::PyDict::new();
+            d.foreach(|k, v| {
+                let _ = nd.set(k.clone(), v.clone());
+            });
+            Some(Ok(Value::Dict(nd)))
         }
         (Value::Set(s), "clear") => {
             for it in s.iter().collect::<Vec<_>>() {

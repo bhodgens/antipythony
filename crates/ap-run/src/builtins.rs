@@ -180,11 +180,7 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                             // (owner, receiver) context like the BoundMethod
                             // call site does; call_function's sentinel
                             // consumes it on entry.
-                            *interp
-                                .pending_super_ctx
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) =
-                                Some((owner.clone(), v.clone(), false));
+                            interp.set_pending_super(((owner.clone(), v.clone(), false)));
                             if ap_obj::debug_flags::debug_flag(
                                 ap_obj::debug_flags::ApxFlag::SuperDbg,
                             ) {

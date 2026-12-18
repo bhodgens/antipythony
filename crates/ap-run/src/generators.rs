@@ -641,11 +641,7 @@ pub fn resume_live(
         // body finally suspends — the pop below restores parity.
         let ctx = live.super_ctx.clone();
         if let Some(c) = &ctx {
-            interp
-                .super_stack
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(c.clone());
+            interp.super_push(c.clone());
         }
         // 02.10 2a: re-establish the fiber's identity on THIS thread for the
         // slice (cross-thread resumes are legal post-02.09). The stash may
@@ -658,11 +654,7 @@ pub fn resume_live(
         let r = fiber.resume(input);
         crate::generators::resume_tls_pop(id);
         if ctx.is_some() {
-            interp
-                .super_stack
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .pop();
+            interp.super_pop();
         }
         r
     };
