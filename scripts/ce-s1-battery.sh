@@ -60,6 +60,9 @@ LEGS="
 alias38|alias38|
 buffer|buffer|
 bufferslot|bufferslot|
+# gh #455: PyErr_SetObject instance fidelity + PyObject_Call __init__
+# dispatch (dual-arm pin: antipythony == CPython 3.14.7 byte-exact).
+ceexc|ceexc|
 capsule|capsule|
 containers|containers|
 g2_mutex|g2_mutex_stress|

@@ -16,7 +16,7 @@
 use crate::exc_hier::ExceptionValue;
 use crate::Flow;
 use ap_ce::ffi_types::PyObjPtr;
-use ap_ce::state::{ce_newref, err_take, from_value, CeHandle, CeKind, CePayload};
+use ap_ce::state::{ce_newref, from_value, CeHandle, CeKind, CePayload};
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
@@ -2618,6 +2618,25 @@ fn raise(class: &str, msg: impl Into<String>) -> Flow {
     Flow::Raise(ExceptionValue::msg(class, m))
 }
 
+/// gh #455 FACE 1: consume the S0 error state WITH the parked original
+/// instance (PyErr_SetObject / SetRaisedException / Restore routes). When
+/// an instance is present the raised ExceptionValue carries it, so the
+/// handler binding sees the SAME object (identity, C-set attrs, attached
+/// methods); the (class, msg) string projection stays the string face for
+/// str(e)/tb rendering. String-only errors keep the byte-identical
+/// ExceptionValue::msg shape.
+fn take_instance_raise() -> Option<Flow> {
+    let (class, msg, inst) = ap_ce::state::err_take_full()?;
+    let mut ev = ExceptionValue::msg(&class, msg);
+    if let Some(v) = inst {
+        // gh #417 posture: the instance carries its own __dict__-shaped
+        // attrs; the EV class field already names the patched class (the
+        // errtb class-slot rule ran at set time).
+        ev.instance = Some(v);
+    }
+    Some(Flow::Raise(ev))
+}
+
 /// Convert Flow -> C error state (the C fn sees "error set" on return NULL
 /// via the wrapper below; used when converting incoming args fails).
 fn flow_to_err(f: &Flow) {
@@ -2649,12 +2668,20 @@ fn args_to_handle(args: &[Value]) -> CeHandle {
 /// `SystemError: <label> returned a result with an exception set`, with the
 /// C function's own error chained as `__cause__` — CPython's
 /// `_Py_CheckFunctionResult` shape.
-fn result_with_error(label: &str, class: &str, msg: String) -> Flow {
+/// gh #455: same wrapper, carrying the parked instance on the cause.
+fn result_with_error_inst(
+    label: &str,
+    class: &str,
+    msg: String,
+    inst: Option<ap_obj::value::Value>,
+) -> Flow {
     let mut ev = ExceptionValue::msg(
         "SystemError",
         format!("{label} returned a result with an exception set"),
     );
-    ev.cause = Some(Box::new(ExceptionValue::msg(class, msg)));
+    let mut cause = ExceptionValue::msg(class, msg);
+    cause.instance = inst;
+    ev.cause = Some(Box::new(cause));
     Flow::Raise(ev)
 }
 
@@ -2671,16 +2698,16 @@ fn result_with_error(label: &str, class: &str, msg: String) -> Flow {
 /// RAISED SystemError lookup failed`).
 fn handle_to_result(h: *mut ap_ce::state::CeObject, label: &str) -> Result<Value, Flow> {
     if h.is_null() {
-        if let Some((class, msg)) = err_take() {
-            return Err(raise(&class, msg));
+        if let Some(flow) = take_instance_raise() {
+            return Err(flow);
         }
         return Err(raise(
             "SystemError",
             format!("{label} returned NULL without setting an exception"),
         ));
     }
-    if let Some((class, msg)) = err_take() {
-        return Err(result_with_error(label, &class, msg));
+    if let Some((class, msg, inst)) = ap_ce::state::err_take_full() {
+        return Err(result_with_error_inst(label, &class, msg, inst));
     }
     Ok(ap_ce::value_conv::to_value(h).unwrap_or(Value::None))
 }
@@ -2786,8 +2813,8 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             // integer register — NULL == 0 == SUCCESS here).
             let rc = r as isize;
             if rc != 0 {
-                if let Some((class, msg)) = err_take() {
-                    return Err(raise(&class, msg));
+                if let Some(flow) = take_instance_raise() {
+                    return Err(flow);
                 }
                 return Err(raise(
                     "SystemError",
@@ -2802,8 +2829,8 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             eprintln!("[ap-ce] marker {full} returned NULL");
         }
         if r.is_null() {
-            if let Some((class, msg)) = err_take() {
-                return Err(raise(&class, msg));
+            if let Some(flow) = take_instance_raise() {
+                return Err(flow);
             }
             return Err(raise(
                 "SystemError",
@@ -2814,8 +2841,8 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
         // meaningless (CPython `_Py_CheckFunctionResult`); consume the
         // indicator HERE so it cannot go stale into the next C call — this
         // also covers the tp_new route below, which ignores `r`.
-        if let Some((class, msg)) = err_take() {
-            return Err(result_with_error(&label, &class, msg));
+        if let Some((class, msg, inst)) = ap_ce::state::err_take_full() {
+            return Err(result_with_error_inst(&label, &class, msg, inst));
         }
         let _ = ce_newref(r as CeHandle);
         if is_new {
@@ -3086,8 +3113,8 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                         bare_fname.rsplit('.').next().unwrap_or(bare_fname)
                     );
                     if r.is_null() {
-                        if let Some((class, msg)) = err_take() {
-                            return Err(raise(&class, msg));
+                        if let Some(flow) = take_instance_raise() {
+                            return Err(flow);
                         }
                         return Err(raise(
                             "SystemError",
@@ -3104,8 +3131,8 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                     bare_fname.rsplit('.').next().unwrap_or(bare_fname)
                 );
                 if r.is_null() {
-                    if let Some((class, msg)) = err_take() {
-                        return Err(raise(&class, msg));
+                    if let Some(flow) = take_instance_raise() {
+                        return Err(flow);
                     }
                     return Err(raise(
                         "SystemError",
@@ -3241,8 +3268,8 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                 fname.rsplit('.').next().unwrap_or(fname)
             );
             if r.is_null() {
-                if let Some((class, msg)) = err_take() {
-                    return Err(raise(&class, msg));
+                if let Some(flow) = take_instance_raise() {
+                    return Err(flow);
                 }
                 return Err(raise(
                     "SystemError",
@@ -3260,8 +3287,8 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             fname.rsplit('.').next().unwrap_or(fname)
         );
         if r.is_null() {
-            if let Some((class, msg)) = err_take() {
-                return Err(raise(&class, msg));
+            if let Some(flow) = take_instance_raise() {
+                return Err(flow);
             }
             return Err(raise(
                 "SystemError",
@@ -3279,12 +3306,15 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
 /// the indicator is CONSUMED — leaving it set let the next unrelated C call
 /// observe a stale error (probe g7_init_stale).
 fn take_init_error(name: &str) -> Option<Flow> {
-    let (class, msg) = err_take()?;
+    let (class, msg, inst) = ap_ce::state::err_take_full()?;
     let mut ev = ExceptionValue::msg(
         "SystemError",
         format!("initialization of {name} raised unreported exception"),
     );
-    ev.cause = Some(Box::new(ExceptionValue::msg(&class, msg)));
+    let mut cause = ExceptionValue::msg(&class, msg);
+    // gh #455: the unreported init error's instance rides the cause.
+    cause.instance = inst;
+    ev.cause = Some(Box::new(cause));
     Some(Flow::Raise(ev))
 }
 
@@ -3314,8 +3344,8 @@ pub fn native_ce_module(
             // no error = plain miss; a stale error without a .so is not
             // this name's (ordinary miss — keep returning None).
             if ext_lib_exists(name) {
-                if let Some((class, msg)) = err_take() {
-                    return Some(Err(Flow::Raise(ExceptionValue::msg(&class, msg))));
+                if let Some(flow) = take_instance_raise() {
+                    return Some(Err(flow));
                 }
             }
             return None;
@@ -3342,8 +3372,8 @@ pub fn native_ce_module(
     // NULL return is handled below.
     let h = unsafe { apx_run_module_init(cname.as_ptr()) };
     if h.is_null() {
-        if let Some((class, msg)) = err_take() {
-            return Some(Err(raise(&class, msg)));
+        if let Some(flow) = take_instance_raise() {
+            return Some(Err(flow));
         }
         return Some(Err(raise(
             "ImportError",
