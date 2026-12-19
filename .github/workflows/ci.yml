@@ -9,7 +9,7 @@ name: ci
 # gate was verified duplicated in fast-lints below - pure delete per
 # 00-ci-core/orchestrator.md and docs/ci-branch-protection.md step 3.
 #
-# Toolchain contract (master.md interface table): rustc 1.94.0 pinned via
+# Toolchain contract (master.md interface table): rustc 1.95.0 pinned via
 # dtolnay/rust-toolchain@master, matching rust-toolchain.toml:6. Homebrew
 # cargo ignores rust-toolchain.toml locally, so the pin is asserted
 # explicitly with `rustc -vV` (finding #6: "pin is decorative").
@@ -56,7 +56,7 @@ jobs:
         run: pytest tests/corpus_traceability -q --no-header
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
       - name: THIRD_PARTY_NOTICES drift gate (moved from attribution.yml)
         run: cargo run -p xtask -- notices --check
@@ -92,20 +92,20 @@ jobs:
           fi
 
   rust:
-    name: rust 1.94.0 (fmt / clippy-info / build / test)
+    name: rust 1.95.0 (fmt / clippy-info / build / test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Pin toolchain (rust-toolchain.toml:6; finding #6)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.95.0"
           components: rustfmt, clippy
       - name: Assert toolchain pin took effect
         run: |
           rustc -vV
-          rustc -vV | grep -q "rustc 1\.94\.0" \
-            || { echo "::error::expected rustc 1.94.0, got: $(rustc -vV | head -1)"; exit 1; }
+          rustc -vV | grep -q "rustc 1\.95\.0" \
+            || { echo "::error::expected rustc 1.95.0, got: $(rustc -vV | head -1)"; exit 1; }
       - name: Python 3.14 reference interpreter (differential Rust tests)
         uses: actions/setup-python@v5
         with:
@@ -168,7 +168,8 @@ jobs:
         # (g10_tp_new, weakdict, capsule/containers/g6_dynexc/longgc/
         # pydantic_diff/t5efh/t5mddict/t5r4w1/t5r4w2/t5r4w3/t5small) now
         # passes its committed pin; CE_S1_ENFORCE_ALL=1 below makes any
-        # regression blocking again.
+        # regression blocking again. (Campaign-side known-red table is EMPTY
+        # at the merge; the merged battery must run 33/0/0 under enforce-all.)
         # Bin path resolves via `cargo metadata` target_directory — never a
         # hardcoded target-* name (the conformance-job lesson: the committed
         # .cargo/config.toml redirect value moves; runs 45812388868/49593967022).
@@ -262,7 +263,7 @@ jobs:
       - name: Pin toolchain (rust-toolchain.toml:6; finding #6)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.95.0"
       - name: Python 3.14 reference interpreter
         uses: actions/setup-python@v5
         with:

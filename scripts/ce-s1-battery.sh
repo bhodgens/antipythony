@@ -129,14 +129,9 @@ weakdict|weakdict|
 # REMOVED from the table. (fix(ce) gh #471/#472/#477/#480: four battery legs green+enforcing (battery 28/0/5 4x stable). #471 capsule lost-wiring restore (8d6db7a5 arms dropped by 4412a874/fa6093c7 churn): exec_class_def unacceptable-base + display_type_name + gcsupport weakrefable-false + set_capsule_bridge; P10 dtor fires. #472 PyDict_Contains unhashable -> -1 (R19 scoped) + ce_newref_refcnt_observable R1 row. #477 GenericGetDict attrs-store + per-handle identity (1f796871 restored). #480 t5small header ABI drift + GetDictPtr bare-object NULL + private __init__-seeded object root (shared-root A/B-broke bufferslot+nd) + value_conv token readback + units assert corrected to oracle. state.rs untouched. [unsafe-ok: 2 new gated sites, block-tail payload read + non-freeing refcnt bump, per-site SAFETY])
 known_red_reason() {
   case "$1" in
-    g6_dynexc)      echo "gh465 LIVE-BUG: exception-class roundtrip identity False on BOTH shapes vs pin True (state.rs is_exception_class arm not holding post-gh93 heaptype); draft g6_dynexc-issue-draft.md"; return 0;;
-    pydantic_diff)  echo "gh465 LIVE-BUG: ce-face type-name rows answer 'object' (same cluster as capsule P8) + M11/U5/X-rows; NOT stale (#445/#467-era hint disproven: live twin == pin); draft pydantic_diff-issue-draft.md"; return 0;;
-    g6_dynexc)      echo "gh465 LIVE-BUG: exception-class roundtrip identity False on BOTH shapes vs pin True (state.rs is_exception_class arm not holding post-gh93 heaptype); draft g6_dynexc-issue-draft.md"; return 0;;
-    pydantic_diff)  echo "gh465 LIVE-BUG: ce-face type-name rows answer 'object' (same cluster as capsule P8) + M11/U5/X-rows; NOT stale (#445/#467-era hint disproven: live twin == pin); draft pydantic_diff-issue-draft.md"; return 0;;
-    longgc)         echo "gh465 LIVE-BUG: PyLong_Export(str) wedges + PySequence_DelItem(oob) SIGSEGV (minigc.c repro); draft longgc-issue-draft.md"; return 0;;
-    t5efh)          echo "gh465 LOST-FIX: PyLong_FromString export dropped from ap-ce between 87692c68 and tip (8af9b9f7 lineage) — import fails; restore per draft t5efh-issue-draft.md"; return 0;;
-    t5r4w2)         echo "gh465 LIVE-BUG: probe2 HANGs at PyMapping_Keys on a plain dict (minigc repro); draft t5r4w2-issue-draft.md"; return 0;;
-    t5r4w3)         echo "gh465 LIVE-BUG: probe5 SIGSEGV at PySequence_DelItem (minigc repro, gh420 list-block family); draft t5r4w3-issue-draft.md"; return 0;;
+    # (empty - every gh #465 leg landed fixed 2026-12-18; the sibling's
+    # gh #465 disposition pass @ 9ec87c50 independently re-verified all
+    # legs green and flipped CI to CE_S1_ENFORCE_ALL=1)
   esac
   return 1
 }

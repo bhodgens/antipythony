@@ -4495,11 +4495,7 @@ pub fn store_name(
                             // bound-method dispatch does.
                             let owner_t = t.lookup_with_owner("__setitem__").map(|(_, ow)| ow);
                             if let Some(ow) = &owner_t {
-                                *interp
-                                    .pending_super_ctx
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner()) =
-                                    Some((ow.clone(), inst.clone(), false));
+                                interp.set_pending_super(((ow.clone(), inst.clone(), false)));
                             }
                             call_value(
                                 &interp,
@@ -5343,11 +5339,7 @@ pub(crate) fn eval_expr(
                                         if matches!(&sf,
                                             Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function)
                                         {
-                                            *interp
-                                                .pending_super_ctx
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner()) =
-                                                Some((owner, recv.clone(), true));
+                                            interp.set_pending_super(((owner, recv.clone(), true)));
                                         }
                                     }
                                 }
@@ -7738,6 +7730,22 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // gh #490: the dict-view set-op matrix (keys/items set-like, values
+    // NOT) resolves in ONE place before every legacy arm and the builtin
+    // fallback (the fallback names Opaque views 'object' in the operand
+    // TypeError — CPython names the real view kind). The matrix body is
+    // the merged gh490_* family (mrgwave2 canonicalization kept); the
+    // legacy gh #481 dict_keys rows stay guarded INSIDE the matrix (its
+    // legacy_covered early-return) so the dedicated arms below keep their
+    // exact rows, same as the campaign wiring.
+    if matches!(
+        op,
+        BinOp::BitAnd | BinOp::BitOr | BinOp::Sub | BinOp::BitXor
+    ) {
+        if let Some(r) = gh490_dict_view_setop(a, op, b) {
+            return r;
+        }
+    }
     // gh #483: array + array / array * int ride the array module face with
     // CPython's exact dialects (bad argument type for built-in operation,
     // can only append array (not "list") to array, can't multiply sequence
@@ -9811,7 +9819,7 @@ fn call_value_inner_impl(
                                 return Ok(builtins::interned_type(interp, "wrapper_descriptor"));
                             }
                             if so.kind == ap_obj::ObjKind::BuiltinFn
-                                && so.name.split('.').count() == 2
+                                && builtins::is_builtin_type_method_marker(&so.name)
                             {
                                 return Ok(builtins::interned_type(interp, "method_descriptor"));
                             }
@@ -12570,6 +12578,84 @@ fn call_value_inner_impl(
                                 };
                             }
                             "delattr" => {
+                                // gh #488: object.__delattr__(module,
+                                // '__dict__') is the same slot the direct
+                                // `del m.__dict__` hits — reject with
+                                // CPython's AttributeError rather than the
+                                // silent Ok no-op (oracle t1/t3 rows).
+                                // Same for the C namespace faces.
+                                let subject = args
+                                    .first()
+                                    .cloned()
+                                    .or_else(|| {
+                                        o.slice_parts
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .first()
+                                            .cloned()
+                                    })
+                                    .unwrap_or(Value::None);
+                                let attr = args
+                                    .get(1)
+                                    .and_then(|v| match v {
+                                        Value::Str(s) => Some(s.as_str().to_string()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                if attr == "__dict__" {
+                                    if let Value::Obj(io) = &subject {
+                                        if io.kind == ap_obj::ObjKind::Module {
+                                            return Err(raise(
+                                                "AttributeError",
+                                                "readonly attribute".to_string(),
+                                            ));
+                                        }
+                                        if io.kind == ap_obj::ObjKind::Namespace
+                                            && matches!(
+                                                io.name.as_str(),
+                                                "SimpleNamespace" | "monitoring.events"
+                                            )
+                                        {
+                                            return Err(raise(
+                                                "AttributeError",
+                                                "readonly attribute".to_string(),
+                                            ));
+                                        }
+                                        // gh #487: the vendored SN instance
+                                        // is a UserInstance — same identity
+                                        // MRO gate as the direct route.
+                                        if io.kind == ap_obj::ObjKind::UserInstance {
+                                            let t = io
+                                                .type_ref
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_ref()
+                                                .and_then(|w| w.upgrade());
+                                            if t.as_ref()
+                                                .is_some_and(|t| crate::classes::sn_readonly_mro(t))
+                                            {
+                                                return Err(raise(
+                                                    "AttributeError",
+                                                    "readonly attribute".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                // gh #486-adjacent: object.__delattr__ is an
+                                // instance slot — class receivers refuse.
+                                if let Value::Obj(io) = &subject {
+                                    if matches!(
+                                        io.kind,
+                                        ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type
+                                    ) {
+                                        return Err(raise(
+                                            "TypeError",
+                                            "can't apply this __delattr__ to type object"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
                                 return Ok(Value::None);
                             }
                             // 02.08 gap: object.__eq__/__ne__/__hash__ virtual
@@ -12839,8 +12925,56 @@ fn call_value_inner_impl(
                                     // `inst.__dict__ = d` compiles to —
                                     // rebind (or TypeError) instead of
                                     // parking under the '__dict__' key.
-                                    // UserInstance receivers only; the
-                                    // pydantic store-dict shim shape.
+                                    // gh #488: the receiver set now matches
+                                    // attr_set_protocol — Module and C
+                                    // namespace receivers reject exactly
+                                    // like the direct-assignment route
+                                    // (the old UserInstance-only scope
+                                    // let the marker write evaporate into
+                                    // io.attrs, disagreeing with the
+                                    // classes.rs Module reject).
+                                    // gh #487: the readonly SN gate is the
+                                    // TYPE identity pair, not the bare MRO
+                                    // name — user classes named
+                                    // SimpleNamespace rebind normally.
+                                    // gh #486-adjacent (t3 rows): CPython's
+                                    // object.__setattr__ is an instance
+                                    // dict-descriptor slot — a CLASS
+                                    // receiver (UserClass or a Type face)
+                                    // refuses EVERY write with TypeError
+                                    // "can't apply this __setattr__ to
+                                    // type object" (the class dict route
+                                    // is type.__setattr__, reached via
+                                    // `C.attr = v`, not this unbound slot).
+                                    if matches!(
+                                        io.kind,
+                                        ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type
+                                    ) {
+                                        return Err(raise(
+                                            "TypeError",
+                                            "can't apply this __setattr__ to type object"
+                                                .to_string(),
+                                        ));
+                                    }
+                                    if attr == "__dict__" && io.kind == ap_obj::ObjKind::Module {
+                                        return Err(raise(
+                                            "AttributeError",
+                                            "readonly attribute".to_string(),
+                                        ));
+                                    }
+                                    if attr == "__dict__" && io.kind == ap_obj::ObjKind::Namespace {
+                                        if matches!(
+                                            io.name.as_str(),
+                                            "SimpleNamespace" | "monitoring.events"
+                                        ) {
+                                            return Err(raise(
+                                                "AttributeError",
+                                                "readonly attribute".to_string(),
+                                            ));
+                                        }
+                                        crate::classes::instance_dict_rebind_pub(io, val.clone())?;
+                                        return Ok(Value::None);
+                                    }
                                     let rebind = attr == "__dict__"
                                         && io.kind == ap_obj::ObjKind::UserInstance;
                                     if rebind {
@@ -12850,13 +12984,9 @@ fn call_value_inner_impl(
                                             .unwrap_or_else(|p| p.into_inner())
                                             .as_ref()
                                             .and_then(|w| w.upgrade());
-                                        let sn_readonly = t.as_ref().is_some_and(|t| {
-                                            t.mro
-                                                .lock()
-                                                .unwrap()
-                                                .iter()
-                                                .any(|m| m.name == "SimpleNamespace")
-                                        });
+                                        let sn_readonly = t
+                                            .as_ref()
+                                            .is_some_and(|t| crate::classes::sn_readonly_mro(t));
                                         let ok = match &t {
                                             Some(t) => {
                                                 (t.has_instance_dict() || t.is_slot("__dict__"))
@@ -12889,18 +13019,6 @@ fn call_value_inner_impl(
                                                 ));
                                             }
                                         }
-                                    }
-                                    // gh #488: a Module receiver's __dict__
-                                    // is READONLY in CPython — the plain
-                                    // attrs store parked under the '__dict__'
-                                    // key while module reads route through
-                                    // module_ns, so the assignment silently
-                                    // evaporated. Byte-exact AttributeError.
-                                    if attr == "__dict__" && io.kind == ap_obj::ObjKind::Module {
-                                        return Err(raise(
-                                            "AttributeError",
-                                            "readonly attribute".to_string(),
-                                        ));
                                     }
                                     // gh #487 parity: the vendored
                                     // SimpleNamespace namespace is a readonly
@@ -13507,6 +13625,39 @@ fn call_value_inner_impl(
                                 // gh #249 (S2 restore): type(mv) is <class
                                 // 'memoryview'> — the interned type.
                                 if let Value::Obj(so) = subject {
+                                    // gh #501 (merge reconciliation): the
+                                    // NotImplemented sentinel — CPython
+                                    // type(ni) IS types.NotImplementedType,
+                                    // the SAME interned face the __class__
+                                    // read arm answers. This UserClass-`type`
+                                    // inline route is the one `type(x)`
+                                    // dispatches through (the builtin_type /
+                                    // class_protocol twins never see it);
+                                    // without this arm `type(ni) is
+                                    // types.NotImplementedType` split False
+                                    // against main's types.py binding
+                                    // NotImplementedType = ni.__class__ (s017).
+                                    if so.name == "NotImplemented"
+                                        && matches!(
+                                            so.kind,
+                                            ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace
+                                        )
+                                    {
+                                        let t =
+                                            builtins::interned_type(interp, "NotImplementedType");
+                                        if let Value::Obj(to) = &t {
+                                            let mut rep = to
+                                                .repr_text
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if rep.is_none() {
+                                                *rep = Some(
+                                                    "<class 'NotImplementedType'>".to_string(),
+                                                );
+                                            }
+                                        }
+                                        return Ok(t);
+                                    }
                                     if so.kind == ap_obj::ObjKind::Opaque && so.name == "memoryview"
                                     {
                                         return Ok(builtins::interned_type(interp, "memoryview"));
@@ -13758,7 +13909,7 @@ fn call_value_inner_impl(
                                         ));
                                     }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
-                                        && so.name.split('.').count() == 2
+                                        && builtins::is_builtin_type_method_marker(&so.name)
                                     {
                                         return Ok(builtins::interned_type(
                                             interp,
@@ -14133,7 +14284,19 @@ fn call_value_inner_impl(
                         return Ok(crate::gcsupport::weakref_call(o));
                     }
                     // __call__ protocol (S-03-23): type lookup, not instance.
-                    if let Some((cf, _)) = crate::classes::special_lookup(interp, f, "__call__") {
+                    // gh #497: stage the zero-arg-super ctx like bound-method
+                    // dispatch does — CPython's b(1) runs type(b).__call__(b)
+                    // in a frame carrying the __class__ cell, so a bare
+                    // super() inside a user __call__ resolves (fastapi's
+                    // `app=super().__call__` at applications.py:1230 died
+                    // with 'object' has no attribute '__call__' because the
+                    // raw-function route here left super() contextless).
+                    if let Some((cf, cowner)) =
+                        crate::classes::special_lookup(interp, f, "__call__")
+                    {
+                        if matches!(&cf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
+                            interp.set_pending_super((cowner, f.clone(), false));
+                        }
                         let mut full = vec![f.clone()];
                         full.extend_from_slice(args);
                         return call_value(interp, caller, &cf, &full, kwargs);
@@ -14259,10 +14422,7 @@ fn call_value_inner_impl(
                         // classmethod receivers carry the class itself. Staged:
                         // call_function's sentinel lands first, ctx above it.
                         let is_cls = matches!(recv, Value::Obj(ref ro) if ro.kind == ap_obj::ObjKind::UserClass);
-                        *interp
-                            .pending_super_ctx
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner()) = Some((owner_t, recv, is_cls));
+                        interp.set_pending_super(((owner_t, recv, is_cls)));
                         return call_value(interp, caller, &func, &full, kwargs);
                     }
                     call_value(interp, caller, &func, &full, kwargs)
@@ -15129,6 +15289,8 @@ fn call_type_ctor(
         if !args.is_empty() {
             return Err(raise("TypeError", "cannot create 'typing.Union' instances"));
         }
+        // gh #485 API: make_union_pub returns EResult now (dedup compare can
+        // raise) — forward it directly, this fn's own return is EResult.
         return make_union_pub(ap_obj::ObjKind::Opaque, "__union__", Vec::new());
     }
     const BANNED_CTORS: &[(&str, &str)] = &[
@@ -15669,12 +15831,7 @@ pub(crate) fn call_function(
         // — zero-arg super() inside `async def ... yield` methods (scrapy
         // DepthMiddleware.process_spider_output_async) resolves against the
         // fiber's resume-time stack, NOT the driver's.
-        let super_ctx = interp
-            // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
-            .pending_super_ctx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let super_ctx = interp.take_pending_super();
         interp
             .generators
             .lock()
@@ -15731,12 +15888,7 @@ pub(crate) fn call_function(
     // -> routing.py:2714 `super(): no arguments`). The ctx now rides a
     // local across the bind, immune to re-entrancy; the push below still
     // lands it above this call's sentinel exactly as before.
-    let pushed_plain_ctx = interp
-        // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
-        .pending_super_ctx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    let pushed_plain_ctx = interp.take_pending_super();
 
     let (locals, my_cells, free_cells) =
         bind_params(interp, &entry, &def, o, lambda_body.is_some(), args, kwargs)?;
@@ -15830,17 +15982,9 @@ pub(crate) fn call_function(
     } else {
         interp.plain_super_ctx.0.clone()
     };
-    interp
-        .super_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push((plain_sentinel, Value::None, false));
+    interp.super_push((plain_sentinel, Value::None, false));
     if let Some(ctx) = pushed_plain_ctx.clone() {
-        interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(ctx);
+        interp.super_push(ctx);
     }
     // instantiate() (or a staging arm) may have staged a context for THIS
     // call AFTER the early take — e.g. between bind_params and here. It
@@ -15852,18 +15996,10 @@ pub(crate) fn call_function(
     // call, and the yield-lambda early return below leaked the whole set).
     // 02.09b P7: Mutex take (the staged ctx is THIS call's own — no race).
     let staged_extra = {
-        let staged = interp
-            .pending_super_ctx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let staged = interp.take_pending_super();
         match staged {
             Some(ctx) => {
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(ctx);
+                interp.super_push(ctx);
                 true
             }
             None => false,
@@ -15890,14 +16026,13 @@ pub(crate) fn call_function(
             // normal exit pops, so drop them here (an un-popped sentinel
             // shifted every later builtin_super skip-one-sentinel peek).
             {
-                let mut st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
                 if staged_extra {
-                    st.pop();
+                    interp.super_pop();
                 }
                 if pushed_plain_ctx.is_some() {
-                    st.pop();
+                    interp.super_pop();
                 }
-                st.pop();
+                interp.super_pop();
             }
             return start_generator(interp, entry, o, args, kwargs);
         }
@@ -15984,31 +16119,15 @@ pub(crate) fn call_function(
     // pushed ABOVE the taken ctx, which sits above the sentinel.
     if staged_extra {
         // The staged context sits above the taken ctx/sentinel pair.
-        interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop();
+        interp.super_pop();
     }
     if pushed_plain_ctx.is_some() {
         // The staged __new__/__init__ context sits above the sentinel.
-        interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop();
+        interp.super_pop();
     }
-    interp
-        .super_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pop();
+    interp.super_pop();
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
-        let depth = interp
-            .super_stack
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len();
+        let depth = interp.super_len();
         let fname = def.name.as_str();
         eprintln!("SUPER-RET {} depth={}", fname, depth);
     }
@@ -16813,12 +16932,7 @@ fn start_generator(
     // call_value; a GENERATOR function returns here without the sentinel
     // path ever consuming it. Take it for the fiber (zero-arg super()
     // inside a sync generator method, e.g. DepthMiddleware).
-    let super_ctx = interp
-        // 02.09b P7: Mutex take (was try_borrow_mut().ok().and_then(take)).
-        .pending_super_ctx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    let super_ctx = interp.take_pending_super();
     interp
         .generators
         .lock()
@@ -17331,9 +17445,10 @@ fn display_ctx_qualname(v: &Value) -> String {
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::Exception {
             if let Some(t) = crate::classes::class_of_value(&current_interp_for_bindings(), v) {
-                // base d696125b tree: no #470 NameSlots yet - the mint-time
-                // qualname field IS the face (no post-mint slot writes exist).
-                let q = t.qualname.clone();
+                // gh #470 NameSlots: eff_qualname reads the live slot and
+                // FALLS BACK to the mint-time field, so it is the superset
+                // of main's base-d696125b read (that tree lacked the slots).
+                let q = t.eff_qualname();
                 if !q.is_empty() {
                     return q;
                 }
@@ -19917,10 +20032,7 @@ fn user_repr(interp: &Arc<Interpreter>, v: &Value, which: &str) -> Result<Option
             // bodies with super() died with "super(): no arguments". Stage
             // (defining class, receiver) like the method-call path does.
             if matches!(&f, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
-                *interp
-                    .pending_super_ctx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some((owner, v.clone(), false));
+                interp.set_pending_super(((owner, v.clone(), false)));
             }
             let r = call_value(
                 interp,
@@ -20931,9 +21043,7 @@ fn class_protocol_builtin(
                         return Some(Ok(t));
                     }
                     if o.kind == ap_obj::ObjKind::BuiltinFn
-                        && o.name.split('.').count() == 2
-                        && !o.name.starts_with("__object_virtual_")
-                        && !crate::builtins::is_cface_marker(&o.name)
+                        && crate::builtins::is_builtin_type_method_marker(&o.name)
                     {
                         let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
@@ -20990,7 +21100,9 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
                         return Some(Ok(t));
                     }
-                    if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.split('.').count() == 2 {
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && crate::builtins::is_builtin_type_method_marker(&o.name)
+                    {
                         let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
                     }
@@ -21125,9 +21237,7 @@ fn class_protocol_builtin(
                         return Some(Ok(t));
                     }
                     if o.kind == ap_obj::ObjKind::BuiltinFn
-                        && o.name.split('.').count() == 2
-                        && !o.name.starts_with("__object_virtual_")
-                        && !crate::builtins::is_cface_marker(&o.name)
+                        && crate::builtins::is_builtin_type_method_marker(&o.name)
                     {
                         let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
@@ -22005,11 +22115,7 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                             // the raw-function call (BoundMethod staging
                             // never runs for this shape).
                             let owner_v = crate::classes::class_value_for_public(&owner);
-                            *interp
-                                .pending_super_ctx
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) =
-                                Some((owner, t.clone(), true));
+                            interp.set_pending_super(((owner, t.clone(), true)));
                             let _ = owner_v;
                             let r = call_value(
                                 interp,
@@ -22018,10 +22124,7 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                                 &[t.clone(), v.clone()],
                                 &[],
                             );
-                            *interp
-                                .pending_super_ctx
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) = None;
+                            interp.clear_pending_super();
                             return r.map(|r| Value::Bool(r.is_truthy()));
                         }
                     }
@@ -22623,9 +22726,8 @@ fn builtin_super(
             // beneath — the pure plain-fn case (c021) has nothing
             // beneath, so zero-arg super() still errors there.
             let ctx = {
-                let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-                let n = st.len();
-                let top = st.last().cloned();
+                let n = interp.super_len();
+                let top = interp.with_super_stack(|st| st.last().cloned());
                 match top {
                     // Skip the sentinel only for a METHOD-CAPABLE frame
                     // (first param self/cls, marked at push). A nested
@@ -22636,7 +22738,7 @@ fn builtin_super(
                     Some(t)
                         if t.0.name == "__plain_fn__" && t.0.qualname == "__mcap__" && n >= 2 =>
                     {
-                        let below = st[n - 2].clone();
+                        let below = interp.with_super_stack(|st| st[n - 2].clone());
                         if below.0.name != "__plain_fn__" {
                             Some(below)
                         } else {
@@ -22650,20 +22752,21 @@ fn builtin_super(
             match ctx {
                 None => {
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
-                        let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-                        let depth = st.len();
-                        let pend = interp
-                            .pending_super_ctx
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .is_some();
-                        let tops: Vec<String> = st
-                            .iter()
-                            .rev()
-                            .take(6)
-                            .map(|(t, _, c)| format!("{}{}:{}|", t.name, t.qualname, c))
-                            .collect();
-                        drop(st);
+                        let depth = interp.super_len();
+                        let taken = interp.take_pending_super();
+                        let pend = taken.is_some();
+                        if let Some(p) = taken {
+                            interp.set_pending_super(p);
+                        }
+                        let tops: Vec<String> = {
+                            let mut v = Vec::new();
+                            interp.with_super_stack(|st| {
+                                for (t, _, c) in st.iter().rev().take(6) {
+                                    v.push(format!("{}{}:{}|", t.name, t.qualname, c));
+                                }
+                            });
+                            v
+                        };
                         eprintln!(
                             "SUPER-NOCTX super_stack={} pending_some={} tops={}",
                             depth,
@@ -23857,6 +23960,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             {
                 "function"
             }
+            // gh #510: the __class__ route must AGREE with the type() route
+            // for override-2 (pure-Python-def re-face) markers — re.compile,
+            // string.capwords, importlib.import_module, collections.
+            // namedtuple. The chain's `other => other.type_name()`
+            // fallthrough is Value::type_name (&'static, kind-only), which
+            // ignores the Class-1 kind_override the gh #327 taxonomy flip
+            // stores; the type() routes fall through to PyObject::type_name
+            // and answer `function`. Mirror that here (CPython:
+            // mod.fn.__class__ is type(mod.fn) == <class 'function'> for the
+            // pure-def faces).
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.kind_override.load(std::sync::atomic::Ordering::Relaxed) == 2 =>
+            {
+                "function"
+            }
             // gh #318/#319/#292/#304/#325 fleet: cfunc1-minted C-level module
             // functions answer __class__ with the interned
             // builtin_function_or_method type.
@@ -23875,6 +23994,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     && crate::builtins::is_cface_marker(&o.name) =>
             {
                 "builtin_function_or_method"
+            }
+            // gh #496: W110-5 real coroutine/async_generator objects are
+            // Namespace payloads — x.__class__ must answer the interned
+            // CPython class face (CPython: coro.__class__ is
+            // types.CoroutineType; the object.type_name() flattening
+            // degenerated it to <class 'object'>, splitting __class__ from
+            // type(c) and poisoning every `x.__class__.__name__` probe
+            // along the anyio TaskStatus path).
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Namespace
+                    && matches!(o.name.as_str(), "coroutine" | "async_generator") =>
+            {
+                o.name.as_str()
             }
             // gh #501: the NotImplemented sentinel reports CPython's
             // NotImplementedType face (type(NotImplemented).__name__).
@@ -23898,9 +24030,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             Value::Obj(o)
                 if o.kind == ap_obj::ObjKind::BuiltinFn
-                    && o.name.split('.').count() == 2
-                    && !o.name.starts_with("__object_virtual_")
-                    && !crate::builtins::is_cface_marker(&o.name) =>
+                    && crate::builtins::is_builtin_type_method_marker(&o.name) =>
             {
                 "method_descriptor"
             }
@@ -25456,6 +25586,12 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // [0:argcount] / [argcount:+kwonly] / next/varargs /
                     // next/varkw, so declaration order made def f(a,b,*args,
                     // c,**kw) report varargs='c' and args=[a,b,args].
+                    // gh #449: CPython's co_varnames layout is positional,
+                    // then keyword-only, then *args, then **kwargs — NOT
+                    // declaration order. inspect.getargs slices names by
+                    // [0:argcount] / [argcount:+kwonly] / next/varargs /
+                    // next/varkw, so declaration order made def f(a,b,*args,
+                    // c,**kw) report varargs='c' and args=[a,b,args].
                     let mut defaults: Vec<Value> = Vec::new();
                     let mut kwdefaults: Option<Gc<PyDict>> = None;
                     if let Some(def) = &sig {
@@ -25801,11 +25937,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                             // (call_function's pushed-ctx pop
                                             // balances it).
                                             let recv = crate::classes::class_value_for_public(cls);
-                                            *interp
-                                                .pending_super_ctx
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner()) =
-                                                Some((cls.clone(), recv, true));
+                                            interp.set_pending_super(((cls.clone(), recv, true)));
                                             return Ok(Some(entry.clone()));
                                         }
                                     }
@@ -25900,11 +26032,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                         // Stage the defining-class ctx (see
                                         // the metaclass-chain arm above).
                                         let recv = crate::classes::class_value_for_public(cls);
-                                        *interp
-                                            .pending_super_ctx
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner()) =
-                                            Some((cls.clone(), recv, true));
+                                        interp.set_pending_super(((cls.clone(), recv, true)));
                                         return Ok(Some(entry.clone()));
                                     }
                                 }
@@ -25949,6 +26077,26 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     }
                                     _ => {}
                                 }
+                            }
+                        }
+                        // gh #497: a seeded Thread-base surface marker
+                        // ("__ap_threading__.start|run|join|ThreadInit")
+                        // reached through super() must bind to the SUBJECT
+                        // (CPython: super().__init__ is the base method
+                        // bound to self) — raw BuiltinFn would call with no
+                        // receiver and the thread state could never park.
+                        if let Value::Obj(eo) = &entry {
+                            if eo.kind == ap_obj::ObjKind::BuiltinFn
+                                && eo.name.starts_with("__ap_threading__.")
+                            {
+                                let bm = ap_obj::PyObject::with_self(
+                                    ap_obj::ObjKind::BoundMethod,
+                                    name.to_string(),
+                                    subject.clone(),
+                                );
+                                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(entry.clone());
+                                return Ok(Some(Value::Obj(bm)));
                             }
                         }
                         return Ok(Some(entry));
@@ -27153,9 +27301,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // traceback.print_exc lost the chained section entirely
                 // (f2_seq: bc rendered 1 section, oracle 2). Default to
                 // None (CPython: unchained exc) but honor a stored value.
-                // gh #489: __suppress_context__ is a BOOL — the unchained
-                // default is False, never None (only `raise ... from None`
-                // stores True); __cause__/__context__ default None.
+                // gh #489: __suppress_context__ is a BOOL — CPython's
+                // unchained default is False, not None (measured 3.14.7:
+                // ValueError('x').__suppress_context__ is False). The
+                // __cause__/__context__ None defaults stay correct.
                 "__cause__" | "__context__" | "__suppress_context__" => {
                     let stored = o
                         .attrs
@@ -27302,8 +27451,8 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // 02.04: exception-chain dunders on real exception-class
                 // instances (unittest.result._clean_tracebacks walks
                 // __cause__/__context__; raise-from stores __cause__).
-                // gh #489: the unchained __suppress_context__ default is
-                // CPython's False, not None.
+                // gh #489: __suppress_context__ defaults False (CPython
+                // bool flag), __cause__/__context__ default None.
                 if o.kind == ap_obj::ObjKind::UserInstance
                     && matches!(name, "__cause__" | "__context__")
                 {

@@ -180,11 +180,7 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                             // (owner, receiver) context like the BoundMethod
                             // call site does; call_function's sentinel
                             // consumes it on entry.
-                            *interp
-                                .pending_super_ctx
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) =
-                                Some((owner.clone(), v.clone(), false));
+                            interp.set_pending_super(((owner.clone(), v.clone(), false)));
                             if ap_obj::debug_flags::debug_flag(
                                 ap_obj::debug_flags::ApxFlag::SuperDbg,
                             ) {
@@ -2356,6 +2352,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
     // Float fast path with Neumaier compensation (CPython 3.12+ builtin sum
     // uses compensated summation for floats — pinned by stdlib s048).
     // Collect ONCE (iterators drain); decide the path from the snapshot.
+    // gh #459: generator-body raises propagate through sum() too.
     let items = crate::iter::collect_result(&it)?;
     if matches!(acc, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
         let all_floatish = items
@@ -3048,7 +3045,8 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         // True arm for plain builtin markers only.
         (Value::Obj(o), "function") if o.kind == ap_obj::ObjKind::BuiltinFn => {
             !o.name.starts_with("__object_virtual_")
-                && !(o.name.split('.').count() == 2 && !crate::builtins::is_cface_marker(&o.name))
+                && !(crate::builtins::is_builtin_type_method_marker(&o.name)
+                    && !crate::builtins::is_cface_marker(&o.name))
         }
         // gh #348 deep band: the PEP 649 __annotate__ markers are real
         // functions in CPython — FunctionType True, BuiltinFunctionType
@@ -3150,6 +3148,44 @@ pub fn is_cface_marker(name: &str) -> bool {
         || name.starts_with("bisect.")
 }
 
+/// gh #501 narrowing (gh #510 CI triage): is this two-part dotted
+/// `Type.member` marker an UNBOUND BUILTIN-TYPE METHOD — the shape CPython
+/// answers `method_descriptor` for (`type(str.join)`,
+/// types.py:MethodDescriptorType)? The original #501 arm keyed on the bare
+/// name SHAPE (any `<x>.<y>` BuiltinFn that is not a cface marker), which
+/// also swallowed NATIVE MODULE FUNCTION markers — `re.compile` (CPython:
+/// function), `_typing.TypeVar`/`typing.Union` ctor faces (CPython: type) —
+/// because those share the two-part dotted shape. The module-function space
+/// is OPEN (every stdlib module mints `<mod>.<fn>` markers) but the
+/// builtin-TYPE space is CLOSED, so invert the arm: a marker reports
+/// method_descriptor only when its prefix is a registered builtin type
+/// name. Everything else falls through to the pre-#501 routes (type-face
+/// arms, cface allow-list, the override-2 `function` taxonomy) which the
+/// batteries pinned green before #501 landed.
+pub fn is_builtin_type_method_marker(name: &str) -> bool {
+    if name.split('.').count() != 2 {
+        return false;
+    }
+    let prefix = name.split('.').next().unwrap_or("");
+    matches!(
+        prefix,
+        // CPython builtin types whose unbound __dict__ members are
+        // method_descriptor objects (probed 3.14.7; str.join, list.append,
+        // dict.get, int.bit_length, bool.to_bytes, type.mro, range.count,
+        // memoryview.cast, coroutine.send, generator.throw, ...).
+        "str" | "bytes" | "bytearray" | "list" | "dict" | "set" | "frozenset" | "tuple" | "int"
+            | "float" | "bool" | "complex" | "object" | "type" | "memoryview" | "range"
+            | "enumerate" | "map" | "filter" | "zip" | "reversed" | "super"
+            // callable-family types minted with the same marker shape
+            // (interp.rs descriptor/fn attr routes, builtins.rs interned
+            // type-dict seeds).
+            | "function" | "method" | "generator" | "coroutine" | "async_generator"
+            | "property" | "classmethod" | "staticmethod"
+            // dict-view type faces (interp.rs type-dict seed route).
+            | "dict_keys" | "dict_values" | "dict_items"
+    )
+}
+
 pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     if std::env::var_os("APX_CE_R46_TRACE").is_some() && args.len() == 1 {
         let kind_dbg = match &args[0] {
@@ -3162,6 +3198,28 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
         0 => Err(raise("TypeError", "type() takes 1 or 3 arguments")),
         1 => {
             let v = &args[0];
+            // gh #501 (merge reconciliation): the NotImplemented sentinel —
+            // CPython type(ni) IS types.NotImplementedType (one object).
+            // The __class__ read arm in interp.rs answers the interned
+            // NotImplementedType face; the old degenerate fallthrough here
+            // returned the interned object class, so `type(ni) is
+            // types.NotImplementedType` split False on the merged tree
+            // (s017 row). Route to the SAME interned face and pin the
+            // class-VALUE repr like the interp arm does.
+            if let Value::Obj(o) = v {
+                if o.name == "NotImplemented"
+                    && matches!(o.kind, ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace)
+                {
+                    let t = interned_type(interp, "NotImplementedType");
+                    if let Value::Obj(to) = &t {
+                        let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                        if rep.is_none() {
+                            *rep = Some("<class 'NotImplementedType'>".to_string());
+                        }
+                    }
+                    return Ok(t);
+                }
+            }
             // ppfix-random: type(Random()) is <class 'Random'> (CPython
             // __name__; the class VALUE is the dotted module marker).
             if let Value::Obj(o) = v {
@@ -3368,11 +3426,7 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("__object_virtual_") {
                     return Ok(interned_type(interp, "wrapper_descriptor"));
                 }
-                if o.kind == ap_obj::ObjKind::BuiltinFn
-                    && o.name.split('.').count() == 2
-                    && !o.name.starts_with("__object_virtual_")
-                    && !is_cface_marker(&o.name)
-                {
+                if o.kind == ap_obj::ObjKind::BuiltinFn && is_builtin_type_method_marker(&o.name) {
                     return Ok(interned_type(interp, "method_descriptor"));
                 }
             }
@@ -9042,6 +9096,18 @@ pub fn builtin_delattr(_interp: &Interpreter, args: &[Value]) -> BResult {
                 .ok_or_else(|| raise("SystemError", "no interpreter for delattr"))?;
             crate::classes::attr_del_protocol(&interp_rc, obj, &name).map(|_| Value::None)
         }
+        // gh #486: delattr(int, '__name__') — Type-kind faces are static
+        // types; the delete answers the immutable-type TypeError (set-shape
+        // text per CPython slotdeallocated), not the generic miss.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            if let Some(f) = crate::classes::type_obj_name_slot_refusal("set", &name, &o.name) {
+                return Err(f);
+            }
+            Err(raise(
+                "TypeError",
+                format!("'{}' object has no attribute '{}'", obj.type_name(), name),
+            ))
+        }
         _ => Err(raise(
             "TypeError",
             format!("'{}' object has no attribute '{}'", obj.type_name(), name),
@@ -9110,6 +9176,22 @@ pub fn builtin_setattr(_interp: &Interpreter, args: &[Value]) -> BResult {
                 .ok_or_else(|| raise("SystemError", "no interpreter for setattr"))?;
             crate::classes::attr_set_protocol(&interp_rc, obj, &name, v.clone())
                 .map(|_| Value::None)
+        }
+        // gh #486: setattr(int, '__name__', ...) on a Type-kind face must
+        // answer the immutable-type TypeError (the generic v0-surface text
+        // stays for every other attr — minimal blast radius).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            if let Some(f) = crate::classes::type_obj_name_slot_refusal("set", &name, &o.name) {
+                return Err(f);
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "cannot set '{}' attribute of '{}' objects (v0 surface)",
+                    name,
+                    obj.type_name()
+                ),
+            ))
         }
         _ => Err(raise(
             "TypeError",

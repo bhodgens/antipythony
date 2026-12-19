@@ -3754,6 +3754,25 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                 }
                 return false;
             }
+            // gh #456: PEP 585 aliases compare structurally (CPython
+            // _BaseGenericAlias.__eq__: origin + args equality) — two
+            // dict[str, int] mints are ==, hash matches. Rides the same
+            // route as the union-marker arm above.
+            let x_is_ga = x.kind == crate::object::ObjKind::Namespace
+                && (x.name == "GenericAlias" || x.name == "_GenericAlias");
+            let y_is_ga = y.kind == crate::object::ObjKind::Namespace
+                && (y.name == "GenericAlias" || y.name == "_GenericAlias");
+            if x_is_ga && y_is_ga {
+                let pair = |o: &crate::object::PyObject| -> Option<(Value, Value)> {
+                    let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let get = |k: &str| a.get(&Value::Str(crate::PyString::new(k)));
+                    Some((get("__origin__")?, get("__args__")?))
+                };
+                if let (Some((xo, xa)), Some((yo, ya))) = (pair(x), pair(y)) {
+                    return values_eq(&xo, &yo) && values_eq(&xa, &ya);
+                }
+                return false;
+            }
             // gh #223: select.kevent compares structurally over its six
             // fields (CPython kevent_cmp); vs a non-kevent -> False.
             {

@@ -362,7 +362,9 @@ fn build_ext_weakdict_tier_byte_exact_vs_cpython() {
         while let Some(i) = rest.find("weakrefobject.c:") {
             out.push_str(&rest[..i + "weakrefobject.c:".len()]);
             rest = &rest[i + "weakrefobject.c:".len()..];
-            let digits = rest.len() - rest.trim_start_matches("0123456789").len();
+            let digits = rest
+                .len()
+                .saturating_sub(rest.trim_start_matches(|c: char| c.is_ascii_digit()).len());
             out.push_str("<LINE>");
             rest = &rest[digits..];
         }

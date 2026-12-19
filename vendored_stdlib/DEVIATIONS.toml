@@ -193,10 +193,10 @@ note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 3 lines - warn-
 [[file]]
 path = "_pydatetime.py"
 upstream_path = "_pydatetime.py"
-status = "pristine"
+status = "deviated"
 upstream_sha256 = "00e8b7b2a3c8a75f15ac016c8f4f97101394d679cba63a055205358ff3df656b"
-deviated_sha256 = "00e8b7b2a3c8a75f15ac016c8f4f97101394d679cba63a055205358ff3df656b"
-note = ""
+deviated_sha256 = "a3a41cafb951b3c449e533a99e2fe1d0fd25f7e1027e9a0fcf79b55574941424"
+note = "gh #500 (a38bdfb2): datetime __repr__ argument order deviated to the CPython C _datetime face (fold BEFORE tzinfo) — the vendored pure-py body is the served face and upstream Lib order (tzinfo first) diverged byte-exact from the C oracle. Re-declared 2026-12-19 (gh #510 CI triage): d696125b's --fix ran on a stale pre-a38bdfb2 checkout and clobbered this row back to pristine while the on-disk bytes stayed edited."
 
 [[file]]
 path = "_pydecimal.py"
@@ -204,7 +204,7 @@ upstream_path = "_pydecimal.py"
 status = "deviated"
 upstream_sha256 = "b9da2f4c7c740b8ff0d9fa57a0c567898569e5ee740b83c8aef7222fe953e103"
 deviated_sha256 = "a0bb96306bd4304bb8266944f6a07c13852da12449744ae387c110ef72486708"
-note = "T1 chain: import-time surface adjustments"
+note = "T1 chain: import-time surface adjustments. Re-declared 2026-12-18 (gh #435 CI triage): a6790692 (gh #425, lazy itertools.chain in the Decimal format band) changed the vendored bytes to a0bb9630 without re-declaring; the manifest still carried ba859245, so every CI run failed the STALE DECLARATION gate (passes locally only on stale checkouts). Regenerated against the on-disk bytes; diff reviewed: _pydecimal-only, Decimal-format band."
 
 [[file]]
 path = "_pyrepl/__init__.py"
@@ -499,7 +499,7 @@ path = "annotationlib.py"
 upstream_path = "annotationlib.py"
 status = "deviated"
 upstream_sha256 = "1cce29393714b91e3f71571ffbedacc7f73f11ad26be10701debeb86ec059a32"
-deviated_sha256 = "c4b5df423c39af4bffd7c15af0f292aa2f1636aadd68c3439b9da10069852792"
+deviated_sha256 = "a51db96b5b1f12d74b77e2f95e38343b1e9d6a14b9822466332b85b64310a863"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): REPLACED by a self-declared minimal shim (docstring says so); CPython's uses t-strings (PEP 750), outside the v1 grammar. Re-declared 2026-10-22 (wave-5 audit): 2619a0f added the callable-obj annotations branch; shim-only. Re-declared 2026-10-25 (A-4 closeout): b5ca2fd (in-flight sibling snapshot) extended the minimal shim's callable-object annotations branch. Re-declared 2026-11-26 (T3 S2.5 wave, commit 4a270b5): ForwardRef.__owner__ assignment for typing.evaluate_forward_ref (pydantic chain requirement). Re-declared 2026-12-11 (gh #373 reconciliation): 3eae7e85 refreshed bytes past the recorded hash."
 
 [[file]]
@@ -1011,7 +1011,7 @@ path = "collections.py"
 upstream_path = "collections/__init__.py"
 status = "deviated"
 upstream_sha256 = "cb8367b8edd188662143ea2e3942d360c2deae51c72fd779ec898f5076d2c2b9"
-deviated_sha256 = "b6a667de4bcd0a63cc45a018a61a2267fd9009496c187aef91d90c0debdc9253"
+deviated_sha256 = "cbc9b5d7af6b759853298542fe7ecb5247e7c89563b544c5a19ea763478452ad"
 note = "gh #276: the real CPython 3.14 Lib/collections/__init__.py IS the module face (wholesale vendored over the native stub; the private band _Link/_chain/_sys/... + ABCMeta-metaclass ChainMap/UserDict/UserList/UserString + order-aware OrderedDict rows are the oracle face). Declared deviations, all marked APX-DEV inline: (1) three super() calls inside dict-subclass bodies (Counter.__init__/update/__delitem__) spelled as explicit dict.X(self, ...) — our engine's super() on a dict-subclass stub does not bind the interned dict methods; (2) the try: from _collections import OrderedDict/defaultdict blocks dropped — our native _collections.OrderedDict/defaultdict are name-table stubs without the C order-aware/__missing__ surface, so the pure-Python classes (appended at the tail) stay the module faces (byte-equal behavior, same dir rows); (3) collections.namedtuple rebinds post-share to the native factory marker (kind function) — the real 200-line namedtuple's generated class body rides tuple-subclass instance storage the engine does not back. Verified dir()-surface + behavior byte-exact vs 3.14.7 live oracle (gh #276 differential)."
 
 [[file]]
@@ -3897,10 +3897,10 @@ note = "gh #338 deep band: TLSVersion as _IntEnum (oracle ints 768-772/-1/-2), S
 [[file]]
 path = "stat.py"
 upstream_path = "stat.py"
-status = "pristine"
+status = "deviated"
 upstream_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b3c6"
-deviated_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b3c6"
-note = ""
+deviated_sha256 = "cc57550c44a45a99131f3b33ae3583532acf4f6807efdbc5d5113b6f8fb70e8a"
+note = "gh #507 (0e435f3b): darwin carries real S_IFWHT (0o160000, BSD whiteout) replacing the upstream 0-fallback trio edit, plus the (S_IFWHT,\"w\") band in _filemode_table — probed oracle 3.14.7: S_IFWHT=0o160000, S_ISWHT(0o160000)=True, filemode(0o160000)='w---------'. S_IFDOOR/S_IFPORT stay 0 (unimplemented on darwin, matching the oracle). Undeclared since landing; re-declared 2026-12-19 (gh #510 CI triage)."
 
 [[file]]
 path = "statistics.py"
@@ -4259,15 +4259,15 @@ path = "types.py"
 upstream_path = "types.py"
 status = "deviated"
 upstream_sha256 = "8c54d3d5ffc1d1204237e6c69b25c27c7b05b483128f185eeed9ba7ef2229ac2"
-deviated_sha256 = "456eb3d09086d0ea5e3b16ddfe20d7554809c5a81cb68c401c9180822f365cf0"
-note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins')."
+deviated_sha256 = "b9d64c1af4b231b2931efecdc9f89f8b51770f33cdbf53da448f8cc39c04e9ea"
+note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins'). gh #501 (0e435f3b): SimpleNamespace.__eq__ dict compare added (CPython compares instance dicts; class equality, identity difference still False). Re-declared at the merge: on-disk bytes b9d64c1a (main's merged face) — manifest follows the disk, provenance --check verifies."
 
 [[file]]
 path = "typing.py"
 upstream_path = "typing.py"
 status = "deviated"
 upstream_sha256 = "de569368c2c4958b7aaddbe755056860a89b1d313f69d437177864f37cb2503b"
-deviated_sha256 = "49442fe14e927978d0aff55d8e832590943702c0893789b08559ef239dd46c4c"
+deviated_sha256 = "b05cbfebd86d05c97c1d5404f9a9f0183c10e91b0e68c808f73d7da7f0bc6454"
 note = "antipythony copy of CPython typing with a 16-line deviation: when a later base resolves to a Generic subclass, drop the resolved origin entirely (the subclass already pulls Generic into the MRO; bases-order C3 contradiction, twisted ZipPath) (wave-109). gh #321: the PEP 695 `type _Func = ...` statement (outside the v1 grammar; the compiler silently dropped the name) replaced with the explicit TypeAliasType constructor, and the _any_repr metaclass-shim helper deleted from the module namespace (CPython carries it on _AnyMeta only)."
 
 [[file]]
@@ -4794,17 +4794,17 @@ note = ""
 path = "zoneinfo/_tzpath.py"
 upstream_path = "zoneinfo/_tzpath.py"
 status = "deviated"
-upstream_sha256 = ""
-deviated_sha256 = "5ad9c18b612f8171130c3f33205520cb900272773b92ee28598ea5111731f39b"
-note = "antipythony shim with a CPython counterpart (F-STRUCT-1, tier1-struct1): CPython's zoneinfo._tzpath is a C-accelerated module; the shim serves the pure-py reset_tzpath/TZPATH/available_timezones/InvalidTZPathWarning surface zoneinfo/__init__ consumes."
+upstream_sha256 = "e5026fcd64e30a41c2d6c7609e6d77757c4da9f431f5a1e14b1bccaf914489c3"
+deviated_sha256 = "04d6c0a7710d40a00a54f3aef69fb6c99f51c6faf806de5fc80158240f5dd100"
+note = "gh #500 (a38bdfb2): vendored from pristine CPython 3.14.7 Lib/zoneinfo/_tzpath.py (find_tzfile/_validate_tzfile_path/available_timezones full face), replacing the truncated F-STRUCT-1 shim. Two mechanical deviations vs upstream: (1) _TEST_PATH module global folded into the _validate_tzfile_path default arg expression because the runtime re-evaluates def default exprs by NAME at call time (CPython binds at def) and the upstream trailing `del _TEST_PATH` would NameError every validate; (2) the del line and _TEST_PATH assignment dropped accordingly. dir(_tzpath) face stays byte-exact (no _TEST_PATH name)."
 
 [[file]]
 path = "zoneinfo/_zoneinfo.py"
 upstream_path = "zoneinfo/_zoneinfo.py"
-status = "pristine"
+status = "deviated"
 upstream_sha256 = "0279b3226e70f7ec2a8b0127f4bcab524587486ae1f80b26eb46ee87ba95bfe4"
-deviated_sha256 = "0279b3226e70f7ec2a8b0127f4bcab524587486ae1f80b26eb46ee87ba95bfe4"
-note = ""
+deviated_sha256 = "fb467d119d2172076ae0eba5a85e6658909905b686b8c9d6e34af8b149d9389e"
+note = "gh #500 (a38bdfb2): ZoneInfo.__repr__ deviated to the CPython C _zoneinfo face (module-qualified 'zoneinfo.ZoneInfo(key=...)') — the vendored pure-py body is the served face and the upstream bare-name repr diverged from the C oracle. Re-declared 2026-12-19 (gh #510 CI triage): d696125b's --fix ran on a stale pre-a38bdfb2 checkout and clobbered this row back to pristine while the on-disk bytes stayed edited."
 
 [[file]]
 path = "zope/__init__.py"

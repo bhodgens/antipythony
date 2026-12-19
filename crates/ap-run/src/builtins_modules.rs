@@ -1209,6 +1209,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("_abc", crate::abc_mod::build_abc),
         ("base64", build_base64),
         ("binascii", build_binascii),
+        // gh #483 (T4 S5): the native array module face (anyio/_backends/
+        // _asyncio.py imports it at module scope; S-05-19 cext family).
+        ("array", crate::array::build_array),
         // gh #495 (T4 S5): native fcntl band. The anyio BlockingPortal
         // (start_blocking_portal) runs an asyncio loop in a worker thread;
         // the loop's self-pipe wakeup rides socketpair()'s _nb() ->
@@ -11162,6 +11165,45 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 l.clear();
                 Ok(Value::None)
             }
+            // gh #497 (T4): deque.remove(value) — first matching item,
+            // ValueError miss (CPython text: 'X is not in deque'); the
+            // comparison rides py_eq like deque.index above.
+            "deque.remove" => {
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let target = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "remove() requires exactly one argument"))?;
+                let (items, _) = deque_state(recv)?;
+                let mut hit = None;
+                for (idx, x) in items.iter().enumerate() {
+                    if py_eq(x, target) {
+                        hit = Some(idx);
+                        break;
+                    }
+                }
+                match hit {
+                    Some(idx) => {
+                        let l = deque_items_list(recv)
+                            .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                        l.remove_at(idx);
+                        Ok(Value::None)
+                    }
+                    None => Err(raise("ValueError", "deque.remove(x): x not in deque")),
+                }
+            }
+            "deque.count" => {
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let target = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "count() requires exactly one argument"))?;
+                let (items, _) = deque_state(recv)?;
+                let n = items.iter().filter(|x| py_eq(x, target)).count();
+                Ok(i(n as i64))
+            }
             "deque.__iter__" => {
                 let recv = args
                     .first()
@@ -13606,6 +13648,13 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
+        // gh #452: the _readlink_flags row was RE-ADDED by merge 52193da2
+        // after gh #301 removed it — CPython 3.14.7 (darwin AND linux)
+        // posix has no such module attribute (posixmodule.c defines none;
+        // verified against the live oracle), the comment above documents
+        // the removal, and no vendored file reads it. Deleting the row
+        // restores the 256-name oracle surface (fw2_misc posix pin green
+        // against BOTH the recorded bytes and the live reference).
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -14211,6 +14260,13 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
 pub(crate) fn get_or_make_module_cached(name: &str) -> Option<Value> {
     let interp = current_interp()?;
     get_or_make_module(&interp, name)
+}
+
+/// gh #487: cache-ONLY module lookup (never triggers a build — the SN
+/// identity probe runs inside attr-set paths where re-entrant module
+/// materialization could recurse).
+pub(crate) fn module_from_cache(name: &str) -> Option<Value> {
+    module_cache_get(name)
 }
 
 // ===========================================================================
@@ -21878,21 +21934,25 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     let interp = current_interp().ok_or_else(|| {
                         raise("SystemError", "_random method outside an interpreter")
                     })?;
-                    let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-                    let n = st.len();
-                    // builtin_super's zero-arg shape: skip one __plain_fn__
-                    // sentinel when a real method ctx sits beneath.
-                    let ctx = match st.last() {
-                        Some((t, _, _))
-                            if t.name == "__plain_fn__" && t.qualname == "__mcap__" && n >= 2 =>
-                        {
-                            Some(&st[n - 2])
+                    let ctx = interp.with_super_stack(|st| {
+                        let n = st.len();
+                        // builtin_super's zero-arg shape: skip one
+                        // __plain_fn__ sentinel when a real method ctx
+                        // sits beneath. Clone (cheap) inside the borrow.
+                        match st.last() {
+                            Some((t, _, _))
+                                if t.name == "__plain_fn__"
+                                    && t.qualname == "__mcap__"
+                                    && n >= 2 =>
+                            {
+                                Some(st[n - 2].clone())
+                            }
+                            Some(other) => Some(other.clone()),
+                            None => None,
                         }
-                        Some(other) => Some(other),
-                        None => None,
-                    };
+                    });
                     let obj = ctx
-                        .map(|(_, obj, _)| obj.clone())
+                        .map(|(_, obj, _)| obj)
                         .ok_or_else(|| {
                             raise(
                                 "TypeError",
@@ -33546,7 +33606,12 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     }
                     let mname = match name {
                         "append" | "appendleft" | "pop" | "popleft" | "extend" | "clear"
-                        | "rotate" | "index" | "__iter__" => {
+                        | "rotate" | "index" | "__iter__"
+                        // gh #497 (T4): anyio's WorkerThread.stop does
+                        // idle_workers.remove(self) — deque.remove was
+                        // missing from the surface AND the dispatch.
+                        | "remove" | "count" =>
+                        {
                             format!("collections.deque.{name}")
                         }
                         _ => return None,

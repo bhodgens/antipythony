@@ -165,7 +165,20 @@ byte-exact battery covering regression.
 | NEW: 460-memview | COMPLETE (branch) | e02bd897 | slot-registry ctor + N-D face; 9/0 |
 | NEW: 453-ciwire | COMPLETE (branch) | c6175283 | battery in CI, g10/weakdict enforcing; 11 reds -> #465 |
 | NEW: 470-unionident | COMPLETE (branch) | e3dba4a5 | H1: real type name/qualname SLOTS + dir(None) allowlist; S1 fastapi import GREEN 2x |
-| NEW: 481-super | IN_PROGRESS | - | sl-super lane (sole T4 blocker; also flips #469 pending row) |
+| NEW: 481-super | COMPLETE (branch) | f2b77aff | super() ctx theft fixed; T4 S4 PASSES |
+| NEW: 482-ctxvar | COMPLETE (branch) | abd4e9ac | _MISSING sentinel; T4 stop -> #483 |
+| NEW: 483-array | COMPLETE (branch) | a29d7c6e | continuation lane landed: 22/22 first-hand, eval_binop conflict = UNION resolution, T4 S5-array cleared |
+| NEW: 495-asyncwith | COMPLETE (branch) | d1bc482a | landed 24/24 both tiers first-hand + athrow/acm + fcntl pre-existing fixes; corpus 244 s026 green; T4 -> #496 |
+| NEW: 496-corohook | COMPLETE (branch) | c83f6b2f | landed; 15/15 both tiers + composition 57/0 re-run first-hand; root corrected (abc_mod instance-class derivation, not the hook walks) |
+| NEW: 497-t4race | **T4 CLOSED** | ef79b284 | landed; root = interpreter-global super stacks; ladder 10/10 TestClient-200 byte-exact; residuals -> #498 |
+| CI-GREENING | LANDED | c99ff3e4 | deny wave-3 ignores + _pydecimal re-declare + weakdict oracle-line mask + gh #435 capsule futex-wedge fix (linux 300s->1.0s, RED witness first-hand); follow-ups gh #518/#519 |
+| 10c-Integration | GO (recorded) | - | full battery passed; merge gate now = CI pass on c99ff3e4 |
+| NEW: 492-deadlock | COMPLETE (branch) | 4b320575 | cyclic-compare lock fix (latent b553be60 class); scrapy hang->fail-fast first-hand; next wall -> #494 |
+| NEW: 471-480-batterylegs | LANDED (branch) | a85f93c7 | known-red table EMPTY; tip battery 32/1/0 - pydantic_diff X3/X5/X7 composition flip under sl-battletail investigation |
+| AUDIT-TAILS | LANDED | 227a996e + d69c1511 | sl-auditA (#484/#485/#489, closes #491 corpus s026) + sl-auditB (#486/#487/#488/#490) merged; composition 93/0 union family first-hand; #493 union-hash disclosed -> filed |
+| NEW: 487-sn-regression | CLOSED via lane B | d69c1511 | campaign regression fixed (identity check, not name) |
+| NEW: 493-unionhash | QUEUED | - | pre-existing, non-gate-blocking, post-merge pass |
+| MAIN-SYNC 2026-12-19 | MERGED (this merge) | 0e327518 | sibling wrapped main: gh #499–#514 + #523 waves, R49/R52 T5 residuals, gh #526 qualname-live-slot band, #501 bracket-strip superset, #465 battery enforce-all, capsule-face replay (gh #435/#449 arms reconciled here: #502 superset taken), 108 commits → 64-hunk reconciliation in this merge (ledger: .scratch/recon/LEDGER.md) |
 | NEW: 469-faces | COMPLETE (branch) | merged post-cfe46936 | 18/0 first-hand; qualname write-flip -> sl-super task |
 | NEW: 455-ceexc | COMPLETE (branch) | 05f9b0d7 | dual-arm ceexc pin enforcing (23/0 battery base) |
 | NEW: 465-batterytriage | COMPLETE (branch) | 8ec8d531 | 10 legs triaged: 0 stale-pin, fixes filed #471-480, 4 fix lanes live |

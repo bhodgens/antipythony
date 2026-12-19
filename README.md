@@ -68,13 +68,14 @@ pydantic/pydantic_core import GREEN). Since then the work has been
 hardening waves, a stdlib surface campaign, and the Plan 05 T5 C-extension
 chain. Current state:
 
-**Delivers today (2026-12-17):**
+**Delivers today (2026-12-19):**
 
 - A working interpreter (tier-0 tree walker + Cranelift tier-1 JIT with
   OSR, deopt, background tier-up driver) that runs real application
   code: scrapy crawls end-to-end with byte-identical output, pytest
-  suites run verdict-identical to CPython, pydantic imports green,
-  fastapi partially imports (walls mapped).
+  suites run verdict-identical to CPython, the hermes-agent chat-turn
+  gate runs sha256-identical, and fastapi TestClient requests answer
+  byte-exact (stretch-ladder campaign, gh #20: T3/T4/T5 CLOSED).
 - Native static binary compilation (`antipythony build app.py -o app` —
   17.7 MB Mach-O linking only libSystem, macOS aarch64 verified) and
   WasmGC module output (51/51 corpus cases byte-exact).
@@ -97,8 +98,8 @@ chain. Current state:
 | 02 Native backend | object model, executor, classes, GC, stdlib, threading, tier-1 JIT, no-GIL, AoT binary | **COMPLETE through 02.09** (tier-1 bench gate PASS; AoT verified; GIL deleted; 02.10 scheduler 2b/2c landed). Remaining depth: 02.08-full coverage-audit gaps, T121 release re-verify |
 | 03 WASM backend | ap-ir to WasmGC, wasmtime host | **COMPLETE** — corpus byte-exact (stdout/stderr/rc) through the ap-host CLI in both build profiles; byte-exactness tolerance WITHDRAWN for the wasm-lowered surface |
 | 04 Packaging | uv integration, CLI, release/install | **COMPLETE** — uv fetch + purity + cache, release CI matrix, `build --wasm` + `host` verb, hybrid artifact (native binary with embedded wasm payload) |
-| 05 Ecosystem | T1 scrapy, T2 pytest, T3 hermes-agent, T4 fastapi, T5 comfyui/torch | T1 GREEN, T2 GREEN (full gate), T3 REACH (pydantic GREEN), T4 walls mapped, **T5 chain in progress — the numpy import chain** (below) |
-| 10 C extensions (stretch) | CPython C-API subset | **band S1 LANDED** (pydantic-core GREEN). Remaining: S2 buffer-protocol tier, the structural C-API delta for T5, recorded CPython-arm divergences |
+| 05 Ecosystem | T1 scrapy, T2 pytest, T3 hermes-agent, T4 fastapi, T5 comfyui/torch | T1 GREEN, T2 GREEN (full gate), **T3 CLOSED (t3chat S0–S5 stdout sha256-identical vs CPython 3.14.7), T4 CLOSED (TestClient GET 200 byte-exact), T5 CLOSED for campaign scope (zero signal exits; named numpy/torch stops)** — stretch-ladder campaign 2026-12, gh #20 |
+| 10 C extensions (stretch) | CPython C-API subset | **bands S1 + S2 LANDED** (pydantic-core face; buffer protocol incl. N-D fills, memoryview face, weakref/structseq tokens). Remaining: the structural C-API delta for the torch pybind11 band, recorded CPython-arm divergences |
 
 ### The stdlib surface wave (landed on main, all byte-exact vs CPython 3.14.7)
 
@@ -193,28 +194,26 @@ identified and priced. Blocked = gated on a named missing capability.
   (docs/t1-gate.md).
 - T2 pytest 9.1.1: GREEN - pytest.main runs suites verdict-identical under
   default config; tier-2 fixtures pass; the full gate is green.
-- T3 hermes-agent: REACH - pydantic + pydantic_core import GREEN (the
-  Plan 10 S1 termination gate). Remaining to the chat-turn gate, each
-  with a filed issue: the re-entrant partially-initialized-package import
-  fix (gh #437, the S2 wall), and the S3/S5 dependency-surface
-  re-verify on current trunk (gh #443 - parse_http_list, colorsys,
-  stdout fileno were fixed by a sibling leaf but not re-scored).
-  Staging friction is gh #440 (`add --pure` seam).
-- T4 fastapi: walls mapped - typing_extensions imports; the chain stops
-  at `pydantic_core.__version__` because only the probe .so exists. The
-  fix is a real pydantic_core shim (gh #438), which depends on gh #437.
-- T5 comfyui/torch: in progress - the pure-Python walls are fixed and the
-  chain now runs through the numpy import campaign above. Beyond numpy:
-  the S2 buffer-protocol tier (gh #439, first structural wall; 47
-  S2-class + 23 S2/S4-class C-API members priced in
-  NEXT-T5.md) and two pure-Python pre-walls (gh #442, typing-surface
-  hang + importlib degradation).
+- T3 hermes-agent: **CLOSED** (stretch-ladder campaign, gh #20) — t3chat
+  S0–S5 stdout sha256-identical vs CPython 3.14.7. Landed on the way:
+  pydantic_core pure-Python validator face (gh #438), importlib relative
+  levels (gh #447), dict/rebind + SimpleNamespace identity faces
+  (gh #445/#487), traceback lifecycle (gh #441).
+- T4 fastapi: **CLOSED** — TestClient GET 200 `{'msg':'pong','n':1}`
+  byte-exact vs oracle, 10/10 ladder runs (gh #497). The wall chain
+  gh #447→#496 (forward refs, TypedDict faces, union identity, native
+  array module, `async with` + thread-scoped `super()` + fcntl/portal
+  band) all landed; first-exposure residuals tracked (gh #493, #498).
+- T5 comfyui/torch: **CLOSED for campaign scope** — zero signal exits;
+  numpy stops at a named docstring row, torch at the pybind11 `torch._C`
+  band (gh #444 enumeration; PEP 489 multi-phase init landed). Remaining
+  depth = the structural C-API delta for pybind11 (priced, owner-gated).
 
-Dependency order to T3/T4/T5 completion (gh #20): gh #437 (engine,
-unblocks T3 S2 + T4 import face) -> gh #438 (extension completeness,
-unblocks T4) -> gh #439 (Plan 10 S2, unblocks T5). gh #440/#441/#442/#443
-are sidecars. Diagnostics debt: scrambled traceback attribution
-(gh #441) taxes every wall-hunt in this section.
+History (campaign gh #20 dependency order, all resolved): gh #437
+(engine) -> gh #438 (extension face) -> gh #439 (Plan 10 S2) -> T3/T4/T5
+close chain gh #440–#498. Residuals open post-merge: gh #493 (union
+hash), gh #494 (T1 parsel fallback), gh #498 (dict/thread disclosed
+faces), gh #518/#519 (cross-build + flush=True tells).
 
 ## Architecture
 

@@ -270,6 +270,36 @@ print(re._cache, re._cache2)
     );
 }
 
+// ------------------------------------------------------------------ gh #510 --
+
+/// gh #501 narrowing (gh #510 CI triage): unbound method markers answer
+/// CPython's method_descriptor ONLY for builtin-TYPE methods, and native
+/// MODULE function markers keep their CPython truth — `type(mod.fn)` for
+/// the module-function space (os._exit: builtin_function_or_method,
+/// str.join: method_descriptor) must not collapse into method_descriptor,
+/// and the type() route + the .__class__ attr route must AGREE.
+#[test]
+fn unbound_method_marker_vs_module_fn_faces() {
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import os, re
+# builtin-type unbound methods: method_descriptor (main's #501 intent)
+print(type(str.join).__name__)
+print(type(list.append).__name__, type(dict.get).__name__, type(int.bit_length).__name__)
+print(type(bytes.join).__name__, type(set.union).__name__, type(frozenset.union).__name__)
+# module-function markers: NOT method_descriptor
+print(type(os._exit).__name__)
+print(type(re.compile).__name__, type(re.match).__name__)
+print(re.compile.__class__.__name__, os._exit.__class__.__name__)
+# the types.py binding rows (MethodDescriptorType = type(str.join))
+import types
+print(types.MethodDescriptorType is type(str.join))
+print(type(types.MethodDescriptorType).__name__)
+"#,
+    );
+}
+
 // ------------------------------------------------------------------ gh #433 --
 
 /// gh #433: the sre first-set prefilter must NOT fire for ANY
