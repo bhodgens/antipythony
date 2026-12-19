@@ -4779,6 +4779,8 @@ fn instance_attr(
     // wins over the None default — instance attrs were checked in the
     // slot_read above only for slot-backed classes; re-check here for the
     // always-None default firing on a chained exception.
+    // gh #489: __suppress_context__ defaults False (a bool in CPython;
+    // only `raise ... from None` stores True), the other two stay None.
     if matches!(name, "__context__" | "__cause__" | "__suppress_context__") {
         if let Some(v) = o
             .attrs
@@ -4788,7 +4790,11 @@ fn instance_attr(
         {
             return Ok(v);
         }
-        return Ok(Value::None);
+        return Ok(if name == "__suppress_context__" {
+            Value::Bool(false)
+        } else {
+            Value::None
+        });
     }
     if name == "_rawentry" && ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
         let bt = std::backtrace::Backtrace::force_capture().to_string();
@@ -4949,9 +4955,23 @@ fn class_attr_get(
             if t.name == "typing._GenericAlias" {
                 return Ok(Value::Str(PyString::new("_GenericAlias")));
             }
+            // gh #486 seam: a HEAP class rename (`E.__name__ = 'W'`) parks
+            // in the class dict (attr_set_protocol's UserClass arm) — the
+            // read face must follow the live slot, not the mint-time name
+            // (3.14 oracle: the post-rename read AND the del-refusal text
+            // both render 'W').
+            if let Some(Value::Str(s)) = t.dict.get(&Value::Str(PyString::new("__name__"))) {
+                return Ok(Value::Str(PyString::new(s.as_str().to_string())));
+            }
             return Ok(Value::Str(PyString::new(t.name.clone())));
         }
-        "__qualname__" => return Ok(Value::Str(PyString::new(t.qualname.clone()))),
+        "__qualname__" => {
+            // gh #486 seam: same live-slot follow for __qualname__ renames.
+            if let Some(Value::Str(s)) = t.dict.get(&Value::Str(PyString::new("__qualname__"))) {
+                return Ok(Value::Str(PyString::new(s.as_str().to_string())));
+            }
+            return Ok(Value::Str(PyString::new(t.qualname.clone())));
+        }
         // 02.08f (s026): CPython 3.14 classes carry __type_params__ (PEP 695,
         // () for non-generic classes); typing.get_type_hints reads it
         // UNCONDITIONALLY on every base class (`base.__type_params__` at
@@ -5736,6 +5756,32 @@ pub fn attr_set_protocol(
     // subclass).
     if let Value::Obj(o) = obj {
         if o.kind == ap_obj::ObjKind::UserClass {
+            // gh #486: the interned object/type ROOTS are immutable static
+            // types in CPython — a __name__/__qualname__ write raises the
+            // byte-exact TypeError (the Python SUBCLASSES of object/type,
+            // metaclasses included, are heap and stay renamable; oracle:
+            // `class M(type): M.__name__ = 'MM'` succeeds).
+            if gh486_is_name_slot(name) {
+                let is_root = o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|t| {
+                        std::sync::Arc::ptr_eq(t, &object_class(interp))
+                            || std::sync::Arc::ptr_eq(t, &type_class(interp))
+                    });
+                if is_root {
+                    let eff = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| type_miss_name(&t.name))
+                        .unwrap_or_else(|| o.name.clone());
+                    return Err(gh486_name_slot_refusal("set", name, &eff));
+                }
+            }
             // 02.08 (s024): metaclass __setattr__ dispatch (EnumType.
             // __setattr__ raises "cannot reassign member") — CPython
             // class-attr writes go through type(cls).__setattr__. Dispatch
@@ -5838,6 +5884,17 @@ pub fn attr_set_protocol(
     // reachable; the read path keys AttrICs on the payload counters).
     if let Value::Obj(o) = obj {
         if o.kind == ap_obj::ObjKind::Type {
+            // gh #486: interned types are IMMUTABLE in CPython — a
+            // __name__/__qualname__ write raises the byte-exact TypeError
+            // instead of parking on a face nobody reads (the old store
+            // made `int.__name__ = 'x'` silently "succeed").
+            if gh486_is_name_slot(name) {
+                return Err(gh486_name_slot_refusal(
+                    "set",
+                    name,
+                    &type_miss_name(&o.name),
+                ));
+            }
             let _ = o
                 .attrs
                 .lock()
@@ -5863,6 +5920,15 @@ pub fn attr_set_protocol(
                 .as_ref()
                 .and_then(|w| w.upgrade())
                 .ok_or_else(|| raise("SystemError", "instance without class"))?;
+            // gh #487: the vendored types.SimpleNamespace (and every
+            // subclass — CPython's readonly getset descriptor is
+            // inherited) rejects `inst.__dict__ = d` with AttributeError
+            // "readonly attribute". The gate is TYPE IDENTITY against the
+            // live root, never the display name — a USER class named
+            // SimpleNamespace must not hit this reject.
+            if name == "__dict__" && gh487_sn_readonly_mro(&t) {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             // __setattr__ override wins (S-03-11 last clause).
             if let Some((sa, owner)) = t.lookup_with_owner("__setattr__") {
                 // The default object.__setattr__ is not materialized; only
@@ -5946,6 +6012,13 @@ pub fn attr_set_protocol(
         // 02.03b: module-attribute writes (warnings: `_wm._filters_version
         // += 1` where _wm is the warnings module object).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
+            // gh #488: a module's __dict__ is READONLY in CPython — the
+            // write used to park under the '__dict__' key in module_ns
+            // while module reads route through the same ns, so the
+            // assignment silently evaporated. Byte-exact AttributeError.
+            if name == "__dict__" {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ns) = &*ns {
                 ns.set(Value::Str(PyString::new(name)), v)
@@ -6095,6 +6168,13 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 .as_ref()
                 .and_then(|w| w.upgrade())
                 .ok_or_else(|| raise("SystemError", "instance without class"))?;
+            // gh #487 del parity: the vendored SimpleNamespace namespace is
+            // a readonly C getset — `del ns.__dict__` raises AttributeError
+            // "readonly attribute" (3.14 oracle). Identity gate, never the
+            // bare name.
+            if name == "__dict__" && gh487_sn_readonly_mro(&t) {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             // __delattr__ override (S-03-11).
             if let Some((da, _)) = t.lookup_with_owner("__delattr__") {
                 if is_user_function(&da) {
@@ -6190,6 +6270,29 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
             else {
                 return Err(raise("SystemError", "class without payload"));
             };
+            // gh #486: CPython's type_set_name has NO del arm — deleting a
+            // name slot is refused on EVERY type (heap included) with the
+            // LIVE __name__ face (post-rename: `E.__name__ = 'W'; del
+            // E.__name__` prints 'W', not the mint-time name). The interned
+            // object/type ROOTS answer the SET-shape text instead (CPython
+            // slotdeallocated fires the set message for statics; oracle:
+            // `del object.__name__` prints "cannot set ... 'object'").
+            if gh486_is_name_slot(name) {
+                if std::sync::Arc::ptr_eq(&t, &object_class(interp))
+                    || std::sync::Arc::ptr_eq(&t, &type_class(interp))
+                {
+                    return Err(gh486_name_slot_refusal(
+                        "set",
+                        name,
+                        &type_miss_name(&t.name),
+                    ));
+                }
+                let live = match t.dict.get(&Value::Str(PyString::new("__name__"))) {
+                    Some(Value::Str(s)) => s.as_str().to_string(),
+                    _ => t.name.clone(),
+                };
+                return Err(gh486_name_slot_refusal("delete", name, &live));
+            }
             if t.dict.pop(&Value::Str(PyString::new(name))).is_none() {
                 return Err(raise(
                     "AttributeError",
@@ -6212,6 +6315,12 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
         // raises AttributeError when absent — same message shape as the read
         // path ("module' object has no attribute").
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
+            // gh #488 del parity: a module's __dict__ is a readonly getset
+            // in CPython — `del m.__dict__` raises AttributeError
+            // "readonly attribute" (3.14 oracle), not the miss text.
+            if name == "__dict__" {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             let ns = o
                 .module_ns
                 .lock()
@@ -6231,6 +6340,12 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
             }
             Ok(())
         }
+        // gh #486: Type-kind faces (interned static C types) answer a
+        // name-slot delete with the SET-shape text (CPython slotdeallocated
+        // fires the set message for statics), before the generic miss.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type && gh486_is_name_slot(name) => Err(
+            gh486_name_slot_refusal("set", name, &type_miss_name(&o.name)),
+        ),
         other => Err(raise(
             "AttributeError",
             format!("'{}' object has no attribute '{}'", other.type_name(), name),
@@ -7607,6 +7722,83 @@ pub fn display_type_name(v: &Value) -> String {
         }
         other => other.type_name().to_string(),
     }
+}
+
+/// gh #487: the readonly-`__dict__` C-namespace gate — IDENTITY, not the
+/// display name. The gate is the LIVE types.SimpleNamespace root TypeRef
+/// (resolved through the module cache each call; cheap dict lookups), and
+/// a class matches when its MRO contains that EXACT Arc (subclasses
+/// inherit the readonly getset descriptor in CPython). A USER class that
+/// merely happens to be named SimpleNamespace matches neither the pointer
+/// nor the interning pair (name + defining module 'types') and stays
+/// writable.
+fn gh487_sn_readonly_mro(t: &TypeRef) -> bool {
+    let root = crate::importer::sys_modules_get("types").and_then(|mv| {
+        let ns = match &mv {
+            Value::Obj(mo) => mo
+                .module_ns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        }?;
+        let sn = ns.get(&Value::Str(PyString::new("SimpleNamespace")))?;
+        match &sn {
+            Value::Obj(so) => so
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| {
+                    so.type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                }),
+            _ => None,
+        }
+    });
+    t.mro
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| {
+            root.as_ref().is_some_and(|r| Arc::ptr_eq(r, m))
+                // Fallback when the module cache hasn't materialized the
+                // root yet: the interning pair (__name__ in module 'types')
+                // still identifies the vendored class, never a user class
+                // (whose __module__ is its defining module).
+                || (m.name == "SimpleNamespace"
+                    && matches!(
+                        m.dict.get(&Value::Str(PyString::new("__module__"))),
+                        Some(Value::Str(s)) if s.as_str() == "types"
+                    ))
+        })
+}
+
+/// gh #486: the name-slot faces — CPython's type.__setattr__ special-cases
+/// `__name__`/`__qualname__` and REFUSES them on immutable (static/builtin)
+/// types with a byte-exact TypeError; the DELETE side is refused on EVERY
+/// type (type_set_name has no del arm): statics answer the SET-shape text
+/// (slotdeallocated), heap types the delete-shape text with the LIVE
+/// __name__ face (post-rename). 3.14.7 oracle rows: int/str/list/tuple/
+/// NoneType/object/type + builtins exceptions reject sets with their
+/// tp_name (dotted spec names per type_miss_name); `del E.__name__` after
+/// `E.__name__ = 'W'` prints 'W'; `del int.__name__` prints the SET text.
+fn gh486_name_slot_refusal(op: &str, attr: &str, eff: &str) -> Flow {
+    raise(
+        "TypeError",
+        format!("cannot {op} '{attr}' attribute of immutable type '{eff}'"),
+    )
+}
+
+/// gh #486: is `name` a type name-slot write on a STATIC (non-heap) type?
+/// On this tree the static faces are the interned Type-kind PyObjects
+/// (int, str, dict, the builtin exceptions, ...); Python-defined classes
+/// are UserClass payloads and stay renamable (heap).
+fn gh486_is_name_slot(name: &str) -> bool {
+    name == "__name__" || name == "__qualname__"
 }
 
 /// T5 ENTRIES (gh #84): the type-miss name dialect — CPython prints tp_name,
