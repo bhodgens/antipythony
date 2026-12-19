@@ -3209,6 +3209,23 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     return Ok(interned_type(interp, "_lru_cache_wrapper"));
                 }
+                // gh #501: the object.__init__ virtual-slot markers report
+                // CPython's wrapper_descriptor face; unbound native-type
+                // method markers (str.join — BuiltinFn with a dotted
+                // two-part __qualname__, no receiver) report
+                // method_descriptor. types.py binds
+                // WrapperDescriptorType/MethodDescriptorType from these
+                // exact values.
+                if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("__object_virtual_") {
+                    return Ok(interned_type(interp, "wrapper_descriptor"));
+                }
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.name.split('.').count() == 2
+                    && !o.name.starts_with("__object_virtual_")
+                    && !is_cface_marker(&o.name)
+                {
+                    return Ok(interned_type(interp, "method_descriptor"));
+                }
             }
             let name = match v {
                 // gh #348 deep band: the PEP 649 __annotate__ markers are

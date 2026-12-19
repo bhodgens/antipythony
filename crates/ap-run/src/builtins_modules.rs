@@ -17932,6 +17932,7 @@ fn file_mode(m: i64) -> String {
         0o010000 => 'p',
         0o120000 => 'l',
         0o140000 => 's',
+        0o160000 => 'w', // gh #507: S_IFWHT BSD whiteout (darwin; oracle 'w---------')
         _ => '?',
     };
     // A-4 item 4: setuid/setgid/sticky blend into the x positions
@@ -19942,8 +19943,13 @@ pub fn call_linecache(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -
             "getline" => {
                 let p = str_arg(required(args, "getline")?, "getline")?;
                 let n = args.get(1).map(as_int_i64).transpose()?.unwrap_or(1);
+                // gh #505: CPython indexes lines 1-based and answers '' for
+                // lineno < 1 (the old n.max(1) clamped 0/-1 onto line 1).
+                if n < 1 {
+                    return Ok(s(""));
+                }
                 let lines = cache_lines(&p);
-                Ok(match lines.get((n.max(1) - 1) as usize) {
+                Ok(match lines.get((n - 1) as usize) {
                     Some(l) => s(l.clone()),
                     None => s(""),
                 })
@@ -19969,7 +19975,9 @@ pub fn call_linecache(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                         let _ = cache_lines(&p);
                         Ok(s(text.len().to_string()))
                     }
-                    Err(_) => Ok(s("")),
+                    // gh #505: CPython's updatecache returns an empty LIST
+                    // when the source is unavailable, not ''.
+                    Err(_) => Ok(list(Vec::new())),
                 }
             }
             "checkcache" => {
@@ -20047,11 +20055,21 @@ fn cache_lines(path: &str) -> std::sync::Arc<Vec<String>> {
             linecache_mirror_entry(path, &lines, nbytes);
             return lines;
         }
-        let lines: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
-            std::fs::read_to_string(path)
-                .map(|txt| txt.lines().map(|l| format!("{l}\n")).collect::<Vec<_>>())
-                .unwrap_or_default(),
-        );
+        // gh #505: CPython's updatecache keeps a single '\n' entry for a
+        // 0-byte file (readlines() == [] -> lines = ['\n']); a failed read
+        // (OSError) still answers [].
+        let lines: std::sync::Arc<Vec<String>> =
+            std::sync::Arc::new(match std::fs::read_to_string(path) {
+                Ok(txt) => {
+                    let mut ls: Vec<String> =
+                        txt.lines().map(|l| format!("{l}\n")).collect::<Vec<_>>();
+                    if ls.is_empty() {
+                        ls.push("\n".to_string());
+                    }
+                    ls
+                }
+                Err(_) => Vec::new(),
+            });
         let bytes = lines.iter().map(|l| l.len()).sum::<usize>();
         m.insert(path.to_string(), lines.clone());
         LINECACHE_BYTES.with(|b| b.set(b.get() + bytes));
