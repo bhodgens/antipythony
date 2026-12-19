@@ -9376,6 +9376,20 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
         ),
     );
     fn1(&ns, "string", "capwords");
+    // gh #327 class-1 taxonomy: capwords is a PURE-PYTHON DEF in CPython
+    // 3.14 (Lib/string.py `def capwords(s, sep=None)`) — the fn1 marker's
+    // default BuiltinFn kind answers builtin_function_or_method; the
+    // kind_override=2 re-face keeps call dispatch (call_string is
+    // name-keyed) while type(x).__name__/__class__/repr answer `function`.
+    // The CPython 3.14 string module surface has exactly ONE pure-Python
+    // module-level def (probed 3.14.7: capwords; every other callable is
+    // Template/Formatter/_TemplatePattern classes or the _string module),
+    // so this stamp is complete for the class — sibling sweep found no
+    // other mis-stamped faces in this module.
+    if let Some(Value::Obj(fo)) = ns.get(&s("capwords")) {
+        fo.kind_override
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+    }
     // gh #315: _ap_raise_keyerror is NOT a module attribute (CPython-exact
     // dir face); the dispatcher in call_string stays reachable through the
     // call layer for the vendored Template fallback.
@@ -9411,6 +9425,11 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
     }
     ns_const(&ns, "_sentinel_dict", Value::Dict(PyDict::new()));
     let tpat = PyObject::new(ap_obj::ObjKind::Opaque, "string._TemplatePattern");
+    // gh #327 face re-verify: CPython's _TemplatePattern INSTANCE is an
+    // instance of the string._TemplatePattern class (type(x).__name__ ==
+    // "_TemplatePattern", repr <string._TemplatePattern object>) — the
+    // Opaque generic answered `object`. Name-keyed re-face; the vendored
+    // string/_idpattern regex path never instantiates this natively.
     *tpat.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
         Some("<string._TemplatePattern object>".to_string());
     let _ = ns.set(s("_TemplatePattern"), Value::Obj(tpat));
@@ -9460,26 +9479,46 @@ pub fn call_string(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> O
             }
         };
         let sep = match args.get(1) {
-            None => None,
+            // CPython capwords: `(sep or ' ').join(map(str.capitalize,
+            // s.split(sep)))` — sep=None takes the whitespace path; a
+            // non-str sep dies INSIDE the expression with AttributeError
+            // ('int' object has no attribute 'join'), not a TypeError.
+            // Byte-exact vs oracle 3.14.7 (probed).
+            None | Some(Value::None) => None,
             Some(Value::Str(x)) => Some(x.as_str().to_string()),
             Some(other) => {
                 return Err(raise(
-                    "TypeError",
-                    format!("bad operand type for capwords(): '{}'", other.type_name()),
+                    "AttributeError",
+                    format!("'{}' object has no attribute 'join'", other.type_name()),
                 ));
             }
         };
-        let parts: Vec<String> = text
-            .split(char::is_whitespace)
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let mut c = p.chars();
-                match c.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-                    None => String::new(),
-                }
-            })
-            .collect();
+        let parts: Vec<String> = match &sep {
+            // sep given: split ONLY on that sep — pieces are capitalize()d
+            // with NO further whitespace handling ("  a  -  b " sep "-"
+            // -> "  a  -  b ": split keeps the empty/whitespace pieces).
+            Some(sep) => text
+                .split(sep.as_str())
+                .map(|p| {
+                    let mut c = p.chars();
+                    match c.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect(),
+            None => text
+                .split(char::is_whitespace)
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let mut c = p.chars();
+                    match c.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect(),
+        };
         Ok(s(parts.join(&sep.unwrap_or_else(|| " ".to_string()))))
     })();
     match r {
@@ -32675,6 +32714,16 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 // gh #242: a marker carrying an EXPLICIT __module__ attr
                 // (the threading mint pins CPython's faces) answers with it.
                 if name == "__module__" {
+                    // Class-1 (gh #327): a kind_override=2 marker re-exported
+                    // where CPython exposes a pure-Python def (string
+                    // .capwords et al) answers the DEFINING module, not
+                    // `builtins` (CPython: string.capwords.__module__ ==
+                    // "string").
+                    if o.kind_override.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                        if let Some((modname, _)) = full.split_once('.') {
+                            return Some(s(modname));
+                        }
+                    }
                     if let Some(v) = o
                         .attrs
                         .lock()
@@ -32690,6 +32739,14 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     // answer "__annotate__" (qualname of the synthesized def).
                     if crate::annotate_marker::is_annotate_marker(o) {
                         return Some(s("__annotate__"));
+                    }
+                    // Class-1 (gh #327): kind_override=2 def faces answer the
+                    // BARE name (CPython: a module-level def's qualname is
+                    // undotted — string.capwords.__qualname__ == "capwords").
+                    if o.kind_override.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                        if let Some((_, bare)) = full.split_once('.') {
+                            return Some(s(bare));
+                        }
                     }
                     // gh #316: C-function face markers answer the BARE name
                     // (CPython _stat.S_ISDIR.__qualname__ == "S_ISDIR");
