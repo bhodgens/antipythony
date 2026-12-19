@@ -13483,16 +13483,18 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // walk-seam constant the vendored shutil rmtree/copytree read. The
     // string-marker form stays as the pre-augment fallback; the vendored
     // os.py body REPLACES it with the oracle object() sentinel via
-    // VENDORED_WINS. (gh #301: _readlink_flags was an EXTRA row — oracle
-    // darwin dir(os) has no such name, and no vendored file reads it;
-    // removed.)
+    // VENDORED_WINS. (gh #301 + gh #446/fec86792: _readlink_flags was an
+    // EXTRA row — oracle darwin dir(posix) has no such name; the earlier
+    // removal was re-added by merge 52193da2 and deleted again in
+    // fec86792, which never landed on origin/main. Deleting it here
+    // restores the 256-name oracle surface on the main-based branch; no
+    // vendored file reads it — vendored_stdlib/os.py only documents its
+    // absence.)
     {
         let _ = ns.set(
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
-
-        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -29708,9 +29710,45 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 let (data, pos) = stream_parts_ref(v)?;
                 if name == "read" {
                     let n = args.get(1).map(as_int_i64).transpose()?;
+                    // gh #499 (B2/F1): a TEXT stream's <buf> is WTF-8 — the
+                    // slice end must be a CODE-POINT boundary, never a raw
+                    // byte offset. read(1) at a multi-byte char used to cut
+                    // mid-sequence (data[pos..pos+1] = the lone 0xC3), and
+                    // from_wtf8 minted a 1-byte INVALID payload that then
+                    // desynced every consumer (len 0/truthy/eq-all-false,
+                    // shlex whitespace tests panicking at as_str). Decode
+                    // forward from pos: take whole sequences up to n code
+                    // points; a truncated tail still yields the FULL final
+                    // sequence so the next read continues at the boundary.
+                    let is_text = {
+                        if let Value::Obj(o) = v {
+                            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            matches!(o.name.as_str(), "StringIO" | "TextIOWrapper")
+                                && !attrs
+                                    .get(&s("<binary>"))
+                                    .map(|x| x.is_truthy())
+                                    .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    };
                     let out = match n {
                         None => data[pos..].to_vec(),
-                        Some(n) => data[pos..(pos + n.max(0) as usize).min(data.len())].to_vec(),
+                        Some(n) if !is_text => {
+                            data[pos..(pos + n.max(0) as usize).min(data.len())].to_vec()
+                        }
+                        Some(n) => {
+                            let want = n.max(0) as usize;
+                            let mut end = pos;
+                            let mut k = 0usize;
+                            while k < want && end < data.len() {
+                                let (_, w) = ap_obj::wtf8::decode_at(&data, end)
+                                    .unwrap_or((0xFFFD, data.len() - end));
+                                end += w;
+                                k += 1;
+                            }
+                            data[pos..end.min(data.len())].to_vec()
+                        }
                     };
                     stream_set_pos(v, pos + out.len());
                     return Ok(stream_payload(v, out));
@@ -30232,12 +30270,31 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // T5 openfd (gh #57): fd-opened streams close the REAL
                     // fd on close() when closefd=True (CPython wraps the fd,
                     // no dup — closing the file closes the fd itself).
-                    if fdopen && closefd {
-                        if let Some(fd) = fd {
-                            // SAFETY: close(2) on the fd captured at fdopen time; rc ignored (double-close races are best-effort like CPython's finalizer).
-                            unsafe {
-                                libc::close(fd as i32);
+                    // gh #509 (root-cause CLASS fix): PATH-opened streams
+                    // (io.open(path, ...) seeds a real fd via libc::open for
+                    // fileno()/write-through) leaked theirs — close() only
+                    // released fds behind the <fdopen> flag, so every
+                    // _io.open()+close() cycle burned one fd until EMFILE at
+                    // 253 (surviving gc.collect(), hanging
+                    // zoneinfo.available_timezones). ANY fd-backed stream
+                    // releases its fd here when closefd allows; remove the
+                    // attr afterwards so a double close() cannot close(2) a
+                    // recycled fd (the same guard CPython's own close has).
+                    if fdopen || fd.is_some() {
+                        if closefd {
+                            if let Some(fd) = fd {
+                                // SAFETY: close(2) on the fd captured at open time; rc ignored (double-close races are best-effort like CPython's finalizer).
+                                unsafe {
+                                    libc::close(fd as i32);
+                                }
                             }
+                        }
+                        if let Value::Obj(o2) = required(args, "close")? {
+                            let _ = o2
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pop(&s("<fd>"));
                         }
                     }
                     // Mark closed (stream_parts readers see <closed>; the

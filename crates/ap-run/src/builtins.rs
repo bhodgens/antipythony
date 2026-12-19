@@ -1883,7 +1883,12 @@ pub fn builtin_list(args: &[Value]) -> BResult {
                 }
             }
             let it = iterable_of(v)?;
-            let items = crate::iter::collect(&it);
+            // gh #499: list() MUST surface a mid-drain producer error
+            // (shlex.split('a "b') -> ValueError 'No closing quotation').
+            // The legacy collect() answers the partial and DROPS the raise
+            // (kept only for legacy callers that cannot propagate); the
+            // list() constructor propagates it like CPython.
+            let items = crate::iter::collect_result(&it)?;
             Ok(Value::List(PyList::from_vec(items)))
         }
     }

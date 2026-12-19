@@ -6287,7 +6287,18 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
     }
     match b {
         Value::Str(s) => match a {
-            Value::Str(sub) => Ok(s.as_str().contains(sub.as_str())),
+            // B2/F1 (gh #499): either side may carry a lone surrogate
+            // (WTF-8) — shlex's `nextchar in self.whitespace` feeds an
+            // empty-but-WTF8-marked str from a StringIO read here. Byte
+            // windows over the WTF-8 payloads answer code-point containment
+            // for BOTH sides; surrogate-free strings keep the str fast path.
+            Value::Str(sub) => {
+                if !s.has_surrogates() && !sub.has_surrogates() {
+                    Ok(s.as_str().contains(sub.as_str()))
+                } else {
+                    Ok(contains_wtf8(s.as_bytes(), sub.as_bytes()))
+                }
+            }
             _ => Err(raise(
                 "TypeError",
                 format!(
