@@ -19,6 +19,9 @@ fn main() {
     // 2026-11-06 OOM mitigation: in-process RSS self-guard (see
     // ap_run::rss_guard). AP_MAX_RSS_GB overrides; default = 25% of RAM.
     ap_run::rss_guard::start();
+    // T5-R53: the env-gated sigaction fault catcher + side-file markers
+    // (the residual ~1/100 silent-SIGSEGV hunt; no-op unless APX_R53_CATCH=1).
+    let _ = ap_run::r53_catcher::install_from_env();
     let path = match std::env::args().nth(1) {
         Some(p) => p,
         None => {

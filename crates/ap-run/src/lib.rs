@@ -81,6 +81,7 @@ pub mod locale_face;
 pub mod lxml;
 pub mod mbc;
 pub mod methods;
+pub mod r53_catcher;
 pub mod rss_guard;
 pub mod runtime_state;
 pub mod scheduler;
