@@ -16956,6 +16956,9 @@ fn display_ctx_qualname(v: &Value) -> String {
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::Exception {
             if let Some(t) = crate::classes::class_of_value(&current_interp_for_bindings(), v) {
+                // gh #470 NameSlots: eff_qualname reads the live slot and
+                // FALLS BACK to the mint-time field, so it is the superset
+                // of main's base-d696125b read (that tree lacked the slots).
                 let q = t.eff_qualname();
                 if !q.is_empty() {
                     return q;
