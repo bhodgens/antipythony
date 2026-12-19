@@ -7717,7 +7717,26 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 // %s/%b accept both (probed o03/o11).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
                     match crate::buffers::mv_state(v) {
-                        Ok(st) => bytes_payload_value_named(st.data, "__ap_mv_payload__"),
+                        // gh #429 (b05 pin): the view contributes its SLICE —
+                        // data[start..start+len] (a sliced view
+                        // memoryview(b"ab")[1:] formats b'b', not the whole
+                        // buffer; released views render the zero-length tail
+                        // CPython exposes post-release).
+                        Ok(st) => {
+                            let start = st.start.max(0) as usize;
+                            let end = start
+                                .saturating_add(st.len.max(0) as usize)
+                                .min(st.data.len());
+                            let slice = if start <= end {
+                                st.data[start..end].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            bytes_payload_value_named(
+                                std::sync::Arc::new(slice),
+                                "__ap_mv_payload__",
+                            )
+                        }
                         Err(_) => v.clone(),
                     }
                 }
