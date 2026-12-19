@@ -340,7 +340,8 @@ fn check_suppress_case(name: &str, src: &str) {
             "{name} [{leg}]: stdout mismatch\n--- oracle ---\n{oracle_out}\n--- ours ---\n{ours_out}"
         );
         assert_eq!(
-            oracle_err, ours_err,
+            oracle_err,
+            ours_err,
             "{name} [{leg}]: stderr mismatch\n--- oracle ---\n{}\n--- ours ---\n{}",
             oracle_err.join("\n"),
             ours_err.join("\n")

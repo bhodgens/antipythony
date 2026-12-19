@@ -5791,14 +5791,19 @@ fn class_attr_get(
             if let Some(Value::Str(s)) = t.dict.get(&Value::Str(PyString::new("__name__"))) {
                 return Ok(Value::Str(PyString::new(s.as_str().to_string())));
             }
-            return Ok(Value::Str(PyString::new(t.name.clone())));
+            // gh #526: live __name__ slot (gh #470 set_name_slot), not the
+            // raw mint-time field.
+            return Ok(Value::Str(PyString::new(t.eff_name())));
         }
         "__qualname__" => {
             // gh #486 seam: same live-slot follow for __qualname__ renames.
             if let Some(Value::Str(s)) = t.dict.get(&Value::Str(PyString::new("__qualname__"))) {
                 return Ok(Value::Str(PyString::new(s.as_str().to_string())));
             }
-            return Ok(Value::Str(PyString::new(t.qualname.clone())));
+            // gh #526: answer the LIVE qualname slot (gh #470 slot writes
+            // land in slots.qualname via set_name_slot, not the dict) -
+            // the raw mint-time field froze the pre-rename face.
+            return Ok(Value::Str(PyString::new(t.eff_qualname())));
         }
         // 02.08f (s026): CPython 3.14 classes carry __type_params__ (PEP 695,
         // () for non-generic classes); typing.get_type_hints reads it
