@@ -1969,12 +1969,12 @@ pub fn builtin_tuple(args: &[Value]) -> BResult {
             drop(attrs);
             let vv = Value::Obj(o.clone());
             let it = iterable_of(&vv)?;
-            let items = crate::iter::collect(&it);
+            let items = crate::iter::collect_result(&it)?;
             Ok(Value::Tuple(Gc::new(Tuple(items))))
         }
         Some(v) => {
             let it = iterable_of(v)?;
-            let items = crate::iter::collect(&it);
+            let items = crate::iter::collect_result(&it)?;
             Ok(Value::Tuple(Gc::new(Tuple(items))))
         }
     }
@@ -2020,7 +2020,7 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                     };
                     let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
                     let it = crate::interp::iterable_of_public(&keys_v)?;
-                    for k in crate::iter::collect(&it) {
+                    for k in crate::iter::collect_result(&it)? {
                         let getitem =
                             match crate::builtins::attr_get_pub(&interp, other, "__getitem__") {
                                 Ok(Some(f)) => f,
@@ -2052,7 +2052,7 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                     let it = iterable_of(other)?;
                     let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
                     let mut per_store = false;
-                    for pair in crate::iter::collect(&it) {
+                    for pair in crate::iter::collect_result(&it)? {
                         let (k, v) = unpack_pair(&pair)?;
                         let h = PyDict::hash_key(&k).map_err(Flow::from_py)?;
                         if per_store || !PyDict::bulk_key_safe(&k) {
@@ -2095,7 +2095,7 @@ pub fn builtin_set(args: &[Value]) -> BResult {
     let s = PySet::new();
     if let Some(v) = args.first() {
         let it = iterable_of(v)?;
-        for item in crate::iter::collect(&it) {
+        for item in crate::iter::collect_result(&it)? {
             add_with_element_text(&s, item)?;
         }
     }
@@ -2110,7 +2110,7 @@ pub fn builtin_frozenset(args: &[Value]) -> BResult {
     let s = PySet::new();
     if let Some(v) = args.first() {
         let it = iterable_of(v)?;
-        for item in crate::iter::collect(&it) {
+        for item in crate::iter::collect_result(&it)? {
             add_with_element_text(&s, item)?;
         }
     }
@@ -2234,7 +2234,7 @@ fn min_max(args: &[Value], kwargs: &[(String, Value)], is_min: bool) -> BResult 
     // Two forms: min(iterable) or min(a, b, ...).
     let candidates: Vec<Value> = if args.len() == 1 {
         let it = iterable_of(&args[0])?;
-        crate::iter::collect(&it)
+        crate::iter::collect_result(&it)?
     } else {
         args.to_vec()
     };
@@ -2319,7 +2319,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
     // Float fast path with Neumaier compensation (CPython 3.12+ builtin sum
     // uses compensated summation for floats — pinned by stdlib s048).
     // Collect ONCE (iterators drain); decide the path from the snapshot.
-    let items = crate::iter::collect(&it);
+    let items = crate::iter::collect_result(&it)?;
     if matches!(acc, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
         let all_floatish = items
             .iter()
@@ -2389,7 +2389,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
 
 pub fn builtin_any(args: &[Value]) -> BResult {
     let it = iterable_of(one(args, "any")?)?;
-    for v in crate::iter::collect(&it) {
+    for v in crate::iter::collect_result(&it)? {
         if v.is_truthy() {
             return Ok(Value::Bool(true));
         }
@@ -2399,7 +2399,7 @@ pub fn builtin_any(args: &[Value]) -> BResult {
 
 pub fn builtin_all(args: &[Value]) -> BResult {
     let it = iterable_of(one(args, "all")?)?;
-    for v in crate::iter::collect(&it) {
+    for v in crate::iter::collect_result(&it)? {
         if !v.is_truthy() {
             return Ok(Value::Bool(false));
         }
@@ -4684,7 +4684,7 @@ pub fn builtin_map(_interp: &Interpreter, args: &[Value]) -> BResult {
             continue;
         }
         let it = crate::interp::iterable_of_public(a)?;
-        cols.push(crate::iter::collect(&it));
+        cols.push(crate::iter::collect_result(&it)?);
     }
     let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
     let mut out = Vec::with_capacity(n);
@@ -4715,7 +4715,7 @@ pub fn builtin_filter(_interp: &Interpreter, args: &[Value]) -> BResult {
     }
     let f = args[0].clone();
     let it = crate::interp::iterable_of_public(&args[1])?;
-    let items = crate::iter::collect(&it);
+    let items = crate::iter::collect_result(&it)?;
     let mut out = Vec::new();
     let _caller = crate::interp::module_frame_pub();
     for item in items {
@@ -4859,7 +4859,7 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
         Value::List(l) if sort_fastpath_enabled() => l.items().to_vec(),
         _ => {
             let it = iterable_of(v)?;
-            crate::iter::collect(&it)
+            crate::iter::collect_result(&it)?
         }
     };
     let mut reverse = false;
@@ -9529,7 +9529,7 @@ pub fn call_builtin(
         "reversed" => {
             let v = one(args, "reversed")?;
             let it = iterable_of(v)?;
-            let mut items = crate::iter::collect(&it);
+            let mut items = crate::iter::collect_result(&it)?;
             items.reverse();
             Ok(Value::List(PyList::from_vec(items)))
         }
@@ -9781,7 +9781,7 @@ pub fn call_builtin(
                     }
                     Err(f) => return Err(f),
                 };
-                let items = crate::iter::collect(&it);
+                let items = crate::iter::collect_result(&it)?;
                 let mut out = Vec::with_capacity(items.len());
                 for x in items {
                     match x.as_int().and_then(|i| i.to_i64()) {
@@ -9830,7 +9830,7 @@ pub fn call_builtin(
                     // bytearray(iterable of ints) — same per-element
                     // validation contract as the bytes() ctor above.
                     let it = iterable_of(other)?;
-                    let items = crate::iter::collect(&it);
+                    let items = crate::iter::collect_result(&it)?;
                     let mut out = Vec::with_capacity(items.len());
                     for x in items {
                         match x.as_int().and_then(|i| i.to_i64()) {

@@ -86,6 +86,31 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
         // Exception: weakref tokens hash BY TARGET (CPython ref semantics —
         // refs to the same object dedupe in sets/dicts; WeakSet/WKD keys).
         Value::Obj(o) => {
+            // gh #493 (shared root 491/493/484/485): union markers hash by
+            // their member set — CPython types.UnionType.__hash__ is
+            // hash(frozenset(__args__)), so equal unions hash EQUAL across
+            // every construction face and arm order (the frozenset fold is
+            // order-independent by construction). Members are the
+            // canonicalized arms (None already normalized to NoneType at
+            // construction; legacy bare-None arms hash as None, matching
+            // the NoneType value's hash slot in the eq layer).
+            if (o.kind == crate::object::ObjKind::Namespace && o.name == "_Union")
+                || (o.kind == crate::object::ObjKind::Opaque && o.name == "__union__")
+            {
+                let members = o
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let lanes = members
+                    .iter()
+                    .map(|m| match m {
+                        Value::None => Ok(crate::NONE_HASH),
+                        other => py_hash(other),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(hash_frozenset_lanes(&lanes));
+            }
             // gh #223: select.kevent is UNHASHABLE in CPython (mutable
             // fields, __hash__ = None).
             if o.kind == crate::object::ObjKind::Opaque && o.name == "select.kevent" {
