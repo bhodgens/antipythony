@@ -2797,112 +2797,28 @@ pub fn call_method(
             }
             Some(Ok(str_join_writer(s, &refs, total)))
         }
-        // 02.03b-fix: str.format(*args, **kwargs) — literal {}/`{name}`/
-        // `{field!r}`/`{field!s}` template expansion (the pathlib __repr__
-        // form "{}({!r})".format). index/name lookup against args/kwargs.
-        (Value::Str(s), "format") => {
-            let mut pos: Vec<Value> = Vec::new();
-            let kw: Vec<(String, Value)> = Vec::new();
-            for a in args {
-                // L2 (memperf audit 2026-11-06): the old `Value::Str(k2) if
-                // false => {}` arm was dead code — every arg is positional.
-                pos.push(a.clone());
+        // gh #515: the old arm here was a v0 template walker that DROPPED the
+        // format spec ("Spec after ':' — v0 supports only empty/truncate-free
+        // specs"): `{0:02X}` rendered decimal. The auto-promote trip
+        // (jit_hook.rs CALL_TRIP=4) routes hot bodies through this dispatch
+        // (bytecode LoadAttrCall -> call_method), so every format-spec call
+        // flipped to decimal at call 5 while the tree tier answered hex —
+        // the gh #515 "class-body '{:02X}' reads as decimal" face (the
+        // vendored _Quoter.__missing__ quoter is exactly this shape).
+        // Delegate to the COMPLETE implementation — the (pystr, format) arm
+        // of call_builtin_values (WTF-8 code-point walk + format_value with
+        // the full spec mini-language, kwargs included) — with the receiver
+        // riding args[0]. call_builtin_values answers Some for every str
+        // format shape, so this never falls through to a stale answer.
+        (Value::Str(_), "format" | "format_map") => {
+            let mut full: Vec<Value> = Vec::with_capacity(args.len() + 1);
+            full.push(obj.clone());
+            full.extend_from_slice(args);
+            let fname = if name == "format" { "format" } else { "format_map" };
+            match crate::builtins_modules::call_builtin_values("pystr", fname, &full, &[]) {
+                Some(r) => return Some(r),
+                None => return None,
             }
-            let _ = &kw;
-            // kwargs arrive via the args tail convention? call_method only
-            // carries positional; keyword format args come through kwargs in
-            // call_value (BoundMethod arm forwards kwargs separately) — for
-            // v0, handle positional + {name} via attrs-less miss.
-            let mut out: Vec<u8> = Vec::new();
-            // B2/F1 step 11: CODE POINTS (a lone surrogate in the template is
-            // one code point) rendered back out as WTF-8 bytes.
-            let chars: Vec<u32> = s.code_points();
-            let mut i = 0usize;
-            let mut auto_idx = 0usize;
-            while i < chars.len() {
-                let c = chars[i];
-                if c == b'}' as u32 {
-                    if i + 1 < chars.len() && chars[i + 1] == b'}' as u32 {
-                        out.push(b'}');
-                        i += 2;
-                        continue;
-                    }
-                    return Some(Err(raise(
-                        "ValueError",
-                        "Single '}' encountered in format string",
-                    )));
-                }
-                if c != b'{' as u32 {
-                    ap_obj::wtf8::push_cp(&mut out, c);
-                    i += 1;
-                    continue;
-                }
-                if i + 1 < chars.len() && chars[i + 1] == b'{' as u32 {
-                    out.push(b'{');
-                    i += 2;
-                    continue;
-                }
-                // Scan to the matching '}'.
-                let mut j = i + 1;
-                let mut depth = 0usize;
-                while j < chars.len() && (chars[j] != b'}' as u32 || depth > 0) {
-                    if chars[j] == b'{' as u32 {
-                        depth += 1;
-                    }
-                    if chars[j] == b'}' as u32 && depth > 0 {
-                        depth -= 1;
-                    }
-                    j += 1;
-                }
-                if j >= chars.len() {
-                    return Some(Err(raise(
-                        "ValueError",
-                        "Single '{' encountered in format string",
-                    )));
-                }
-                // B2/F1: the field as WTF-8 text (a surrogate field name can
-                // never match a parameter; it must not panic the walk).
-                let field: String = {
-                    let mut fb = Vec::new();
-                    for &cp in &chars[i + 1..j] {
-                        ap_obj::wtf8::push_cp(&mut fb, cp);
-                    }
-                    String::from_utf8_lossy(&fb).into_owned()
-                };
-                let (name_part, rest) = match field.split_once('!') {
-                    Some((n, r)) => (n.to_string(), Some(r.to_string())),
-                    None => (field.clone(), None),
-                };
-                let conv = rest.as_deref().unwrap_or("");
-                // Spec after ':' — v0 supports only empty/truncate-free specs.
-                let name_str = name_part.split(':').next().unwrap_or("").to_string();
-                let value: Value = if name_str.is_empty() {
-                    let v = pos.get(auto_idx).cloned().unwrap_or(Value::None);
-                    auto_idx += 1;
-                    v
-                } else if let Ok(idx) = name_str.parse::<usize>() {
-                    pos.get(idx).cloned().unwrap_or(Value::None)
-                } else {
-                    Value::None
-                };
-                let rendered = match conv {
-                    "r" => crate::builtins::builtin_repr(std::slice::from_ref(&value))
-                        .map(|v| match v {
-                            Value::Str(x) => x.as_bytes().to_vec(),
-                            _ => Vec::new(),
-                        })
-                        .unwrap_or_default(),
-                    "s" => crate::builtins::py_str_of(&value)
-                        .unwrap_or_default()
-                        .into_bytes(),
-                    _ => crate::builtins::py_str_of(&value)
-                        .unwrap_or_default()
-                        .into_bytes(),
-                };
-                out.extend_from_slice(&rendered);
-                i = j + 1;
-            }
-            Some(Ok(Value::Str(PyString::from_wtf8(out))))
         }
         // 02.03b-fix: int method surface (importlib pyc paths: .to_bytes).
         // gh #216: bool receivers accepted — bool IS int (True.to_bytes(1,
