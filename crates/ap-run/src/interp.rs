@@ -8416,6 +8416,10 @@ fn call_value_inner_impl(
                                         // reports CDLL / _FuncPtr.
                                         | "ctypes.CDLL"
                                         | "ctypes._FuncPtr"
+                                        // gh #315: the string._TemplatePattern
+                                        // INSTANCE types as its class bare
+                                        // name (CPython 3.14).
+                                        | "string._TemplatePattern"
                                         // gh #249 (S2 restore): type(mv) is memoryview.
                                         | "memoryview"
                                         // gh #212: scandir entries/iterators
@@ -8435,6 +8439,8 @@ fn call_value_inner_impl(
                                     "DirEntry"
                                 } else if so.name == "os.ScandirIterator" {
                                     "ScandirIterator"
+                                } else if so.name == "string._TemplatePattern" {
+                                    "_TemplatePattern"
                                 } else {
                                     so.name.as_str()
                                 };
@@ -13728,6 +13734,15 @@ fn struct_time_slot_class_value_2(interp: &Arc<Interpreter>, args: &[Value]) -> 
         return None;
     };
     if !(mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct_time") {
+        // gh #315: type(string._TemplatePattern) — the instance Opaque
+        // types as its class bare name (the interned "_TemplatePattern"
+        // Type value).
+        if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "string._TemplatePattern" {
+            return Some(Ok(crate::builtins::interned_type(
+                interp,
+                "_TemplatePattern",
+            )));
+        }
         return None;
     }
     let slot = crate::importer::sys_modules_get("time")?;
@@ -18313,6 +18328,16 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "rlock" {
                         return Some(Ok(crate::builtins::interned_type(interp, "RLock")));
                     }
+                    // gh #315: string._TemplatePattern is an INSTANCE of the
+                    // string._TemplatePattern class (type(x).__name__ ==
+                    // "_TemplatePattern", repr <string._TemplatePattern
+                    // object at 0x...>) — the Opaque generic says "object".
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "string._TemplatePattern" {
+                        return Some(Ok(crate::builtins::interned_type(
+                            interp,
+                            "_TemplatePattern",
+                        )));
+                    }
                     // ppfix-random: type(Random()) is <class 'Random'> —
                     // check BEFORE the generic fallthroughs.
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
@@ -18763,6 +18788,13 @@ fn class_protocol_builtin(
                 // are _GenericAlias instances, NOT object).
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias" {
                     let t = crate::builtins::interned_type(interp, "typing._GenericAlias");
+                    return Some(Ok(t));
+                }
+                // gh #315: string._TemplatePattern is an INSTANCE of the
+                // _TemplatePattern class (CPython 3.14); type(x).__name__
+                // must read _TemplatePattern, not the Opaque fallback.
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "string._TemplatePattern" {
+                    let t = crate::builtins::interned_type(interp, "_TemplatePattern");
                     return Some(Ok(t));
                 }
                 // A-3 item 5: opaque native result records report their own

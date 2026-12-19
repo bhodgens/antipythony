@@ -778,6 +778,22 @@ impl PyObject {
                 if self.name == "__ap_fn_annotate__" || self.name == "__ap_mod_annotate__" {
                     return format!("<function __annotate__ at 0x{:x}>", ptr);
                 }
+                // Class-1 (gh #327): a kind_override=2 marker re-exported
+                // where CPython exposes a pure-Python def (string.capwords,
+                // collections.namedtuple, hashlib.new/file_digest) reprs as
+                // a real function (<function capwords at 0x...>) — the
+                // qualname is the BARE name (CPython qualname of a module
+                // def), not the dotted marker name. Reads the same
+                // override the type_name split consults; no attr stamp
+                // needed, so the override stays the single face key.
+                if self
+                    .kind_override
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 2
+                {
+                    let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
+                    return format!("<function {bare} at 0x{:x}>", ptr);
+                }
                 let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
                 format!("<built-in function {bare}>")
             }

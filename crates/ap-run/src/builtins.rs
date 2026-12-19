@@ -2920,6 +2920,20 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         {
             false
         }
+        // Class-1 (gh #327): kind_override=2 def faces (string.capwords,
+        // collections.namedtuple, hashlib.new/file_digest) are REAL
+        // functions in CPython — BuiltinFunctionType must answer False
+        // (types.py's `BuiltinFunctionType = type(len)` face rides the
+        // type-name gate; the override=2 gate flips type_name to
+        // "function", so this row restores the False half of the table).
+        (Value::Obj(o), "builtin_function_or_method")
+            if matches!(
+                o.kind,
+                ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
+            ) && o.kind_override.load(std::sync::atomic::Ordering::Relaxed) == 2 =>
+        {
+            false
+        }
         (a, b) => a.type_name() == b,
     }
 }
@@ -3329,6 +3343,11 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
+                    // gh #327 face re-verify: the string._TemplatePattern
+                    // INSTANCE types as its class bare name (CPython
+                    // 3.14: type(string._TemplatePattern).__name__ ==
+                    // "_TemplatePattern"; the Opaque generic says "object").
+                    "string._TemplatePattern" => "_TemplatePattern".to_string(),
                     // gh #212: scandir entries/iterators report their bare
                     // type name (CPython: type(e).__name__ == "DirEntry").
                     "os.DirEntry" => "DirEntry".to_string(),
