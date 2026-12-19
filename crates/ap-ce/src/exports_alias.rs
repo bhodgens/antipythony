@@ -292,6 +292,9 @@ alias_data! {
     PyExc_RuntimeWarning;
     PyExc_UnicodeDecodeError;
     PyExc_UnicodeEncodeError;
+    // ---- gh #523: the pydantic_core dlopen demand (BaseExceptionGroup is
+    // referenced by name in the wheel's undefined-symbols table) ----
+    PyExc_BaseExceptionGroup;
 }
 
 /// Mint every data cell through its apx_ accessor (the ONE OWNER of the
@@ -468,6 +471,11 @@ pub fn resolve_all() {
     pub_cell!(
         PyExc_UnicodeEncodeError,
         crate::exports_pydantic::apx_PyExc_UnicodeEncodeError() as usize
+    );
+
+    pub_cell!(
+        PyExc_BaseExceptionGroup,
+        crate::exports_pydantic::apx_PyExc_BaseExceptionGroup() as usize
     );
     // ---- T5 small-items band (NEXT-T5-SMALL): memoryview token +
     //      private singletons/weakref-type cells (owner accessors in

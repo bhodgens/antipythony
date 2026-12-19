@@ -123,6 +123,7 @@ apx_PyObject *apx_PyExc_SystemError(void);
 #define PyExc_OverflowError      apx_PyExc_OverflowError()
 #define PyExc_ZeroDivisionError  apx_PyExc_ZeroDivisionError()
 #define PyExc_MemoryError        apx_PyExc_MemoryError()
+#define PyExc_BaseExceptionGroup apx_PyExc_BaseExceptionGroup()
 #define PyExc_SystemError        apx_PyExc_SystemError()
 
 /* ------------------------------------------------------------------ */
