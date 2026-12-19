@@ -8775,12 +8775,22 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 // bytes/bytearray but NOT memoryview (probed c14), while
                 // %s/%b accept both (probed o03/o11).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
+                    // gh #514 (completes the gh #429 slice fix on main):
+                    // mv_state Err only means "not a live view payload" — a
+                    // RELEASED view still parses, flagged st.released. That
+                    // shape was falling through `Err(_) => v.clone()` and
+                    // formatting the FULL buffer. A released view must
+                    // ValueError on %s/%b, so park the error in the
+                    // __ap_bytes_err__ channel (bytes_percent_norm returns
+                    // Value, not Result) for check_bytes_err to re-raise.
                     match crate::buffers::mv_state(v) {
+                        Ok(st) if st.released => bytes_value_error_sentinel(
+                            "operation forbidden on released memoryview object",
+                        ),
                         // gh #429 (b05 pin): the view contributes its SLICE —
                         // data[start..start+len] (a sliced view
                         // memoryview(b"ab")[1:] formats b'b', not the whole
-                        // buffer; released views render the zero-length tail
-                        // CPython exposes post-release).
+                        // buffer).
                         Ok(st) => {
                             let start = st.start.max(0) as usize;
                             let end = start
@@ -8837,6 +8847,27 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 Value::Str(PyString::new("<tname>")),
                 Value::Str(PyString::new(tname.to_string())),
             );
+            Value::Obj(obj)
+        }
+        // gh #514: released memoryview under %s/%b — CPython raises
+        // ValueError('operation forbidden on released memoryview object')
+        // (probed 3.14.7). bytes_percent_norm returns Value, not Result, so
+        // park the error in a sentinel (the __ap_bytes_err__ channel) and
+        // let check_bytes_err re-raise it AFTER normalization, exactly where
+        // the __bytes__ TypeError already surfaces.
+        fn bytes_value_error_sentinel(msg: &str) -> Value {
+            let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "__ap_bytes_err__");
+            {
+                let a = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = a.set(
+                    Value::Str(PyString::new("<tname>")),
+                    Value::Str(PyString::new("<raise>")),
+                );
+                let _ = a.set(
+                    Value::Str(PyString::new("<exc>")),
+                    Value::Str(PyString::new(msg.to_string())),
+                );
+            }
             Value::Obj(obj)
         }
         /// Positional conversion letters of a bytes format (gh #429): walk
@@ -8904,6 +8935,15 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 _ => unreachable!("matched above"),
             };
             let convs = bytes_fmt_convs(&fmt_bytes);
+            // gh #514: capture the pre-norm values alongside — a released
+            // memoryview parks a ValueError sentinel during normalization,
+            // but the %r/%a conversions must RESTORE the original value (the
+            // repr face renders `<released memory at 0x...>`; probed 3.14.7:
+            // b'%s' raises, b'%r' reprs).
+            let pre_norm: Vec<Value> = match b {
+                Value::Tuple(t) => t.0.iter().cloned().collect(),
+                other => vec![other.clone()],
+            };
             let mut nb_args: Vec<Value> = match b {
                 Value::Tuple(t) => t.0.iter().map(bytes_percent_norm).collect(),
                 other => vec![bytes_percent_norm(other)],
@@ -8913,6 +8953,12 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                     break;
                 }
                 nb_args[i] = match cv {
+                    b'r' | b'a' if matches!(&nb_args[i], Value::Obj(o) if o.name == "__ap_bytes_err__") => {
+                        pre_norm
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| nb_args[i].clone())
+                    }
                     b'd' | b'i' | b'u' => norm_value(&nb_args[i]),
                     b'x' | b'X' | b'o' | b'c' => norm_value_index(&nb_args[i]),
                     b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => norm_value_float(&nb_args[i]),
@@ -8920,12 +8966,19 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 };
             }
             // The "__ap_bytes_err__" sentinel maps back to the exact
-            // CPython TypeError BEFORE the formatter sees it.
+            // CPython TypeError BEFORE the formatter sees it. gh #514: the
+            // "<exc>" channel carries a NON-TypeError message (released
+            // memoryview ValueError) — raise it verbatim.
             fn check_bytes_err(args: &[Value]) -> Result<(), Flow> {
                 for v in args {
                     if let Value::Obj(o) = v {
                         if o.kind == ap_obj::ObjKind::Opaque && o.name == "__ap_bytes_err__" {
                             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(Value::Str(exc)) =
+                                attrs.get(&Value::Str(PyString::new("<exc>")))
+                            {
+                                return Err(raise("ValueError", exc.as_str().to_string()));
+                            }
                             let tname = match attrs.get(&Value::Str(PyString::new("<tname>"))) {
                                 Some(Value::Str(s)) => s.as_str().to_string(),
                                 _ => String::new(),
