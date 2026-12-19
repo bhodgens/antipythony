@@ -8412,6 +8412,19 @@ fn call_value_inner_impl(
                                 }
                                 return Ok(builtins::interned_type(interp, "time.struct_time"));
                             }
+                            // gh #501: the NotImplemented sentinel reports
+                            // CPython's NotImplementedType class face.
+                            if so.kind == ap_obj::ObjKind::Opaque && so.name == "NotImplemented" {
+                                let t = builtins::interned_type(interp, "NotImplementedType");
+                                if let Value::Obj(to) = &t {
+                                    let mut rep =
+                                        to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                    if rep.is_none() {
+                                        *rep = Some("<class 'NotImplementedType'>".to_string());
+                                    }
+                                }
+                                return Ok(t);
+                            }
                             // A-3 item 5: opaque native result records report
                             // their own name (type(os.uname()) == "uname_result";
                             // stat_result too; A-4: bytearray).
@@ -8566,6 +8579,24 @@ fn call_value_inner_impl(
                                     interp,
                                     "builtin_function_or_method",
                                 ));
+                            }
+                            // gh #501: object.__init__ virtual-slot markers
+                            // report CPython's wrapper_descriptor; unbound
+                            // native-type method markers (str.join —
+                            // BuiltinFn named 'str.join', not a cface marker)
+                            // report method_descriptor. types.py binds
+                            // WrapperDescriptorType/MethodDescriptorType from
+                            // these values (banned-ctor band feeds off the
+                            // interned names in call_type_ctor).
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && so.name.starts_with("__object_virtual_")
+                            {
+                                return Ok(builtins::interned_type(interp, "wrapper_descriptor"));
+                            }
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && so.name.split('.').count() == 2
+                            {
+                                return Ok(builtins::interned_type(interp, "method_descriptor"));
                             }
                             // gh #316/#302 (mid2): struct.Struct is a TYPE in
                             // CPython (<class '_struct.Struct'>); the call
@@ -12171,6 +12202,27 @@ fn call_value_inner_impl(
                                             "builtin_function_or_method",
                                         ));
                                     }
+                                    // gh #501: object.__init__ virtual-slot
+                                    // markers report wrapper_descriptor;
+                                    // unbound native-type method markers
+                                    // (str.join — dotted two-part name) report
+                                    // method_descriptor.
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && so.name.starts_with("__object_virtual_")
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "wrapper_descriptor",
+                                        ));
+                                    }
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && so.name.split('.').count() == 2
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "method_descriptor",
+                                        ));
+                                    }
                                     // gh #309: itertools callables are CLASSES
                                     // in CPython — type(itertools.count).
                                     // __name__ == "type" (sched.py binds
@@ -13419,6 +13471,90 @@ fn call_type_ctor(
         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(func);
         return Ok(Value::Obj(bm));
     }
+    // gh #501 shared band: the types-module immortal types reached through
+    // interned-Type CALLS (types.NoneType(), types.GeneratorType, ... — the
+    // vendored types.py binds them as type(x) faces whose o.name is the
+    // INTERNED name). CPython behavior probed on 3.14.7:
+    //   NoneType() -> None; NotImplementedType() -> NotImplemented;
+    //   GenericAlias(origin, item) -> 'origin[item]' face;
+    //   the frame/code/traceback/descriptor/builtin/generator families are
+    //   ctor-BANNED with "cannot create '<tp_name>' instances".
+    // The old fallthrough sent these names to builtins::call_builtin, whose
+    // `_` arm answered NameError "name '<tp>' is not defined".
+    if name == "NoneType" && args.is_empty() && kwargs.is_empty() {
+        return Ok(Value::None);
+    }
+    if name == "_GenericAlias" || name == "GenericAlias" {
+        // types.GenericAlias = type(list[int]) — construction with
+        // (origin, item) mirrors the methods.rs Type.__getitem__ alias
+        // shape: a Namespace "_GenericAlias" with __origin__/__args__,
+        // so __origin__ is/is the origin value and repr follows the
+        // same face list[int] carries.
+        let origin = args.first().cloned().unwrap_or(Value::None);
+        let rest: Vec<Value> = args[1.min(args.len())..].to_vec();
+        let rest_names: Vec<String> = rest
+            .iter()
+            .map(|a| match a {
+                Value::Obj(ao) if ao.kind == ap_obj::ObjKind::Type => ao.name.clone(),
+                other => other.type_name().to_string(),
+            })
+            .collect();
+        let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
+        {
+            let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = attrs.set(Value::Str(PyString::new("__origin__")), origin.clone());
+            let _ = attrs.set(
+                Value::Str(PyString::new("__args__")),
+                Value::Tuple(Gc::new(Tuple(rest))),
+            );
+            let _ = attrs.set(
+                Value::Str(PyString::new("__parameters__")),
+                Value::Tuple(Gc::new(Tuple(Vec::new()))),
+            );
+        }
+        // gh #501: CPython reprs types.GenericAlias(list, int) as
+        // 'list[int]' — park the same face the methods.rs Type.__getitem__
+        // mint carries (origin name + [args reprs]).
+        {
+            let origin_txt = match &origin {
+                Value::Obj(oo) if oo.kind == ap_obj::ObjKind::Type => oo.name.clone(),
+                other => other.type_name().to_string(),
+            };
+            let args_txt = rest_names.join(", ");
+            *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("{}[{}]", origin_txt, args_txt));
+        }
+        return Ok(Value::Obj(ga));
+    }
+    if name == "UnionType" {
+        // types.UnionType = type(int | str) — the class face exists in
+        // CPython but instantiation is banned (typing.Union tp_name).
+        if !args.is_empty() {
+            return Err(raise("TypeError", "cannot create 'typing.Union' instances"));
+        }
+        return Ok(make_union_pub(
+            ap_obj::ObjKind::Opaque,
+            "__union__",
+            Vec::new(),
+        ));
+    }
+    const BANNED_CTORS: &[(&str, &str)] = &[
+        // (interned o.name, CPython tp_name in the message)
+        ("builtin_function_or_method", "builtin_function_or_method"),
+        ("generator", "generator"),
+        ("coroutine", "coroutine"),
+        ("method_descriptor", "method_descriptor"),
+        ("wrapper_descriptor", "wrapper_descriptor"),
+        ("getset_descriptor", "getset_descriptor"),
+        ("member_descriptor", "member_descriptor"),
+        ("frame", "frame"),
+    ];
+    if let Some((_, tp)) = BANNED_CTORS.iter().find(|(n, _)| *n == name) {
+        return Err(raise(
+            "TypeError",
+            format!("cannot create '{}' instances", tp),
+        ));
+    }
     // 02.03b-fix: int.from_bytes(b, byteorder='big') classmethod.
     if name == "int" {
         if let Some(Value::Obj(m)) = args.first() {
@@ -14317,6 +14453,23 @@ fn bind_params(
     ),
     Flow,
 > {
+    // gh #503 shared root: the TypeError display name must come from the
+    // function OBJECT's __qualname__ attr, not the compile-time entry
+    // qualname. Vendored dataclasses exec()s generated fns inside a
+    // `__create_fn__` scope (entry.qualname = "__create_fn__.__init__")
+    // and only later assigns fn.__qualname__ = "D1.__init__" — CPython
+    // error text reads the live attribute. Same resolution the early
+    // arity checks below already use.
+    let display_qualname = {
+        let mut name = entry.qualname.clone();
+        {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(Value::Str(sv)) = attrs.get(&Value::Str(PyString::new("__qualname__"))) {
+                name = sv.as_str().to_string();
+            }
+        }
+        name
+    };
     let mut locals: crate::frame::NameMap<Loc> = Default::default();
     let set = |locals: &mut crate::frame::NameMap<Loc>, name: &str, v: Value| {
         locals.insert(name.to_string(), Loc::Slot(Arc::new(RefCell::new(Some(v)))));
@@ -14446,7 +14599,7 @@ fn bind_params(
                     "TypeError",
                     format!(
                         "{}() got multiple values for argument '{}'",
-                        entry.qualname, p.name
+                        display_qualname, p.name
                     ),
                 ));
             }
@@ -14461,7 +14614,7 @@ fn bind_params(
                 "TypeError",
                 format!(
                     "{}() missing 1 required positional argument: '{}'",
-                    entry.qualname, p.name
+                    display_qualname, p.name
                 ),
             ));
         }
@@ -14481,7 +14634,7 @@ fn bind_params(
                 "TypeError",
                 format!(
                     "{}() missing 1 required keyword-only argument: '{}'",
-                    entry.qualname, p.name
+                    display_qualname, p.name
                 ),
             ));
         } else {
@@ -14489,7 +14642,7 @@ fn bind_params(
                 "TypeError",
                 format!(
                     "{}() missing 1 required positional argument: '{}'",
-                    entry.qualname, p.name
+                    display_qualname, p.name
                 ),
             ));
         }
@@ -14566,7 +14719,7 @@ fn bind_params(
                     "TypeError",
                     format!(
                         "{}() got an unexpected keyword argument '{}'",
-                        entry.qualname, k
+                        display_qualname, k
                     ),
                 ));
             }
@@ -18572,6 +18725,26 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, "_lru_cache_wrapper");
                         return Some(Ok(t));
                     }
+                    // gh #501: object.__init__ virtual-slot markers report
+                    // CPython's wrapper_descriptor; unbound native-type
+                    // method markers (str.join — BuiltinFn with a two-part
+                    // dotted __qualname__, no receiver) report
+                    // method_descriptor. types.py binds
+                    // WrapperDescriptorType/MethodDescriptorType from these.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("__object_virtual_")
+                    {
+                        let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
+                        return Some(Ok(t));
+                    }
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.split('.').count() == 2
+                        && !o.name.starts_with("__object_virtual_")
+                        && !crate::builtins::is_cface_marker(&o.name)
+                    {
+                        let t = crate::builtins::interned_type(interp, "method_descriptor");
+                        return Some(Ok(t));
+                    }
                     // 02.08 (s029) re-verify (issue #19): type(mc).__name__ is
                     // the BARE class name ("methodcaller"/"itemgetter"; the
                     // qualified form is only the repr).
@@ -18612,6 +18785,20 @@ fn class_protocol_builtin(
                     {
                         let t =
                             crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
+                    // gh #501 twin: unbound native-type method markers
+                    // (str.join — BuiltinFn named 'str.join', not a cface
+                    // marker) report method_descriptor; object.__init__
+                    // virtual-slot markers report wrapper_descriptor.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("__object_virtual_")
+                    {
+                        let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
+                        return Some(Ok(t));
+                    }
+                    if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.split('.').count() == 2 {
+                        let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
                     }
                     // gh #309: itertools callables are CLASSES in CPython —
@@ -18729,6 +18916,27 @@ fn class_protocol_builtin(
                     {
                         let t =
                             crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
+                    // gh #501: CPython's unbound native-method markers
+                    // (str.join -> 'method_descriptor') and the
+                    // object.__init__ virtual-slot markers
+                    // ('wrapper_descriptor') report their C tp_name faces,
+                    // not builtin_function_or_method. types.py binds
+                    // MethodDescriptorType/WrapperDescriptorType from these
+                    // exact values, so the faces must differ at type() time.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("__object_virtual_")
+                    {
+                        let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
+                        return Some(Ok(t));
+                    }
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.split('.').count() == 2
+                        && !o.name.starts_with("__object_virtual_")
+                        && !crate::builtins::is_cface_marker(&o.name)
+                    {
+                        let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
                     }
                 }
@@ -21219,6 +21427,30 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     && crate::builtins::is_cface_marker(&o.name) =>
             {
                 "builtin_function_or_method"
+            }
+            // gh #501: the NotImplemented sentinel reports CPython's
+            // NotImplementedType face (type(NotImplemented).__name__).
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "NotImplemented" => {
+                "NotImplementedType"
+            }
+            // gh #501: object.__init__ virtual-slot markers report CPython's
+            // wrapper_descriptor; unbound native-type method markers
+            // (str.join — BuiltinFn with a two-part dotted __qualname__)
+            // report method_descriptor. types.py binds
+            // WrapperDescriptorType/MethodDescriptorType from these values.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.name.starts_with("__object_virtual_") =>
+            {
+                "wrapper_descriptor"
+            }
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.name.split('.').count() == 2
+                    && !o.name.starts_with("__object_virtual_")
+                    && !crate::builtins::is_cface_marker(&o.name) =>
+            {
+                "method_descriptor"
             }
             other => other.type_name(),
         };
