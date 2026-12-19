@@ -20396,7 +20396,7 @@ fn class_protocol_builtin(
                 if o.kind == ap_obj::ObjKind::Opaque
                     && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
                 {
-                    let t = crate::builtins::interned_type(interp, "ref"); (fix(gh #462): three landed-then-lost regressions restored - (A) PyErr_PrintEx print-and-clear body from 9ab9673c (ONE proven deviation: eprintln stderr, the draft's stdout posture broke buffer+capsule pins in the 29-leg ce-s1 sweep); (B) pydict.clear CLEARED fire_dict_watch verbatim (fa6093c7-present, lost in merge churn); (C) state.rs:3443 hypothesis DISPROVEN first - real roots: weakref-token type arms dropped wholesale (11 arms restored across builtins/classes/interp: interned-ref route, ReferenceType display, __class__, install names, native_attr; Python weakref.ref same root) + g10 identity from gh#93 real-heaptype registration (alloc-face fix: zero-basicsize spec types mint pre-gh93 CeInstance handles; numpy/pybind layout paths untouched). CI blind spot closed: build_ext_weakdict_tier_byte_exact_vs_cpython dual-compile gate + g10new cached-instance arm (closes #453 behavior). Gates: weakdict pin EXACT 6/6, g10 pin EXACT, ap-ce 185/0/2 baseline, lib 37/0, stdlib 60/0, build_ext_gate 17/0, npband/numpy189/numpyexec 32/0, zero new unsafe.)
+                    let t = crate::builtins::interned_type(interp, "ref");
                     return Some(Ok(t));
                 }
                 // A-3 item 5: opaque native result records report their own
