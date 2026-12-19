@@ -607,7 +607,10 @@ impl PyObject {
         if is_name {
             *self.name_slot.write().unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
         } else {
-            *self.qualname_slot.write().unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
+            *self
+                .qualname_slot
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
         }
     }
 
