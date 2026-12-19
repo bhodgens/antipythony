@@ -203,7 +203,7 @@ path = "_pydecimal.py"
 upstream_path = "_pydecimal.py"
 status = "deviated"
 upstream_sha256 = "b9da2f4c7c740b8ff0d9fa57a0c567898569e5ee740b83c8aef7222fe953e103"
-deviated_sha256 = "ba859245f9bb60e59e92d2bdc21b3c9a79ef74311d1bc26a889918054e75d2e5"
+deviated_sha256 = "a0bb96306bd4304bb8266944f6a07c13852da12449744ae387c110ef72486708"
 note = "T1 chain: import-time surface adjustments"
 
 [[file]]
