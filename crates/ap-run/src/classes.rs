@@ -7205,6 +7205,31 @@ pub fn attr_set_protocol(
                 }
                 return instance_dict_rebind(o, v);
             }
+            // gh #523 follow-up (the pydantic chain wall): the PEP 585 /
+            // typing._GenericAlias namespace mints reject arbitrary attr
+            // writes with the oracle type-name dialect — CPython's
+            // types.GenericAlias has no instance dict, so setattr raises
+            // "'types.GenericAlias' object has no attribute '<name>' and no
+            // __dict__ for setting new attributes" (3.14.7 first-hand; the
+            // __doc__ row answers the read-only dialect). The old fallthrough
+            // silently accepted the writes, which let functools.update_wrapper
+            // proceed past __module__ and die later with a wrong-shaped
+            // "'object' object has no attribute '__dict__'".
+            if matches!(o.name.as_str(), "GenericAlias" | "_GenericAlias") {
+                if name == "__doc__" {
+                    return Err(raise(
+                        "AttributeError",
+                        "'types.GenericAlias' object attribute '__doc__' is read-only".to_string(),
+                    ));
+                }
+                return Err(raise_attr_full(
+                    format!(
+                        "'types.GenericAlias' object has no attribute '{name}' and no __dict__ for setting new attributes",
+                    ),
+                    Some(Value::Str(PyString::new(name))),
+                    Some(obj.clone()),
+                ));
+            }
             o.attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

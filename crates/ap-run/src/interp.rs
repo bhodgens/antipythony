@@ -26695,6 +26695,27 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     }
                     return Ok(Some(Value::Obj(code)));
                 }
+                // gh #523 follow-up (pydantic chain wall): CPython's
+                // GenericAlias PROXIES unknown attribute reads to __origin__ -
+                // `list[str].__module__` answers 'builtins' because the read
+                // lands on dict's type dict (3.14.7 first-hand). The mint fell
+                // through every read to the 'object' miss; delegate the miss
+                // to the origin's face, keeping None (the caller raises with
+                // the receiver's own type name).
+                if matches!(o.name.as_str(), "GenericAlias" | "_GenericAlias")
+                    && name != "__class__"
+                {
+                    let origin = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__origin__")));
+                    if let Some(origin) = origin {
+                        if let Some(v) = attr_get(interp, &origin, name)? {
+                            return Ok(Some(v));
+                        }
+                    }
+                }
                 Ok(None)
             }
             ap_obj::ObjKind::NamedTuple => {
