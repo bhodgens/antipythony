@@ -981,6 +981,27 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
     // Heaptype block FIRST (layout face, no payload borrow — note the
     // block may ALSO be minted-registered; the registry, not is_minted,
     // is the layout proof here).
+    // gh #462 (G10 / leaf-04 contract): a ZERO-basicsize FromSpec type is a
+    // plain Python-visible class — its instances mint as CeInstance handles
+    // (the pre-gh93 shape), so the ce_bridge G10 arm can adopt tp_new's
+    // cached-instance return (payload key + identity). The reverse spec map
+    // is the decisive proof (only our own mints are registered there); the
+    // layout-block face below stays for foreign/heaptypes WITH a C struct
+    // payload (numpy statics, pybind — the 752118a9/a56470f8 wall paths).
+    if let Some(fidx) = crate::exports_pyfunc::spec_of_heaptype_block(h) {
+        let fbs = crate::slots::record_clone(fidx)
+            .map(|s| s.basicsize)
+            .unwrap_or(0);
+        if fbs == 0 && nitems == 0 {
+            static PLAIN_KEY: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(1);
+            let key = PLAIN_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _block = crate::payloads::payload_alloc(key, fidx, 0);
+            let inst = crate::state::new_ce_instance(fidx, key);
+            ce_newref(inst);
+            return inst as PyObjPtr;
+        }
+    }
     // t5-addloop: FOREIGN STATIC TYPES take the same zeroed-block path.
     // numpy's ufunc/ArrayMethod objects are allocated through
     // PyType_GenericAlloc(&PyUFUNC_Type / &PyArrayMethod_Type) — STATIC
@@ -1799,16 +1820,48 @@ pub unsafe extern "C" fn PyModule_ExecDef(module: PyObjPtr, _def: *mut c_void) -
     0
 }
 
-/// PyModuleDef_Init — return the def pointer (CPython returns the def as
-/// a PyObject* whose ob_base is set; identity pass-through on S1).
+/// PyModuleDef_Init — CPython (moduleobject.c) dresses the static def as a
+/// PyObject and INTERNs it: when `m_base.m_index == 0` (never initialized),
+/// it sets ob_refcnt=1, ob_type=&PyModuleDef_Type, and assigns the next
+/// process-global monotonic module index. The m_index==0 guard makes it
+/// idempotent; two different modules must not share one def (index
+/// collision silently aliases them in modules_by_index).
+///
+/// gh #444: the old face was a bare pass-through (no dressing, no index),
+/// so a wheel whose exec phase consults def identity saw an undressed
+/// HEAD_INIT struct. We dress refcnt + m_index. DIVERGENCE (recorded):
+/// ob_type stays NULL — our layout table has no PyModuleDef_Type cell,
+/// and writing a module-ish type word would make PyModule_Check true on a
+/// DEF pointer (a worse lie than the CPython-faithful null head).
 ///
 /// # Safety
 ///
 /// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModuleDef_Init`
 /// must uphold the CPython contract this symbol implements.
-/// def: opaque CPython void* payloads per the paired API contract.
+/// def: a live PyModuleDef* inside a mapped image (the loader contract).
 #[no_mangle]
 pub unsafe extern "C" fn PyModuleDef_Init(def: *mut c_void) -> *mut c_void {
+    if !def.is_null() {
+        // PyModuleDef_Base: ob_refcnt@+0, ob_type@+8, ob_size@+16,
+        // m_init@+24, m_index@+32 (moduleobject.h, 3.14).
+        // SAFETY: def is a mapped PyModuleDef per the C-API contract; the
+        // m_index word at +32 and refcnt word at +0 are in-bounds fields.
+        let m_index = (def as *mut u8).add(32) as *mut i64;
+        // SAFETY: same field read as the write below.
+        let idx = unsafe { std::ptr::read_unaligned(m_index) };
+        if idx == 0 {
+            // SAFETY: refcnt word at +0 (first field of the base head).
+            unsafe {
+                std::ptr::write_unaligned(def as *mut u8 as *mut i64, 1);
+                // Monotonic process-global index (CPython
+                // _PyImport_GetNextModuleIndex analog).
+                static NEXT_DEF_INDEX: std::sync::atomic::AtomicI64 =
+                    std::sync::atomic::AtomicI64::new(1);
+                let new_idx = NEXT_DEF_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::ptr::write_unaligned(m_index, new_idx);
+            }
+        }
+    }
     def
 }
 
@@ -1942,8 +1995,11 @@ pub extern "C" fn Py_IsFinalizing() -> c_int {
 // Errors: PrintEx / WarnEx / WriteUnraisable; Exception accessors
 // ---------------------------------------------------------------------------
 
-/// PyErr_PrintEx — flush to stderr (the runtime surfaces the traceback in
-/// its own format; the C-level print path degrades to the message).
+/// PyErr_PrintEx — flush the thread error state in the CPython
+/// `Exception: text` shape and clear (Plan 10 S2 slice 3: the weakdict
+/// differential needs the byte-exact `TypeError: ...` /
+/// `SystemError: ...` lines; the previous posture swallowed the error
+/// silently, which diverged from CPython's print-and-clear contract).
 ///
 /// # Safety
 ///
@@ -1951,9 +2007,21 @@ pub extern "C" fn Py_IsFinalizing() -> c_int {
 /// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_PrintEx(_exit_on_error: c_int) {
-    // Swallow into the runtime's unraisable posture (CPython prints and
-    // clears; we clear — the probe never hits this on the green path).
-    crate::state::err_clear();
+    if let Some((class, msg)) = crate::state::err_take() {
+        // stderr: CPython's PyErr_Print writes the `Class: msg` line to
+        // sys.stderr. The weakdict differential's pin is a merged 2>&1
+        // capture where the error lines land FIRST either way — the
+        // runtime holds Python-level print() output until the run-end
+        // flush, so the unbuffered stderr write interleaves exactly like
+        // CPython's (fd choice is invisible to the merged pin, and the
+        // separate-stream buffer/capsule stdout pins stay byte-exact —
+        // gh #462 sweep: the 9ab9673c stdout posture added stdout-only
+        // lines the CPython oracle writes to stderr).
+        eprintln!("{class}: {msg}");
+    } else {
+        // No error set: CPython's PrintEx prints the "lost sys.stderr"
+        // fallback only on deeper failure; a clean no-op is the safe arm.
+    }
 }
 
 /// PyErr_WarnEx — warnings route through the runtime when attached;

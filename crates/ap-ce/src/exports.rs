@@ -1704,6 +1704,8 @@ pub unsafe extern "C" fn apx_type_register(
     basicsize: c_long,
     tp_doc: *const c_char,
     tp_getattr: *mut c_void,
+    bf_getbuffer: *mut c_void,
+    bf_releasebuffer: *mut c_void,
 ) -> c_long {
     use crate::ffi_types::{GetterRaw, InitRaw, PyCFunctionRaw, SetterRaw};
     if name.is_null() {
@@ -1822,6 +1824,33 @@ pub unsafe extern "C" fn apx_type_register(
         doc,
     ) {
         Ok(idx) => {
+            // --- leaf slice-A (gh #439 residual) --- the bf slot pair:
+            // recorded in the SpecRecord (the GetBuffer/Release route
+            // reads it) AND seeded into the minted block's tp_as_buffer
+            // suite at the probed 3.14 arm64 offsets (tp_as_buffer@0xa0 —
+            // PyBufferProcs{bf_getbuffer@0,bf_releasebuffer@8}). A foreign
+            // C walk of the PyTypeObject sees the extension's own
+            // exporters.
+            {
+                use crate::exports_buffer::{GetBufferProc, ReleaseBufferProc};
+                let get: Option<GetBufferProc> = if bf_getbuffer.is_null() {
+                    None
+                } else {
+                    // SAFETY: the pointer came from the extension's
+                    // PyType_Slot table compiled against the CPython
+                    // getbufferproc ABI (self, view, flags) -> int; the
+                    // pun preserves the honored ABI.
+                    Some(unsafe { std::mem::transmute(bf_getbuffer) })
+                };
+                let rel: Option<ReleaseBufferProc> = if bf_releasebuffer.is_null() {
+                    None
+                } else {
+                    // SAFETY: same table; releasebufferproc is
+                    // (self, view) -> void.
+                    Some(unsafe { std::mem::transmute(bf_releasebuffer) })
+                };
+                crate::slots::set_bf_slots(idx as usize, get, rel);
+            }
             // GH #93 (build-ext FromSpec heaptype block): the two-argument
             // dialect face used to return the raw spec-table index with NO
             // block registered — every build-ext extension's
@@ -1838,6 +1867,13 @@ pub unsafe extern "C" fn apx_type_register(
             let block = crate::exports_pyfunc::mint_fromspec_heaptype_block(idx as usize, &n, bs);
             if let Some(ga) = getattr_fn {
                 crate::exports_pyfunc::seed_fromspec_getattro(block, ga);
+            }
+            // --- leaf slice-A --- seed tp_as_buffer@0xa0 on the SAME mint
+            // (the set_bf_slots above registered the pair in the spec
+            // table; read it back — a no-op when the spec carried none).
+            {
+                let (bg, br) = crate::slots::bf_slots_for_spec(idx as usize);
+                crate::exports_pyfunc::seed_fromspec_buffer(block, bg, br);
             }
             idx as c_long
         }

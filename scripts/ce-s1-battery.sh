@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# ce-s1-battery.sh — gh #453: run the tests/ce-s1 manual driver legs in CI.
+#
+# These legs are the C-API regression probes (ce02/ce03/ce04 + i47 + Plan-10
+# differential families). Before this script they were MANUAL-ONLY: the
+# documented recipes in tests/ce-s1/ce0*.md were never executed by
+# .github/workflows/*, so the g10_tp_new antipythony-arm regression sat
+# undetected (issue #453 / triage @ sl-triage).
+#
+# Per leg: compile the extension with `antipythony build-ext` (the verb
+# already splits the darwin/ELF link flags via cfg!(target_os) in
+# crates/ap-cli/src/build_ext.rs — no -undefined dynamic_lookup here, so the
+# battery is platform-safe on ubuntu AND macOS), run the driver under the
+# antipythony debug binary from tests/ce-s1/ (the loader looks beside the
+# driver), and byte-diff stdout against the committed pin:
+#   expected/<leg>_antipythony_stdout.txt  preferred (records divergences)
+#   expected/<leg>_cpython314_stdout.txt   fallback (oracle pin — the
+#                                          antipythony arm must match it)
+#
+# Usage: scripts/ce-s1-battery.sh <antipythony-bin> [repo-root]
+# Env:   CE_S1_LEGS="space list"   override the leg list (one-leg debug)
+#        CE_S1_ENFORCE_ALL=1       treat KNOWN_RED legs as blocking too
+#                                  (flip this on when #462 + the discovered
+#                                  regressions land)
+#
+# Tiers (measured locally on darwin @ 60d37cd4, 2026-12-17):
+#   GREEN  19 legs — block CI right now.
+#   #462   g10_tp_new (variant-B cached-instance identity) + weakdict (W4
+#          token type_name) — fix landing in parallel via sl-regr; both
+#          issues land together with this wiring.
+#   OTHER  11 legs red against committed pins for separate causes (see the
+#          KNOWN_RED table); none of these has a fix in flight. They are
+#          reported + annotated but non-blocking so the wiring lands green;
+#          each needs its own issue/triage before joining the blocking set.
+set -u
+
+BIN="${1:?usage: ce-s1-battery.sh <antipythony-bin> [repo-root]}"
+ROOT="${2:-$(cd "$(dirname "$0")/.." && pwd)}"
+DIR="$ROOT/tests/ce-s1"
+export APX_INCLUDE="${APX_INCLUDE:-$ROOT/include}"
+export LANG="${LANG:-C}"
+
+if command -v timeout >/dev/null 2>&1; then
+  TMO="timeout 90"
+else
+  TMO=""
+fi
+
+# leg|C-source-base|driver  (C-source/driver default to <leg> when empty).
+# Excluded, by classification:
+#   g12_rss.sh               heavy + darwin-only tool (/usr/bin/time -l)
+#   g12_payload_leak_check   heavy (N=20000 GC churn) — manual RSS lane
+#   pdc_validate_driver      needs pip-installed pydantic + real core
+#   pydantic_core_driver     probe-surface self-report, no committed pin
+#   mphase_truth_probe       truth-table probe, no pin (spawns subprocesses)
+#   callback/errtb/objproto/payload  no committed pin (cargo-side gates cover
+#                                    the equivalent shapes in tests/ce-examples)
+#   alias38_cpy_driver       CPython-arm reference runner (hardcoded /tmp path)
+LEGS="
+alias38|alias38|
+buffer|buffer|
+bufferslot|bufferslot|
+# gh #455: PyErr_SetObject instance fidelity + PyObject_Call __init__
+# dispatch (dual-arm pin: antipythony == CPython 3.14.7 byte-exact).
+ceexc|ceexc|
+capsule|capsule|
+containers|containers|
+g2_mutex|g2_mutex_stress|
+# gh #453 integration fix: g1's driver imports g3_doubleconv's .so, so the
+# build-ext leg for g3 MUST run before g1 (integration leaf 10 caught the
+# alphabetical-ordering defect; g1 passes in isolation both ways).
+g3_doubleconv|g3_doubleconv|
+g1_vectorcall|g1_vectorcall|
+g4_bounds|g4_bounds|
+g5_sharedhandle|g5_sharedhandle|
+g6_dynexc|g6_dynexc|
+g7_errstate|g7_errstate|
+g7_init_stale|g7_init_stale|
+g8_frame_rows|g8_frame_rows|
+g9_excidentity|g9_excidentity|
+g10_tp_new|g10_tp_new|
+g11_nullargs|g11_nullargs|
+i47_nargsoffset|i47_nargsoffset|
+longgc|longgc|
+methodmem|methodmem|
+nd|nd|
+pydantic_diff|pydantic_diff|
+t5efh|t5efh|
+t5frame|t5frame|
+t5mddict|t5mddict|
+t5r4w1|t5r4w1|
+t5r4w2|t5r4w2|
+t5r4w3|t5r4w3|
+t5r4w4|t5r4w4|
+t5small|t5small|
+t5thread|t5thread|
+weakdict|weakdict|
+"
+[ -n "${CE_S1_LEGS:-}" ] && LEGS=$(for l in $CE_S1_LEGS; do echo "$l||"; done)
+
+# leg|reason. gh #462 legs (g10_tp_new, weakdict) are FIXED on the campaign
+# tip (merged a27e2479) - removed from the known-red table so they BLOCK now.
+# gh #465 disposition pass (leaf sl-465tri, 2026-12-17): every leg below was
+# A/B'd — live CPython 3.14.7 twin compile vs the committed pin (pins ALL
+# byte-exact vs the live oracle => zero stale pins) and the antipythony arm.
+# t5r4w1 was compile-drift ONLY in the C source (PyErr_Print is a
+# function-like macro in apx_python.h post fa6093c7) — fixed in place with
+# an #ifndef guard, leg now PASSES and left the table. The remaining 10 are
+# triaged LIVE-BUGS with repro evidence in .scratch/465/*-issue-draft.md
+# (attached to gh #465); the crash/hang cluster (longgc, t5r4w2, t5r4w3,
+# t5small) shares the dict/error-state corruption family reproduced
+# standalone in .scratch/465/minigc.c.
+known_red_reason() {
+  case "$1" in
+    capsule)        echo "gh465 LIVE-BUG: PyCapsule subclass/weakref/type-name faces drifted vs documented posture (crates/ap-run/src/capsules.rs:14-16); draft capsule-issue-draft.md"; return 0;;
+    containers)     echo "gh465 LIVE-BUG: uncleared-error leak turns one unhashable dict_contains row into SystemError + R1 refcount row; draft containers-issue-draft.md"; return 0;;
+    g6_dynexc)      echo "gh465 LIVE-BUG: exception-class roundtrip identity False on BOTH shapes vs pin True (state.rs is_exception_class arm not holding post-gh93 heaptype); draft g6_dynexc-issue-draft.md"; return 0;;
+    longgc)         echo "gh465 LIVE-BUG: PyLong_Export(str) wedges + PySequence_DelItem(oob) SIGSEGV (minigc.c repro); draft longgc-issue-draft.md"; return 0;;
+    pydantic_diff)  echo "gh465 LIVE-BUG: ce-face type-name rows answer 'object' (same cluster as capsule P8) + M11/U5/X-rows; NOT stale (#445/#467-era hint disproven: live twin == pin); draft pydantic_diff-issue-draft.md"; return 0;;
+    t5efh)          echo "gh465 LOST-FIX: PyLong_FromString export dropped from ap-ce between 87692c68 and tip (8af9b9f7 lineage) — import fails; restore per draft t5efh-issue-draft.md"; return 0;;
+    t5mddict)       echo "gh465 LIVE-BUG: M1 manageddict stable=0 (dict block identity unstable); draft t5mddict-issue-draft.md"; return 0;;
+    t5r4w2)         echo "gh465 LIVE-BUG: probe2 HANGs at PyMapping_Keys on a plain dict (minigc repro); draft t5r4w2-issue-draft.md"; return 0;;
+    t5r4w3)         echo "gh465 LIVE-BUG: probe5 SIGSEGV at PySequence_DelItem (minigc repro, gh420 list-block family); draft t5r4w3-issue-draft.md"; return 0;;
+    t5small)        echo "gh465 LIVE-BUG: tokens stable=0/none-is-macro=0 + probe_objcore SystemError '_PyType_Lookup: object has no type dict'; draft t5small-issue-draft.md"; return 0;;
+  esac
+  return 1
+}
+
+pass=0; fail=0; known=0; failed=""
+for entry in $LEGS; do
+  leg="${entry%%|*}"
+  rest="${entry#*|}"; csrc="${rest%%|*}"
+  drv="${entry##*|}"
+  [ -z "$csrc" ] && csrc="$leg"
+  [ -z "$drv" ] && drv="${leg}_driver.py"
+  [ -f "$DIR/$csrc.c" ] || { echo "SKIP $leg (no $csrc.c)"; continue; }
+  [ -f "$DIR/$drv" ]     || { echo "SKIP $leg (no $drv)"; continue; }
+
+  pin="$DIR/expected/${leg}_antipythony_stdout.txt"
+  if [ -f "$pin" ]; then
+    # Antipythony-era pins (recorded incl. error-print rows): compare MERGED
+    # stream, matching the cargo twin gates (e.g. weakdict's PyErr_PrintEx
+    # rows land on CPython-correct stderr post gh #462).
+    stream=merged
+  else
+    pin="$DIR/expected/${leg}_cpython314_stdout.txt"
+    stream=stdout   # oracle pins are strict stdout captures; stderr drift stays visible on failure only
+  fi
+  # Per-leg override: the weakdict CPython pin was recorded with the
+  # error-print rows inline (merged stream, matching the driver's 2>&1
+  # capture and the cargo twin gate build_ext_weakdict_tier_...).
+  case "$leg" in
+    weakdict) stream=merged;;
+  esac
+  if [ ! -f "$pin" ]; then
+    echo "SKIP $leg (no committed pin)"; continue
+  fi
+
+  reason="$(known_red_reason "$leg" 2>/dev/null)" || reason=""
+  enforce=1; [ -n "$reason" ] && [ -z "${CE_S1_ENFORCE_ALL:-}" ] && enforce=0
+
+  status=PASS
+  if ! "$BIN" build-ext "$DIR/$csrc.c" -o "$DIR/lib${csrc}.so" >/dev/null 2>"$DIR/.battery-build-err.txt"; then
+    status="FAIL(build-ext)"; sed 's/^/    /' "$DIR/.battery-build-err.txt"
+  else
+    # one run: capture per the pin's stream posture (see the pin-selection
+    # block) + rc; rc!=0 (crash) always fails.
+    got_file="$(mktemp)"; rc_file="$(mktemp)"
+    if [ "$stream" = stdout ]; then
+      ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>"$DIR/.battery-stderr.txt" ) ; echo $? > "$rc_file"
+    else
+      # merged-stream pin posture: error rows (PyErr_PrintEx) land on stderr;
+      # the cargo twin gates compare the merged stream too. rc still gates
+      # crashes; stderr-only drift fails the diff against the recorded pin.
+      ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>&1 ) ; echo $? > "$rc_file"
+    fi
+    rc="$(cat "$rc_file")"
+    if [ "$rc" -ne 0 ]; then
+      status="FAIL(rc=$rc)"
+      diff -u "$pin" "$got_file" | head -20 | sed 's/^/    /'
+    elif ! diff -q "$pin" "$got_file" >/dev/null; then
+      status="FAIL(diverges $(basename "$pin"))"
+      diff -u "$pin" "$got_file" | head -30 | sed 's/^/    /'
+    fi
+    rm -f "$got_file" "$rc_file"
+  fi
+
+  if [ "$status" = PASS ]; then
+    echo "PASS $leg"; pass=$((pass+1))
+  elif [ "$enforce" = 0 ]; then
+    echo "EXPECTED-RED $leg [$status] — $reason"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      if [ "$known" -eq 0 ]; then
+        { echo "### ce-s1 expected-red legs (gh #453 wiring; gh #462 fix in flight, other legs untriaged)";
+          echo "| leg | status | reason |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+      fi
+      echo "| ${leg} | ${status} | ${reason} |" >> "$GITHUB_STEP_SUMMARY"
+    fi
+    known=$((known+1))
+  else
+    echo "FAIL $leg [$status]${reason:+ — $reason}"
+    fail=$((fail+1)); failed="$failed $leg"
+  fi
+done
+rm -f "$DIR/.battery-build-err.txt" "$DIR/.battery-stderr.txt"
+
+echo "----"
+echo "ce-s1 battery: $pass passed, $fail failed, $known expected-red${failed:+ — blocking failures:$failed}"
+[ "$fail" -eq 0 ]

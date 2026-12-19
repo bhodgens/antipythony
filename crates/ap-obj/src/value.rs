@@ -211,6 +211,15 @@ impl Value {
             // Dynamic objects report through PyObject (function, module,
             // range, generator, the exception CLASS NAME, ...). Static
             // callers that need a static string use the fallback.
+            // gh #483: array instances report their tp_name (CPython error
+            // texts "'array.array' object is not iterable", the
+            // not-supported-between dialects). The literal keeps the
+            // &'static str signature.
+            Value::Obj(o)
+                if o.kind == crate::object::ObjKind::Opaque && o.name == "array.array" =>
+            {
+                "array.array"
+            }
             Value::Obj(o) => obj_static_type_name(o.kind),
         }
     }

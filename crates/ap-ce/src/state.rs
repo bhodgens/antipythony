@@ -12,6 +12,8 @@ use ap_obj::int::{Gc, Int};
 use ap_obj::object::PyObject;
 use ap_obj::value::Value;
 
+use crate::numpy_image;
+
 /// What the handle fronts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CeKind {
@@ -535,10 +537,19 @@ pub fn publish_mint_snapshot(trace: bool) {
     let base = numpy_image_base();
     if base > 0x10000 {
         // The identity statics (always the first classification candidates).
-        v.push((base + 0x2f5218, "LONG_Descr_static"));
-        v.push((base + 0x2f9828, "PyLongArrType_Type_static"));
-        v.push((base + 0x302468, "PyArrayDTypeMeta_Type_static"));
-        v.push((base + 0x301510, "ArrayDescr_TypeFull_static"));
+        v.push((base + (numpy_image::long_descr()), "LONG_Descr_static"));
+        v.push((
+            base + (numpy_image::pylong_arrtype()),
+            "PyLongArrType_Type_static",
+        ));
+        v.push((
+            base + (numpy_image::dtype_meta_type()),
+            "PyArrayDTypeMeta_Type_static",
+        ));
+        v.push((
+            base + (numpy_image::descr_type_full()),
+            "ArrayDescr_TypeFull_static",
+        ));
         // The walk shells (our process-lifetime blocks the repair faces wire).
         let (walk_meta, walk_slots) = numpy_walk_shells();
         if walk_meta > 0x10000 {
@@ -582,7 +593,7 @@ pub fn publish_mint_snapshot(trace: bool) {
     // The walk-band descr statics the repair faces maintain (0x2f5a10 band).
     if base > 0x10000 {
         for k in 0..24usize {
-            let cell = base + 0x2f5a10 + k * 0x8;
+            let cell = base + (numpy_image::cell_lo()) + k * 0x8;
             // SAFETY: the cell table is inside numpy's mapped image (the
             // same words repair_all_numpy_descr_blocks reads every event).
             let target = unsafe { std::ptr::read_unaligned(cell as *const usize) };
@@ -592,7 +603,7 @@ pub fn publish_mint_snapshot(trace: bool) {
         }
         // The live [LONG_Descr+0x3c8] block: the prime suspect the R30 doc
         // names. Whatever it points at RIGHT NOW is one snapshot entry.
-        let ld = base + 0x2f5218;
+        let ld = base + (numpy_image::long_descr());
         let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
         if blk > 0x10000 {
             v.push((blk, "live_ld_c8_block"));
@@ -779,9 +790,9 @@ pub fn wire_dtypemeta_static_tail(block: usize) {
     {
         let b = numpy_image_base();
         if b > 0x10000
-            && singleton >= b + 0x2f5a10
-            && singleton <= b + 0x2f5ad0
-            && (singleton - (b + 0x2f5a10)) % 8 == 0
+            && singleton >= b + (numpy_image::cell_lo())
+            && singleton <= b + (numpy_image::band_hi())
+            && (singleton - (b + (numpy_image::cell_lo()))) % 8 == 0
         {
             if std::env::var_os("APX_CE_TRACE").is_some() {
                 eprintln!(
@@ -867,19 +878,20 @@ pub fn wire_dtypemeta_static_tail(block: usize) {
         // overlap case write the SHARED walk_meta shell ONLY when the live
         // word is a dead-end — same posture as the fallback arm — and
         // otherwise leave numpy's own word alone.
-        let band_lo = crate::state::numpy_image_base().wrapping_add(0x2f4ec8);
-        let band_hi = crate::state::numpy_image_base().wrapping_add(0x2f5ad0);
+        let band_lo = crate::state::numpy_image_base().wrapping_add((numpy_image::band_lo()));
+        let band_hi = crate::state::numpy_image_base().wrapping_add((numpy_image::band_hi()));
         let tail_addr = singleton + 0x3c8;
         let base_known = crate::state::numpy_image_base() > 0x10000;
         let in_band = base_known && tail_addr >= band_lo && tail_addr < band_hi;
         if in_band {
             let (walk_meta, _) = crate::state::numpy_walk_shells();
             let cur = unsafe { std::ptr::read_unaligned(tail_addr as *const usize) };
-            let descr_type_full = crate::state::numpy_image_base() + 0x301510;
+            let descr_type_full =
+                crate::state::numpy_image_base() + (numpy_image::descr_type_full());
             let dead_end = walk_meta > 0x10000
                 && (cur == 0
                     || cur == descr_type_full
-                    || cur == crate::state::numpy_image_base() + 0x2ffd78);
+                    || cur == crate::state::numpy_image_base() + (numpy_image::pylong_slots()));
             if dead_end {
                 unsafe {
                     std::ptr::write_unaligned(tail_addr as *mut u64, walk_meta as u64);
@@ -950,9 +962,9 @@ pub fn wire_numpy_static_descr_tails() {
     if bulk_allowed {
         if let Some(&base) = numpy_image_base_cell().get() {
             if base > 0x10000 && base & 0xfff == 0 {
-                let proto = base + 0x302080;
+                let proto = base + (numpy_image::wrap_proto());
                 let cur = unsafe { std::ptr::read_unaligned(proto as *const usize) };
-                let discover = base + 0xd1038;
+                let discover = base + (numpy_image::discover());
                 if cur == 0x50000c0000000 && discover > 0x10000 {
                     unsafe {
                         std::ptr::write_unaligned(proto as *mut u64, discover as u64);
@@ -979,9 +991,9 @@ pub fn wire_numpy_static_descr_tails() {
                 // word is exactly the R21-observed bad pattern
                 // (base+0xd106f) — precise, idempotent, and it never
                 // touches a word real numpy already rewrote.
-                let proto80 = base + 0x302080 + 0x80;
+                let proto80 = base + (numpy_image::wrap_proto()) + 0x80;
                 let cur80 = unsafe { std::ptr::read_unaligned(proto80 as *const usize) };
-                let slots_ptr = base + 0x2ffd78;
+                let slots_ptr = base + (numpy_image::pylong_slots());
                 // R22 DIAGNOSTIC: always report the live word + neighbors so
                 // the gate can be keyed to the REAL observed pattern.
                 if std::env::var_os("APX_CE_TRACE").is_some() {
@@ -989,7 +1001,7 @@ pub fn wire_numpy_static_descr_tails() {
                     let p7c = unsafe { std::ptr::read_unaligned((proto80 - 4) as *const usize) };
                     eprintln!(
                         "[descr-wire] proto80 diag: base={base:#x} proto+0x80={proto80:#x} cur80={cur80:#x} next={n80:#x} [0x7c..]={p7c:#x} slots={slots_ptr:#x} expect={:#x}",
-                        base + 0xd106f
+                        base + numpy_image::discover() + 0x37
                     );
                 }
                 // t5-scalar R22 — THE DEAD GATE, REPLACED. The WIP's
@@ -1031,8 +1043,10 @@ pub fn wire_numpy_static_descr_tails() {
         s > 0x10000 && (s & 0xfff) == 0x218 && s & 0xffff000000000000 == 0
     }) {
         let s = unsafe { std::ptr::read_unaligned((*long_static + 0x3a8) as *const usize) };
-        let base = s - 0x2f5218;
-        let cache = unsafe { std::ptr::read_unaligned((base + 0x32c9c8) as *const usize) };
+        let base = s - (numpy_image::long_descr());
+        let cache = unsafe {
+            std::ptr::read_unaligned((base + (numpy_image::common_cache())) as *const usize)
+        };
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!(
                 "[descr-wire] base={base:#x} __common cache={cache:#x} readable={}",
@@ -1102,8 +1116,8 @@ pub fn wire_numpy_static_descr_tails() {
             eprintln!("[descr-wire] R12 lookup meta={int64_meta:#x} singleton={singleton:#x}");
         }
         if singleton > 0x10000 && singleton & 0x7 == 0 && singleton & 0xffff000000000000 == 0 {
-            let base = singleton - 0x2f5218;
-            let cache_addr = base + 0x32c9c8;
+            let base = singleton - (numpy_image::long_descr());
+            let cache_addr = base + (numpy_image::common_cache());
             // SAFETY: cache_addr is inside numpy's mapped __common (the
             // zero-fill section dyld mapped writable); the read is
             // read_unaligned-gated, the write is the same u64 store
@@ -1192,7 +1206,7 @@ pub fn wire_numpy_static_descr_tails() {
         anchor_base = numpy_image_base();
     }
     if anchor_base > 0x10000 {
-        let ld = anchor_base + 0x2f5218;
+        let ld = anchor_base + (numpy_image::long_descr());
         // t5-scalar R14 GROUND TRUTH (live memory reads at the PyInit bp
         // stop, 3 runs): with the Int64-lookup arm's R13-gated
         // self-singleton store live, +0x3a8 = self but +0x3c8 = 0x0 — the
@@ -1369,13 +1383,10 @@ pub fn wire_numpy_walk_band_tails() {
     // of them (0x2f5a58..0x2f5a80 hold wrapped metas LATER in the walk —
     // pre-wrap they read 0 +8 -> crash at +0; those cells are ALSO
     // walked, so all 24 get the +0x8 wire).
-    const WALK_CELLS: [usize; 24] = [
-        0x2f5a10, 0x2f5a18, 0x2f5a20, 0x2f5a28, 0x2f5a30, 0x2f5a38, 0x2f5a40, 0x2f5a48, 0x2f5a50,
-        0x2f5a58, 0x2f5a60, 0x2f5a68, 0x2f5a70, 0x2f5a78, 0x2f5a80, 0x2f5a88, 0x2f5a90, 0x2f5a98,
-        0x2f5aa0, 0x2f5aa8, 0x2f5ab0, 0x2f5ab8, 0x2f5ac0, 0x2f5ac8,
-    ];
-    let proto = base + 0x302080;
-    let descr_type_full = base + 0x301510;
+    // gh #448: table LO derived per-image (2.4.6 shifted +8), stride 8.
+    let walk_cell_lo = numpy_image::cell_lo();
+    let proto = base + numpy_image::wrap_proto();
+    let descr_type_full = base + numpy_image::descr_type_full();
     // t5-scalar R15 second face (the +7428 walk): the walk dereferences
     // [descr+0x8]->[+0x3c8]->[+0x1a8]. A descr whose +0x8 still holds the
     // file value (&PyArrayDescr_TypeFull) dead-ends: type_full+0x3c8 = 0
@@ -1415,7 +1426,8 @@ pub fn wire_numpy_walk_band_tails() {
     unsafe {
         std::ptr::write_unaligned((proto + 0x1a8) as *mut u64, 0u64);
     }
-    for off in WALK_CELLS {
+    for k in 0..24usize {
+        let off = walk_cell_lo + k * 8;
         let cell = base + off;
         let ptr = unsafe { std::ptr::read_unaligned(cell as *const usize) };
         // The cell must hold an image-internal static pointer (pre-wrap
@@ -1447,7 +1459,8 @@ pub fn wire_numpy_walk_band_tails() {
         // the descr band 0x2f4ec8..0x2f5920 PLUS the cell table
         // 0x2f5a10..0x2f5ad0 (plus everything between).
         let tail_addr = ptr + 0x3c8;
-        let forbidden = tail_addr >= base + 0x2f4ec8 && tail_addr < base + 0x2f5ad0;
+        let forbidden = tail_addr >= base + (numpy_image::band_lo())
+            && tail_addr < base + (numpy_image::band_hi());
         let cur = unsafe { std::ptr::read_unaligned(tail_addr as *const usize) };
         let cur_is_static = cur > base && cur < base + 0x400000;
         if !forbidden && (cur == 0 || cur_is_static) {
@@ -1494,8 +1507,8 @@ pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
     if base < 0x10000 || base & 0xfff != 0 {
         return false;
     }
-    let ld = base + 0x2f5218; // the LONG_Descr static (nm ground truth)
-                              // SAFETY: ld is inside numpy's mapped image; see the R22 repair note.
+    let ld = base + (numpy_image::long_descr()); // the LONG_Descr static (nm ground truth)
+                                                 // SAFETY: ld is inside numpy's mapped image; see the R22 repair note.
     let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
     if trace {
         eprintln!(
@@ -1511,7 +1524,13 @@ pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
     // Plausibility: the block is a malloc'd HEAP product (NOT in-image —
     // live ground truth: blk=0x8c5b0dc00 vs base=0x10b430000), so the gate
     // is only "positive, aligned, not a small int / tag word".
-    if blk <= 0x10000 || blk & 0x7 != 0 {
+    // gh #448 HARDENING: an immortal-TAG word (top byte 0x5: the
+    // 0x50000c0000000 static-immortal encoding) is NEVER a heap pointer —
+    // on the homebrew 2.4.6 image a stale-offset read handed exactly such
+    // a tag through this gate (aligned + out-of-image), and the later
+    // [tag+0x38] read SIGSEGV'd at 0x50000c0000038. Decline the tag class
+    // before any deref (the R44 pointer-shape-before-deref rule).
+    if blk <= 0x10000 || blk & 0x7 != 0 || (blk >> 56) == 0x5 || blk >= 0x1000000000000 {
         return false;
     }
     let w0 = unsafe { std::ptr::read_unaligned(blk as *const usize) };
@@ -1525,10 +1544,20 @@ pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
     // ground truth). Gate on the FAMILY: low-3-bits-tagged pointer whose
     // untagged value lands inside the discover fn's extent — never a
     // block real numpy filled with an aligned fn pointer or data.
-    let tagged = w0 & 0x7 == 0x7;
+    // gh #448 WIDENING (class B on the homebrew 2.4.6 image): the
+    // relocated label there is discover+0x37 = 0xd149b (low bits 0b011,
+    // NOT 0b111 like the venv's +0x1f/+0x2f/+0x37|0x7 family), so the
+    // old `& 0x7 == 0x7` exact-tag test SKIPPED it and Pack's blr
+    // transferred into the unaligned mid-function address (SIGBUS
+    // EXC_ARM_DA_ALIGN at discover+0x37). The sound gate is the WINDOW:
+    // any UNALIGNED word whose untagged base lies inside the discover
+    // fn's live-derived extent is a relocated mid-function label (an
+    // aligned fn pointer is never blr'd-faulting and stays untouched).
+    let tagged = w0 & 0x7 != 0;
     let untagged = w0 & !0x7usize;
-    let entry = base + 0xd1038;
-    let in_discover = untagged >= entry && untagged < entry + 0x78;
+    let entry = base + (numpy_image::discover());
+    let extent = numpy_image::discover_extent();
+    let in_discover = untagged >= entry && untagged < entry + extent;
     // t5-scalar R37 — THE ALIGNED MID-PROLOGUE VARIANT (this round's decode,
     // machine-grounded 3/3): the live shell word0 at the crash is base+0xd1040 —
     // the discover entry +8, ALIGNED, so the tagged-gate above SKIPS it. numpy's
@@ -1539,7 +1568,7 @@ pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
     // the mint, SIGBUS (the R30/R37 ground truth exactly). Repair the family
     // member too: any word strictly inside (entry, entry+0x78] that is not the
     // entry itself is a mid-prologue/mid-function label — rewrite to the entry.
-    let mid_entry = untagged > entry && untagged < entry + 0x78;
+    let mid_entry = untagged > entry && untagged < entry + extent;
     if !(tagged && in_discover) && !mid_entry {
         return false;
     }
@@ -1556,7 +1585,7 @@ pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
     // (the same store the walk shells' R16 seed performs). Exact-word-free:
     // only written right after OUR word0 repair, so a block numpy rewrote
     // concurrently is never touched.
-    let slots_static = base + 0x2ffd78;
+    let slots_static = base + (numpy_image::pylong_slots());
     let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
     if setitem > 0x10000 && setitem & 0x7 == 0 {
         // SAFETY: blk+0x30 is inside the same heap block the word0 store
@@ -1591,15 +1620,14 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
     }
     // The same 0x78-strided band cell table the walk-band uses
     // (set_typeinfo order; see the walk-band wire's WALK_CELLS note).
-    const REPAIR_CELLS: [usize; 24] = [
-        0x2f5a10, 0x2f5a18, 0x2f5a20, 0x2f5a28, 0x2f5a30, 0x2f5a38, 0x2f5a40, 0x2f5a48, 0x2f5a50,
-        0x2f5a58, 0x2f5a60, 0x2f5a68, 0x2f5a70, 0x2f5a78, 0x2f5a80, 0x2f5a88, 0x2f5a90, 0x2f5a98,
-        0x2f5aa0, 0x2f5aa8, 0x2f5ab0, 0x2f5ab8, 0x2f5ac0, 0x2f5ac8,
-    ];
-    let bad = base + 0xd106f;
-    let entry = base + 0xd1038;
+    // gh #448: the table LO is derived per-image (2.4.6 shifted +8); the 24
+    // cells are stride-8 from it on every known image.
+    let cell_lo = numpy_image::cell_lo();
+    let entry = base + numpy_image::discover();
+    let extent = numpy_image::discover_extent();
     let mut n = 0usize;
-    for off in REPAIR_CELLS {
+    for k in 0..24usize {
+        let off = cell_lo + k * 8;
         // SAFETY: the cell table is numpy's mapped __DATA_CONST band; each
         // read is gated to a plausible image-internal pointer before the
         // deref chain continues.
@@ -1609,17 +1637,22 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
             continue;
         }
         let blk = unsafe { std::ptr::read_unaligned((descr + 0x3c8) as *const usize) };
-        if blk <= 0x10000 || blk & 0x7 != 0 {
+        // gh #448: immortal-tag class is never a heap block (see the LONG
+        // twin gate above) — decline before the w0 deref.
+        if blk <= 0x10000 || blk & 0x7 != 0 || (blk >> 56) == 0x5 || blk >= 0x1000000000000 {
             continue;
         }
         let w0 = unsafe { std::ptr::read_unaligned(blk as *const usize) };
         // t5-scalar R23: same FAMILY gate as the LONG face — any
         // discover|0x7-tagged mid-function label repairs to the aligned
         // entry (the R22 single-word d106f gate missed the d1057/d1067
-        // variants the live faults rotate through).
-        let tagged = w0 & 0x7 == 0x7;
+        // variants the live faults rotate through). gh #448: widened to
+        // ANY unaligned word inside the live-derived discover extent
+        // (the homebrew image's relocated label is +0x37, low bits 0b011
+        // — see the LONG twin gate above).
+        let tagged = w0 & 0x7 != 0;
         let untagged = w0 & !0x7usize;
-        let in_discover = untagged >= entry && untagged < entry + 0x78;
+        let in_discover = untagged >= entry && untagged < entry + extent;
         if tagged && in_discover {
             unsafe {
                 std::ptr::write_unaligned(blk as *mut u64, entry as u64);
@@ -1627,7 +1660,7 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
             // t5-scalar R39 — the +0x30 setitem seed (twin of the LONG
             // face's seed above): Pack's second hop reads [dt_slots+0x30]
             // off EVERY repaired band block.
-            let slots_static = base + 0x2ffd78;
+            let slots_static = base + (numpy_image::pylong_slots());
             let setitem =
                 unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
             if setitem > 0x10000 && setitem & 0x7 == 0 {
@@ -1666,11 +1699,20 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
 /// callers must gate on walk_meta > 0x10000.
 pub fn numpy_walk_shells() -> (usize, usize) {
     static SHELLS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    // gh #448: NEVER cache the (0,0) "base unknown" answer. The torch chain
+    // reaches this face before the numpy image base is anchored (the t3
+    // trace: every pre-PyInit call saw "walk shells unavailable"); the old
+    // get_or_init poisoned the singleton for the whole process, so the
+    // homebrew 2.4.6 run built NO shells and the wrap tails fell through
+    // to the raw prototype-copy posture (the blr-into-mid-label SIGBUS).
+    if let Some(s) = SHELLS.get() {
+        return *s;
+    }
+    let base = numpy_image_base();
+    if base < 0x10000 || base & 0xfff != 0 {
+        return (0, 0);
+    }
     let shells = *SHELLS.get_or_init(|| {
-        let base = numpy_image_base();
-        if base < 0x10000 || base & 0xfff != 0 {
-            return (0, 0);
-        }
         // SAFETY: alloc_zeroed with a constant well-formed layout; the
         // blocks are deliberately leaked (numpy's own statics live for
         // the process too — these are their heap twins).
@@ -1683,8 +1725,8 @@ pub fn numpy_walk_shells() -> (usize, usize) {
         if walk_meta <= 0x10000 || walk_slots <= 0x10000 {
             return (0, 0);
         }
-        let discover = base + 0xd1038;
-        let _descr_type_full = base + 0x301510; // retained: other arms use the constant's twin at fn scopes
+        let discover = base + (numpy_image::discover());
+        let _descr_type_full = base + (numpy_image::descr_type_full()); // retained: other arms use the constant's twin at fn scopes
         unsafe {
             std::ptr::write_unaligned(walk_slots as *mut u64, discover as u64);
             std::ptr::write_unaligned((walk_meta + 0x0) as *mut u64, discover as u64);
@@ -1704,14 +1746,14 @@ pub fn numpy_walk_shells() -> (usize, usize) {
             // priced-path ruling.
             std::ptr::write_unaligned(
                 (walk_meta + 0x8) as *mut u64,
-                (base + 0x302468) as u64,
+                (base + (numpy_image::dtype_meta_type())) as u64,
             );
             std::ptr::write_unaligned((walk_meta + 0x3c8) as *mut u64, walk_slots as u64);
             // Pack's second hop: slots[0x30] = setitem. Seed it from the
             // real _pylongdtype_slots static so a non-blr slot reader sees
             // numpy's own fn pointer (the R13 ground truth: Pack transfers
             // through slots[0] discover and slots[0x30] setitem).
-            let slots_static = base + 0x2ffd78;
+            let slots_static = base + (numpy_image::pylong_slots());
             let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
             if setitem > 0x10000 && setitem & 0x7 == 0 {
                 std::ptr::write_unaligned((walk_meta + 0x30) as *mut u64, setitem as u64);
@@ -1723,7 +1765,7 @@ pub fn numpy_walk_shells() -> (usize, usize) {
             // x8 = [x25+0x3a8] = 0 when x25 = our shell → NULL+0x28 fault).
             // Give the shell a REAL singleton: the LONG static (the same
             // canonical singleton real CPython's int64 dtype answers).
-            std::ptr::write_unaligned((walk_meta + 0x3a8) as *mut u64, (base + 0x2f5218) as u64);
+            std::ptr::write_unaligned((walk_meta + 0x3a8) as *mut u64, (base + (numpy_image::long_descr())) as u64);
         }
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!(
@@ -1780,7 +1822,7 @@ pub fn numpy_walk_shells() -> (usize, usize) {
         // [+8]->[+0x3c8]->[+0x1a8], R15 ground truth). The static itself
         // is a REAL dtypemeta static in numpy's image — the base-chain
         // identity is numpy's own memory, never a minted word.
-        let meta_static = numpy_image_base() + 0x302468;
+        let meta_static = numpy_image_base() + (numpy_image::dtype_meta_type());
         if meta_static > 0x10000
             && unsafe { std::ptr::read_unaligned((shells.0 + 0x100) as *const usize) }
                 != meta_static
@@ -1836,7 +1878,7 @@ pub fn anchor_numpy_common_cache_early(base: usize, trace: bool) {
         return;
     }
     set_numpy_image_base(base);
-    let cache_addr = base + 0x32c9c8;
+    let cache_addr = base + (numpy_image::common_cache());
     // SAFETY: cache_addr is inside the numpy image's mapped zero-fill
     // __common section (writable per the Mach-O section flags); the read
     // is read_unaligned-gated, the write is the same u64 store numpy's
@@ -1888,7 +1930,7 @@ pub fn anchor_numpy_common_cache(static_ptr: usize, file_off: usize, trace: bool
     if base == 0 || base & 0xfff != 0 {
         return;
     }
-    let cache_addr = base + 0x32c9c8;
+    let cache_addr = base + (numpy_image::common_cache());
     // SAFETY: cache_addr is inside numpy's mapped zero-fill __common
     // section; the read is read_unaligned-gated, the write is the same
     // u64 store numpy's own PyDict_New path performs.
@@ -1913,7 +1955,7 @@ pub fn anchor_numpy_common_cache(static_ptr: usize, file_off: usize, trace: bool
     // Wire the LONG_Descr static tail from the callable's meta word: the
     // wrap's Py_SET_TYPE put the Int64 DTypeMeta at [static+0x8] on our
     // image. LONG_Descr = base+0x2f5218.
-    let long_descr = base + 0x2f5218;
+    let long_descr = base + (numpy_image::long_descr());
     let meta = unsafe { std::ptr::read_unaligned((static_ptr + 0x8) as *const usize) };
     if meta > 0x10000 && meta & 0x7 == 0 && meta & 0xffff000000000000 != 0 {
         if trace {
@@ -1968,8 +2010,8 @@ pub fn anchor_numpy_common_cache_from_singleton(singleton: usize, trace: bool) {
         }
         return;
     }
-    let base = singleton - 0x2f5218;
-    let cache_addr = base + 0x32c9c8;
+    let base = singleton - (numpy_image::long_descr());
+    let cache_addr = base + (numpy_image::common_cache());
     // SAFETY: cache_addr is inside numpy's mapped zero-fill __common
     // section; read is gated, write is the same store numpy performs.
     let cur = unsafe { std::ptr::read_unaligned(cache_addr as *const usize) };
@@ -2931,6 +2973,26 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // Int64DType class round-trips through this arm).
                     note_type_token(h as usize);
                     note_minted_tag(h as usize, "type_token");
+                    // gh #455 FACE 2: park the ORIGINAL class Value under the
+                    // block address. to_value's foreign-type arm then
+                    // round-trips the REAL runtime class (not a fresh same-
+                    // named mint), so a shim's PyObject_Call on a Python-
+                    // defined EXCEPTION class reaches call_value's UserClass
+                    // arm and classes::instantiate — which dispatches the
+                    // user __init__ (the raiseprobe7b gap: C couldn't even
+                    // build the error object to raise). Identity economy:
+                    // the block, the Value, and the class C holds are one
+                    // object. SCOPED to exception classes: non-exception
+                    // no-spec classes keep the pre-fix token face byte-for-
+                    // byte (parking EVERY class Value would also flip
+                    // is_foreign_type_class_value and hijack the t5 foreign-
+                    // class __value__ ctor arm for plain Python classes).
+                    if is_exception_class {
+                        block_class_values()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(h as usize, Value::Obj(o.clone()));
+                    }
                     h
                 }
             }
@@ -3297,6 +3359,12 @@ pub struct ErrState {
     pub set: bool,
     pub class: String,
     pub msg: String,
+    /// gh #455 FACE 1: the ORIGINAL exception instance parked by a
+    /// PyErr_SetObject-style raise (class, message stay as the string
+    /// projection for every existing consumer). err_take_instance MOVES
+    /// this out; any plain err_set/errtb_set raise clears it, so a
+    /// string-shaped error can never inherit a stale instance.
+    pub instance: Option<ap_obj::value::Value>,
 }
 
 thread_local! {
@@ -3318,7 +3386,24 @@ pub fn err_set(class: &str, msg: impl Into<String>) {
             set: true,
             class: class.to_string(),
             msg: m,
+            // gh #455 FACE 1: a string-shaped raise has NO instance — any
+            // previously parked one is stale by construction here.
+            instance: None,
         };
+    });
+}
+
+/// gh #455 FACE 1: park the ORIGINAL exception instance on the S0 machine
+/// (call AFTER err_set — the pair class/msg stays the string projection so
+/// every existing err_take consumer is byte-identical). A plain err_set
+/// clears the field, so only an instance-carrying raise (PyErr_SetObject /
+/// SetRaisedException / errtb_set_instance) reaches the bridge.
+pub fn err_park_instance(v: &ap_obj::value::Value) {
+    ERR.with(|e| {
+        let mut b = e.borrow_mut();
+        if b.set {
+            b.instance = Some(v.clone());
+        }
     });
 }
 
@@ -3327,7 +3412,32 @@ pub fn err_take() -> Option<(String, String)> {
         let mut b = e.borrow_mut();
         if b.set {
             b.set = false;
+            // The instance rides the FULL take (err_take_full); the pair
+            // face drops it — a consumer that only reads (class, msg)
+            // must not strand a parked instance for the next raise.
+            let _ = b.instance.take();
             Some((std::mem::take(&mut b.class), std::mem::take(&mut b.msg)))
+        } else {
+            None
+        }
+    })
+}
+
+/// gh #455 FACE 1: take (class, msg, Option<original instance>) from the
+/// S0 machine. The ap-run bridge's raise paths use THIS so a
+/// PyErr_SetObject(instance) from a C extension arrives at `except` as the
+/// SAME object (attrs, identity, attached methods), while every string-only
+/// error keeps the (class, msg) shape it always had.
+pub fn err_take_full() -> Option<(String, String, Option<ap_obj::value::Value>)> {
+    ERR.with(|e| {
+        let mut b = e.borrow_mut();
+        if b.set {
+            b.set = false;
+            Some((
+                std::mem::take(&mut b.class),
+                std::mem::take(&mut b.msg),
+                b.instance.take(),
+            ))
         } else {
             None
         }

@@ -77,11 +77,71 @@ static PyType_Slot subst_slots[] = {
 };
 static PyType_Spec subst_spec = {"g10new.Subst", sizeof(G10Obj), 0, 0};
 
+/* gh #462/#453: the cached-instance shape (g10_tp_new variant B): tp_new
+   returns a PyType_GenericAlloc'd singleton, so repeated calls must answer
+   the SAME object (identity) with tp_init running each call. basicsize 0 —
+   a plain Python-visible class (the ce_bridge G10 adoption arm). */
+static PyObject *g_cached = 0;
+static long g_cached_inits = 0;
+#ifdef APX_CPYTHON_BUILD
+static PyObject *Cached_new(PyTypeObject *cls, PyObject *args, PyObject *kwds) {
+    (void)args;
+    (void)kwds;
+    if (!g_cached) {
+        g_cached = PyType_GenericAlloc(cls, 0);
+        if (!g_cached) return 0;
+    }
+    Py_INCREF(g_cached);
+    return g_cached;
+}
+static int Cached_init(PyObject *self, PyObject *args, PyObject *kwds) {
+    (void)self;
+    (void)args;
+    (void)kwds;
+    g_cached_inits++;
+    return 0;
+}
+#else
+static PyObject *Cached_new(PyObject *cls, PyObject *args) {
+    (void)args;
+    if (!g_cached) {
+        g_cached = PyType_GenericAlloc(cls, 0);
+        if (!g_cached) return 0;
+    }
+    Py_IncRef(g_cached);
+    return g_cached;
+}
+static int Cached_init(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    g_cached_inits++;
+    return 0;
+}
+#endif
+
+static PyType_Slot cached_slots[] = {
+    {Py_tp_new, Cached_new},
+    {Py_tp_init, Cached_init},
+    {0, 0},
+};
+static PyType_Spec cached_spec = {"g10new.Cached", 0, 0, 0};
+
+static PyObject *cached_inits(PyObject *s, PyObject *a) {
+    (void)s;
+    (void)a;
+    return PyLong_FromLong((long)g_cached_inits);
+}
+
+static PyMethodDef g10new_methods[] = {
+    {"cached_inits", cached_inits, 1, "number of Cached tp_init calls"},
+    {0, 0, 0, 0},
+};
+
 static PyModuleDef g10new_module = {
     "g10new",
     "G10 tp_new return-honored proof",
     -1,
-    0,
+    g10new_methods,
 };
 
 static PyObject *g10new_init(void) {
@@ -89,6 +149,7 @@ static PyObject *g10new_init(void) {
     if (!m) return 0;
     if (PyType_FromSpec(&noneret_spec, noneret_slots) < 0) return 0;
     if (PyType_FromSpec(&subst_spec, subst_slots) < 0) return 0;
+    if (PyType_FromSpec(&cached_spec, cached_slots) < 0) return 0;
     return m;
 }
 

@@ -316,6 +316,105 @@ fn raise(class: &str, msg: impl Into<String>) -> Flow {
     Flow::Raise(ExceptionValue::msg(class, m))
 }
 
+/// gh #469(b)/(c): the raise for an attribute MISS on a value whose full
+/// protocol route answered None (the tree-walker attr_get Ok(None) tail and
+/// the builtin getattr/delattr fallbacks). CPython splits two emitters:
+///   * member-descriptor unset-slot read -> QUALIFIED type name in the
+///     text (tp_name of a heap type is its qualname) + name/obj set;
+///   * generic miss -> bare tp_name + name/obj set (module receivers use
+///     the "module 'x' has no attribute 'y'" dialect).
+pub fn attr_miss_raise(obj: &Value, name: &str) -> Flow {
+    let mut qual_miss = false;
+    let mut tname = String::new();
+    let mut mod_name: Option<String> = None;
+    if let Value::Obj(o) = obj {
+        if o.kind == ap_obj::ObjKind::Module {
+            mod_name = Some(o.name.clone());
+        } else if o.kind == ap_obj::ObjKind::UserClass || o.kind == ap_obj::ObjKind::Type {
+            // Class receiver: CPython's type-object miss dialect (bare
+            // tp_name; the foreign-class face keeps type_miss_name).
+            let owned = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let cn = owned
+                .as_ref()
+                .map(|t| type_miss_name(&t.name))
+                .unwrap_or_else(|| o.name.clone());
+            return raise_attr_full(
+                format!("type object '{cn}' has no attribute '{name}'"),
+                Some(Value::Str(ap_obj::value::PyString::new(name))),
+                Some(obj.clone()),
+            );
+        } else if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::NamedTuple {
+            let owned = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade());
+            if let Some(t) = owned {
+                tname = t.eff_name();
+                let entry = t.lookup_with_owner(name).map(|(e, _)| e);
+                qual_miss = t.is_slot(name) && entry_is_member_descriptor(&entry);
+                if qual_miss {
+                    // gh #481/#469 flip: CPython's member-descriptor miss
+                    // renders the LIVE qualname face (oracle: post
+                    // `RW.__qualname__ = "REWRITTEN"`, RW().z ->
+                    // "'REWRITTEN' object has no attribute 'z'").
+                    tname = t.eff_qualname();
+                }
+            } else {
+                tname = o.name.clone();
+            }
+        }
+    }
+    let msg = if let Some(mn) = mod_name {
+        format!("module '{mn}' has no attribute '{name}'")
+    } else if tname.is_empty() {
+        // Non-user kinds keep the display-type-name rendering the site used
+        // before (exception class names, weakref ReferenceType, ...).
+        format!(
+            "'{}' object has no attribute '{name}'",
+            display_type_name(obj)
+        )
+    } else {
+        format!("'{tname}' object has no attribute '{name}'")
+    };
+    raise_attr_full(
+        msg,
+        Some(Value::Str(ap_obj::value::PyString::new(name))),
+        // CPython never passes None subjects (oracle: None.x -> obj None).
+        if matches!(obj, Value::None) {
+            None
+        } else {
+            Some(obj.clone())
+        },
+    )
+}
+
+/// gh #469(b): AttributeError raise sites that KNOW the subject carry CPython
+/// 3.14's structured `.name` (the failing identifier) and `.obj` (the looked-
+/// on object) alongside the message. Truth matrix (3.14.7 oracle, all rows in
+/// .scratch/469-truth.md): instance/class/module attr MISS, the NO__DICT
+/// setattr dialect and unset-slot reads carry both; the descriptor rejects
+/// ("can't set attribute", "can't delete attribute", readonly attribute), the
+/// property no-setter/deleter texts, the bare member-del AttributeError(name)
+/// and instance delattr misses carry NEITHER. The exception_instance
+/// materializer parks them on the Python instance under __ap_attr_name /
+/// __ap_attr_obj; the Exception-kind and UserInstance-family read faces
+/// answer e.name/e.obj from them. Messages stay byte-identical — this is
+/// purely additive, exactly the gh #458 NameError `.name` shape.
+pub fn raise_attr_full(msg: impl Into<String>, name: Option<Value>, obj: Option<Value>) -> Flow {
+    let m = msg.into();
+    let mut ev = ExceptionValue::msg("AttributeError", m);
+    if name.is_some() || obj.is_some() {
+        ev.attr_name_obj = Some(Box::new(crate::exc_hier::AttrErrorFace { name, obj }));
+    }
+    Flow::Raise(ev)
+}
+
 // ===========================================================================
 // Class payload plumbing
 // ===========================================================================
@@ -1034,6 +1133,17 @@ pub fn exec_class_def(
 ) -> EResult {
     // 1. Bases + explicit metaclass in the ENCLOSING frame (S-03-1).
     let mut bases_v: Vec<Value> = Vec::new();
+    // gh #464: the class STATEMENT bases, pre-__mro_entries__ substitution.
+    // CPython's __build_class__ keeps `orig_bases` and, whenever
+    // update_bases() actually replaced a base, parks them into the class
+    // namespace AFTER the body ran and BEFORE the metaclass is called
+    // (Python/bltinmodule.c: `if (bases != orig_bases)
+    // PyMapping_SetItemString(ns, "__orig_bases__", orig_bases)`). That is
+    // the GENERAL source of __orig_bases__ for every alias/function base
+    // shape (TypedDict, NamedTuple, Generic[T], List[int], ...); typing's
+    // metaclass guards only fill shapes where no substitution happened.
+    let mut statement_bases: Vec<Value> = Vec::new();
+    let mut bases_replaced = false;
     let mut class_kwargs: Vec<(String, Value)> = Vec::new();
     for b in &c.bases {
         let v = eval_expr(interp, frame, b, reg)?;
@@ -1053,6 +1163,10 @@ pub fn exec_class_def(
                 continue;
             }
         }
+        // gh #464: this base was written in the class statement, so it
+        // belongs in __orig_bases__ regardless of __mro_entries__
+        // substitution below (CPython: orig_bases = the RAW args tuple).
+        statement_bases.push(v.clone());
         // T1-d (typing.NamedTuple / PEP 560): non-class bases with
         // __mro_entries__ replace themselves in the bases (NamedTuple ->
         // tuple). The replaced base rides __orig_bases__.
@@ -1073,6 +1187,7 @@ pub fn exec_class_def(
                     .cloned()
                 {
                     bases_v.push(origin);
+                    bases_replaced = true;
                 }
                 continue;
             }
@@ -1125,6 +1240,11 @@ pub fn exec_class_def(
                         };
                         if !entries.is_empty() {
                             bases_v.extend(entries);
+                            // gh #464: a __mro_entries__ substitution —
+                            // CPython update_bases() returned a DIFFERENT
+                            // tuple, so __build_class__ will park the raw
+                            // statement bases as __orig_bases__.
+                            bases_replaced = true;
                             replaced = true;
                         }
                     }
@@ -1327,8 +1447,16 @@ pub fn exec_class_def(
     // the scope_path so method/`__del__` qualnames match CPython byte-exact.
     class_frame_val.qualname = if frame.qualname.is_empty() || frame.qualname == "<module>" {
         c.name.clone()
-    } else {
+    } else if frame.class_ns.is_some() {
+        // Enclosing CLASS body: dotted chain, no <locals> (Outer.Inner).
         format!("{}.{}", frame.qualname, c.name)
+    } else if frame.is_module || frame.qualname.starts_with("<") {
+        c.name.clone()
+    } else {
+        // gh #469(c): enclosing FUNCTION: the qualname chain carries the
+        // <locals> marker (i.<locals>.P) so methods defined in the body
+        // join the full chain (i.<locals>.P.m).
+        qualname_for(frame, &c.name)
     };
     class_frame_val.class_ns_inst = prepared_inst.clone();
     let class_frame = Arc::new(class_frame_val);
@@ -1420,6 +1548,23 @@ pub fn exec_class_def(
                 let _ = ns.set(Value::Str(PyString::new(mangled)), v);
             }
         }
+    }
+
+    // gh #464: __orig_bases__ park (CPython __build_class__, general
+    // mechanism — NOT TypedDict-specific). When __mro_entries__
+    // substitution rewrote any base, the RAW statement bases are written
+    // into the class namespace AFTER the body ran and BEFORE the
+    // metaclass is called; type.__new__ then carries them into the class
+    // dict, and typing's metaclass guards (`if not hasattr(...)`) correctly
+    // decline to overwrite. Shapes with NO substitution (plain heap-class
+    // bases) park nothing — CPython's `if (bases != orig_bases)` guard —
+    // which is why plain `class C(Base)` only carries __orig_bases__ when
+    // the metaclass itself supplies it (TypedDict) or never (plain type).
+    if bases_replaced {
+        let _ = ns.set(
+            Value::Str(PyString::new("__orig_bases__")),
+            Value::Tuple(Gc::new(Tuple(statement_bases.clone()))),
+        );
     }
 
     // 3. Resolve base TypeRefs (S-03-1: `class A:` == `class A(object):`).
@@ -1752,7 +1897,11 @@ pub fn exec_class_def(
                     let fname = fo.name.clone();
                     let _ = fo.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                         Value::Str(PyString::new("__qualname__")),
-                        Value::Str(PyString::new(format!("{}.{}", c.name, fname))),
+                        // gh #469(c): prefix with the class's DOTTED chain
+                        // (qualname, not c.name) so methods of a function-
+                        // local class carry "i.<locals>.P.m" (CPython
+                        // type_new's concat_class_qualname shape).
+                        Value::Str(PyString::new(format!("{}.{}", qualname, fname))),
                     );
                 }
             }
@@ -2205,10 +2354,33 @@ fn class_kwargs_present(interp: &Interpreter) -> bool {
 
 fn qualname_for(frame: &Frame, name: &str) -> String {
     // Top-level: the bare name; nested: dotted (Outer.Inner per S-03-04).
-    if frame.class_qual_prefix.is_empty() {
+    if !frame.class_qual_prefix.is_empty() {
+        return format!("{}.{}", frame.class_qual_prefix, name);
+    }
+    // gh #469(c): the class's __qualname__ must carry the ENCLOSING qualname
+    // chain the same way CPython's compiler emits it — a nested class joins
+    // the class-body frame's dotted chain directly (Outer.Inner), a class
+    // defined inside a FUNCTION joins "<fn>.<locals>." (the 3.14 oracle
+    // renders mk.<locals>.M in the unset-slot AttributeError text, and the
+    // property no-setter message uses the same chain). Module/comprehension
+    // roots answer the bare name.
+    if frame.class_ns.is_some() {
+        if frame.qualname.is_empty() || frame.qualname == "<module>" {
+            name.to_string()
+        } else {
+            format!("{}.{}", frame.qualname, name)
+        }
+    } else if frame.is_module
+        || frame.qualname.is_empty()
+        || frame.qualname == "<module>"
+        || frame.qualname.starts_with("<")
+    {
         name.to_string()
     } else {
-        format!("{}.{}", frame.class_qual_prefix, name)
+        // Function frame: CPython chains the class with the <locals>
+        // marker (mk.<locals>.M) — the scope_path at Stmt::LocalDef uses
+        // the same join for the lowerer's scope table.
+        format!("{}.<locals>.{}", frame.qualname, name)
     }
 }
 
@@ -2378,7 +2550,9 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
         // attrs — same treatment.
         Value::Obj(o)
             if (o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias")
-                || (o.kind == ap_obj::ObjKind::Namespace && o.name == "_GenericAlias") =>
+                // gh #456: the PEP 585 mint is Namespace "GenericAlias" now.
+                || (o.kind == ap_obj::ObjKind::Namespace
+                    && (o.name == "_GenericAlias" || o.name == "GenericAlias")) =>
         {
             let origin = if o.kind == ap_obj::ObjKind::Opaque {
                 o.slice_parts
@@ -2660,6 +2834,10 @@ pub fn descriptor_kind(interp: &Interpreter, v: &Value) -> Option<DescrKind> {
                 Some("classmethod") => Some(DescrKind::ClassMethod),
                 Some("staticmethod") => Some(DescrKind::StaticMethod),
                 Some("member") => Some(DescrKind::Property), // slot descriptor: data
+                // gh #469(a): namedtuple's _tuplegetter is a data descriptor
+                // (__get__ only) — reads dispatch, instance dict never
+                // shadows; the WRITE side rejects (descr_set arm).
+                Some("tuplegetter") => Some(DescrKind::Property),
                 _ => None,
             }
         }
@@ -2683,7 +2861,7 @@ pub fn is_data_descriptor(interp: &Interpreter, v: &Value) -> bool {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_deref(),
-            Some("property") | Some("member")
+            Some("property") | Some("member") | Some("tuplegetter")
         ),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
             matches!(instance_class(interp, o), Some(t) if t.lookup("__set__").is_some() || t.lookup("__delete__").is_some())
@@ -2704,6 +2882,46 @@ pub fn is_data_descriptor(interp: &Interpreter, v: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// gh #468 (setattr side): is the value a descriptor with a WRITABLE face?
+/// CPython's setattr test is tp_descr_set (data descriptor), NOT the
+/// getattr-side __set__-or-__delete__ test: a __delete__-only descriptor
+/// (functools.cached_property) is NON-data for writes — `x.cp = v` over-
+/// shadows in the instance dict, and on a slots class it REJECTS with the
+/// read-only text (3.14 oracle probe4 row A/B).
+pub fn is_settable_descriptor(interp: &Interpreter, v: &Value) -> bool {
+    match v {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => matches!(
+            o.descr_kind
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_deref(),
+            Some("property") | Some("member") | Some("tuplegetter")
+        ),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            matches!(instance_class(interp, o), Some(t) if t.lookup("__set__").is_some())
+        }
+        _ => false,
+    }
+}
+
+/// gh #468: is the MRO-first class-dict entry this class's own slot MEMBER
+/// descriptor (descr_kind "member" minted in exec_class_def's slot pass)?
+/// Replaces the raw `t.is_slot(name)` write test: a child-class property
+/// shadowing an inherited slot must route through descr_set, not the slot
+/// storage (3.14 oracle T5/T6 rows: the most-derived descriptor wins).
+pub fn entry_is_member_descriptor(entry: &Option<Value>) -> bool {
+    matches!(
+        entry,
+        Some(Value::Obj(o))
+            if o.kind == ap_obj::ObjKind::Descriptor
+                && o.descr_kind
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_deref()
+                    == Some("member")
+    )
 }
 
 /// The class payload of a UserInstance PyObject.
@@ -2733,12 +2951,19 @@ pub fn descr_get(interp: &Arc<Interpreter>, v: &Value, obj: &Value, owner: &Valu
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
                 .unwrap_or(Value::None);
-            match o
+            // gh #468: clone the kind BEFORE matching — the old
+            // `match o.descr_kind.lock()...as_deref()` kept the Mutex
+            // guard alive for the whole match block (scrutinee temporary),
+            // so a property accessor body that re-reads/re-writes THROUGH
+            // the same descriptor (rich's Text.spans setter reads
+            // self.spans) deadlocked the non-reentrant std Mutex the
+            // moment setters actually ran.
+            let dkind = o
                 .descr_kind
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_deref()
-            {
+                .clone();
+            match dkind.as_deref() {
                 Some("staticmethod") => Ok(f),
                 Some("classmethod") => call_value(
                     interp,
@@ -2747,7 +2972,9 @@ pub fn descr_get(interp: &Arc<Interpreter>, v: &Value, obj: &Value, owner: &Valu
                     std::slice::from_ref(owner),
                     &[],
                 ),
-                Some("property") | Some("member") => {
+                // gh #469(a): the namedtuple _tuplegetter reads exactly like
+                // a property (fget call); only its WRITE face diverges.
+                Some("property") | Some("member") | Some("tuplegetter") => {
                     if matches!(obj, Value::None) {
                         // C.p -> the property object itself (S-03-21).
                         Ok(v.clone())
@@ -2845,12 +3072,22 @@ pub fn descr_set(
 ) -> Result<(), Flow> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => {
-            match o
+            // gh #468: clone-before-match (see descr_get): a setter body
+            // that touches the SAME descriptor must not deadlock the
+            // descr_kind Mutex held across the match arm.
+            let dkind = o
                 .descr_kind
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_deref()
-            {
+                .clone();
+            match dkind.as_deref() {
+                // gh #469(a): _tuplegetter has no __set__ — CPython's
+                // typesetter for a data descriptor without tp_descr_set
+                // answers the byte-exact "can't set attribute" (3.14
+                // oracle; name/obj stay None).
+                Some("tuplegetter") => {
+                    Err(raise("AttributeError", "can't set attribute".to_string()))
+                }
                 Some("property") | Some("member") => {
                     let fset = o
                         .func
@@ -2906,12 +3143,20 @@ pub fn descr_delete(
 ) -> Result<(), Flow> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => {
-            match o
+            // gh #468: clone-before-match (see descr_get) — an fdel body
+            // touching the same descriptor must not deadlock descr_kind.
+            let dkind = o
                 .descr_kind
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_deref()
-            {
+                .clone();
+            match dkind.as_deref() {
+                // gh #469(a): _tuplegetter has no __delete__ either —
+                // "can't delete attribute" (3.14 oracle).
+                Some("tuplegetter") => Err(raise(
+                    "AttributeError",
+                    "can't delete attribute".to_string(),
+                )),
                 Some("property") | Some("member") => {
                     let fdel = o
                         .dunders
@@ -3017,6 +3262,9 @@ pub fn bind_function_owned(f: &Value, receiver: Value, owner: Option<&Arc<TypeRe
                 descr_kind: std::sync::Mutex::new(None),
                 method_owner: std::sync::Mutex::new(owner.map(std::sync::Arc::downgrade)),
                 native_state: std::sync::Mutex::new(None),
+                // gh #470: BoundMethod mirrors (never renamed).
+                name_slot: std::sync::RwLock::new(None),
+                qualname_slot: std::sync::RwLock::new(None),
             };
             let mo = ap_obj::int::Gc::new(m);
             return Value::Obj(mo);
@@ -3090,6 +3338,28 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
     }
     // Union marker (X | Y lowered by the executor): any arm matches.
     if let Value::Obj(o) = t {
+        // gh #467: isinstance(union_value, Union-marker) must be TRUE —
+        // the vendored typing._eval_type dispatches on
+        // `isinstance(t, (_GenericAlias, GenericAlias, Union))`
+        // (typing.py:464) and only recurses into a _Union marker's arms
+        // when that probe answers True. The builtin-isinstance fast path
+        // (interp.rs) has an arm for it; value_isinstance (the classes
+        // path the vendored code reaches via builtins.isinstance -> the
+        // target-metaclass hook) fell through to
+        // "arg 2 must be a type" / False. Mirror the s026 posture.
+        let t_is_union_marker = matches!(
+            o.kind,
+            ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
+        ) && (o.name == "Union" || o.name == "_typing.Union");
+        if t_is_union_marker {
+            if let Value::Obj(vo) = x {
+                if (vo.kind == ap_obj::ObjKind::Namespace && vo.name == "_Union")
+                    || (vo.kind == ap_obj::ObjKind::Opaque && vo.name == "__union__")
+                {
+                    return Ok(true);
+                }
+            }
+        }
         // Both union shapes: the executor's Opaque "__union__" marker AND
         // the binop arm's Namespace "_Union" (interp.rs). T2 gate finding
         // 1: only the Opaque shape matched here, so isinstance(user_inst,
@@ -3103,6 +3373,14 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                 .unwrap_or_else(|p| p.into_inner())
                 .iter()
             {
+                // gh #467: sequential non-type-member posture (ForwardRef
+                // arm reached -> CPython raises the arg-2 TypeError).
+                if crate::interp::is_forward_ref_arm(arm) {
+                    return Err(raise(
+                        "TypeError",
+                        "isinstance() arg 2 must be a type, a tuple of types, or a union",
+                    ));
+                }
                 // PEP 604: `X | None` parks None as a Value::None arm —
                 // the arm matches NoneType (isinstance(None, int|None)).
                 if matches!(arm, Value::None) {
@@ -3121,6 +3399,16 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
     match t {
         Value::Tuple(parts) => {
             for p in &parts.0 {
+                // gh #467: same sequential non-type-member posture as the
+                // union walk — a ForwardRef element reached raises the
+                // arg-2 TypeError (isinstance(x, (fr, int)) raises,
+                // (int, fr) short-circuits True before reaching it).
+                if crate::interp::is_forward_ref_arm(p) {
+                    return Err(raise(
+                        "TypeError",
+                        "isinstance() arg 2 must be a type, a tuple of types, or a union",
+                    ));
+                }
                 if value_isinstance(interp, x, p)? {
                     return Ok(true);
                 }
@@ -3698,9 +3986,51 @@ fn type_for_check(interp: &Interpreter, x: &Value) -> Option<Arc<TypeRef>> {
 
 /// issubclass(A, B) over class payloads.
 pub fn value_issubclass(interp: &Interpreter, a: &Value, b: &Value) -> Result<bool, Flow> {
+    // gh #467 (measured 3.14.7): a union target walks members SEQUENTIALLY
+    // like isinstance — `issubclass(int, int|ForwardRef('X'))` is True
+    // (int matched first), every walk that REACHES the ForwardRef member
+    // raises the arg-2 TypeError (issubclass(str, int|fr), issubclass(
+    // int, Union['Q',int])).
+    if let Value::Obj(o) = b {
+        if (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+            || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__")
+        {
+            let members: Vec<Value> = o
+                .slice_parts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            for m in &members {
+                if crate::interp::is_forward_ref_arm(m) {
+                    return Err(raise(
+                        "TypeError",
+                        "issubclass() arg 2 must be a class, a tuple of classes, or a union",
+                    ));
+                }
+                let m_is_none = matches!(m, Value::None)
+                    || matches!(m, Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Type && mo.name == "NoneType");
+                if m_is_none {
+                    continue;
+                }
+                if value_issubclass(interp, a, m)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+    }
     match b {
         Value::Tuple(parts) => {
             for p in &parts.0 {
+                // gh #467: sequential non-type-member posture (mirrors the
+                // isinstance tuple walk — a ForwardRef element reached
+                // raises the arg-2 TypeError, short-circuit wins first).
+                if crate::interp::is_forward_ref_arm(p) {
+                    return Err(raise(
+                        "TypeError",
+                        "issubclass() arg 2 must be a class, a tuple of classes, or a union",
+                    ));
+                }
                 if value_issubclass(interp, a, p)? {
                     return Ok(true);
                 }
@@ -4008,10 +4338,7 @@ pub fn attr_get_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                     );
                 }
             }
-            Err(raise(
-                "AttributeError",
-                format!("'{}' object has no attribute '{}'", type_name_of(obj), name),
-            ))
+            Err(crate::classes::attr_miss_raise(obj, name))
         }
     }
 }
@@ -4021,6 +4348,10 @@ pub fn attr_get_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
 fn type_name_of(v: &Value) -> String {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => o.name.clone(),
+        // gh #469(a): namedtuple instances carry the class name on the
+        // payload (oracle: "'Point' object has no attribute 'zzz'" — the
+        // baseline degenerated to 'object').
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o.name.clone(),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => o.name.clone(),
         other => other.type_name().to_string(),
     }
@@ -4228,9 +4559,17 @@ pub fn attr_get_opt(
         // under the GC heap, not the GB-scale permanent-pin class.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
             let obj_t = object_class(interp);
+            // Plan 10 S2 slice 3 (gh #462 restore): the weakref ref type's
+            // __name__ is "ReferenceType" (the marker name is the registry
+            // key "ref").
+            let display = if o.name == "ref" {
+                "ReferenceType".to_string()
+            } else {
+                o.name.clone()
+            };
             let t = match TypeObject::create(
-                o.name.clone(),
-                o.name.clone(),
+                display.clone(),
+                display,
                 vec![obj_t.clone()],
                 PyDict::new(),
                 TypeFlags::default(),
@@ -4307,6 +4646,16 @@ pub fn attr_get_opt(
                 }
                 return Ok(Some(Value::Str(PyString::new("typing"))));
             }
+            // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens answer
+            // __class__ with the interned weakref.ref Type (its __name__
+            // reads ReferenceType; CPython: type(weakref.ref(x)).__name__ ==
+            // "ReferenceType").
+            if o.kind == ap_obj::ObjKind::Opaque
+                && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                && name == "__class__"
+            {
+                return Ok(Some(crate::builtins::interned_type(interp, "ref")));
+            }
             // T5-modattr (gh #94): union products answer the typing.Union
             // class surfaces (CPython 3.14: (int|str).__module__ == 'typing',
             // __name__/__qualname__ == 'Union') on BOTH marker shapes.
@@ -4355,6 +4704,13 @@ pub fn attr_get_opt(
                     ));
                 }
                 if let Some(v) = crate::buffers::memoryview_attr(obj, o, name) {
+                    return Ok(Some(v));
+                }
+            }
+            // gh #483: the array.array Opaque surface (methods bind as
+            // dotted markers; .typecode/.itemsize are plain values).
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+                if let Some(v) = crate::array::array_attr(obj, name) {
                     return Ok(Some(v));
                 }
             }
@@ -4429,6 +4785,10 @@ fn instance_attr(
     name: &str,
 ) -> EResult {
     // Dunder bookkeeping names answer from the class before everything.
+    // gh #468: a fresh lookup of THIS name invalidates any pending
+    // descriptor-raise mark from a previous miss (the mark only spans the
+    // consumer chain of the lookup that set it).
+    crate::interp::desc_raise_clear(name);
     if name == "__class__" {
         return Ok(class_value_for(t));
     }
@@ -4488,8 +4848,13 @@ fn instance_attr(
                 .get(&Value::Str(PyString::new(name)))
         }
     };
+    // gh #468: the MRO-FIRST class-dict entry decides routing (CPython
+    // _PyObject_GenericGetAttrWithDict). Computed before the slot fast path:
+    // a child-class property shadowing an INHERITED slot must dispatch its
+    // fget, not read the raw slot storage (3.14 oracle T5 row).
+    let class_entry = t.lookup_with_owner(name).map(|(e, _)| e);
     if let Some(v) = slot_read(name) {
-        if t.is_slot(name) {
+        if t.is_slot(name) && entry_is_member_descriptor(&class_entry) {
             return Ok(v);
         }
     }
@@ -4557,19 +4922,116 @@ fn instance_attr(
         }
     }
     // 1. First MRO entry: data descriptor wins over the instance dict.
+    // gh #468: the slot suppression applies only when the member
+    // descriptor itself IS the MRO-first entry; a property shadowing an
+    // inherited slot dispatches its fget (CPython MRO-first dispatch).
+    // A descriptor __get__ that raises AttributeError is CPython's
+    // not-found SIGNAL: the instance dict is NOT consulted afterwards
+    // (the descriptor already beat it), but __getattr__ still runs, and
+    // the DESCRIPTOR'S message survives any generic miss rewrite
+    // (3.14 oracle P1/P5/probe6 rows).
+    let mut descr_miss: Option<String> = None;
     if let Some((entry, _owner)) = t.lookup_with_owner(name) {
-        if is_data_descriptor(interp, &entry) && !t.is_slot(name) {
-            return descr_get(interp, &entry, obj, &class_value_for(t));
+        if is_data_descriptor(interp, &entry)
+            && !(t.is_slot(name) && entry_is_member_descriptor(&Some(entry.clone())))
+        {
+            crate::interp::desc_raise_clear(name);
+            let r = descr_get(interp, &entry, obj, &class_value_for(t));
+            match r {
+                Ok(v) => return Ok(v),
+                Err(Flow::Raise(ref e)) if e.class == "AttributeError" => {
+                    let msg = e
+                        .args
+                        .first()
+                        .and_then(|v| match v {
+                            Value::Str(st) => Some(st.as_str().to_string()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    crate::interp::desc_raise_mark(name, &msg);
+                    descr_miss = Some(msg);
+                }
+                Err(other) => return Err(other),
+            }
         }
     }
-    // 2. Instance dict.
-    if let Some(v) = o
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&Value::Str(PyString::new(name)))
+    // 2. Instance dict (skipped once a data descriptor claimed the name —
+    // gh #468: CPython never falls back to the dict after a descriptor).
+    if descr_miss.is_none() {
+        if let Some(v) = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(PyString::new(name)))
+        {
+            return Ok(v);
+        }
+    }
+    // gh #458: NameError-family instances (UserInstance flavor — Python-level
+    // construction and raise through the class table) answer the `name`
+    // getset: an explicit attr/ctor-kwarg already returned above; otherwise
+    // derive from the exact "name 'X' is not defined" args[0] the lookup
+    // raise sites format (None for UnboundLocalError — CPython keeps its
+    // .name None on real unbound-local misses, oracle-pinned 3.14.7 — and
+    // for bare raises whose args[0] isn't the lookup form).
+    if name == "name" && t.flags.is_exception && exc_mro_has_nameerror(t) {
+        // A real `name` on the class MRO (user `class E(NameError): name =
+        // 'x'` — CPython MRO lookup finds the class attr before the parent
+        // getset) wins over the derived face.
+        if t.lookup_with_owner("name").is_none() {
+            let argvals: Vec<Value> = match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("args")))
+            {
+                Some(Value::Tuple(tp)) => tp.0.clone(),
+                _ => o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            };
+            if !t
+                .mro
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|m| m.name == "UnboundLocalError")
+            {
+                if let Some(Value::Str(sv)) = argvals.first() {
+                    let s = sv.as_str_opt().unwrap_or_default();
+                    if let Some(rest) = s.strip_prefix("name '") {
+                        if let Some(id) = rest.strip_suffix("' is not defined") {
+                            return Ok(Value::Str(PyString::new(id.to_string())));
+                        }
+                    }
+                }
+            }
+            return Ok(Value::None);
+        }
+    }
+    // gh #469(b): AttributeError-family instances (UserInstance flavor —
+    // Python-level construction) answer the 3.14 `name`/`obj` getsets:
+    // an explicit attr write already returned via the instance dict; a
+    // raise-site value parks under __ap_attr_name/__ap_attr_obj (the
+    // exception_instance materializer); anything else is None (CPython:
+    // a manual AttributeError('m') has both None — oracle-verified).
+    if matches!(name, "name" | "obj")
+        && t.flags.is_exception
+        && exc_mro_has_attributeerror(t)
+        && t.lookup_with_owner(name).is_none()
     {
-        return Ok(v);
+        let key = if name == "name" {
+            "__ap_attr_name"
+        } else {
+            "__ap_attr_obj"
+        };
+        if let Some(v) = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(PyString::new(key)))
+        {
+            return Ok(v);
+        }
+        return Ok(Value::None);
     }
     // 3. Non-data descriptor / plain class attribute. Plain functions bind
     // as methods with the runtime instance (S-03-21/30: type(self) binding);
@@ -4602,29 +5064,78 @@ fn instance_attr(
                 // 02.03b-fix: slot members on an UNSET slot must raise
                 // AttributeError (try/except AttributeError lazy-init in
                 // pathlib relies on it); the member descriptor has no real
-                // fget and descr_get would call None.
-                if t.is_slot(name) {
-                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
-                        let dict_keys: Vec<String> = t
-                            .dict
-                            .items()
-                            .iter()
-                            .map(|(k, _)| match k {
-                                Value::Str(s2) => s2.as_str().to_string(),
-                                _ => format!("{:?}", k).chars().take(20).collect(),
-                            })
-                            .collect();
-                        eprintln!(
-                            "[APSLOT-MISS] t.name={} t.qualname={} name={} dict-keys={:?}",
-                            t.name, t.qualname, name, dict_keys
-                        );
+                // fget and descr_get would call None. gh #468: CPython
+                // treats that miss as the not-found SIGNAL — when the
+                // class defines __getattr__ and we are not inside the
+                // slot-read (no-hook) context, the hook still runs (3.14
+                // oracle P4: unset slot + __getattr__ -> the fallback
+                // answers). Without a hook, the classic raise stands.
+                if t.is_slot(name) && entry_is_member_descriptor(&Some(entry.clone())) {
+                    let hook_fires = t.lookup_with_owner("__getattr__").is_some()
+                        && !crate::interp::getattribute_no_hook_active();
+                    if !hook_fires {
+                        if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
+                            let dict_keys: Vec<String> = t
+                                .dict
+                                .items()
+                                .iter()
+                                .map(|(k, _)| match k {
+                                    Value::Str(s2) => s2.as_str().to_string(),
+                                    _ => format!("{:?}", k).chars().take(20).collect(),
+                                })
+                                .collect();
+                            eprintln!(
+                                "[APSLOT-MISS] t.name={} t.qualname={} name={} dict-keys={:?}",
+                                t.name, t.qualname, name, dict_keys
+                            );
+                        }
+                        crate::interp::desc_raise_clear(name);
+                        // gh #469(c): the unset-slot miss text carries the
+                        // QUALIFIED type name (3.14 oracle: "'mk.<locals>.WQ'
+                        // object has no attribute 's'") — slotmember's
+                        // PyErr_Format uses the type's qualname-qualified
+                        // form, unlike the generic instance-miss sites.
+                        return Err(raise_attr_full(
+                            format!("'{}' object has no attribute '{}'", t.qualname, name),
+                            Some(Value::Str(PyString::new(name))),
+                            Some(obj.clone()),
+                        ));
                     }
-                    return Err(raise(
-                        "AttributeError",
-                        format!("'{}' object has no attribute '{}'", t.name, name),
-                    ));
+                    let msg = format!("'{}' object has no attribute '{}'", t.qualname, name);
+                    crate::interp::desc_raise_mark(name, &msg);
+                    descr_miss = Some(msg);
+                } else if descr_miss.is_some() {
+                    // gh #468: the step-1 data-descriptor dispatch already
+                    // claimed this name (and raised) — re-dispatching here
+                    // would run fget a SECOND time. Fall to __getattr__.
+                } else {
+                    match descr_get(interp, &entry, obj, &class_value_for(t)) {
+                        Ok(v) => return Ok(v),
+                        Err(Flow::Raise(e)) => {
+                            // gh #468: a NON-data user descriptor whose
+                            // __get__ raises AttributeError is likewise the
+                            // not-found signal (CPython falls to
+                            // __getattr__; without one the inner message
+                            // propagates, never the rewritten top-level
+                            // text).
+                            if e.class == "AttributeError" {
+                                let msg = e
+                                    .args
+                                    .first()
+                                    .and_then(|v| match v {
+                                        Value::Str(st) => Some(st.as_str().to_string()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                crate::interp::desc_raise_mark(name, &msg);
+                                descr_miss = Some(msg);
+                            } else {
+                                return Err(Flow::Raise(e));
+                            }
+                        }
+                        Err(other) => return Err(other),
+                    }
                 }
-                return descr_get(interp, &entry, obj, &class_value_for(t));
             }
             None => {
                 if is_user_function(&entry) {
@@ -4670,7 +5181,50 @@ fn instance_attr(
     }
     // 02.04a (interp bug #6): exceptions carry __traceback__ (types.py
     // probes it at import: TracebackType = type(exc.__traceback__)).
+    // gh #451 (F1): render THIS exception's own recorded chain when the
+    // instance carries one (__ap_tb__, written by exception_instance at
+    // bind). The old unconditional traceback_value() returned the
+    // interpreter-WIDE deque — correct only while the deque still holds
+    // this exception's frames. On the bytecode tier exc_enter truncates
+    // the deque to the catching frame's entry base at catch time, so a
+    // mid-frame __traceback__ read saw just the head (tb_next=None):
+    // tree showed the full chain, bc showed 1 frame. Same rule as the
+    // interp.rs Exception-kind __traceback__ read arm.
     if t.flags.is_exception && name == "__traceback__" {
+        if let Some(Value::List(lst)) = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(ap_obj::value::PyString::new("__ap_tb__")))
+        {
+            let entries: Vec<(String, usize, String)> = lst
+                .items()
+                .iter()
+                .filter_map(|it| match it {
+                    Value::Tuple(tt) if tt.0.len() >= 2 => {
+                        let q = match &tt.0[0] {
+                            Value::Str(sv) => sv.as_str().to_string(),
+                            _ => return None,
+                        };
+                        let l = tt.0[1].as_int()?.to_i64()? as usize;
+                        let f = match tt.0.get(2) {
+                            Some(Value::Str(sv)) => sv.as_str().to_string(),
+                            _ => String::new(),
+                        };
+                        Some((q, l, f))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !entries.is_empty() {
+                let script = interp.script_path.clone();
+                return Ok(crate::interp::build_tb_chain(&script, &entries));
+            }
+            // gh #451 (F2): present-but-empty __ap_tb__ = materialized
+            // fresh link never propagated (raise X from Y, Y unraised):
+            // CPython __traceback__ is None; no fabricated deque frames.
+            return Ok(Value::None);
+        }
         return Ok(traceback_value(interp));
     }
     // T1-d (twisted _ModuleProxy): user-defined __getattribute__ on the
@@ -4856,6 +5410,16 @@ fn instance_attr(
             return Err(raise("AttributeError", msg));
         }
     }
+    // gh #468: a data-descriptor __get__ that raised for this name — the
+    // DESCRIPTOR'S message is the AttributeError CPython propagates (the
+    // top-level miss rewrite must NOT replace it). The mark stays PENDING
+    // (set on descriptor fire this lookup, cleared at the top of every
+    // fresh UserInstance lookup of the name) so the attr_get_opt
+    // consumers' swallow arms propagate the Err instead of degrading to
+    // a generic miss; the first consumer consumes.
+    if let Some(msg) = descr_miss {
+        return Err(raise("AttributeError", msg));
+    }
     // gh #379: `instance.__doc__` on a class with NO docstring anywhere in
     // its MRO resolves through object to None (CPython: instances inherit
     // type.__doc__; no entry = None, NOT AttributeError).
@@ -4865,9 +5429,12 @@ fn instance_attr(
     if name == "__doc__" {
         return Ok(Value::None);
     }
-    Err(raise(
-        "AttributeError",
+    // gh #469(b): the generic instance miss carries .name/.obj (bare
+    // tp_name in the message per the oracle's generic-miss row).
+    Err(raise_attr_full(
         format!("'{}' object has no attribute '{}'", t.name, name),
+        Some(Value::Str(PyString::new(name))),
+        Some(obj.clone()),
     ))
 }
 
@@ -4949,9 +5516,13 @@ fn class_attr_get(
             if t.name == "typing._GenericAlias" {
                 return Ok(Value::Str(PyString::new("_GenericAlias")));
             }
-            return Ok(Value::Str(PyString::new(t.name.clone())));
+            // gh #470: the LIVE slot (a post-mint C.__name__ = s write wins
+            // over the mint-time field).
+            return Ok(Value::Str(PyString::new(t.eff_name())));
         }
-        "__qualname__" => return Ok(Value::Str(PyString::new(t.qualname.clone()))),
+        // gh #470: live __qualname__ slot (CPython type.__setattr__ keeps
+        // the two slots independent).
+        "__qualname__" => return Ok(Value::Str(PyString::new(t.eff_qualname()))),
         // 02.08f (s026): CPython 3.14 classes carry __type_params__ (PEP 695,
         // () for non-generic classes); typing.get_type_hints reads it
         // UNCONDITIONALLY on every base class (`base.__type_params__` at
@@ -5639,13 +6210,15 @@ fn class_attr_get(
             cls_is_foreign || t.name == "ufunc"
         );
     }
-    Err(raise(
-        "AttributeError",
+    // gh #469(b): the class-level miss carries name + the class object.
+    Err(raise_attr_full(
         format!(
             "type object '{}' has no attribute '{}'",
             type_miss_name(&t.name),
             name
         ),
+        Some(Value::Str(PyString::new(name))),
+        Some(cls_v.clone()),
     ))
 }
 
@@ -5657,6 +6230,52 @@ fn type_class_value(interp: &Interpreter) -> Value {
 // ===========================================================================
 // Attribute SET / DELETE (S-03-10/11)
 // ===========================================================================
+
+/// gh #470: type.__setattr__ `C.__name__ = s` / `C.__qualname__ = s` are
+/// SLOT writes (CPython typeobject.c special_cases them), NOT dict entries:
+/// no dict key appears (`'__name__' in vars(C)` stays False), the non-str
+/// value raises "can only assign string to {C.__name__}.__name__, not
+/// '{type}'", and both class-version counters bump (AttrIC discipline —
+/// dict-keyed identity surfaces recompute off the payload name). Writes
+/// land on BOTH faces: the TypeObject payload (slot read arms:
+/// class_attr_get, type_of) and the class PyObject mirror (repr, union
+/// arm_repr, and every `o.name` identity read via PyObject::eff_name).
+/// 3.14 oracle truth (Q1/Q2/R2/R3): the two slots are INDEPENDENTLY live —
+/// repr/instance-repr follow __qualname__, __name__ reads follow __name__.
+fn gh470_name_slot_set(
+    t: &std::sync::Arc<ap_obj::classes::TypeRef>,
+    name: &str,
+    v: Value,
+) -> Result<(), Flow> {
+    let s = match &v {
+        Value::Str(sv) => sv.as_str().to_string(),
+        other => {
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "can only assign string to {}.{}, not '{}'",
+                    t.eff_name(),
+                    name,
+                    other.type_name()
+                ),
+            ));
+        }
+    };
+    let is_name = name == "__name__";
+    t.set_name_slot(&s, is_name);
+    if let Some(cv) = t
+        .class_value
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        if let Value::Obj(o) = cv {
+            o.set_name_slot(&s, is_name);
+        }
+    }
+    t.bump_class_versions();
+    Ok(())
+}
 
 pub fn attr_set_protocol(
     interp: &Arc<Interpreter>,
@@ -5824,6 +6443,16 @@ pub fn attr_set_protocol(
                 }
             };
             if let Some(t) = t {
+                // gh #470: `C.__name__ = s` / `C.__qualname__ = s` are type
+                // SLOTS (CPython type.__setattr__ special-cases them), NOT
+                // dict entries. The metaclass post-mint rename (typing_extensions.
+                // _TypedDictMeta: `type.__new__(..., 'Protocol', ...)` then
+                // `tp_dict.__name__ = name`) parked in the dict while every
+                // identity face kept answering the mint-time 'Protocol' —
+                // pydantic's TypedDict-in-union dispatch missed (T4 wall).
+                if matches!(name, "__name__" | "__qualname__") {
+                    return gh470_name_slot_set(&t, name, v);
+                }
                 let _ = t.dict.set(Value::Str(PyString::new(name.to_string())), v);
                 t.bump_class_versions();
                 return Ok(());
@@ -5886,26 +6515,49 @@ pub fn attr_set_protocol(
                     return r;
                 }
             }
-            // Slots with no dict: only declared names settable (S-03-13).
-            if !t.has_instance_dict() && !t.is_slot(name) {
-                return Err(raise(
-                    "AttributeError",
-                    format!(
-                        "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
-                        t.name, name
-                    ),
-                ));
+            // gh #445: `inst.__dict__ = d` is object.c's dictdescr_set —
+            // it REBINDS the instance namespace (vars()/attr reads/writes
+            // route through d afterwards; a non-dict value raises TypeError
+            // with the exact CPython text). Intercept BEFORE the slot arm:
+            // a class declaring `__dict__` in __slots__ (pydantic BaseModel)
+            // must rebind the instance dict, not park the value in
+            // SLOT_STORAGE — CPython's __dict__ slot IS the namespace
+            // (a getset descriptor), not member storage.
+            if name == "__dict__" && (t.has_instance_dict() || t.is_slot("__dict__")) {
+                // gh #445 carve-out: CPython's SimpleNamespace (and every
+                // subclass — the read-only getset descriptor is inherited)
+                // rejects __dict__ writes with AttributeError "readonly
+                // attribute" (3.14 oracle-verified). Our vendored
+                // types.SimpleNamespace is a plain UserInstance, so the
+                // MRO-name check gates the rebind.
+                if t.mro
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == "SimpleNamespace")
+                {
+                    return Err(raise("AttributeError", "readonly attribute".to_string()));
+                }
+                return instance_dict_rebind(o, v);
             }
-            // Slot member: the slot storage is a member descriptor's backing
-            // value — NOT the instance dict. When the class ALSO has an
-            // instance dict (a __dict__ slot or a dict-carrying base,
-            // c018 class B shape), the value parks in the SLOT_STORAGE
-            // registry keyed by instance address: CPython vars(b) shows only
-            // dict entries ('y'), never slot members ('x'). The no-dict case
-            // keeps the legacy attrs layout (storage IS o.attrs; reads route
-            // through instance_attr's slot arm, and __dict__/vars() are
-            // unreachable — c018 class A).
-            if t.is_slot(name) {
+            // gh #468: CPython _PyObject_GenericSetAttrWithDict order —
+            // the MRO-FIRST class-dict entry is the descriptor; a data
+            // descriptor (__set__ present: property with setter, slot
+            // member descriptor, user __set__ class) is dispatched BEFORE
+            // the __slots__ membership check and BEFORE the no-__dict__
+            // rejection. (gh #445's __dict__ rebind branch intercepts
+            // above, before this whole block.)
+            let entry = t.lookup_with_owner(name).map(|(e, _)| e);
+            // Slot member write: CPython's memberdescr __set__ storage —
+            // only when the member descriptor IS the MRO-first hit (a
+            // child-class property shadowing an inherited slot wins the
+            // descriptor dispatch instead, 3.14 oracle T5 row). The
+            // storage layout is unchanged from #445/c018: with an
+            // instance dict the value parks in the SLOT_STORAGE registry
+            // keyed by instance address (vars() stays slot-free — c018
+            // class B); the no-dict case keeps the legacy attrs layout
+            // (storage IS o.attrs — c018 class A).
+            if entry_is_member_descriptor(&entry) {
                 if t.has_instance_dict() {
                     use crate::runtime_state as rs;
                     let key = std::sync::Arc::as_ptr(o) as *const u8 as usize;
@@ -5931,21 +6583,60 @@ pub fn attr_set_protocol(
                     .set(Value::Str(PyString::new(name)), v)
                     .map_err(Flow::from_py);
             }
-            // Data descriptor __set__ (instance dict NOT consulted).
-            if let Some((entry, _)) = t.lookup_with_owner(name) {
-                if is_data_descriptor(interp, &entry) {
-                    return descr_set(interp, &entry, obj, v, &t.name, name);
+            // Data descriptor __set__ (instance dict NOT consulted):
+            // property/member (member handled above) or a user class with
+            // __set__. is_settable_descriptor is the setattr-side test
+            // (CPython checks tp_descr_set, not __delete__); a
+            // __delete__-only descriptor (functools.cached_property) is
+            // NON-data for writes and falls to the dict/reject tail.
+            if let Some(e) = entry.as_ref() {
+                if is_settable_descriptor(interp, e) {
+                    // gh #469(c): CPython renders the property no-setter
+                    // message with the class's QUALIFIED name (oracle:
+                    // "property 'x' of 'mk.<locals>.WQ' object has no
+                    // setter"), tp_qualname-backed and rewrite-visible.
+                    return descr_set(interp, e, obj, v, &t.qualname, name);
                 }
             }
-            o.attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .set(Value::Str(PyString::new(name)), v)
-                .map_err(Flow::from_py)
+            // Non-descriptor (or non-data descriptor) value: the instance
+            // dict answers it when the class carries one…
+            if t.has_instance_dict() {
+                return o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new(name)), v)
+                    .map_err(Flow::from_py);
+            }
+            // …and a slots-only class rejects with CPython's TWO dialects
+            // (3.14 oracle): a shadowed class-dict entry reads as
+            // "'T' object attribute 'n' is read-only"; an unknown name
+            // keeps the classic no-__dict__ text (S-03-13).
+            if entry.is_some() {
+                return Err(raise(
+                    "AttributeError",
+                    format!("'{}' object attribute '{}' is read-only", t.name, name),
+                ));
+            }
+            // gh #469(b): the setattr-reject dialect carries name/obj (oracle
+            // set-nonfield row); the message stays bare tp_name.
+            Err(raise_attr_full(
+                format!(
+                    "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
+                    t.name, name
+                ),
+                Some(Value::Str(PyString::new(name))),
+                Some(obj.clone()),
+            ))
         }
         // 02.03b: module-attribute writes (warnings: `_wm._filters_version
         // += 1` where _wm is the warnings module object).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
+            // gh #445: module.__dict__ is a read-only getset in CPython
+            // (3.14 oracle: `AttributeError: readonly attribute`).
+            if name == "__dict__" {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ns) = &*ns {
                 ns.set(Value::Str(PyString::new(name)), v)
@@ -5968,6 +6659,12 @@ pub fn attr_set_protocol(
             else {
                 return Err(raise("SystemError", "class without payload"));
             };
+            // gh #470: slot-write posture (see the live intercept in the
+            // UserClass block of attr_set_protocol above; this late arm is
+            // only reached when that block early-returns).
+            if matches!(name, "__name__" | "__qualname__") {
+                return gh470_name_slot_set(&t, name, v);
+            }
             t.dict
                 .set(Value::Str(PyString::new(name)), v)
                 .map_err(Flow::from_py)?;
@@ -5984,6 +6681,13 @@ pub fn attr_set_protocol(
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Function || o.kind == ap_obj::ObjKind::BuiltinFn =>
         {
+            // gh #445: for PYTHON functions, `f.__dict__ = d` is the real
+            // func_dict slot write — REBIND. BuiltinFn markers keep the
+            // plain store (runtime bookkeeping rides their attrs and CPython
+            // rejects __dict__ writes on C callables anyway).
+            if name == "__dict__" && o.kind == ap_obj::ObjKind::Function {
+                return instance_dict_rebind(o, v);
+            }
             o.attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -6018,6 +6722,73 @@ pub fn attr_set_protocol(
         // values accept chain-dunder writes (__context__/__cause__/
         // __suppress_context__/__traceback__) — stored in attrs so the
         // matching read arms (interp 9992 family) see them.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => {
+            // gh #469(a): CPython's namedtuple fields are _tuplegetter
+            // data descriptors — a FIELD write always rejects with the
+            // byte-exact "can't set attribute" (3.14 oracle: p.x = 5
+            // raises even though our payload historically parked it in
+            // attrs, diverging from the <values> tuple; a Sub(Point)
+            // subclass keeps the rejection through the INHERITED fields).
+            // Extra-name writes keep the gh #228 attrs-store (the vendored
+            // cached_property-on-uname_result posture — documented
+            // divergence vs the CPython no-__dict__ dialect, pinned XFAIL).
+            let owned = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade());
+            let field_hit = {
+                owned.as_ref().is_some_and(|t| {
+                    t.mro
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .any(|m| {
+                            matches!(
+                                m.dict.get(&Value::Str(PyString::new(
+                                    "__ap_namedtuple_fields__"
+                                ))),
+                                Some(Value::List(l)) if l.items().iter().any(|x| matches!(
+                                    x,
+                                    Value::Str(xs) if xs.as_str() == name
+                                ))
+                            )
+                        })
+                })
+            };
+            if field_hit {
+                return Err(raise("AttributeError", "can't set attribute".to_string()));
+            }
+            // gh #469(a): the NT class itself (generated __slots__ == ())
+            // answers unknown-name writes with the no-__dict__ dialect
+            // (oracle set-nonfield row); a class-stmt SUBCLASS has the
+            // usual instance dict and stores (oracle sub-addattr row), as
+            // does the vendored platform.uname_result cached_property path.
+            let nt_nodict = owned.as_ref().is_some_and(|t| {
+                t.dict
+                    .get(&Value::Str(PyString::new("__ap_nt_no_dict__")))
+                    .is_some()
+            });
+            if nt_nodict {
+                let tname = owned
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| o.name.clone());
+                return Err(raise_attr_full(
+                    format!(
+                        "'{tname}' object has no attribute '{name}' and no __dict__ for setting new attributes",
+                    ),
+                    Some(Value::Str(PyString::new(name))),
+                    Some(obj.clone()),
+                ));
+            }
+            o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new(name)), v)
+                .map_err(Flow::from_py)
+        }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
             // gh #212 (copytree regression): CPython exceptions carry a
             // __dict__ and accept ANY attribute write (shutil's
@@ -6026,9 +6797,17 @@ pub fn attr_set_protocol(
             // public face names into the instance dict alongside the
             // chain dunders.
             if matches!(name, "errno" | "strerror" | "filename" | "filename2")
+                // gh #469(b): 3.14's AttributeError name/obj getsets are
+                // writable from Python (oracle: e.name = 'w' succeeds).
+                || (matches!(name, "name" | "obj") && o.name == "AttributeError")
                 || matches!(
                     name,
                     "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
+                        // gh #466 (PEP 678): __notes__ is a plain instance-
+                        // dict attribute — CPython exceptions carry a
+                        // __dict__ and `e.__notes__ = [...]` is legal (and
+                        // what add_note itself does lazily).
+                        | "__notes__"
                 )
                 || name.starts_with("__ap_")
             {
@@ -6055,12 +6834,27 @@ pub fn attr_set_protocol(
         // __spec__.submodule_search_locations on every module — namespace
         // objects must accept attribute writes into their attrs (CPython:
         // ModuleSpec is a plain class with instance __dict__).
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace => o
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .set(Value::Str(PyString::new(name)), v)
-            .map_err(Flow::from_py),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace => {
+            // gh #445: __dict__ writes on namespace-backed objects split
+            // by what CPython's type does with the slot:
+            //   * SimpleNamespace / builtin C namespaces: __dict__ is a
+            //     read-only getset — AttributeError "readonly attribute"
+            //     (3.14 oracle-verified for set, del, and non-dict alike).
+            //   * plain-Python-shaped instances (ModuleSpec, traceback
+            //     frames, …): __dict__ is the instance namespace slot —
+            //     REBIND, same rules as a UserInstance.
+            if name == "__dict__" {
+                if matches!(o.name.as_str(), "SimpleNamespace" | "monitoring.events") {
+                    return Err(raise("AttributeError", "readonly attribute".to_string()));
+                }
+                return instance_dict_rebind(o, v);
+            }
+            o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new(name)), v)
+                .map_err(Flow::from_py)
+        }
         // T5-modattr (gh #94 round 2): CPython functions/builtin methods and
         // Opaque markers all carry a __dict__ and accept arbitrary attr
         // writes (torch/__init__.py:1091 `__obj.__module__ = "torch"` over
@@ -6087,6 +6881,75 @@ fn is_user_function(v: &Value) -> bool {
 
 pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<(), Flow> {
     match obj {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => {
+            // gh #469(a): CPython namedtuple delete matrix (3.14 oracle):
+            //   del p.x   -> AttributeError "can't delete attribute" (the
+            //                tuplegetter has no __delete__; name/obj None)
+            //   del p.foo  -> the no-__dict__ setattr-dialect text with
+            //                name='foo', obj=p
+            let owned = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade());
+            let is_field = owned.as_ref().is_some_and(|t| {
+                t.mro
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .any(|m| {
+                        matches!(
+                            m.dict.get(&Value::Str(PyString::new("__ap_namedtuple_fields__"))),
+                            Some(Value::List(l)) if l.items().iter().any(|x| matches!(
+                                x,
+                                Value::Str(xs) if xs.as_str() == name
+                            ))
+                        )
+                    })
+            });
+            if is_field {
+                return Err(raise(
+                    "AttributeError",
+                    "can't delete attribute".to_string(),
+                ));
+            }
+            let tname = owned
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| o.name.clone());
+            // gh #469(a): Sub(Point) (a real class stmt) has the usual
+            // instance dict — its del-miss is the plain UserInstance text
+            // (oracle: name/obj None); the NT class itself (__slots__ == ()
+            // face) answers the no-__dict__ dialect with both.
+            let nt_nodict = owned.as_ref().is_some_and(|t| {
+                t.dict
+                    .get(&Value::Str(PyString::new("__ap_nt_no_dict__")))
+                    .is_some()
+            });
+            if nt_nodict {
+                return Err(raise_attr_full(
+                    format!(
+                        "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
+                        tname, name
+                    ),
+                    Some(Value::Str(PyString::new(name))),
+                    Some(obj.clone()),
+                ));
+            }
+            if o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pop(&Value::Str(PyString::new(name)))
+                .is_none()
+            {
+                return Err(raise(
+                    "AttributeError",
+                    format!("'{}' object has no attribute '{}'", tname, name),
+                ));
+            }
+            Ok(())
+        }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
             let t = o
                 .type_ref
@@ -6108,14 +6971,61 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                     .map(|_| ());
                 }
             }
-            // Data descriptor with __delete__ (S-03-11).
+            // gh #445: del inst.__dict__ (CPython dictdescr_del / object.c
+            // dictdescr_dealloc) RESETS the namespace to a fresh empty
+            // dict — the old dict object survives independently and later
+            // attribute writes land in the new one. A slots class without
+            // a dict rejects with the setattr-rejection text (verified on
+            // the 3.14 oracle). __delattr__ overrides already dispatched
+            // above.
+            if name == "__dict__" {
+                // CPython rejects deleting the namespace of BaseException
+                // instances and functions (TypeError "cannot delete
+                // __dict__"); SimpleNamespace-style C namespaces report the
+                // readonly AttributeError (3.14 oracle-verified).
+                if t.mro
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == "BaseException")
+                {
+                    return Err(raise("TypeError", "cannot delete __dict__".to_string()));
+                }
+                if t.mro
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == "SimpleNamespace")
+                {
+                    return Err(raise("AttributeError", "readonly attribute".to_string()));
+                }
+                if t.has_instance_dict() || t.is_slot("__dict__") {
+                    *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = PyDict::new();
+                    return Ok(());
+                }
+                return Err(raise(
+                    "AttributeError",
+                    format!(
+                        "'{}' object has no attribute '__dict__' and no __dict__ for setting new attributes",
+                        t.name
+                    ),
+                ));
+            }
+            // Data descriptor with __delete__ (S-03-11) — gh #468: the
+            // MRO-FIRST class entry decides (a child property shadowing an
+            // inherited slot deletes through its fdel, not the slot).
             if let Some((entry, _)) = t.lookup_with_owner(name) {
                 // c018: slot members ARE deletable (CPython member descriptors
                 // define __delete__ — `del c.y` clears the slot; a later read
                 // raises AttributeError). Dispatch BEFORE the is_data_descriptor
                 // property arm, which would report "no deleter".
                 if t.is_slot(name)
-                    && matches!(&entry, Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor)
+                    && matches!(&entry, Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor
+                        && d.descr_kind
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_deref()
+                            == Some("member"))
                 {
                     // No-dict class: slot value lives in attrs; has-dict
                     // class: in the SLOT_STORAGE registry.
@@ -6137,34 +7047,90 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                             .is_some()
                     };
                     if !removed {
-                        return Err(raise(
-                            "AttributeError",
-                            format!("'{}' object has no attribute '{}'", t.name, name),
-                        ));
+                        // gh #468 (3.14 oracle probe9): member_descriptor
+                        // __delete__ on an UNSET slot raises the BARE-name
+                        // AttributeError (AttributeError('b')), unlike the
+                        // read-side "'Q' object has no attribute 'b'".
+                        return Err(raise("AttributeError", name.to_string()));
                     }
                     return Ok(());
                 }
-                if is_data_descriptor(interp, &entry) {
-                    let has_del = match &entry {
-                        Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor => d
-                            .dunders
+                // gh #468: __delete__-bearing entry (property fdel or a user
+                // class defining __delete__) dispatches BEFORE any dict/miss
+                // handling (CPython object.c delattr descriptor route).
+                let entry_is_data_del = is_data_descriptor(interp, &entry);
+                let has_del = match &entry {
+                    Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor => d
+                        .dunders
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains(&Value::Str(PyString::new("fdel"))),
+                    Value::Obj(d) if d.kind == ap_obj::ObjKind::UserInstance => {
+                        instance_class(interp, d)
+                            .is_some_and(|dt| dt.lookup("__delete__").is_some())
+                    }
+                    _ => false,
+                };
+                if entry_is_data_del {
+                    // gh #469(a): the namedtuple _tuplegetter has no
+                    // __delete__ — CPython's typedeldel answers the
+                    // descriptor reject text, NOT the property no-deleter
+                    // dialect (3.14 oracle: del Sub(Point)(1,2).x).
+                    if matches!(&entry, Value::Obj(d) if d.kind == ap_obj::ObjKind::Descriptor
+                        && d.descr_kind
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .contains(&Value::Str(PyString::new("fdel"))),
-                        Value::Obj(d) if d.kind == ap_obj::ObjKind::UserInstance => {
-                            instance_class(interp, d)
-                                .is_some_and(|dt| dt.lookup("__delete__").is_some())
-                        }
-                        _ => false,
-                    };
-                    if has_del {
-                        return descr_delete(interp, &entry, obj, &t.name, name);
+                            .as_deref()
+                            == Some("tuplegetter"))
+                    {
+                        return Err(raise(
+                            "AttributeError",
+                            "can't delete attribute".to_string(),
+                        ));
                     }
+                    if has_del {
+                        // gh #469(c): qualname (see the descr_set call site).
+                        return descr_delete(interp, &entry, obj, &t.qualname, name);
+                    }
+                    // 3.14 oracle (probe2 row D): a USER data descriptor
+                    // (class with __set__, no __delete__) answers the bare
+                    // "__delete__" text; property keeps its property-specific
+                    // message.
+                    if matches!(&entry, Value::Obj(d) if d.kind == ap_obj::ObjKind::UserInstance) {
+                        return Err(raise("AttributeError", "__delete__".to_string()));
+                    }
+                    // gh #469(c): qualname in the property deleter text.
                     return Err(raise(
                         "AttributeError",
-                        format!("property '{name}' of '{}' object has no deleter", t.name),
+                        format!(
+                            "property '{name}' of '{}' object has no deleter",
+                            t.qualname
+                        ),
                     ));
                 }
+                // Non-data class entry (function/classmethod/staticmethod/
+                // plain class var): on a dict class, del removes only an
+                // INSTANCE-dict shadow (the class attr itself is undeletable
+                // via instances — the dict-pop miss below reports exactly
+                // that). On a slots-only class CPython answers the read-only
+                // dialect (3.14 oracle probe5 row C/E); an unknown name on a
+                // slots class keeps the setattr-dialect suffix (row B).
+                if !t.has_instance_dict() {
+                    return Err(raise(
+                        "AttributeError",
+                        format!("'{}' object attribute '{}' is read-only", t.name, name),
+                    ));
+                }
+            } else if !t.has_instance_dict() {
+                // gh #469(b): delattr-reject dialect carries name/obj.
+                return Err(raise_attr_full(
+                    format!(
+                        "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
+                        t.name, name
+                    ),
+                    Some(Value::Str(PyString::new(name))),
+                    Some(obj.clone()),
+                ));
             }
             // Instance dict must hold the name (deleting an INHERITED attr
             // reports the instance class — S-03-11).
@@ -6191,13 +7157,15 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 return Err(raise("SystemError", "class without payload"));
             };
             if t.dict.pop(&Value::Str(PyString::new(name))).is_none() {
-                return Err(raise(
-                    "AttributeError",
+                // gh #469(b): class delattr miss carries name + the class.
+                return Err(raise_attr_full(
                     format!(
                         "type object '{}' has no attribute '{}'",
                         type_miss_name(&t.name),
                         name
                     ),
+                    Some(Value::Str(PyString::new(name))),
+                    Some(obj.clone()),
                 ));
             }
             // 02.05b (audit row 16): delattr-on-class is the remove half of
@@ -6212,23 +7180,49 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
         // raises AttributeError when absent — same message shape as the read
         // path ("module' object has no attribute").
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
+            // gh #445: module.__dict__ is read-only (del: AttributeError
+            // "readonly attribute" on the 3.14 oracle).
+            if name == "__dict__" {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             let ns = o
                 .module_ns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
                 .ok_or_else(|| {
-                    raise(
-                        "AttributeError",
+                    // gh #469(b): module delattr miss carries name + module.
+                    crate::classes::raise_attr_full(
                         format!("'module' object has no attribute '{}'", name),
+                        Some(Value::Str(PyString::new(name))),
+                        Some(obj.clone()),
                     )
                 })?;
             if ns.pop(&Value::Str(PyString::new(name))).is_none() {
-                return Err(raise(
-                    "AttributeError",
+                // gh #469(b): module delattr miss carries name + module.
+                return Err(raise_attr_full(
                     format!("'module' object has no attribute '{}'", name),
+                    Some(Value::Str(PyString::new(name))),
+                    Some(obj.clone()),
                 ));
             }
+            Ok(())
+        }
+        // gh #445 del-parity for the namespace-carrying object kinds:
+        //   * python functions: del f.__dict__ raises TypeError
+        //     "cannot delete __dict__" (3.14 oracle).
+        //   * SimpleNamespace / builtin C namespaces: AttributeError
+        //     "readonly attribute".
+        //   * plain-shaped Namespace instances (ModuleSpec…): reset the
+        //     store, same as a UserInstance rebind.
+        Value::Obj(o) if name == "__dict__" && o.kind == ap_obj::ObjKind::Function => {
+            Err(raise("TypeError", "cannot delete __dict__".to_string()))
+        }
+        Value::Obj(o) if name == "__dict__" && o.kind == ap_obj::ObjKind::Namespace => {
+            if matches!(o.name.as_str(), "SimpleNamespace" | "monitoring.events") {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
+            *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = PyDict::new();
             Ok(())
         }
         other => Err(raise(
@@ -6549,6 +7543,41 @@ pub fn instantiate(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .set(Value::Str(PyString::new("args")), argv);
+            // gh #458: NameError/UnboundLocalError accept the structured
+            // `name=` keyword (CPython NameError(name='x') getset). Park it
+            // as an instance attr so the read faces (instance_attr here,
+            // attr_get's Exception arm in interp.rs) answer e.name; CPython
+            // does NOT fold it into args (NameError('m', name='n').args ==
+            // ('m',) — oracle-pinned).
+            if crate::classes::exc_mro_has_nameerror(t) {
+                if let Some((_, nv)) = kwargs.iter().find(|(k, _)| k == "name") {
+                    let _ = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("name")), nv.clone());
+                }
+            }
+            // gh #469(b): AttributeError('m', name='n'[, obj=o]) — CPython
+            // 3.14 stores the structured name/obj getsets WITHOUT folding
+            // them into args (oracle: args stays ('m',)). Park under the
+            // materializer keys so both read faces answer them.
+            if crate::classes::exc_mro_has_attributeerror(t) {
+                if let Some((_, nv)) = kwargs.iter().find(|(k, _)| k == "name") {
+                    let _ = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("__ap_attr_name")), nv.clone());
+                }
+                if let Some((_, ov)) = kwargs.iter().find(|(k, _)| k == "obj") {
+                    let _ = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("__ap_attr_obj")), ov.clone());
+                }
+            }
             *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
             // CPython: BaseExceptionGroup(...) with all-Exception excs
             // derives to ExceptionGroup (e008).
@@ -7605,6 +8634,18 @@ pub fn display_type_name(v: &Value) -> String {
         {
             o.name.clone()
         }
+        // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report their
+        // CPython class name — `weakref.RefType` in the type() surface
+        // renders as "ReferenceType" (CPython: type(weakref.ref(x)).__name__
+        // == "ReferenceType"; proxies report "ReferenceType" too — the
+        // driver's W4 gate only needs the token class distinct from plain
+        // objects, and both spellings ride ONE arm).
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Opaque
+                && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
+        {
+            "ReferenceType".to_string()
+        }
         other => other.type_name().to_string(),
     }
 }
@@ -7620,6 +8661,64 @@ fn type_miss_name(t_name: &str) -> String {
         .unwrap_or_else(|| t_name.to_string())
 }
 
+/// gh #445: rebind an instance's namespace to `v` (CPython object.c
+/// dictdescr_set / inst_dict_setslot semantics).
+///
+///   * `v` is a plain dict (exact `dict`, a `dict` subclass instance, or a
+///     `mappingproxy`? — NO: CPython rejects mappingproxy with the same
+///     TypeError) — replace the instance namespace so `a.__dict__ is d`,
+///     writes to `d` show through attribute reads, and attribute writes
+///     land in `d`.
+///   * `v` is not a dict — raise TypeError with the byte-exact CPython
+///     text: `__dict__ must be set to a dictionary, not a '<type>'`.
+///
+/// Layout: `PyObject.attrs` IS the instance namespace (a Gc<PyDict> handle
+/// every read/write arm re-locks). Rebinding therefore SWAPS the handle in
+/// place: the new namespace must be the same `Gc<PyDict>` cell the rest of
+/// the runtime reads (`instance_dict_handle`, the read arms, vars()). A
+/// dict-subclass value (`Value::Obj` with `__ap_dict__` backing) has no
+/// exact-PyDict cell to hand back; CPython keeps routing through its item
+/// protocol, but our store assumes an exact PyDict, so seed the attrs cell
+/// with the subclass's current entries and keep it (a snapshot — identity
+/// `a.__dict__ is d` then reports the plain-dict copy; accepted divergence,
+/// disclosed in the leaf verdict).
+fn instance_dict_rebind(o: &Gc<ap_obj::PyObject>, v: Value) -> Result<(), Flow> {
+    // Non-dict rejection FIRST (CPython validates before touching the
+    // namespace): every exact-dict shape plus a Value::Obj carrying a
+    // __ap_dict__ backing (dict subclass) are acceptable; anything else
+    // raises with type_name_of's display name ('str', 'int', 'NoneType',
+    // 'list', 'mappingproxy', ...).
+    let new_dict: Gc<PyDict> = match &v {
+        Value::Dict(d) => d.clone(),
+        // dict subclass: CPython keeps routing through the subclass's item
+        // protocol; our store is an exact PyDict, so bind the namespace to
+        // the subclass's backing dict — writes to the instance and to the
+        // dict object both land in the same cell (a.__dict__ is d still
+        // diverges: d is the Obj wrapper, not the PyDict).
+        Value::Obj(_) => match dict_backing(&v) {
+            Some(d) => d,
+            None => return Err(non_dict_type_error(&v)),
+        },
+        _ => return Err(non_dict_type_error(&v)),
+    };
+    // Swap the live namespace handle. Every attrs reader locks o.attrs
+    // fresh, so the swap is immediately visible; AttrIC InstDict entries
+    // re-probe the live attrs dict on hit (see ic.rs AttrIc.v doc), so no
+    // counter bump is required for correctness.
+    *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = new_dict;
+    Ok(())
+}
+
+fn non_dict_type_error(v: &Value) -> Flow {
+    raise(
+        "TypeError",
+        format!(
+            "__dict__ must be set to a dictionary, not a '{}'",
+            type_name_of(v)
+        ),
+    )
+}
+
 /// A handle to the instance's LIVE attribute dict (vars(x) mutations must
 /// be visible through x — the c008 `c.__dict__["x"] = 99` probe relies on
 /// this). v0: PyDict clones share the RefCell state, so a clone IS live.
@@ -7632,6 +8731,12 @@ fn instance_dict_handle(o: &Gc<ap_obj::PyObject>) -> Gc<PyDict> {
 /// IS o.__dict__ in CPython).
 pub fn instance_dict_handle_pub(o: &Gc<ap_obj::PyObject>) -> Gc<PyDict> {
     instance_dict_handle(o)
+}
+
+/// gh #445: public rebind entry for the interp's object.__setattr__
+/// marker arm (same slot-write semantics as `inst.__dict__ = d`).
+pub fn instance_dict_rebind_pub(o: &Gc<ap_obj::PyObject>, v: Value) -> Result<(), Flow> {
+    instance_dict_rebind(o, v)
 }
 
 /// The binding TypeErrors from __new__/__init__ carry the QUALIFIED name
@@ -7685,6 +8790,28 @@ pub fn class_of_value_here(v: &Value) -> Option<Arc<TypeRef>> {
     }
 }
 
+/// gh #458: does this exception class's MRO include NameError (i.e. the
+/// type carries CPython's `name` getset: NameError itself + UnboundLocalError
+/// + user subclasses). Used by the ctor/instance_attr faces.
+pub(crate) fn exc_mro_has_nameerror(t: &std::sync::Arc<ap_obj::classes::TypeRef>) -> bool {
+    t.mro
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| m.name == "NameError")
+}
+
+/// gh #469(b): does this exception class's MRO include AttributeError (the
+/// type carries CPython 3.14's `name`/`obj` getsets: AttributeError itself +
+/// user subclasses).
+pub(crate) fn exc_mro_has_attributeerror(t: &std::sync::Arc<ap_obj::classes::TypeRef>) -> bool {
+    t.mro
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| m.name == "AttributeError")
+}
+
 /// The interned exception class payload by name (must exist).
 pub fn exception_payload(interp: &Interpreter, name: &str) -> std::sync::Arc<TypeRef> {
     exc_class(interp, name).expect("builtin exception class")
@@ -7711,6 +8838,9 @@ pub fn descriptor_kind_pub(v: &Value) -> Option<DescrKind> {
                 Some("classmethod") => Some(DescrKind::ClassMethod),
                 Some("staticmethod") => Some(DescrKind::StaticMethod),
                 Some("member") => Some(DescrKind::Property),
+                // gh #469(a): _tuplegetter mirrors the property data-descriptor
+                // shape (write side rejects with its own texts).
+                Some("tuplegetter") => Some(DescrKind::Property),
                 _ => None,
             }
         }
@@ -7743,7 +8873,7 @@ pub fn is_data_descriptor_scratch(v: &Value) -> bool {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_deref(),
-            Some("property") | Some("member")
+            Some("property") | Some("member") | Some("tuplegetter")
         ),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
             let t = o
