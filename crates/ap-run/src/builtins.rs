@@ -2895,17 +2895,16 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
             if o.name.as_str() == b {
                 return true;
             }
-            // gh #449: inspect.iscode is `isinstance(co, types.CodeType)`
-            // and types.CodeType IS the interned "code" type, while our
-            // code payloads are minted Namespace("<code>") (gh #275's
-            // type(c).__name__ == "code" arm in interp pairs the same
-            // spelling). Exact-name compare missed the angle-bracket
-            // carrier, so iscode answered False and inspect.getargs died
-            // "'...' is not a code object" (numpy 2.4.3
-            // array_function_dispatch early stop).
-            if o.kind == ap_obj::ObjKind::Namespace
-                && o.name == "<code>"
-                && matches!(b, "code" | "CodeType")
+            // gh #449 + #502: inspect.iscode is `isinstance(co,
+            // types.CodeType)`; the synthetic frame/traceback/code payloads
+            // carry ANGLE-BRACKET names ('<frame>', '<code>', '<traceback>')
+            // while their auto-classes answer bare __name__ ('frame',
+            // 'code', 'traceback' — CPython's type faces). A bracket-stripped
+            // match closes the isinstance gap (isinstance(fr.f_code,
+            // types.CodeType)); the CodeType spelling alias stays pinned.
+            if matches!(o.name.as_str(), "<frame>" | "<code>" | "<traceback>")
+                && (o.name.trim_matches('<').trim_matches('>') == b
+                    || (o.name == "<code>" && matches!(b, "code" | "CodeType")))
             {
                 return true;
             }
@@ -3022,8 +3021,15 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         // function and read .__code__ off it (AttributeError). Real
         // builtin fns keep the "function" name-match (isinstance(len,
         // types.BuiltinFunctionType) chains ride type_name).
+        // gh #502 (ismethoddescriptor row): unbound native-type method
+        // markers (str.join — BuiltinFn two-part dotted name, the SAME face
+        // 0e435f3b routes to method_descriptor) are NOT pure Python
+        // functions — CPython isfunction(str.upper) is False and
+        // ismethoddescriptor's mutual-exclusion gate depends on it. Keep the
+        // True arm for plain builtin markers only.
         (Value::Obj(o), "function") if o.kind == ap_obj::ObjKind::BuiltinFn => {
             !o.name.starts_with("__object_virtual_")
+                && !(o.name.split('.').count() == 2 && !crate::builtins::is_cface_marker(&o.name))
         }
         // gh #348 deep band: the PEP 649 __annotate__ markers are real
         // functions in CPython — FunctionType True, BuiltinFunctionType
@@ -3441,6 +3447,17 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // type(c).__name__ == "code".
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" => {
                     "code".to_string()
+                }
+                // gh #501: the NotImplemented sentinel — type(ni) is
+                // NotImplementedType (Namespace twin of the __class__ arm).
+                Value::Obj(o)
+                    if o.name == "NotImplemented"
+                        && matches!(
+                            o.kind,
+                            ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace
+                        ) =>
+                {
+                    "NotImplementedType".to_string()
                 }
                 // 02RESID-B (s014): the vendored lru_cache wrapper (a plain
                 // Function carrying the ___ap_lru_wrapper__ marker attr)
@@ -4877,6 +4894,11 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
         Value::List(l) if sort_fastpath_enabled() => l.items().to_vec(),
         _ => {
             let it = iterable_of(v)?;
+            // gh #502 (prepare_class row): CPython sorted() PROPAGATES a
+            // producer exception mid-drain (sorted(genexp-that-raises) raises,
+            // never answers a partial list). The legacy collect() swallows
+            // mid-drain Flow for its legacy callers; sorted is not one of
+            // them (list()/max()-with-default keep their own shapes).
             crate::iter::collect_result(&it)?
         }
     };

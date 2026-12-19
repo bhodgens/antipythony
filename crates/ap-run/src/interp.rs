@@ -9586,7 +9586,15 @@ fn call_value_inner_impl(
                             }
                             // gh #501: the NotImplemented sentinel reports
                             // CPython's NotImplementedType class face.
-                            if so.kind == ap_obj::ObjKind::Opaque && so.name == "NotImplemented" {
+                            // (builtins.rs binds the singleton as Namespace
+                            // "NotImplemented"; the Opaque twin covers the
+                            // ce-bridge shape.)
+                            if so.name == "NotImplemented"
+                                && matches!(
+                                    so.kind,
+                                    ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace
+                                )
+                            {
                                 let t = builtins::interned_type(interp, "NotImplementedType");
                                 if let Value::Obj(to) = &t {
                                     let mut rep =
@@ -12696,6 +12704,23 @@ fn call_value_inner_impl(
                                         };
                                         return Ok(Value::Dict(d));
                                     }
+                                }
+                                // gh #502 (getmembers-error row): inspect's
+                                // getattr_static _check_instance reads
+                                // object.__getattribute__(42, '__dict__') —
+                                // a PRIMITIVE has no instance dict and
+                                // CPython raises AttributeError (the caller
+                                // catches it and moves on). The blanket
+                                // None-swallow below fed dict.get a None
+                                // receiver → SystemError.
+                                if attr == "__dict__" && !matches!(subject, Value::Obj(_)) {
+                                    return Err(raise(
+                                        "AttributeError",
+                                        format!(
+                                            "'{}' object has no attribute '__dict__'",
+                                            subject.type_name()
+                                        ),
+                                    ));
                                 }
                                 let interp2 = crate::builtins_modules::current_interp()
                                     .unwrap_or_else(interp_rc);
@@ -20504,6 +20529,23 @@ fn class_protocol_builtin(
             if args.len() >= 3 {
                 return Some(builtins::call_builtin(interp, "type", args, kwargs));
             }
+            // gh #501: the NotImplemented sentinel — type(ni) is
+            // NotImplementedType. FIRST (Namespace payloads degenerate to the
+            // object class in class_of_value, shadowing every later arm).
+            if let Some(Value::Obj(o)) = args.first() {
+                if o.name == "NotImplemented"
+                    && matches!(o.kind, ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace)
+                {
+                    let t = crate::builtins::interned_type(interp, "NotImplementedType");
+                    if let Value::Obj(to) = &t {
+                        let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                        if rep.is_none() {
+                            *rep = Some("<class 'NotImplementedType'>".to_string());
+                        }
+                    }
+                    return Some(Ok(t));
+                }
+            }
             // gh #371: type(struct_time instance) — resolve through the
             // LIVE time module slot's payload (the identity source the
             // __class__ read answers through). FIRST, before every other
@@ -20688,6 +20730,21 @@ fn class_protocol_builtin(
                     // gh #275: compile() products are code objects.
                     if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" {
                         return Some(Ok(crate::builtins::interned_type(interp, "code")));
+                    }
+                    // gh #501: the NotImplemented sentinel — type(ni) is
+                    // NotImplementedType (twin of the __class__ arm and the
+                    // builtins.rs type() face).
+                    if o.name == "NotImplemented"
+                        && matches!(o.kind, ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace)
+                    {
+                        let t = crate::builtins::interned_type(interp, "NotImplementedType");
+                        if let Value::Obj(to) = &t {
+                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            if rep.is_none() {
+                                *rep = Some("<class 'NotImplementedType'>".to_string());
+                            }
+                        }
+                        return Some(Ok(t));
                     }
                     // T5 openfd (gh #57): io.open(fd) streams report their
                     // REAL io class — type(open(0)) is _io.TextIOWrapper,
@@ -23688,7 +23745,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             // gh #501: the NotImplemented sentinel reports CPython's
             // NotImplementedType face (type(NotImplemented).__name__).
-            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "NotImplemented" => {
+            // Namespace twin: builtins.rs binds the singleton as Namespace.
+            Value::Obj(o)
+                if o.name == "NotImplemented"
+                    && matches!(o.kind, ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace) =>
+            {
                 "NotImplementedType"
             }
             // gh #501: object.__init__ virtual-slot markers report CPython's
@@ -25256,7 +25317,34 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     if let Some(def) = &sig {
                         let mut saw_vararg = false;
                         let mut saw_kwarg = false;
-                        for p in &def.params {
+                        // gh #502 root fix: CPython co_varnames order is
+                        // POSITIONAL (posonly + pos-or-kw) then KEYWORD-ONLY
+                        // then *vararg then **kwarg (compile.c's compile_args:
+                        // the parameter name tuple mirrors the argcount
+                        // layout, not the source order). The old loop walked
+                        // source order (vararg between positional and
+                        // kwonly), scrambling inspect.signature/getargs —
+                        // 'def f(a, b=2, *args, c, d=4, **kw)' rendered
+                        // '(a, b=2, *d, args, c, **kw)'.
+                        let pos_params: Vec<&Param> = def
+                            .params
+                            .iter()
+                            .filter(|p| matches!(p.kind, ParamKind::PosOnly | ParamKind::PosOrKw))
+                            .collect();
+                        let kwonly_params: Vec<&Param> = def
+                            .params
+                            .iter()
+                            .filter(|p| matches!(p.kind, ParamKind::KwOnly))
+                            .collect();
+                        let vararg_p = def
+                            .params
+                            .iter()
+                            .find(|p| matches!(p.kind, ParamKind::VarArg));
+                        let kwarg_p = def
+                            .params
+                            .iter()
+                            .find(|p| matches!(p.kind, ParamKind::KwArg));
+                        for p in pos_params.iter().copied() {
                             match p.kind {
                                 ParamKind::PosOnly => {
                                     posonly += 1;
@@ -26174,8 +26262,102 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // T2 (pluggy _raise_wrapfail → inspect on the failing
                         // wrapper's generator): the introspection surface.
                         match name {
-                            "gi_running" | "gi_suspended" => Ok(Some(Value::Bool(false))),
-                            "gi_yieldfrom" | "gi_frame" => Ok(Some(Value::None)),
+                            "gi_running" | "gi_suspended" => {
+                                // gh #502 (getgeneratorstate): gi_suspended is
+                                // TRUE while the generator is paused at a
+                                // yield — the state machine gates on the
+                                // same live/running probe gi_frame uses.
+                                if name == "gi_suspended" {
+                                    let gid = o
+                                        .gen_id
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .unwrap_or(0);
+                                    let started = interp
+                                        .generators
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get(&gid)
+                                        .map(|g| match g {
+                                            crate::interp::GenFrame::Live(st) => {
+                                                st.started && !st.running && !st.retired
+                                            }
+                                            _ => false,
+                                        })
+                                        .unwrap_or(false);
+                                    Ok(Some(Value::Bool(started)))
+                                } else {
+                                    Ok(Some(Value::Bool(false)))
+                                }
+                            }
+                            // gh #502 (getgeneratorstate row): a LIVE
+                            // generator's gi_frame is a real frame object in
+                            // CPython — a FRESH (unstarted) generator must
+                            // answer GEN_CREATED, which requires gi_frame !=
+                            // None. Only retired generators answer None
+                            // (GEN_CLOSED). The gi_yieldfrom face stays None
+                            // (no active delegation in v0).
+                            "gi_yieldfrom" => Ok(Some(Value::None)),
+                            "gi_frame" => {
+                                let gid = o
+                                    .gen_id
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .unwrap_or(0);
+                                let (live, running) = interp
+                                    .generators
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&gid)
+                                    .map(|g| match g {
+                                        crate::interp::GenFrame::Live(st) => {
+                                            (!st.retired, st.running)
+                                        }
+                                        // GenFrame::Fn: the fiber exists but the
+                                        // body never ran — CPython's fresh
+                                        // generator HAS a live frame.
+                                        crate::interp::GenFrame::Fn { .. } => (true, false),
+                                        _ => (false, false),
+                                    })
+                                    .unwrap_or((false, false));
+                                if live {
+                                    let frame = ap_obj::PyObject::new(
+                                        ap_obj::ObjKind::Namespace,
+                                        "<frame>",
+                                    );
+                                    let code =
+                                        ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "<code>");
+                                    {
+                                        let cattrs =
+                                            code.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                        let _ = cattrs.set(
+                                            Value::Str(PyString::new("co_name")),
+                                            Value::Str(PyString::new(o.name.clone())),
+                                        );
+                                        let _ = cattrs.set(
+                                            Value::Str(PyString::new("co_filename")),
+                                            Value::Str(PyString::new(interp.script_path.as_str())),
+                                        );
+                                    }
+                                    {
+                                        let fattrs =
+                                            frame.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                        let _ = fattrs.set(
+                                            Value::Str(PyString::new("f_code")),
+                                            Value::Obj(code),
+                                        );
+                                        let _ = fattrs.set(
+                                            Value::Str(PyString::new("f_lineno")),
+                                            Value::Int(ap_obj::Int::from_i64(1)),
+                                        );
+                                        let _ = fattrs
+                                            .set(Value::Str(PyString::new("f_back")), Value::None);
+                                    }
+                                    Ok(Some(Value::Obj(frame)))
+                                } else {
+                                    Ok(Some(Value::None))
+                                }
+                            }
                             // pluggy _raise_wrapfail reads gi_code.co_name.
                             "gi_code" => {
                                 let code =

@@ -50,6 +50,23 @@ except ImportError:
             return dict(self._mapping)
         def __repr__(self):
             return f"mappingproxy({self._mapping!r})"
+        # gh #501 remainder: CPython's mappingproxy rejects attribute SETS
+        # (no instance dict): setattr(mp, "b", 2) raises
+        # AttributeError "'mappingproxy' object has no attribute 'b' and no
+        # __dict__ for setting new attributes". The pure-python face silently
+        # accepted writes. NOTE: object.__setattr__ is called for the
+        # constructor's own `self._mapping = ...` store, so the guard must
+        # let the internal name through (CPython's C type stores tp_mapping
+        # off-dict; the crash above was enum's import-time MappingProxyType
+        # hitting the guard).
+        def __setattr__(self, name, value):
+            if name == "_mapping":
+                object.__setattr__(self, name, value)
+                return
+            raise AttributeError(
+                "'mappingproxy' object has no attribute '%s' and no __dict__ "
+                "for setting new attributes" % (name,)
+            )
     MappingProxyType = mappingproxy
     # gh #320: keep the impl class OUT of the module dir() face (CPython has
     # no such name; MappingProxyType keeps the class alive).
@@ -123,7 +140,11 @@ except ImportError:
 
     EllipsisType = type(Ellipsis)
     NoneType = type(None)
-    NotImplementedType = type(NotImplemented)
+    # gh #501 remainder: the runtime's type(Namespace-sentinel) route
+    # degenerates to the object class; __class__ carries the correct
+    # NotImplementedType interned face (same object type(ni) answers on
+    # CPython).
+    NotImplementedType = NotImplemented.__class__
 
     # gh #320: CPython exposes CapsuleType in the types face (the C
     # `PyCapsule` type). A pure-python interpreter cannot produce real

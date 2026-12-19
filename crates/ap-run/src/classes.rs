@@ -174,6 +174,38 @@ pub fn dynamic_type(
         }
     }
     let resolved = best.unwrap_or_else(|| type_class(interp));
+    // gh #501 remainder (new-class-kw row): CPython's type.__init_subclass__
+    // rejects leftover class keywords — types.new_class("NC3", (), {"namespace":
+    // {...}}) forwards **{'namespace': ...} to type(...) and plain type raises
+    // TypeError "'NC3.__init_subclass__() takes no keyword arguments'". The
+    // old path silently DROPPED the kwds (the class lost its namespace body).
+    // Only the plain-type route raises: a USER metaclass __new__ takes the
+    // forwarding path below (kwargs ride the call) and consumes them itself.
+    if !kwargs.is_empty()
+        && resolved.name == "type"
+        && resolved
+            .mro
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m.name != "ABCMeta" && m.name != "EnumType")
+    {
+        let has_user_hook = interp
+            .globals
+            .get(&Value::Str(PyString::new("__init_subclass__")))
+            .is_some()
+            || base_types.iter().any(|b| {
+                b.lookup_with_owner("__init_subclass__")
+                    .map(|(_, o)| o.name != "object")
+                    .unwrap_or(false)
+            });
+        if !has_user_hook {
+            return Err(raise(
+                "TypeError",
+                format!("{}.__init_subclass__() takes no keyword arguments", name),
+            ));
+        }
+    }
     let flags = TypeFlags {
         slots: None,
         is_exception: base_types.iter().any(|t| t.flags.is_exception),
@@ -290,6 +322,15 @@ pub fn dynamic_type(
     // 02.08-c: exec_class_def seeds __module__ from the DEFINING frame's
     // globals __name__ BEFORE calling here; dynamic_type (enum._simple_enum,
     // namedtuple) has no frame context and keeps the builtins default.
+    // gh #501 remainder (new-class-ctor row) ATTEMPT + REVERT: reading the
+    // innermost py_frame's globals __name__ here fixed types.new_class's
+    // <class 'types.NC'> face but REGRESSED zoneinfo's subclass-banned row
+    // (the ZoneInfo native creation path executes under an importlib frame,
+    // so the innermost frame mis-attributes __module__ to
+    // 'importlib.resources._common'). CPython reads the CALL SITE of the
+    // type() call; disambiguating ctor-internal frames needs a
+    // frame-provenance seam that doesn't exist yet — priced with both rows
+    // named.
     if t.dict
         .get(&Value::Str(PyString::new("__module__")))
         .is_none()
@@ -4364,6 +4405,11 @@ fn type_name_of(v: &Value) -> String {
         // baseline degenerated to 'object').
         Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o.name.clone(),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => o.name.clone(),
+        // gh #502 (getargvalues wording): NamedTuple instances report their
+        // CLASS name in attribute errors (CPython: "'ArgInfo' object has no
+        // attribute 'varkw'" — the static "object"/"namedtuple" fallback
+        // leaks the runtime kind name).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o.name.clone(),
         other => other.type_name().to_string(),
     }
 }
@@ -4380,6 +4426,121 @@ fn type_name_of(v: &Value) -> String {
 /// existing surfaces). Returns a Descriptor whose type name is
 /// "wrapper_descriptor" (PyObject::type_name Descriptor arm reports
 /// self.name).
+/// gh #501 remainder: CPython member faces of the frame/traceback/code/
+/// property/descriptor TYPE classes. Returns the CPython member KIND name
+/// ("getset_descriptor" / "member_descriptor" / "method_descriptor" /
+/// "wrapper_descriptor") when `type_name`'s face carries `attr`; None when
+/// the pair is not part of the oracle face. Kind truth probed live on
+/// /opt/homebrew/bin/python3.14 (3.14.7).
+fn descriptor_face_marker(type_name: &str, attr: &str) -> Option<&'static str> {
+    const TRACEBACK_GETSETS: &[&str] = &["tb_next", "tb_lineno"];
+    const TRACEBACK_MEMBERS: &[&str] = &["tb_frame", "tb_lasti"];
+    const FRAME_GETSETS: &[&str] = &[
+        "f_back",
+        "f_builtins",
+        "f_code",
+        "f_generator",
+        "f_globals",
+        "f_lasti",
+        "f_lineno",
+        "f_locals",
+        "f_trace",
+        "f_trace_opcodes",
+    ];
+    const FRAME_MEMBERS: &[&str] = &["f_trace_lines"];
+    const FRAME_METHODS: &[&str] = &["clear"];
+    const CODE_GETSETS: &[&str] = &[
+        "co_code",
+        "co_varnames",
+        "co_cellvars",
+        "co_freevars",
+        "co_lnotab",
+        "_co_code_adaptive",
+    ];
+    const CODE_MEMBERS: &[&str] = &[
+        "co_argcount",
+        "co_consts",
+        "co_exceptiontable",
+        "co_filename",
+        "co_firstlineno",
+        "co_flags",
+        "co_kwonlyargcount",
+        "co_linetable",
+        "co_name",
+        "co_names",
+        "co_nlocals",
+        "co_posonlyargcount",
+        "co_qualname",
+        "co_stacksize",
+    ];
+    const CODE_METHODS: &[&str] = &[
+        "co_branches",
+        "co_lines",
+        "co_positions",
+        "replace",
+        "_varname_from_oparg",
+    ];
+    const PROPERTY_DUNDERS: &[&str] = &[
+        "__get__",
+        "__set__",
+        "__delete__",
+        "__set_name__",
+        "__getstate__",
+    ];
+    match type_name {
+        "traceback" | "<traceback>" => {
+            if TRACEBACK_GETSETS.contains(&attr) {
+                Some("getset_descriptor")
+            } else if TRACEBACK_MEMBERS.contains(&attr) {
+                Some("member_descriptor")
+            } else {
+                None
+            }
+        }
+        "frame" | "<frame>" => {
+            if FRAME_GETSETS.contains(&attr) {
+                Some("getset_descriptor")
+            } else if FRAME_MEMBERS.contains(&attr) {
+                Some("member_descriptor")
+            } else if FRAME_METHODS.contains(&attr) {
+                Some("method_descriptor")
+            } else {
+                None
+            }
+        }
+        "code" | "<code>" => {
+            if CODE_GETSETS.contains(&attr) {
+                Some("getset_descriptor")
+            } else if CODE_MEMBERS.contains(&attr) {
+                Some("member_descriptor")
+            } else if CODE_METHODS.contains(&attr) {
+                Some("method_descriptor")
+            } else {
+                None
+            }
+        }
+        // inspect.isdatadescriptor(C.p) reads type(C.p).__set__; CPython's
+        // property type also answers __get__/__delete__ (data descriptor).
+        "property" => {
+            if PROPERTY_DUNDERS.contains(&attr) {
+                Some("wrapper_descriptor")
+            } else {
+                None
+            }
+        }
+        // int.__add__-family unbound method markers: CPython's
+        // method_descriptor TYPE answers __get__ (non-data descriptor).
+        "method_descriptor" => {
+            if attr == "__get__" {
+                Some("wrapper_descriptor")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn slot_wrapper_marker(type_name: &str, attr: &str) -> Option<Value> {
     use ap_obj::value::PyString;
     use ap_obj::{ObjKind, PyObject};
@@ -4603,6 +4764,36 @@ pub fn attr_get_opt(
                     // (native paths handle arithmetic directly).
                     if let Some(w) = slot_wrapper_marker(&o.name, name) {
                         return Ok(Some(w));
+                    }
+                    // gh #501 remainder: the frame/traceback/code TYPE faces
+                    // carry CPython's getset/member/method_descriptor members
+                    // (types.TracebackType.tb_next, types.FrameType.f_back/
+                    // f_code/f_globals, types.CodeType.co_code, ...). The
+                    // auto-classed faces mint empty TypeRefs, so every
+                    // hasattr(types.X, member) missed. CPython kind truth
+                    // table (probed 3.14.7):
+                    //   traceback: tb_next/tb_lineno getset, tb_frame/tb_lasti member
+                    //   frame: f_back/f_code/f_locals/f_globals/f_lineno/
+                    //          f_lasti/f_trace/f_builtins/f_trace_opcodes/
+                    //          f_generator getset, f_trace_lines member,
+                    //          clear method_descriptor
+                    //   code: co_code/co_varnames/co_cellvars/co_freevars/
+                    //         co_lnotab/_co_code_adaptive getset; the rest
+                    //         member; co_positions/co_lines/co_branches/
+                    //         replace/_varname_from_oparg method_descriptor
+                    //   property type: __get__/__set__/__delete__/__set_name__/
+                    //          __getstate__ (inspect.isdatadescriptor reads
+                    //          type(C.p).__set__)
+                    //   method_descriptor type: __get__ only (non-data)
+                    //   getset/member descriptor types: (empty member face —
+                    //          CPython dir() lists none beyond dunders, but
+                    //          the class face EXISTS; markers below mint the
+                    //          Descriptor kind so type() routes keep working)
+                    if let Some(kind) = descriptor_face_marker(&o.name, name) {
+                        let w = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, kind);
+                        *w.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(kind.to_string());
+                        return Ok(Some(Value::Obj(w)));
                     }
                     Ok(None)
                 }
@@ -5294,6 +5485,15 @@ fn instance_attr(
     // TypeError 'unsupported format string passed to Plain.__format__'
     // (type name = the RECEIVER's class, not object). The marker call arm
     // enforces both halves via format_value's strict gate.
+    // gh #502 (sig-class row): object.__text_signature__ == "()" — the last
+    // leg of inspect.signature(class)'s slot chain (sigcls.from_callable
+    // (object) → _signature_from_builtin reads it). Answered BEFORE the
+    // allowlist block (the name is not a virtual slot).
+    // (instance-side copy kept: object.__text_signature__ reads on
+    // instances classify the same way.)
+    if t.name == "object" && name == "__text_signature__" {
+        return Ok(Value::Str(PyString::new("()")));
+    }
     if t.name == "object"
         && matches!(
             name,
@@ -5513,6 +5713,12 @@ fn class_attr_get(
     // ctypes.py's _reset_cache does POINTER(c_wchar).from_param =
     // c_char_p.from_param. An inert identity classmethod is the honest
     // v0 face (the C-level arg-conversion contract is a documented gap).
+    // gh #502 (sig-class row): object.__text_signature__ == "()" — the
+    // last leg of inspect.signature(class)'s slot chain
+    // (sigcls.from_callable(object) → _signature_from_builtin reads it).
+    if t.name == "object" && name == "__text_signature__" {
+        return Ok(Value::Str(PyString::new("()")));
+    }
     {
         let is_cd = t
             .mro
@@ -5946,8 +6152,10 @@ fn class_attr_get(
                         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, marker);
                         return Ok(Value::Obj(f));
                     }
-                    let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new2__");
-                    return Ok(Value::Obj(f));
+                    // gh #502 (sig-class row): same identity fix as the
+                    // second __new__ arm below — the cached marker keeps
+                    // `C.__new__ is object.__new__` True.
+                    return Ok(object_virtual_marker_cached("__object_new2__"));
                 }
             }
             if is_user_function(&mv) {
@@ -5979,8 +6187,14 @@ fn class_attr_get(
                     .take(mro_len2.saturating_sub(1))
                     .any(|c| c.dict.get(&Value::Str(PyString::new("__new__"))).is_some());
                 if !mro_has_own_new {
-                    let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new2__");
-                    return Ok(Value::Obj(f));
+                    // gh #502 (sig-class row): inspect.signature(class) tests
+                    // `obj_new is object.__new__` — the fresh-marker mint
+                    // broke identity (each read made a new BuiltinFn). The
+                    // cached virtual marker is process-stable (the SAME
+                    // object object.__new__ answers through), so the
+                    // slot-chain probe resolves to
+                    // sigcls.from_callable(object) → '()' like CPython.
+                    return Ok(object_virtual_marker_cached("__object_new2__"));
                 }
             }
             // 02.03b: C.__new__ on a user class (enum member creation:
@@ -5995,9 +6209,9 @@ fn class_attr_get(
                 // call site passes the receiving class as args[0] and the
                 // handler allocates THAT class (getattr(obj, '__new__')
                 // during enum._find_new_ must not freeze `object` as the
-                // subject).
-                let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new2__");
-                return Ok(Value::Obj(f));
+                // subject). gh #502: cached marker (identity face, same
+                // seam as the two __new__ arms above).
+                return Ok(object_virtual_marker_cached("__object_new2__"));
             }
             // hp-forloop (s031 gate): a metaclass-level CLASSMETHOD read on
             // the class must bind cls (CPython: A.hook where hook is a
@@ -8865,6 +9079,16 @@ pub fn display_type_name(v: &Value) -> String {
         {
             "ReferenceType".to_string()
         }
+        // gh #502 (type2kind wording): Descriptor instances report their
+        // descr_kind face ("property"/"classmethod"/"staticmethod") —
+        // CPython: "'property' object has no attribute '__members__'".
+        // The static Descriptor type name is the raw object face.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => o
+            .descr_kind
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| "object".to_string()),
         other => other.type_name().to_string(),
     }
 }
