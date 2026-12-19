@@ -347,10 +347,32 @@ fn build_ext_weakdict_tier_byte_exact_vs_cpython() {
         String::from_utf8_lossy(&cpy.stdout),
         String::from_utf8_lossy(&ap_out.stderr),
     );
+    // The SystemError text embeds the ORACLE'S OWN source line token
+    // ("Objects/weakrefobject.c:NNNN: bad argument to internal function").
+    // CPython builds at 3.14.7 disagree on that line number across build
+    // recipes (homebrew = 1015, actions/setup-python = 1043) - a build
+    // artifact of the reference interpreter, not an engine divergence.
+    // Compare with the digits of exactly that one token masked out on both
+    // sides; everything else stays byte-exact, and the committed pin below
+    // still locks the engine's emitted token (1015) byte-for-byte.
+    fn mask_lt(b: &[u8]) -> Vec<u8> {
+        let s = String::from_utf8_lossy(b).into_owned();
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(i) = rest.find("weakrefobject.c:") {
+            out.push_str(&rest[..i + "weakrefobject.c:".len()]);
+            rest = &rest[i + "weakrefobject.c:".len()..];
+            let digits = rest.len() - rest.trim_start_matches("0123456789").len();
+            out.push_str("<LINE>");
+            rest = &rest[digits..];
+        }
+        out.push_str(rest);
+        out.into_bytes()
+    }
     assert_eq!(
-        ap_out.stderr,
-        cpy.stderr,
-        "weakdict stderr diverges\n--- antipythony ---\n{}\n--- cpython ---\n{}",
+        mask_lt(&ap_out.stderr),
+        mask_lt(&cpy.stderr),
+        "weakdict stderr diverges (after weakrefobject.c:LINE token mask)\n--- antipythony ---\n{}\n--- cpython ---\n{}",
         String::from_utf8_lossy(&ap_out.stderr),
         String::from_utf8_lossy(&cpy.stderr),
     );
