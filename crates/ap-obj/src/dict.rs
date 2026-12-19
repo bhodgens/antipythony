@@ -3663,9 +3663,15 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                     return a.as_bytes() == b.as_bytes();
                 }
             }
-            // 02.08f (s026): union markers compare structurally by ARMS —
-            // CPython: Union[int, str] == Union[int, str] is True (same
-            // arms, order-sensitive), regardless of marker identity.
+            // 02.08f (s026): union markers compare structurally by ARMS.
+            // gh #491: CPython unions are ORDER-INSENSITIVE sets of member
+            // types — Union[int, str] == Union[str, int] is True (and the
+            // cross-form pairs typing.Optional[int] == int | None ==
+            // Union[int, None] hold; construction normalizes None to
+            // NoneType so no None/NoneType cross-matching remains, but the
+            // pair arms are kept for legacy markers built before the
+            // shared-root canonicalization). Greedy multiset match: each x
+            // must find a DISTINCT equal y.
             let x_is_union = (x.kind == crate::object::ObjKind::Namespace && x.name == "_Union")
                 || (x.kind == crate::object::ObjKind::Opaque && x.name == "__union__");
             let y_is_union = (y.kind == crate::object::ObjKind::Namespace && y.name == "_Union")
@@ -3681,8 +3687,15 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                return xs.len() == ys.len()
-                    && xs.iter().zip(ys.iter()).all(|(a, b)| match (a, b) {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                let none_type = |v: &Value| -> bool {
+                    matches!(v, Value::Obj(no)
+                        if no.kind == crate::object::ObjKind::Type && no.name == "NoneType")
+                };
+                let pair_eq = |a: &Value, b: &Value| -> bool {
+                    match (a, b) {
                         (Value::None, Value::Obj(no))
                             if no.kind == crate::object::ObjKind::Type && no.name == "NoneType" =>
                         {
@@ -3693,8 +3706,22 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                         {
                             true
                         }
+                        (Value::None, Value::None) => true,
+                        _ if none_type(a) && none_type(b) => true,
                         (a, b) => values_eq(a, b),
-                    });
+                    }
+                };
+                let mut matched = vec![false; ys.len()];
+                'outer: for xa in xs.iter() {
+                    for (yi, yb) in ys.iter().enumerate() {
+                        if !matched[yi] && pair_eq(xa, yb) {
+                            matched[yi] = true;
+                            continue 'outer;
+                        }
+                    }
+                    return false; // xa matched no distinct yb
+                }
+                return true;
             }
             // gh #223: select.kevent compares structurally over its six
             // fields (CPython kevent_cmp); vs a non-kevent -> False.

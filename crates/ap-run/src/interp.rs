@@ -5696,6 +5696,119 @@ fn eval_compare_body(
                 return Ok(if op == CmpOp::Eq { same } else { !same });
             }
         }
+        // gh #491/#485: union-vs-union equality — CPython types.UnionType
+        // __eq__ compares the member sets ORDER-INSENSITIVELY (frozenset
+        // semantics) and a member __eq__ that RAISES PROPAGATES (the
+        // frozenset intersection dispatches member richcompare). The
+        // values_eq union arm answers the same True/False rows for
+        // non-raising members (dict-keyed lookups) but cannot surface an
+        // error — the operator path here owns the propagation face.
+        if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+            let is_union = |v: &Value| {
+                matches!(v, Value::Obj(o)
+                if (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+                    || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__"))
+            };
+            if is_union(left) && is_union(right) {
+                let members = |v: &Value| -> Vec<Value> {
+                    match v {
+                        Value::Obj(o) => o
+                            .slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone(),
+                        _ => Vec::new(),
+                    }
+                };
+                let xs = members(left);
+                let ys = members(right);
+                let eq_sets = (|| -> Result<bool, Flow> {
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    let none_type = |v: &Value| -> bool {
+                        matches!(v, Value::Obj(no)
+                            if no.kind == ap_obj::ObjKind::Type && no.name == "NoneType")
+                    };
+                    let pair_eq = |a: &Value, b: &Value| -> Result<bool, Flow> {
+                        if matches!(a, Value::None) && none_type(b)
+                            || none_type(a) && matches!(b, Value::None)
+                        {
+                            return Ok(true);
+                        }
+                        if matches!(a, Value::None) && matches!(b, Value::None) {
+                            return Ok(true);
+                        }
+                        if none_type(a) && none_type(b) {
+                            return Ok(true);
+                        }
+                        if value_is(a, b) {
+                            return Ok(true);
+                        }
+                        // gh #485: member __eq__ raises PROPAGATE (CPython
+                        // frozenset eq dispatches member richcompare —
+                        // INCLUDING the reflected call when one side is a
+                        // type: `EqBad.__eq__(int)` fires in
+                        // tuple.__eq__'s (int, a) vs (a, int) zip). Dispatch
+                        // the slot directly: user_compare_value's
+                        // type-vs-anything identity fast arm would suppress
+                        // the reflected dispatch this face needs.
+                        let user_slot = |x: &Value, y: &Value| -> Option<EResult> {
+                            if !matches!(x, Value::Obj(o)
+                                if o.kind == ap_obj::ObjKind::UserInstance)
+                            {
+                                return None;
+                            }
+                            let (f, _owner) = crate::classes::special_lookup(&interp, x, "__eq__")?;
+                            if matches!(&f, Value::Obj(fo)
+                                if fo.kind == ap_obj::ObjKind::Type)
+                            {
+                                return None; // object.__eq__ default: no dispatch
+                            }
+                            Some(call_value(
+                                &interp,
+                                &module_frame_pub(),
+                                &f,
+                                &[x.clone(), y.clone()],
+                                &[],
+                            ))
+                        };
+                        if let Some(r) = user_slot(a, b) {
+                            let v = r?;
+                            if v.is_truthy() {
+                                return Ok(true);
+                            }
+                        }
+                        if let Some(r) = user_slot(b, a) {
+                            let v = r?;
+                            if v.is_truthy() {
+                                return Ok(true);
+                            }
+                        }
+                        if let Some(r) = user_eq_public(a, b) {
+                            return r;
+                        }
+                        Ok(ap_obj::dict::values_eq(a, b))
+                    };
+                    let mut matched = vec![false; ys.len()];
+                    for xa in xs.iter() {
+                        let mut hit = false;
+                        for (yi, yb) in ys.iter().enumerate() {
+                            if !matched[yi] && pair_eq(xa, yb)? {
+                                matched[yi] = true;
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if !hit {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })()?;
+                return Ok(if op == CmpOp::Eq { eq_sets } else { !eq_sets });
+            }
+        }
     }
     // 02.03 user comparison slots (S-03-25) take precedence for instances
     // of user classes; builtin paths keep their exact messages.
@@ -6626,31 +6739,79 @@ fn other_display_name(o: &ap_obj::PyObject) -> String {
     o.name.clone()
 }
 
-/// Public wrapper for make_union (methods.rs Union[int, str] dispatch shares
-/// the exact marker eval_binop builds — s026 repr/origin parity). make_union
-/// itself is a private assoc-fn of eval_binop's impl block; this free fn
-/// re-implements the minimal build (same surfaces) for the one external caller.
-pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
-    let u = ap_obj::PyObject::new(kind, name);
-    *u.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = args.clone();
-    let arg_values: Vec<Value> = args
-        .iter()
-        .map(|v| match v {
-            Value::None => {
-                let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
-                match &interp {
-                    Some(i) => crate::builtins::interned_type(i, "NoneType"),
-                    None => v.clone(),
-                }
+/// gh #491/#493/#484/#485 (shared root): canonicalize union arms ONCE —
+/// every construction face (typing.Union[...] subscript, types.UnionType
+/// ctor, PEP604 `|`) funnels here:
+/// 1. #484: the None arm normalizes to the NoneType TYPE VALUE in
+///    slice_parts (gh #467 contract: `Union[None]` is NoneType); repr
+///    renders NoneType as `None` so the surface text is unchanged.
+/// 2. #485: dedup preserves FIRST occurrence, comparing members the
+///    CPython dict.fromkeys way — and a member __eq__ that RAISES
+///    propagates (never swallowed).
+/// 3. single-member collapse (CPython: Union[int] IS int,
+///    Union[None] IS NoneType).
+/// Returns Err only when a member __eq__ raised.
+pub fn canonicalize_union_parts(parts: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>), Flow> {
+    // slice_parts form: None normalized to NoneType (isinstance arms and
+    // hash lanes see the type value; repr special-cases NoneType -> None).
+    let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
+    let mut canon: Vec<Value> = Vec::with_capacity(parts.len());
+    for v in parts {
+        let v = match v {
+            Value::None => match &interp {
+                Some(i) => crate::builtins::interned_type(i, "NoneType"),
+                None => Value::None,
+            },
+            other => other,
+        };
+        // gh #485: dedup by member equality, FIRST occurrence wins
+        // (CPython _deduplicate -> dict.fromkeys). Identity pre-check is
+        // the hot path (type members — type.__eq__ is identity); a
+        // user-instance member with a custom __eq__ dispatches through
+        // user_eq_public and a RAISE PROPAGATES (CPython lets the ctor
+        // raise; the old swallow answered "not equal" silently).
+        let mut dup = false;
+        for kept in canon.iter() {
+            if value_is(kept, &v) {
+                dup = true;
+                break;
             }
-            other => other.clone(),
-        })
-        .collect();
+            if let Some(r) = user_eq_public(kept, &v) {
+                match r {
+                    Ok(true) => {
+                        dup = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(flow) => return Err(flow),
+                }
+            } else if ap_obj::dict::values_eq(kept, &v) {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            canon.push(v);
+        }
+    }
+    Ok((canon.clone(), canon))
+}
+
+/// Build the union marker from canonical (normalized, deduped) arms.
+/// Single-arm unions COLLAPSE to the bare member (CPython: Union[int] is
+/// int, Union[None] is NoneType — the type value itself, not a marker).
+fn make_union_canon(kind: ap_obj::ObjKind, name: &str, canon: Vec<Value>) -> Value {
+    if canon.len() == 1 {
+        return canon[0].clone();
+    }
+    let u = ap_obj::PyObject::new(kind, name);
+    *u.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = canon.clone();
+    // __args__: a real tuple of the (normalized) arm values.
     {
         let at = u.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = at.set(
             Value::Str(PyString::new("__args__")),
-            Value::Tuple(Gc::new(Tuple(arg_values))),
+            Value::Tuple(Gc::new(Tuple(canon.clone()))),
         );
         if let Some(Value::Obj(tm)) = crate::importer::sys_modules_get("typing") {
             if let Some(uv) = tm
@@ -6664,6 +6825,8 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
             }
         }
     }
+    // repr: `A | B` — NoneType renders `None` (the slice_parts values are
+    // normalized type objects; the bare-None spelling is repr-only).
     let arm_repr = |v: &Value| -> String {
         match v {
             Value::None => "None".to_string(),
@@ -6688,9 +6851,19 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
             other => other.type_name().to_string(),
         }
     };
-    let txt = args.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
+    let txt = canon.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
     *u.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
     Value::Obj(u)
+}
+
+/// Public wrapper for make_union (methods.rs Union[int, str] dispatch
+/// shares the exact marker eval_binop builds — s026 repr/origin parity).
+/// gh #491/#493/#484/#485 shared root: canonicalization (NoneType
+/// normalization, dedup with __eq__-error propagation, single-arm
+/// collapse) happens HERE for every construction face.
+pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Result<Value, Flow> {
+    let (_, canon) = canonicalize_union_parts(args)?;
+    Ok(make_union_canon(kind, name, canon))
 }
 
 /// Live key list of a dict_keys VIEW object (the Opaque view minted by
@@ -6880,75 +7053,13 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     /// T2 gate finding 3: build a union marker (both shapes) carrying the
     /// CPython types.UnionType surfaces: __args__ (tuple of the member types),
     /// __origin__ (typing.Union), and the `A | B` repr text. `args` are the
-    /// flattened arms in source order.
-    fn make_union(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
-        let u = ap_obj::PyObject::new(kind, name);
-        *u.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = args.clone();
-        // __args__: a real tuple of the arm values. CPython normalizes the
-        // None arm to the NoneType type object; keep the Value::None form in
-        // slice_parts (isinstance arms) but surface NoneType in __args__.
-        let arg_values: Vec<Value> = {
-            let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
-            args.iter()
-                .map(|v| match v {
-                    Value::None => match &interp {
-                        Some(i) => crate::builtins::interned_type(i, "NoneType"),
-                        None => v.clone(),
-                    },
-                    other => other.clone(),
-                })
-                .collect()
-        };
-        {
-            let at = u.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = at.set(
-                Value::Str(PyString::new("__args__")),
-                Value::Tuple(ap_obj::int::Gc::new(ap_obj::value::Tuple(
-                    arg_values.clone(),
-                ))),
-            );
-            // __origin__: CPython types.UnionType instances report
-            // typing.Union (getattr on the instance). The vendored typing
-            // module's Union marker is a BuiltinFn "Union".
-            if let Some(Value::Obj(tm)) = crate::importer::sys_modules_get("typing") {
-                if let Some(uv) = tm
-                    .module_ns
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-                    .and_then(|ns| ns.get(&Value::Str(PyString::new("Union"))))
-                {
-                    let _ = at.set(Value::Str(PyString::new("__origin__")), uv.clone());
-                }
-            }
-        }
-        // repr: `A | B` (CPython types.UnionType repr).
-        let arm_repr = |v: &Value| -> String {
-            match v {
-                Value::None => "None".to_string(),
-                Value::Obj(o) => match o.kind {
-                    ap_obj::ObjKind::Type => o.name.clone(),
-                    ap_obj::ObjKind::UserClass => {
-                        let m = o
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&Value::Str(PyString::new("__module__")))
-                            .and_then(|mv| match mv {
-                                Value::Str(s) => Some(s.as_str().to_string()),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| "__main__".to_string());
-                        format!("{}.{}", m, o.name)
-                    }
-                    _ => o.default_repr(ap_obj::value::addr_of(o)),
-                },
-                other => other.type_name().to_string(),
-            }
-        };
-        let txt = args.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
-        *u.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
-        Value::Obj(u)
+    /// flattened arms in source order. gh #491/#493/#484/#485 shared root:
+    /// canonicalization (NoneType normalization, dedup with __eq__-error
+    /// propagation, single-arm collapse) is the SAME body make_union_pub
+    /// uses — both faces answer identical values for identical arms.
+    fn make_union(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> EResult {
+        let (_, canon) = canonicalize_union_parts(args)?;
+        Ok(make_union_canon(kind, name, canon))
     }
 
     // 02.04a (interp bug #7b): PEP 604 union `int | str` — types.py reads
@@ -6999,15 +7110,15 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             } else {
                 parts.push(b.clone());
             }
-            return Ok(make_union(ap_obj::ObjKind::Namespace, "_Union", parts));
+            return make_union(ap_obj::ObjKind::Namespace, "_Union", parts);
         }
         let is_type = |v: &Value| matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type);
         if is_type(a) && is_type(b) {
-            return Ok(make_union(
+            return make_union(
                 ap_obj::ObjKind::Namespace,
                 "_Union",
                 vec![a.clone(), b.clone()],
-            ));
+            );
         }
     }
     // 02.03 user operator slots (S-03-25) — before every builtin path.
@@ -7088,7 +7199,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                     }
                     arms.push(v.clone());
                 }
-                return Ok(make_union(ap_obj::ObjKind::Opaque, "__union__", arms));
+                return make_union(ap_obj::ObjKind::Opaque, "__union__", arms);
             }
         }
         if let Some(r) = user_binop(&interp, op_name, rop_name, sym, a, b) {
@@ -13556,11 +13667,7 @@ fn call_type_ctor(
         if !args.is_empty() {
             return Err(raise("TypeError", "cannot create 'typing.Union' instances"));
         }
-        return Ok(make_union_pub(
-            ap_obj::ObjKind::Opaque,
-            "__union__",
-            Vec::new(),
-        ));
+        return make_union_pub(ap_obj::ObjKind::Opaque, "__union__", Vec::new());
     }
     const BANNED_CTORS: &[(&str, &str)] = &[
         // (interned o.name, CPython tp_name in the message)
