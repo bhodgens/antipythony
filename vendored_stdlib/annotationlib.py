@@ -319,7 +319,11 @@ def call_annotate_function(annotate, format, *, owner=None,
         nm = ''
     if '__object_virtual___annotate____' in nm or 'object_virtual' in nm:
         return {}
-    return annotate()
+    # gh #20 sweep: CPython passes the FORMAT through to the annotate fn
+    # (the 3.14 __annotate__(format, /) protocol; probed upstream shim
+    # behavior). The old zero-arg call TypeError'd on every TypedDict
+    # base walk ("missing 1 required positional argument: 'format'").
+    return annotate(format)
 
 
 def annotations_to_string(anns):

@@ -8770,6 +8770,23 @@ pub fn call_builtin(
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ScopeDebug) {
         eprintln!("[CB] name={}", name);
     }
+    // gh #20 sweep: the object-virtual markers minted by the class/set
+    // instance attr faces are reachable as BARE global names (a getattr
+    // answer whose CALL lowered to a Name load — typing's
+    // base.__annotate__ walk on dict/object). Dispatch the synthetic name
+    // here (object.__annotate__ answers None — no annotations on object).
+    if name.starts_with("__object_virtual_") && name.ends_with("__") {
+        let base = name
+            .trim_start_matches("__object_virtual_")
+            .trim_end_matches('_');
+        if base.trim_start_matches('_') == "__annotate__" {
+            return Ok(Value::None);
+        }
+        if base.trim_start_matches('_') == "subclasshook" {
+            let ni = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "NotImplemented");
+            return Ok(Value::Obj(ni));
+        }
+    }
     // gh #344: _FuncPtr call-through. The marker (minted by cdll_attr on a
     // successful dlsym) parks the address + symbol; the PYTHON level sets
     // argtypes/restype as ATTRS on the same marker object (c_int etc type
@@ -9242,6 +9259,25 @@ pub fn call_builtin(
                 format!("sys has no attribute '{rest}'"),
             ))
         });
+    }
+    // gh #20 sweep: the object-virtual markers minted by the class/set
+    // instance attr faces are reachable as BARE global names (typing's
+    // base.__annotate__ walk on dict/object produced
+    // "__object_virtual___annotate____" as a Name load whose call routed
+    // here). object.__annotate__ answers None (no annotations on object);
+    // __subclasshook__ answers NotImplemented (02.03b contract).
+    if let Some(base) = name
+        .strip_prefix("__object_virtual_")
+        .map(|b| b.trim_end_matches('_'))
+    {
+        // gh #20 sweep fix: bare-name compare (trim strips all leading _).
+        if base.trim_start_matches('_') == "annotate" {
+            return Ok(Value::None);
+        }
+        if base.trim_start_matches('_') == "subclasshook" {
+            let ni = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "NotImplemented");
+            return Ok(Value::Obj(ni));
+        }
     }
     match name {
         "print" => print(interp, args, kwargs),
@@ -10699,6 +10735,23 @@ pub fn call_builtin_dotted(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
+    // gh #20 sweep: the object-virtual marker names reach the dotted
+    // dispatcher too (call_builtin_pub routes every BuiltinFn call through
+    // here before call_builtin). object.__annotate__ answers None (no
+    // annotations on object); __subclasshook__ answers NotImplemented.
+    if let Some(base) = name
+        .strip_prefix("__object_virtual_")
+        .map(|b| b.trim_end_matches('_'))
+    {
+        // gh #20 sweep fix: bare-name compare (trim strips all leading _).
+        if base.trim_start_matches('_') == "annotate" {
+            return Some(Ok(Value::None));
+        }
+        if base.trim_start_matches('_') == "subclasshook" {
+            let ni = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "NotImplemented");
+            return Some(Ok(Value::Obj(ni)));
+        }
+    }
     // gh-randommod: the _random.Random class-dict markers (bound via the
     // mbc bind prefix) carry "__ap_mbc__._random.Random.<m>" names —
     // call_native's mod split at the FIRST dot hands mod="__ap_mbc__" to

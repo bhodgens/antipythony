@@ -4967,10 +4967,70 @@ fn class_attr_get(
         // cls.__dict__.get('_is_protocol') paths; missing attr broke
         // get_overloads/get_type_hints tails of s026).
         "__annotations__" => {
-            let _ = interp;
-            // 02.08f (s026): a class-dict EXPLICIT __annotations__ (TypedDict
-            // sets tp_dict.__annotations__ = own_annotations) wins; empty
-            // dict only when the class carries none.
+            // gh #20 sweep (PEP 649 order, CPython-exact): a REAL
+            // __annotate__ def in the MRO (typing.py's
+            // tp_dict.__annotate__ = __annotate__ — a Python function, not
+            // our BuiltinFn marker) WINS: CPython's class
+            // __annotations__ getset evaluates the merged annotate walk
+            // (Child.__annotations__ == {'a': int, 'b': str}). The
+            // BuiltinFn-marker rows (exec_class_def's virtual mint, dict
+            // __annotate__) mean "no real annotations" — fall through.
+            let real_annotate = t.lookup("__annotate__").filter(|v| match v {
+                Value::Obj(o) => o.kind == ap_obj::ObjKind::Function,
+                _ => false,
+            });
+            if let Some(f) = real_annotate {
+                let interp2 = interp.clone();
+                let fv = f;
+                let walked = crate::interp::call_value_frame_pub(
+                    &interp2,
+                    &crate::interp::module_frame_pub(),
+                    &fv,
+                    &[Value::Int(ap_obj::Int::from_i64(1))],
+                    &[],
+                )?;
+                // gh #20 sweep: the def's own rows carry SOURCE strings /
+                // ForwardRef stubs (our class-body AnnAssign arm records
+                // source text; CPython's ns rows are already evaluated).
+                // Format.VALUE contract: resolve each row against the
+                // caller frame's globals (typing's module ns at the read
+                // site — int/str/etc resolve there like CPython's eval).
+                if let Value::Dict(d) = &walked {
+                    let globals = crate::interp::module_frame_pub().globals.clone();
+                    let nd = PyDict::new();
+                    for (k, v) in d.items() {
+                        let resolved = match &v {
+                            Value::Str(sv) => crate::builtins::builtin_eval(
+                                interp,
+                                &[v.clone(), Value::Dict(globals.clone())],
+                            )
+                            .unwrap_or_else(|_| v.clone()),
+                            Value::Obj(o) if o.name == "ForwardRef" => {
+                                let arg = o
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("__forward_arg__")))
+                                    .map(|a| a.clone());
+                                match arg {
+                                    Some(Value::Str(text)) => crate::builtins::builtin_eval(
+                                        interp,
+                                        &[Value::Str(text), Value::Dict(globals.clone())],
+                                    )
+                                    .unwrap_or_else(|_| v.clone()),
+                                    _ => v.clone(),
+                                }
+                            }
+                            _ => v.clone(),
+                        };
+                        let _ = nd.set(k, resolved);
+                    }
+                    return Ok(Value::Dict(nd));
+                }
+                return Ok(walked);
+            }
+            // 02.08f (s026): a class-dict EXPLICIT __annotations__ wins;
+            // empty dict only when the class carries none.
             if let Some(d) = t.dict.get(&Value::Str(PyString::new("__annotations__"))) {
                 return Ok(d);
             }

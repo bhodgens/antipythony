@@ -3322,10 +3322,13 @@ class _TypedDictMeta(type):
             return annos
 
         tp_dict.__annotate__ = __annotate__
-        # 02.08f (s026): our runtime's generic __annotations__ attr arm
-        # returns an empty dict (via the class-attr fallback) — pin the REAL
-        # own_annotations here so list(TD.__annotations__) matches CPython.
-        tp_dict.__annotations__ = dict(own_annotations)
+        # gh #20 sweep: the s026 tp_dict.__annotations__ pin is REMOVED —
+        # upstream 3.14 has no such set (probed: CPython's TypedDict
+        # __dict__ carries no '__annotations__' key); the class
+        # __annotations__ read is the __annotate__ getset over the merged
+        # def walk. Our runtime's class_attr_get "__annotations__" arm now
+        # serves that walk (see classes.rs), so the pinned own-only dict
+        # shadowed every base row (Child.__annotations__ == {'b'}).
         tp_dict.__required_keys__ = frozenset(required_keys)
         tp_dict.__optional_keys__ = frozenset(optional_keys)
         tp_dict.__readonly_keys__ = frozenset(readonly_keys)

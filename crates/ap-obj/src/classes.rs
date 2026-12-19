@@ -117,7 +117,7 @@ impl TypeObject {
             // 02.09a P4: seeded empty, filled via the lock BELOW before any
             // other thread can observe the Arc (the self-reference splice).
             mro: std::sync::Mutex::new(Vec::new()),
-            dict,
+            dict: dict.clone(),
             flags,
             metaclass: std::sync::RwLock::new(metaclass),
             class_value: std::sync::RwLock::new(None),
@@ -128,6 +128,16 @@ impl TypeObject {
         // construction (self-reference through the Arc).
         mro.insert(0, rc.clone());
         *rc.mro.lock().unwrap() = mro;
+        // gh #20 note: the ns __annotations__ entry STAYS in the class
+        // dict. An earlier draft popped it here to match CPython's
+        // tp_new (which folds ns annotations into the annotate face and
+        // deletes the ns row), but dataclasses/typing machinery in our
+        // runtime reads cls.__dict__['__annotations__'] DIRECTLY for the
+        // field list — popping it emptied dataclass __init__ params
+        // (P(1) -> "takes 1 positional argument"). CPython's OWN-ns
+        // visibility contract is met at the metaclass layer instead:
+        // vendored typing.py pops ns['__annotations__'] itself
+        // (typing.py:3219) before any metaclass logic reads it.
         Ok(rc)
     }
 
