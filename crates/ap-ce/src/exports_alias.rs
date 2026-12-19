@@ -292,6 +292,10 @@ alias_data! {
     PyExc_RuntimeWarning;
     PyExc_UnicodeDecodeError;
     PyExc_UnicodeEncodeError;
+    // ---- gh #20: the pydantic_core wheel demand (the cp314
+    // _pydantic_core.cpython-314-darwin.so undefined-symbol set resolved
+    // 236/237 against the tip binary; this was the ONE missing alias) ----
+    PyExc_BaseExceptionGroup;
 }
 
 /// Mint every data cell through its apx_ accessor (the ONE OWNER of the
@@ -468,6 +472,12 @@ pub fn resolve_all() {
     pub_cell!(
         PyExc_UnicodeEncodeError,
         crate::exports_pydantic::apx_PyExc_UnicodeEncodeError() as usize
+    );
+    // gh #20: the unprefixed alias cell forwards to the existing
+    // apx_ accessor in exports_pydantic (the ONE OWNER of the mint).
+    pub_cell!(
+        PyExc_BaseExceptionGroup,
+        crate::exports_pydantic::apx_PyExc_BaseExceptionGroup() as usize
     );
     // ---- T5 small-items band (NEXT-T5-SMALL): memoryview token +
     //      private singletons/weakref-type cells (owner accessors in
