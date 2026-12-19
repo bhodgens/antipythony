@@ -663,7 +663,7 @@ pub unsafe extern "C" fn PyObject_GenericGetDict(o: PyObjPtr, _ctx: *mut c_void)
             );
             std::ptr::null_mut()
         }
-                // gh #477: the CPython contract is "the instance's __dict__,
+        // gh #477: the CPython contract is "the instance's __dict__,
         // lazily created ONCE and cached in the object" — repeated calls
         // answer the SAME dict object (new reference, stable identity).
         // The old face minted a fresh EMPTY dict per call (stable=0 vs the
