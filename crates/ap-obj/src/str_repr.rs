@@ -568,7 +568,20 @@ pub fn percent_format_mode(
             'r' if bytes_mode => {
                 // gh #429: %r in bytes mode renders repr() (ASCII-safe —
                 // repr() output is ASCII by construction), precision counts
-                // code points of the repr.
+                // code points of the repr. gh #514: the __ap_bytes_err__
+                // "<exc>" channel (released memoryview ValueError parked by
+                // ap-run's bytes_percent_norm) re-raises VERBATIM at render
+                // time — the sentinel otherwise falls to repr().
+                if let Value::Obj(o) = &arg {
+                    if o.name == "__ap_bytes_err__" {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(Value::Str(exc)) =
+                            a.get(&Value::Str(crate::PyString::new("<exc>")))
+                        {
+                            return Err(PyException::new("ValueError", exc.as_str().to_string()));
+                        }
+                    }
+                }
                 let s = crate::ops::repr(&arg)?;
                 match precision {
                     Some(p) => truncate_cps(s.as_bytes(), p).to_vec(),
@@ -1024,8 +1037,14 @@ fn bytes_like_bytes(v: &Value) -> Result<Option<Vec<u8>>, PyException> {
         }
         // The __bytes__-error sentinel re-raises at RENDER time (CPython
         // calls __bytes__ lazily — only when the conversion needs it).
+        // gh #514: the "<exc>" channel carries a NON-TypeError message
+        // (released memoryview ValueError parked by bytes_percent_norm) —
+        // raise it verbatim; the %r/%a conversions fall through to repr.
         Value::Obj(o) if o.name == "__ap_bytes_err__" => {
             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(Value::Str(exc)) = a.get(&Value::Str(crate::PyString::new("<exc>"))) {
+                return Err(PyException::new("ValueError", exc.as_str().to_string()));
+            }
             let tname = match a.get(&Value::Str(crate::PyString::new("<tname>"))) {
                 Some(Value::Str(s)) => s.as_str().to_string(),
                 _ => String::new(),

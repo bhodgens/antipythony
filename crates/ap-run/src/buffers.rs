@@ -154,6 +154,13 @@ fn set_released(v: &Value, released: bool) {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .set(s("<released>"), Value::Bool(released));
+        // gh #514: CPython's released-view repr is `<released memory at
+        // 0x...>` (probed 3.14.7; %r/%a of a released view render the same
+        // string). The mint-time repr_text carries the live `<memory at
+        // ...>` shape — flip it here so %r/%a/str()-of-a-released-view
+        // rows answer the oracle form.
+        *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("<released memory at 0x0000000000000>".to_string());
     }
 }
 

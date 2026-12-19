@@ -9493,30 +9493,70 @@ pub fn call_string(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> O
                 ));
             }
         };
+        // gh #512: per-word transform is str.capitalize — FIRST char
+        // uppercased, the REST lowercased (CPython Lib/string.py:
+        // `(sep or ' ').join(map(str.capitalize, s.split(sep)))`). The
+        // old hand-rolled upper-only path left 'foo BAR' -> 'Foo BAR'.
+        // pystr capitalize (call_builtin_values "pystr" arm) is byte-exact
+        // vs oracle 3.14.7 ('foo BAR'.capitalize() == 'Foo bar'), so
+        // mirror its two-tier shape here: ASCII byte fast path, then the
+        // code-point walk (first char upper, remainder lower; a
+        // non-char/None cp maps to itself).
+        fn ap_capitalize(p: &str) -> String {
+            if p.is_ascii() {
+                let src = p.as_bytes();
+                let mut out = String::with_capacity(src.len());
+                for (i, &b) in src.iter().enumerate() {
+                    let c = if i == 0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b.to_ascii_lowercase()
+                    };
+                    out.push(c as char);
+                }
+                return out;
+            }
+            let cps: Vec<u32> = p.chars().map(|c| c as u32).collect();
+            let mut out: Vec<u32> = Vec::with_capacity(cps.len());
+            if let Some(&first) = cps.first() {
+                match char::from_u32(first) {
+                    Some(c) => out.extend(c.to_uppercase().map(|c| c as u32)),
+                    None => out.push(first),
+                }
+                for &cp in &cps[1..] {
+                    match char::from_u32(cp) {
+                        Some(c) => out.extend(c.to_lowercase().map(|c| c as u32)),
+                        None => out.push(cp),
+                    }
+                }
+            }
+            let mut utf16: Vec<u16> = Vec::with_capacity(out.len() * 2);
+            for &cp in &out {
+                match char::from_u32(cp) {
+                    Some(c) => utf16.extend(c.to_string().encode_utf16()),
+                    None => utf16.push(0xFFFD),
+                }
+            }
+            String::from_utf16_lossy(&utf16)
+        }
         let parts: Vec<String> = match &sep {
             // sep given: split ONLY on that sep — pieces are capitalize()d
             // with NO further whitespace handling ("  a  -  b " sep "-"
             // -> "  a  -  b ": split keeps the empty/whitespace pieces).
-            Some(sep) => text
-                .split(sep.as_str())
-                .map(|p| {
-                    let mut c = p.chars();
-                    match c.next() {
-                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-                        None => String::new(),
-                    }
-                })
-                .collect(),
+            Some(sep) => {
+                // gh #513: CPython capwords evaluates s.split(sep) FIRST —
+                // an empty sep raises ValueError('empty separator') from
+                // the str.split face (byte-exact vs oracle 3.14.7: both
+                // string.capwords(' a b ', '') and ' a b '.split('')).
+                if sep.is_empty() {
+                    return Err(raise("ValueError", "empty separator"));
+                }
+                text.split(sep.as_str()).map(ap_capitalize).collect()
+            }
             None => text
                 .split(char::is_whitespace)
                 .filter(|p| !p.is_empty())
-                .map(|p| {
-                    let mut c = p.chars();
-                    match c.next() {
-                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-                        None => String::new(),
-                    }
-                })
+                .map(ap_capitalize)
                 .collect(),
         };
         Ok(s(parts.join(&sep.unwrap_or_else(|| " ".to_string()))))
