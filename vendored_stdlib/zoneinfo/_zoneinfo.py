@@ -201,10 +201,14 @@ class ZoneInfo(tzinfo):
             return repr(self)
 
     def __repr__(self):
+        # DEVIATION vs upstream Lib/zoneinfo/_zoneinfo.py (gh #500): the
+        # CPython oracle face is the C _zoneinfo module, whose repr
+        # qualifies with the module ("zoneinfo.ZoneInfo(key=...)"); this
+        # vendored pure-py body is the served face, so match it.
         if self._key is not None:
-            return f"{self.__class__.__name__}(key={self._key!r})"
+            return f"{self.__class__.__module__}.{self.__class__.__name__}(key={self._key!r})"
         else:
-            return f"{self.__class__.__name__}.from_file({self._file_repr})"
+            return f"{self.__class__.__module__}.{self.__class__.__name__}.from_file({self._file_repr})"
 
     def __reduce__(self):
         return (self.__class__._unpickle, (self._key, self._from_cache))

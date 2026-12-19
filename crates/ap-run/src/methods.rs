@@ -2314,12 +2314,60 @@ pub fn call_method(
                         }
                         // gh #384: bare-object KeyError payloads (the
                         // {k:?} mint produced the Rust Debug text).
+                        // gh #506: a dict-subclass __missing__ hook answers
+                        // the miss first (urllib.parse._Quoter via
+                        // escape_path's lru-cached quoter) — the CPython
+                        // dict-subclass protocol on the BOUND surface, same
+                        // as the subscript path (methods.rs subscript_get).
                         "__getitem__" => match d.get(&k) {
                             Some(v) => Some(Ok(v)),
-                            None => Some(Err(Flow::Raise(ExceptionValue::new(
-                                "KeyError",
-                                vec![k.clone()],
-                            )))),
+                            None => {
+                                let t = o
+                                    .type_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .as_ref()
+                                    .and_then(|w| w.upgrade());
+                                let missing = t.as_ref().and_then(|t| {
+                                    t.lookup_with_owner("__missing__")
+                                        .filter(|(mf, _)| {
+                                            matches!(mf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function)
+                                        })
+                                });
+                                match missing {
+                                    Some((mf, mowner)) => {
+                                        let objv = Value::Obj(o.clone());
+                                        let call = || {
+                                            crate::interp::call_value_pub3(
+                                                &mf,
+                                                &[objv.clone(), k.clone()],
+                                            )
+                                        };
+                                        if let Some(interp) =
+                                            crate::builtins_modules::current_interp()
+                                        {
+                                            interp
+                                                .super_stack
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .push((mowner, objv.clone(), false));
+                                            let r = call();
+                                            interp
+                                                .super_stack
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .pop();
+                                            Some(r)
+                                        } else {
+                                            Some(call())
+                                        }
+                                    }
+                                    None => Some(Err(Flow::Raise(ExceptionValue::new(
+                                        "KeyError",
+                                        vec![k.clone()],
+                                    )))),
+                                }
+                            }
                         },
                         "__delitem__" => {
                             let gone = d.pop(&k);
@@ -3551,6 +3599,70 @@ pub fn call_method(
                     "KeyError",
                     vec![k.clone()],
                 )))),
+            }
+        }
+        // gh #506: BOUND __getitem__ over a dict-SUBCLASS instance whose
+        // MRO carries __missing__ (urllib.parse._Quoter via
+        // _byte_quoter_factory -> http.cookiejar.escape_path). The attr
+        // face binds the INSTANCE (not the raw backing dict) exactly when
+        // this hook exists; the CPython dict-subclass protocol here:
+        // backing get -> hit returns, miss calls __missing__ (staging the
+        // super context like subscript_get's arm — FreezableDefaultDict
+        // precedent, gh #222), no hook => bare KeyError.
+        (Value::Obj(io), "__getitem__") if io.kind == ap_obj::ObjKind::UserInstance => {
+            let objv = Value::Obj(io.clone());
+            if !crate::interp::dict_subclass_has_missing_public(&objv) {
+                return None;
+            }
+            let k = one_arg(args)?;
+            let Some(d) = crate::classes::dict_backing(&objv) else {
+                return None;
+            };
+            if let Some(v) = d.get(k) {
+                return Some(Ok(v));
+            }
+            let t = io
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade());
+            let Some(t) = t else {
+                return Some(Err(Flow::Raise(ExceptionValue::new(
+                    "KeyError",
+                    vec![k.clone()],
+                ))));
+            };
+            let Some((mf, mowner)) = t.lookup_with_owner("__missing__") else {
+                return Some(Err(Flow::Raise(ExceptionValue::new(
+                    "KeyError",
+                    vec![k.clone()],
+                ))));
+            };
+            if !matches!(&mf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
+                return Some(Err(Flow::Raise(ExceptionValue::new(
+                    "KeyError",
+                    vec![k.clone()],
+                ))));
+            }
+            let call = |mf: &Value| {
+                crate::interp::call_value_pub3(mf, &[objv.clone(), k.clone()])
+            };
+            if let Some(interp) = crate::builtins_modules::current_interp() {
+                interp
+                    .super_stack
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((mowner, objv.clone(), false));
+                let r = call(&mf);
+                interp
+                    .super_stack
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop();
+            Some(r)
+            } else {
+                Some(call(&mf))
             }
         }
         (Value::Dict(_), "__contains__") => {

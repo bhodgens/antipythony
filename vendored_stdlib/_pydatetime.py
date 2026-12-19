@@ -1584,12 +1584,16 @@ class time:
         s = "%s%s(%d, %d%s)" % (_get_class_module(self),
                                 self.__class__.__qualname__,
                                 self._hour, self._minute, s)
-        if self._tzinfo is not None:
-            assert s[-1:] == ")"
-            s = s[:-1] + ", tzinfo=%r" % self._tzinfo + ")"
+        # DEVIATION vs upstream Lib/_pydatetime.py (gh #500): the CPython
+        # oracle face is the C _datetime module, whose __repr__ prints
+        # fold BEFORE tzinfo; this vendored pure-py body is the served face,
+        # so match the C argument order byte-exactly.
         if self._fold:
             assert s[-1:] == ")"
             s = s[:-1] + ", fold=1)"
+        if self._tzinfo is not None:
+            assert s[-1:] == ")"
+            s = s[:-1] + ", tzinfo=%r" % self._tzinfo + ")"
         return s
 
     def isoformat(self, timespec='auto'):
@@ -2160,12 +2164,16 @@ class datetime(date):
         s = "%s%s(%s)" % (_get_class_module(self),
                           self.__class__.__qualname__,
                           ", ".join(map(str, L)))
-        if self._tzinfo is not None:
-            assert s[-1:] == ")"
-            s = s[:-1] + ", tzinfo=%r" % self._tzinfo + ")"
+        # DEVIATION vs upstream Lib/_pydatetime.py (gh #500): the CPython
+        # oracle face is the C _datetime module, whose __repr__ prints
+        # fold BEFORE tzinfo; this vendored pure-py body is the served face,
+        # so match the C argument order byte-exactly.
         if self._fold:
             assert s[-1:] == ")"
             s = s[:-1] + ", fold=1)"
+        if self._tzinfo is not None:
+            assert s[-1:] == ")"
+            s = s[:-1] + ", tzinfo=%r" % self._tzinfo + ")"
         return s
 
     def __str__(self):
