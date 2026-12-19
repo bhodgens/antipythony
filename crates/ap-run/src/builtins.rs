@@ -277,7 +277,25 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                     }
                 }
             }
-            let exc = crate::exc_hier::ExceptionValue::new(&o.name, args);
+            let mut exc = crate::exc_hier::ExceptionValue::new(&o.name, args);
+            // gh #508: the OSError filename face rides the instance attrs —
+            // carry it into the EV so str(e) renders "[Errno N] msg: 'path'"
+            // despite the trimmed args tuple (twin of interp str_of_value).
+            {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(f) = a
+                    .get(&ap_obj::Value::Str(ap_obj::PyString::new("filename")))
+                    .filter(|f| !matches!(f, ap_obj::value::Value::None))
+                {
+                    exc.os_filename = Some(f.clone());
+                }
+                if let Some(f2) = a
+                    .get(&ap_obj::Value::Str(ap_obj::PyString::new("filename2")))
+                    .filter(|f| !matches!(f, ap_obj::value::Value::None))
+                {
+                    exc.os_filename2 = Some(f2.clone());
+                }
+            }
             return exc.py_str();
         }
         // Real-class exception instances (S-03-32 UserInstance payloads):
@@ -2893,17 +2911,16 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
             if o.name.as_str() == b {
                 return true;
             }
-            // gh #449: inspect.iscode is `isinstance(co, types.CodeType)`
-            // and types.CodeType IS the interned "code" type, while our
-            // code payloads are minted Namespace("<code>") (gh #275's
-            // type(c).__name__ == "code" arm in interp pairs the same
-            // spelling). Exact-name compare missed the angle-bracket
-            // carrier, so iscode answered False and inspect.getargs died
-            // "'...' is not a code object" (numpy 2.4.3
-            // array_function_dispatch early stop).
-            if o.kind == ap_obj::ObjKind::Namespace
-                && o.name == "<code>"
-                && matches!(b, "code" | "CodeType")
+            // gh #449 + #502: inspect.iscode is `isinstance(co,
+            // types.CodeType)`; the synthetic frame/traceback/code payloads
+            // carry ANGLE-BRACKET names ('<frame>', '<code>', '<traceback>')
+            // while their auto-classes answer bare __name__ ('frame',
+            // 'code', 'traceback' — CPython's type faces). A bracket-stripped
+            // match closes the isinstance gap (isinstance(fr.f_code,
+            // types.CodeType)); the CodeType spelling alias stays pinned.
+            if matches!(o.name.as_str(), "<frame>" | "<code>" | "<traceback>")
+                && (o.name.trim_matches('<').trim_matches('>') == b
+                    || (o.name == "<code>" && matches!(b, "code" | "CodeType")))
             {
                 return true;
             }
@@ -3020,8 +3037,16 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         // function and read .__code__ off it (AttributeError). Real
         // builtin fns keep the "function" name-match (isinstance(len,
         // types.BuiltinFunctionType) chains ride type_name).
+        // gh #502 (ismethoddescriptor row): unbound native-type method
+        // markers (str.join — BuiltinFn two-part dotted name, the SAME face
+        // 0e435f3b routes to method_descriptor) are NOT pure Python
+        // functions — CPython isfunction(str.upper) is False and
+        // ismethoddescriptor's mutual-exclusion gate depends on it. Keep the
+        // True arm for plain builtin markers only.
         (Value::Obj(o), "function") if o.kind == ap_obj::ObjKind::BuiltinFn => {
             !o.name.starts_with("__object_virtual_")
+                && !(crate::builtins::is_builtin_type_method_marker(&o.name)
+                    && !crate::builtins::is_cface_marker(&o.name))
         }
         // gh #348 deep band: the PEP 649 __annotate__ markers are real
         // functions in CPython — FunctionType True, BuiltinFunctionType
@@ -3173,6 +3198,28 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
         0 => Err(raise("TypeError", "type() takes 1 or 3 arguments")),
         1 => {
             let v = &args[0];
+            // gh #501 (merge reconciliation): the NotImplemented sentinel —
+            // CPython type(ni) IS types.NotImplementedType (one object).
+            // The __class__ read arm in interp.rs answers the interned
+            // NotImplementedType face; the old degenerate fallthrough here
+            // returned the interned object class, so `type(ni) is
+            // types.NotImplementedType` split False on the merged tree
+            // (s017 row). Route to the SAME interned face and pin the
+            // class-VALUE repr like the interp arm does.
+            if let Value::Obj(o) = v {
+                if o.name == "NotImplemented"
+                    && matches!(o.kind, ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace)
+                {
+                    let t = interned_type(interp, "NotImplementedType");
+                    if let Value::Obj(to) = &t {
+                        let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                        if rep.is_none() {
+                            *rep = Some("<class 'NotImplementedType'>".to_string());
+                        }
+                    }
+                    return Ok(t);
+                }
+            }
             // ppfix-random: type(Random()) is <class 'Random'> (CPython
             // __name__; the class VALUE is the dotted module marker).
             if let Value::Obj(o) = v {
@@ -3479,6 +3526,17 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // type(c).__name__ == "code".
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" => {
                     "code".to_string()
+                }
+                // gh #501: the NotImplemented sentinel — type(ni) is
+                // NotImplementedType (Namespace twin of the __class__ arm).
+                Value::Obj(o)
+                    if o.name == "NotImplemented"
+                        && matches!(
+                            o.kind,
+                            ap_obj::ObjKind::Opaque | ap_obj::ObjKind::Namespace
+                        ) =>
+                {
+                    "NotImplementedType".to_string()
                 }
                 // 02RESID-B (s014): the vendored lru_cache wrapper (a plain
                 // Function carrying the ___ap_lru_wrapper__ marker attr)
@@ -4915,6 +4973,11 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
         Value::List(l) if sort_fastpath_enabled() => l.items().to_vec(),
         _ => {
             let it = iterable_of(v)?;
+            // gh #502 (prepare_class row): CPython sorted() PROPAGATES a
+            // producer exception mid-drain (sorted(genexp-that-raises) raises,
+            // never answers a partial list). The legacy collect() swallows
+            // mid-drain Flow for its legacy callers; sorted is not one of
+            // them (list()/max()-with-default keep their own shapes).
             crate::iter::collect_result(&it)?
         }
     };
@@ -7563,6 +7626,74 @@ fn dir_surface(v: &Value) -> Vec<String> {
             ]);
         }
     }
+    // gh #508 sibling face: dir() on an OSError-family exception instance
+    // lists the CPython BaseException/OSError members (probed 3.14.7:
+    // add_note/args/characters_written/errno/filename/filename2/strerror/
+    // with_traceback beyond the dunders).
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Exception
+            && (o.name == "OSError"
+                || matches!(
+                    o.name.as_str(),
+                    "ConnectionError"
+                        | "TimeoutError"
+                        | "BlockingIOError"
+                        | "InterruptedError"
+                        | "PermissionError"
+                        | "FileNotFoundError"
+                        | "FileExistsError"
+                        | "NotADirectoryError"
+                        | "IsADirectoryError"
+                        | "ProcessLookupError"
+                        | "ChildProcessError"
+                        | "BrokenPipeError"
+                        | "ConnectionAbortedError"
+                        | "ConnectionRefusedError"
+                        | "ConnectionResetError"
+                ))
+        {
+            return dir_table(&[
+                "__cause__",
+                "__class__",
+                "__context__",
+                "__delattr__",
+                "__dict__",
+                "__dir__",
+                "__doc__",
+                "__eq__",
+                "__format__",
+                "__ge__",
+                "__getattribute__",
+                "__getstate__",
+                "__gt__",
+                "__hash__",
+                "__init__",
+                "__init_subclass__",
+                "__le__",
+                "__lt__",
+                "__ne__",
+                "__new__",
+                "__reduce__",
+                "__reduce_ex__",
+                "__repr__",
+                "__setattr__",
+                "__setstate__",
+                "__sizeof__",
+                "__str__",
+                "__subclasshook__",
+                "__suppress_context__",
+                "__traceback__",
+                "add_note",
+                "args",
+                "characters_written",
+                "errno",
+                "filename",
+                "filename2",
+                "strerror",
+                "with_traceback",
+            ]);
+        }
+    }
     // 02.04: user classes list their MRO dicts (unittest.getTestCaseNames
     // discovers test methods through dir()).
     if let Value::Obj(o) = v {
@@ -9123,6 +9254,23 @@ pub fn call_builtin(
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ScopeDebug) {
         eprintln!("[CB] name={}", name);
     }
+    // gh #20 sweep: the object-virtual markers minted by the class/set
+    // instance attr faces are reachable as BARE global names (a getattr
+    // answer whose CALL lowered to a Name load — typing's
+    // base.__annotate__ walk on dict/object). Dispatch the synthetic name
+    // here (object.__annotate__ answers None — no annotations on object).
+    if name.starts_with("__object_virtual_") && name.ends_with("__") {
+        let base = name
+            .trim_start_matches("__object_virtual_")
+            .trim_end_matches('_');
+        if base.trim_start_matches('_') == "__annotate__" {
+            return Ok(Value::None);
+        }
+        if base.trim_start_matches('_') == "subclasshook" {
+            let ni = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "NotImplemented");
+            return Ok(Value::Obj(ni));
+        }
+    }
     // gh #344: _FuncPtr call-through. The marker (minted by cdll_attr on a
     // successful dlsym) parks the address + symbol; the PYTHON level sets
     // argtypes/restype as ATTRS on the same marker object (c_int etc type
@@ -9611,6 +9759,25 @@ pub fn call_builtin(
                 format!("sys has no attribute '{rest}'"),
             ))
         });
+    }
+    // gh #20 sweep: the object-virtual markers minted by the class/set
+    // instance attr faces are reachable as BARE global names (typing's
+    // base.__annotate__ walk on dict/object produced
+    // "__object_virtual___annotate____" as a Name load whose call routed
+    // here). object.__annotate__ answers None (no annotations on object);
+    // __subclasshook__ answers NotImplemented (02.03b contract).
+    if let Some(base) = name
+        .strip_prefix("__object_virtual_")
+        .map(|b| b.trim_end_matches('_'))
+    {
+        // gh #20 sweep fix: bare-name compare (trim strips all leading _).
+        if base.trim_start_matches('_') == "annotate" {
+            return Ok(Value::None);
+        }
+        if base.trim_start_matches('_') == "subclasshook" {
+            let ni = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "NotImplemented");
+            return Ok(Value::Obj(ni));
+        }
     }
     match name {
         "print" => print(interp, args, kwargs),
@@ -11140,6 +11307,23 @@ pub fn call_builtin_dotted(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
+    // gh #20 sweep: the object-virtual marker names reach the dotted
+    // dispatcher too (call_builtin_pub routes every BuiltinFn call through
+    // here before call_builtin). object.__annotate__ answers None (no
+    // annotations on object); __subclasshook__ answers NotImplemented.
+    if let Some(base) = name
+        .strip_prefix("__object_virtual_")
+        .map(|b| b.trim_end_matches('_'))
+    {
+        // gh #20 sweep fix: bare-name compare (trim strips all leading _).
+        if base.trim_start_matches('_') == "annotate" {
+            return Some(Ok(Value::None));
+        }
+        if base.trim_start_matches('_') == "subclasshook" {
+            let ni = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "NotImplemented");
+            return Some(Ok(Value::Obj(ni)));
+        }
+    }
     // gh-randommod: the _random.Random class-dict markers (bound via the
     // mbc bind prefix) carry "__ap_mbc__._random.Random.<m>" names —
     // call_native's mod split at the FIRST dot hands mod="__ap_mbc__" to

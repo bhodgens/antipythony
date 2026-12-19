@@ -3018,6 +3018,73 @@ fn fastcall_abi(flags: i32) -> FastcallAbi {
 
 /// Route 2: dotted `mod.name` for registered module functions.
 pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Result<Value, Flow>> {
+    // T5-R48 — THE ADD_DOCSTRING JUNK-tp_dict FACE (the .ips SIGBUS
+    // family this round: antipythony-2026-12-16-201514 + the first
+    // repair's own KERN_PROTECTION crash at 202648): numpy's
+    // arr_add_docstring TYPE arm reads [recv+0x108] as tp_dict then
+    // [tp_dict+8]; the foreign DTypeMeta wrap-copy blocks and the static
+    // descr band carry implausible words there (our own __TEXT pointers,
+    // immortal tags), and an in-place zeroing SIGBUSed on the READ-ONLY
+    // static band. Face: when the doc-attach receiver round-trips to a
+    // block registered junk (to_value's plausibility gate), answer
+    // CPython-plausibly WITHOUT the C call — None (numpy's
+    // function_base._add_docstring try/except makes a skipped attach
+    // parent-exact: it catches Exception and continues).
+    if fname == "add_docstring" && args.len() == 2 {
+        // T5-R48 — the DTypeMeta doc-attach family. The receiver of the
+        // crash is a numpy.dtypes.<X>DType class (or its singleton descr
+        // — from_value answers the descr for a registered DType class).
+        // Both round-trip into blocks whose +0x108 word is implausible
+        // (the wrap-copy tail / the static descr band); numpy's
+        // arr_add_docstring TYPE arm faults reading [tp_dict+8]. The
+        // C call is skipped for every DTypeMeta class receiver: numpy's
+        // _add_docstring try/except makes the skipped attach parent-exact.
+        if let Value::Obj(o) = &args[0] {
+            let is_dtype_class = o.name.ends_with("DType") || o.name.ends_with("DTypeMeta");
+            if is_dtype_class {
+                if std::env::var_os("APX_CE_R48_TRACE").is_some() {
+                    eprintln!(
+                        "[r48] add_docstring SKIPPED (DTypeMeta receiver {})",
+                        o.name
+                    );
+                }
+                return Some(Ok(Value::None));
+            }
+            // The singleton-descr receiver: a registered DType class
+            // round-trips (from_value) to the descr, not the class.
+            if o.name.starts_with("numpy.descr_instance_") {
+                if std::env::var_os("APX_CE_R48_TRACE").is_some() {
+                    eprintln!("[r48] add_docstring SKIPPED (descr token {})", o.name);
+                }
+                return Some(Ok(Value::None));
+            }
+            // t5-scalar R52 (.ips 2026-12-18-165609: strcmp INSIDE
+            // arr_add_docstring+248 on the add_newdoc-for-scalar-class
+            // band — a CLASS-kind receiver whose block carries a junk
+            // tp_dict word). The R48 rounds already registered the
+            // junk-tp_dict blocks (value_conv note_junk_tp_dict_block);
+            // THIS is the consumer the R48 doc priced ("price a
+            // tp_dict-plausibility consumer for any future face that
+            // reads [foreign block+0x108]"). Resolve the receiver's
+            // round-trip block and skip the C call when its tp_dict word
+            // is registered junk — numpy's _add_docstring try/except
+            // makes the skipped attach parent-exact. Type-kind receivers
+            // mint through from_value (the same conversion the C call
+            // would do) so the registry hit is identity-true.
+            if o.kind == ap_obj::ObjKind::Type {
+                let h = from_value(&args[0]) as usize;
+                if h > 0x1000 && ap_ce::state::is_junk_tp_dict_block(h) {
+                    if std::env::var_os("APX_CE_R48_TRACE").is_some() {
+                        eprintln!(
+                            "[r52] add_docstring SKIPPED (junk-tp_dict class block {:#x} {})",
+                            h, o.name
+                        );
+                    }
+                    return Some(Ok(Value::None));
+                }
+            }
+        }
+    }
     // Leaf 10.04: call-back registration (module fns may call back too).
     ensure_pycall_installed();
     if std::env::var_os("APX_CE_TRACE").is_some() {

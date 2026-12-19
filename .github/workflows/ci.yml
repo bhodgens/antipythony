@@ -163,17 +163,21 @@ jobs:
         # split lives in build_ext.rs (cfg!(target_os)), the script hardcodes
         # no -undefined dynamic_lookup — so no OS matrix needed here (the rust
         # job already runs ubuntu; conformance adds the macos arm).
-        # Tiering (scripts/ce-s1-battery.sh): 19 legs GREEN block immediately.
-        # g10_tp_new + weakdict are EXPECTED-RED until gh #462 lands (fix in
-        # parallel via sl-regr — flip them blocking in that merge). 11 more
-        # legs are red against their committed pins for separate untriaged
-        # causes (capsule/containers/g6_dynexc/longgc/pydantic_diff/t5efh/
-        # t5mddict/t5r4w1/t5r4w2/t5r4w3/t5small) — reported non-blocking with
-        # reasons until each gets its own fix; set CE_S1_ENFORCE_ALL=1 to
-        # escalate all rows once those land.
+        # Tiering (scripts/ce-s1-battery.sh): ALL legs blocking since the
+        # gh #465 disposition pass — every formerly expected-red/untriaged leg
+        # (g10_tp_new, weakdict, capsule/containers/g6_dynexc/longgc/
+        # pydantic_diff/t5efh/t5mddict/t5r4w1/t5r4w2/t5r4w3/t5small) now
+        # passes its committed pin; CE_S1_ENFORCE_ALL=1 below makes any
+        # regression blocking again. (Campaign-side known-red table is EMPTY
+        # at the merge; the merged battery must run 33/0/0 under enforce-all.)
         # Bin path resolves via `cargo metadata` target_directory — never a
         # hardcoded target-* name (the conformance-job lesson: the committed
         # .cargo/config.toml redirect value moves; runs 45812388868/49593967022).
+        env:
+          # gh #465 disposition (2026-12-19): all formerly expected-red legs pass
+          # their pins at 9ec87c50 (battery 33/0/0 first-hand) - every row is now
+          # blocking. Unset to restore non-blocking triage mode.
+          CE_S1_ENFORCE_ALL: "1"
         run: |
           TDIR=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
           bash scripts/ce-s1-battery.sh "$TDIR/debug/antipythony"

@@ -178,6 +178,7 @@ byte-exact battery covering regression.
 | AUDIT-TAILS | LANDED | 227a996e + d69c1511 | sl-auditA (#484/#485/#489, closes #491 corpus s026) + sl-auditB (#486/#487/#488/#490) merged; composition 93/0 union family first-hand; #493 union-hash disclosed -> filed |
 | NEW: 487-sn-regression | CLOSED via lane B | d69c1511 | campaign regression fixed (identity check, not name) |
 | NEW: 493-unionhash | QUEUED | - | pre-existing, non-gate-blocking, post-merge pass |
+| MAIN-SYNC 2026-12-19 | MERGED (this merge) | 0e327518 | sibling wrapped main: gh #499–#514 + #523 waves, R49/R52 T5 residuals, gh #526 qualname-live-slot band, #501 bracket-strip superset, #465 battery enforce-all, capsule-face replay (gh #435/#449 arms reconciled here: #502 superset taken), 108 commits → 64-hunk reconciliation in this merge (ledger: .scratch/recon/LEDGER.md) |
 | NEW: 469-faces | COMPLETE (branch) | merged post-cfe46936 | 18/0 first-hand; qualname write-flip -> sl-super task |
 | NEW: 455-ceexc | COMPLETE (branch) | 05f9b0d7 | dual-arm ceexc pin enforcing (23/0 battery base) |
 | NEW: 465-batterytriage | COMPLETE (branch) | 8ec8d531 | 10 legs triaged: 0 stale-pin, fixes filed #471-480, 4 fix lanes live |

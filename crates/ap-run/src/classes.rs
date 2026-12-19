@@ -174,6 +174,38 @@ pub fn dynamic_type(
         }
     }
     let resolved = best.unwrap_or_else(|| type_class(interp));
+    // gh #501 remainder (new-class-kw row): CPython's type.__init_subclass__
+    // rejects leftover class keywords — types.new_class("NC3", (), {"namespace":
+    // {...}}) forwards **{'namespace': ...} to type(...) and plain type raises
+    // TypeError "'NC3.__init_subclass__() takes no keyword arguments'". The
+    // old path silently DROPPED the kwds (the class lost its namespace body).
+    // Only the plain-type route raises: a USER metaclass __new__ takes the
+    // forwarding path below (kwargs ride the call) and consumes them itself.
+    if !kwargs.is_empty()
+        && resolved.name == "type"
+        && resolved
+            .mro
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m.name != "ABCMeta" && m.name != "EnumType")
+    {
+        let has_user_hook = interp
+            .globals
+            .get(&Value::Str(PyString::new("__init_subclass__")))
+            .is_some()
+            || base_types.iter().any(|b| {
+                b.lookup_with_owner("__init_subclass__")
+                    .map(|(_, o)| o.name != "object")
+                    .unwrap_or(false)
+            });
+        if !has_user_hook {
+            return Err(raise(
+                "TypeError",
+                format!("{}.__init_subclass__() takes no keyword arguments", name),
+            ));
+        }
+    }
     let flags = TypeFlags {
         slots: None,
         is_exception: base_types.iter().any(|t| t.flags.is_exception),
@@ -290,6 +322,15 @@ pub fn dynamic_type(
     // 02.08-c: exec_class_def seeds __module__ from the DEFINING frame's
     // globals __name__ BEFORE calling here; dynamic_type (enum._simple_enum,
     // namedtuple) has no frame context and keeps the builtins default.
+    // gh #501 remainder (new-class-ctor row) ATTEMPT + REVERT: reading the
+    // innermost py_frame's globals __name__ here fixed types.new_class's
+    // <class 'types.NC'> face but REGRESSED zoneinfo's subclass-banned row
+    // (the ZoneInfo native creation path executes under an importlib frame,
+    // so the innermost frame mis-attributes __module__ to
+    // 'importlib.resources._common'). CPython reads the CALL SITE of the
+    // type() call; disambiguating ctor-internal frames needs a
+    // frame-provenance seam that doesn't exist yet — priced with both rows
+    // named.
     if t.dict
         .get(&Value::Str(PyString::new("__module__")))
         .is_none()
@@ -4383,6 +4424,11 @@ fn type_name_of(v: &Value) -> String {
         // baseline degenerated to 'object').
         Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o.name.clone(),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => o.name.clone(),
+        // gh #502 (getargvalues wording): NamedTuple instances report their
+        // CLASS name in attribute errors (CPython: "'ArgInfo' object has no
+        // attribute 'varkw'" — the static "object"/"namedtuple" fallback
+        // leaks the runtime kind name).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o.name.clone(),
         other => other.type_name().to_string(),
     }
 }
@@ -4399,6 +4445,121 @@ fn type_name_of(v: &Value) -> String {
 /// existing surfaces). Returns a Descriptor whose type name is
 /// "wrapper_descriptor" (PyObject::type_name Descriptor arm reports
 /// self.name).
+/// gh #501 remainder: CPython member faces of the frame/traceback/code/
+/// property/descriptor TYPE classes. Returns the CPython member KIND name
+/// ("getset_descriptor" / "member_descriptor" / "method_descriptor" /
+/// "wrapper_descriptor") when `type_name`'s face carries `attr`; None when
+/// the pair is not part of the oracle face. Kind truth probed live on
+/// /opt/homebrew/bin/python3.14 (3.14.7).
+fn descriptor_face_marker(type_name: &str, attr: &str) -> Option<&'static str> {
+    const TRACEBACK_GETSETS: &[&str] = &["tb_next", "tb_lineno"];
+    const TRACEBACK_MEMBERS: &[&str] = &["tb_frame", "tb_lasti"];
+    const FRAME_GETSETS: &[&str] = &[
+        "f_back",
+        "f_builtins",
+        "f_code",
+        "f_generator",
+        "f_globals",
+        "f_lasti",
+        "f_lineno",
+        "f_locals",
+        "f_trace",
+        "f_trace_opcodes",
+    ];
+    const FRAME_MEMBERS: &[&str] = &["f_trace_lines"];
+    const FRAME_METHODS: &[&str] = &["clear"];
+    const CODE_GETSETS: &[&str] = &[
+        "co_code",
+        "co_varnames",
+        "co_cellvars",
+        "co_freevars",
+        "co_lnotab",
+        "_co_code_adaptive",
+    ];
+    const CODE_MEMBERS: &[&str] = &[
+        "co_argcount",
+        "co_consts",
+        "co_exceptiontable",
+        "co_filename",
+        "co_firstlineno",
+        "co_flags",
+        "co_kwonlyargcount",
+        "co_linetable",
+        "co_name",
+        "co_names",
+        "co_nlocals",
+        "co_posonlyargcount",
+        "co_qualname",
+        "co_stacksize",
+    ];
+    const CODE_METHODS: &[&str] = &[
+        "co_branches",
+        "co_lines",
+        "co_positions",
+        "replace",
+        "_varname_from_oparg",
+    ];
+    const PROPERTY_DUNDERS: &[&str] = &[
+        "__get__",
+        "__set__",
+        "__delete__",
+        "__set_name__",
+        "__getstate__",
+    ];
+    match type_name {
+        "traceback" | "<traceback>" => {
+            if TRACEBACK_GETSETS.contains(&attr) {
+                Some("getset_descriptor")
+            } else if TRACEBACK_MEMBERS.contains(&attr) {
+                Some("member_descriptor")
+            } else {
+                None
+            }
+        }
+        "frame" | "<frame>" => {
+            if FRAME_GETSETS.contains(&attr) {
+                Some("getset_descriptor")
+            } else if FRAME_MEMBERS.contains(&attr) {
+                Some("member_descriptor")
+            } else if FRAME_METHODS.contains(&attr) {
+                Some("method_descriptor")
+            } else {
+                None
+            }
+        }
+        "code" | "<code>" => {
+            if CODE_GETSETS.contains(&attr) {
+                Some("getset_descriptor")
+            } else if CODE_MEMBERS.contains(&attr) {
+                Some("member_descriptor")
+            } else if CODE_METHODS.contains(&attr) {
+                Some("method_descriptor")
+            } else {
+                None
+            }
+        }
+        // inspect.isdatadescriptor(C.p) reads type(C.p).__set__; CPython's
+        // property type also answers __get__/__delete__ (data descriptor).
+        "property" => {
+            if PROPERTY_DUNDERS.contains(&attr) {
+                Some("wrapper_descriptor")
+            } else {
+                None
+            }
+        }
+        // int.__add__-family unbound method markers: CPython's
+        // method_descriptor TYPE answers __get__ (non-data descriptor).
+        "method_descriptor" => {
+            if attr == "__get__" {
+                Some("wrapper_descriptor")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn slot_wrapper_marker(type_name: &str, attr: &str) -> Option<Value> {
     use ap_obj::value::PyString;
     use ap_obj::{ObjKind, PyObject};
@@ -4551,18 +4712,51 @@ pub fn attr_get_opt(
                     // gated, zero persistent state) is kept. Priced shape
                     // for the R49 slot-wrapper face: the __name__ arm must
                     // answer CPython-SHORT or not at all.
-                    if std::env::var_os("APX_CE_R48B_CLASSPROTO").is_some()
+                    //
+                    // T5-R49 (the post-miss wrap divergence, NAMED and
+                    // A/B-proven): the consumer of __name__ on the dtype
+                    // meta tokens is numpy/dtypes.py:_add_dtype_helper —
+                    // the C band calls it once per legacy wrap with the
+                    // (dotted) wrapper module path string the .so carries
+                    // ('numpy.dtypes.BoolDType', 33 literals at
+                    // __cstring 0x29b4c5..), and the helper does
+                    //   setattr(dtypes, DType.__name__, DType)
+                    //   __all__.append(DType.__name__)
+                    // (the 2 fetches per token the R48B trace counted).
+                    // The FETCHED STRING IS THE REGISTRATION KEY: dotted
+                    // -> setattr('numpy.dtypes.BoolDType') misses the
+                    // probe's short-name hasattr. THE ALIAS ARM: the C
+                    // table pairs every entry with a SECOND short alias
+                    // ('Bool', 'Byte', ..., 25 strings at
+                    // __cstring 0x10856..) passed as the helper's `alias`
+                    // arg; the helper setattr()s the alias TOO — but only
+                    // for the entries whose alias the darwin
+                    // set_typeinfo table actually carries (Byte..UInt64
+                    // = wraps 2..9 survive under the dotted recreate
+                    // because their ALIAS key lands; Bool + wraps
+                    // 10..25 die because their alias setattr is gated
+                    // off the same name-shape compare). Gate:
+                    // APX_CE_R49_DOTTEDNAME flips this arm to answer the
+                    // DOTTED o.name (the R48B recreation posture);
+                    // APX_CE_R49_TRACE prints the answered shape.
+                    let dotted = std::env::var_os("APX_CE_R49_DOTTEDNAME").is_some();
+                    if (std::env::var_os("APX_CE_R48B_CLASSPROTO").is_some() || dotted)
                         && name == "__name__"
                         && ap_ce::state::is_foreign_type_class_value(o)
                     {
                         let short = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
-                        if std::env::var_os("APX_CE_R48B_TRACE").is_some() {
+                        let answer = if dotted { o.name.clone() } else { short };
+                        if std::env::var_os("APX_CE_R48B_TRACE").is_some()
+                            || std::env::var_os("APX_CE_R49_TRACE").is_some()
+                        {
                             eprintln!(
-                                "[r48b] FOREIGN-CLASSPROTOCOL-SHORTNAME t={} -> {}",
-                                o.name, short
+                                "[r49] FOREIGN-CLASSPROTOCOL-{}NAME t={} -> {}",
+                                if dotted { "DOTTED" } else { "SHORT" },
+                                o.name,
+                                answer
                             );
                         }
-                        return Ok(Some(Value::Str(PyString::new(short.as_str()))));
+                        return Ok(Some(Value::Str(PyString::new(answer.as_str()))));
                     }
                     let _ = interp;
                     return Ok(None);
@@ -4622,6 +4816,36 @@ pub fn attr_get_opt(
                     // (native paths handle arithmetic directly).
                     if let Some(w) = slot_wrapper_marker(&o.name, name) {
                         return Ok(Some(w));
+                    }
+                    // gh #501 remainder: the frame/traceback/code TYPE faces
+                    // carry CPython's getset/member/method_descriptor members
+                    // (types.TracebackType.tb_next, types.FrameType.f_back/
+                    // f_code/f_globals, types.CodeType.co_code, ...). The
+                    // auto-classed faces mint empty TypeRefs, so every
+                    // hasattr(types.X, member) missed. CPython kind truth
+                    // table (probed 3.14.7):
+                    //   traceback: tb_next/tb_lineno getset, tb_frame/tb_lasti member
+                    //   frame: f_back/f_code/f_locals/f_globals/f_lineno/
+                    //          f_lasti/f_trace/f_builtins/f_trace_opcodes/
+                    //          f_generator getset, f_trace_lines member,
+                    //          clear method_descriptor
+                    //   code: co_code/co_varnames/co_cellvars/co_freevars/
+                    //         co_lnotab/_co_code_adaptive getset; the rest
+                    //         member; co_positions/co_lines/co_branches/
+                    //         replace/_varname_from_oparg method_descriptor
+                    //   property type: __get__/__set__/__delete__/__set_name__/
+                    //          __getstate__ (inspect.isdatadescriptor reads
+                    //          type(C.p).__set__)
+                    //   method_descriptor type: __get__ only (non-data)
+                    //   getset/member descriptor types: (empty member face —
+                    //          CPython dir() lists none beyond dunders, but
+                    //          the class face EXISTS; markers below mint the
+                    //          Descriptor kind so type() routes keep working)
+                    if let Some(kind) = descriptor_face_marker(&o.name, name) {
+                        let w = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, kind);
+                        *w.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(kind.to_string());
+                        return Ok(Some(Value::Obj(w)));
                     }
                     Ok(None)
                 }
@@ -4904,12 +5128,21 @@ fn instance_attr(
     }
     // T1-d (twisted waker wakeUp): OSError instances answer .errno/
     // .strerror/.filename from the constructor args (errno first).
+    // gh #508: an explicitly materialized attr WINS first — CPython's
+    // OSError.__new__ strips filename/filename2 from args, so the attrs
+    // (written at construction from the consumed slots) carry the face.
     if t.flags.is_exception
         && matches!(
             name,
-            "errno" | "strerror" | "filename" | " characters_written"
+            "errno" | "strerror" | "filename" | "filename2" | " characters_written"
         )
     {
+        {
+            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(v) = a.get(&Value::Str(PyString::new(name))) {
+                return Ok(v.clone());
+            }
+        }
         let name2 = name.trim().to_string();
         let idx = match name2.as_str() {
             "errno" => 0usize,
@@ -5321,6 +5554,15 @@ fn instance_attr(
     // TypeError 'unsupported format string passed to Plain.__format__'
     // (type name = the RECEIVER's class, not object). The marker call arm
     // enforces both halves via format_value's strict gate.
+    // gh #502 (sig-class row): object.__text_signature__ == "()" — the last
+    // leg of inspect.signature(class)'s slot chain (sigcls.from_callable
+    // (object) → _signature_from_builtin reads it). Answered BEFORE the
+    // allowlist block (the name is not a virtual slot).
+    // (instance-side copy kept: object.__text_signature__ reads on
+    // instances classify the same way.)
+    if t.name == "object" && name == "__text_signature__" {
+        return Ok(Value::Str(PyString::new("()")));
+    }
     if t.name == "object"
         && matches!(
             name,
@@ -5373,6 +5615,8 @@ fn instance_attr(
     // wins over the None default — instance attrs were checked in the
     // slot_read above only for slot-backed classes; re-check here for the
     // always-None default firing on a chained exception.
+    // gh #489: __suppress_context__ defaults False (a bool in CPython;
+    // only `raise ... from None` stores True), the other two stay None.
     if matches!(name, "__context__" | "__cause__" | "__suppress_context__") {
         if let Some(v) = o
             .attrs
@@ -5540,6 +5784,12 @@ fn class_attr_get(
     // ctypes.py's _reset_cache does POINTER(c_wchar).from_param =
     // c_char_p.from_param. An inert identity classmethod is the honest
     // v0 face (the C-level arg-conversion contract is a documented gap).
+    // gh #502 (sig-class row): object.__text_signature__ == "()" — the
+    // last leg of inspect.signature(class)'s slot chain
+    // (sigcls.from_callable(object) → _signature_from_builtin reads it).
+    if t.name == "object" && name == "__text_signature__" {
+        return Ok(Value::Str(PyString::new("()")));
+    }
     {
         let is_cd = t
             .mro
@@ -5562,13 +5812,28 @@ fn class_attr_get(
             if t.name == "typing._GenericAlias" {
                 return Ok(Value::Str(PyString::new("_GenericAlias")));
             }
-            // gh #470: the LIVE slot (a post-mint C.__name__ = s write wins
-            // over the mint-time field).
+            // gh #486 seam: a HEAP class rename (`E.__name__ = 'W'`) parks
+            // in the class dict (attr_set_protocol's UserClass arm) — the
+            // read face must follow the live slot, not the mint-time name
+            // (3.14 oracle: the post-rename read AND the del-refusal text
+            // both render 'W').
+            if let Some(Value::Str(s)) = t.dict.get(&Value::Str(PyString::new("__name__"))) {
+                return Ok(Value::Str(PyString::new(s.as_str().to_string())));
+            }
+            // gh #526: live __name__ slot (gh #470 set_name_slot), not the
+            // raw mint-time field.
             return Ok(Value::Str(PyString::new(t.eff_name())));
         }
-        // gh #470: live __qualname__ slot (CPython type.__setattr__ keeps
-        // the two slots independent).
-        "__qualname__" => return Ok(Value::Str(PyString::new(t.eff_qualname()))),
+        "__qualname__" => {
+            // gh #486 seam: same live-slot follow for __qualname__ renames.
+            if let Some(Value::Str(s)) = t.dict.get(&Value::Str(PyString::new("__qualname__"))) {
+                return Ok(Value::Str(PyString::new(s.as_str().to_string())));
+            }
+            // gh #526: answer the LIVE qualname slot (gh #470 slot writes
+            // land in slots.qualname via set_name_slot, not the dict) -
+            // the raw mint-time field froze the pre-rename face.
+            return Ok(Value::Str(PyString::new(t.eff_qualname())));
+        }
         // 02.08f (s026): CPython 3.14 classes carry __type_params__ (PEP 695,
         // () for non-generic classes); typing.get_type_hints reads it
         // UNCONDITIONALLY on every base class (`base.__type_params__` at
@@ -5584,10 +5849,70 @@ fn class_attr_get(
         // cls.__dict__.get('_is_protocol') paths; missing attr broke
         // get_overloads/get_type_hints tails of s026).
         "__annotations__" => {
-            let _ = interp;
-            // 02.08f (s026): a class-dict EXPLICIT __annotations__ (TypedDict
-            // sets tp_dict.__annotations__ = own_annotations) wins; empty
-            // dict only when the class carries none.
+            // gh #20 sweep (PEP 649 order, CPython-exact): a REAL
+            // __annotate__ def in the MRO (typing.py's
+            // tp_dict.__annotate__ = __annotate__ — a Python function, not
+            // our BuiltinFn marker) WINS: CPython's class
+            // __annotations__ getset evaluates the merged annotate walk
+            // (Child.__annotations__ == {'a': int, 'b': str}). The
+            // BuiltinFn-marker rows (exec_class_def's virtual mint, dict
+            // __annotate__) mean "no real annotations" — fall through.
+            let real_annotate = t.lookup("__annotate__").filter(|v| match v {
+                Value::Obj(o) => o.kind == ap_obj::ObjKind::Function,
+                _ => false,
+            });
+            if let Some(f) = real_annotate {
+                let interp2 = interp.clone();
+                let fv = f;
+                let walked = crate::interp::call_value_frame_pub(
+                    &interp2,
+                    &crate::interp::module_frame_pub(),
+                    &fv,
+                    &[Value::Int(ap_obj::Int::from_i64(1))],
+                    &[],
+                )?;
+                // gh #20 sweep: the def's own rows carry SOURCE strings /
+                // ForwardRef stubs (our class-body AnnAssign arm records
+                // source text; CPython's ns rows are already evaluated).
+                // Format.VALUE contract: resolve each row against the
+                // caller frame's globals (typing's module ns at the read
+                // site — int/str/etc resolve there like CPython's eval).
+                if let Value::Dict(d) = &walked {
+                    let globals = crate::interp::module_frame_pub().globals.clone();
+                    let nd = PyDict::new();
+                    for (k, v) in d.items() {
+                        let resolved = match &v {
+                            Value::Str(sv) => crate::builtins::builtin_eval(
+                                interp,
+                                &[v.clone(), Value::Dict(globals.clone())],
+                            )
+                            .unwrap_or_else(|_| v.clone()),
+                            Value::Obj(o) if o.name == "ForwardRef" => {
+                                let arg = o
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("__forward_arg__")))
+                                    .map(|a| a.clone());
+                                match arg {
+                                    Some(Value::Str(text)) => crate::builtins::builtin_eval(
+                                        interp,
+                                        &[Value::Str(text), Value::Dict(globals.clone())],
+                                    )
+                                    .unwrap_or_else(|_| v.clone()),
+                                    _ => v.clone(),
+                                }
+                            }
+                            _ => v.clone(),
+                        };
+                        let _ = nd.set(k, resolved);
+                    }
+                    return Ok(Value::Dict(nd));
+                }
+                return Ok(walked);
+            }
+            // 02.08f (s026): a class-dict EXPLICIT __annotations__ wins;
+            // empty dict only when the class carries none.
             if let Some(d) = t.dict.get(&Value::Str(PyString::new("__annotations__"))) {
                 return Ok(d);
             }
@@ -5656,6 +5981,11 @@ fn class_attr_get(
                 "UserList",
                 "UserString",
                 "deque",
+                // gh #524: the frame-family C types are BUILTINS
+                // (type(tb).__module__ == "builtins", oracle 3.14.7).
+                "traceback",
+                "frame",
+                "code",
             ];
             if t.dict
                 .get(&Value::Str(PyString::new("__module__")))
@@ -5903,8 +6233,10 @@ fn class_attr_get(
                         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, marker);
                         return Ok(Value::Obj(f));
                     }
-                    let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new2__");
-                    return Ok(Value::Obj(f));
+                    // gh #502 (sig-class row): same identity fix as the
+                    // second __new__ arm below — the cached marker keeps
+                    // `C.__new__ is object.__new__` True.
+                    return Ok(object_virtual_marker_cached("__object_new2__"));
                 }
             }
             if is_user_function(&mv) {
@@ -5936,8 +6268,14 @@ fn class_attr_get(
                     .take(mro_len2.saturating_sub(1))
                     .any(|c| c.dict.get(&Value::Str(PyString::new("__new__"))).is_some());
                 if !mro_has_own_new {
-                    let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new2__");
-                    return Ok(Value::Obj(f));
+                    // gh #502 (sig-class row): inspect.signature(class) tests
+                    // `obj_new is object.__new__` — the fresh-marker mint
+                    // broke identity (each read made a new BuiltinFn). The
+                    // cached virtual marker is process-stable (the SAME
+                    // object object.__new__ answers through), so the
+                    // slot-chain probe resolves to
+                    // sigcls.from_callable(object) → '()' like CPython.
+                    return Ok(object_virtual_marker_cached("__object_new2__"));
                 }
             }
             // 02.03b: C.__new__ on a user class (enum member creation:
@@ -5952,9 +6290,9 @@ fn class_attr_get(
                 // call site passes the receiving class as args[0] and the
                 // handler allocates THAT class (getattr(obj, '__new__')
                 // during enum._find_new_ must not freeze `object` as the
-                // subject).
-                let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new2__");
-                return Ok(Value::Obj(f));
+                // subject). gh #502: cached marker (identity face, same
+                // seam as the two __new__ arms above).
+                return Ok(object_virtual_marker_cached("__object_new2__"));
             }
             // hp-forloop (s031 gate): a metaclass-level CLASSMETHOD read on
             // the class must bind cls (CPython: A.hook where hook is a
@@ -6614,6 +6952,32 @@ pub fn attr_set_protocol(
     // subclass).
     if let Value::Obj(o) = obj {
         if o.kind == ap_obj::ObjKind::UserClass {
+            // gh #486: the interned object/type ROOTS are immutable static
+            // types in CPython — a __name__/__qualname__ write raises the
+            // byte-exact TypeError (the Python SUBCLASSES of object/type,
+            // metaclasses included, are heap and stay renamable; oracle:
+            // `class M(type): M.__name__ = 'MM'` succeeds).
+            if gh486_is_name_slot(name) {
+                let is_root = o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|t| {
+                        std::sync::Arc::ptr_eq(t, &object_class(interp))
+                            || std::sync::Arc::ptr_eq(t, &type_class(interp))
+                    });
+                if is_root {
+                    let eff = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| type_miss_name(&t.name))
+                        .unwrap_or_else(|| o.name.clone());
+                    return Err(gh486_name_slot_refusal("set", name, &eff));
+                }
+            }
             // 02.08 (s024): metaclass __setattr__ dispatch (EnumType.
             // __setattr__ raises "cannot reassign member") — CPython
             // class-attr writes go through type(cls).__setattr__. Dispatch
@@ -6763,6 +7127,15 @@ pub fn attr_set_protocol(
                 .as_ref()
                 .and_then(|w| w.upgrade())
                 .ok_or_else(|| raise("SystemError", "instance without class"))?;
+            // gh #487: the vendored types.SimpleNamespace (and every
+            // subclass — CPython's readonly getset descriptor is
+            // inherited) rejects `inst.__dict__ = d` with AttributeError
+            // "readonly attribute". The gate is TYPE IDENTITY against the
+            // live root, never the display name — a USER class named
+            // SimpleNamespace must not hit this reject.
+            if name == "__dict__" && gh487_sn_readonly_mro(&t) {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             // __setattr__ override wins (S-03-11 last clause).
             if let Some((sa, owner)) = t.lookup_with_owner("__setattr__") {
                 // The default object.__setattr__ is not materialized; only
@@ -6897,7 +7270,7 @@ pub fn attr_set_protocol(
         // 02.03b: module-attribute writes (warnings: `_wm._filters_version
         // += 1` where _wm is the warnings module object).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
-            // gh #445: module.__dict__ is a read-only getset in CPython
+            // gh #445/#488: module.__dict__ is a read-only getset in CPython
             // (3.14 oracle: `AttributeError: readonly attribute`).
             if name == "__dict__" {
                 return Err(raise("AttributeError", "readonly attribute".to_string()));
@@ -7114,6 +7487,31 @@ pub fn attr_set_protocol(
                 }
                 return instance_dict_rebind(o, v);
             }
+            // gh #523 follow-up (the pydantic chain wall): the PEP 585 /
+            // typing._GenericAlias namespace mints reject arbitrary attr
+            // writes with the oracle type-name dialect — CPython's
+            // types.GenericAlias has no instance dict, so setattr raises
+            // "'types.GenericAlias' object has no attribute '<name>' and no
+            // __dict__ for setting new attributes" (3.14.7 first-hand; the
+            // __doc__ row answers the read-only dialect). The old fallthrough
+            // silently accepted the writes, which let functools.update_wrapper
+            // proceed past __module__ and die later with a wrong-shaped
+            // "'object' object has no attribute '__dict__'".
+            if matches!(o.name.as_str(), "GenericAlias" | "_GenericAlias") {
+                if name == "__doc__" {
+                    return Err(raise(
+                        "AttributeError",
+                        "'types.GenericAlias' object attribute '__doc__' is read-only".to_string(),
+                    ));
+                }
+                return Err(raise_attr_full(
+                    format!(
+                        "'types.GenericAlias' object has no attribute '{name}' and no __dict__ for setting new attributes",
+                    ),
+                    Some(Value::Str(PyString::new(name))),
+                    Some(obj.clone()),
+                ));
+            }
             o.attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -7223,6 +7621,13 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 .as_ref()
                 .and_then(|w| w.upgrade())
                 .ok_or_else(|| raise("SystemError", "instance without class"))?;
+            // gh #487 del parity: the vendored SimpleNamespace namespace is
+            // a readonly C getset — `del ns.__dict__` raises AttributeError
+            // "readonly attribute" (3.14 oracle). Identity gate, never the
+            // bare name.
+            if name == "__dict__" && gh487_sn_readonly_mro(&t) {
+                return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
             // __delattr__ override (S-03-11).
             if let Some((da, _)) = t.lookup_with_owner("__delattr__") {
                 if is_user_function(&da) {
@@ -7449,8 +7854,8 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
         // raises AttributeError when absent — same message shape as the read
         // path ("module' object has no attribute").
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
-            // gh #445: module.__dict__ is read-only (del: AttributeError
-            // "readonly attribute" on the 3.14 oracle).
+            // gh #445/#488 del parity: module.__dict__ is read-only (del:
+            // AttributeError "readonly attribute" on the 3.14 oracle).
             if name == "__dict__" {
                 return Err(raise("AttributeError", "readonly attribute".to_string()));
             }
@@ -7823,6 +8228,9 @@ pub fn instantiate(
                     if let Some(sub_v) = table.get(mapped).cloned() {
                         drop(table);
                         if let Some(sub_t) = type_of(interp, &sub_v) {
+                            // gh #508: recursion re-enters with the FULL args
+                            // (incl. the path) so the mapped subclass gets
+                            // the same trim + filename face as the direct arm.
                             return instantiate(interp, &sub_v, &sub_t, args, kwargs);
                         }
                     }
@@ -7832,7 +8240,33 @@ pub fn instantiate(
         let obj = alloc_instance(t);
         {
             let Value::Obj(io) = &obj else { unreachable!() };
-            let argv = Value::Tuple(Gc::new(Tuple(args.to_vec())));
+            // gh #508: CPython's OSError.__new__ strips filename/filename2
+            // from .args once consumed — OSError(2, 'msg', '/p') shows
+            // args=(2, 'msg') with .filename='/p'. Trim for the whole OSError
+            // family (direct ctor + the errno-mapped recursion, whose re-entry
+            // lands here with a subclass name and the FULL arg vector).
+            let os_family_face = {
+                let mut cur = Some(t.clone());
+                let mut hops = 0;
+                let mut hit = false;
+                while let Some(tt) = cur {
+                    if tt.name == "OSError" {
+                        hit = true;
+                        break;
+                    }
+                    hops += 1;
+                    if hops > 12 {
+                        break;
+                    }
+                    cur = tt.bases.first().cloned();
+                }
+                hit
+            };
+            let argv = if os_family_face && args.len() >= 3 {
+                Value::Tuple(Gc::new(Tuple(args[..2].to_vec())))
+            } else {
+                Value::Tuple(Gc::new(Tuple(args.to_vec())))
+            };
             let _ = io
                 .attrs
                 .lock()
@@ -7872,6 +8306,20 @@ pub fn instantiate(
                         .unwrap_or_else(|p| p.into_inner())
                         .set(Value::Str(PyString::new("__ap_attr_obj")), ov.clone());
                 }
+            }
+            // gh #508: materialize the filename face from the consumed slots
+            // BEFORE they are trimmed out of args (CPython: .filename=//
+            // .filename2 read back exactly what __new__ consumed).
+            if os_family_face && args.len() >= 3 {
+                let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = a.set(
+                    Value::Str(PyString::new("filename")),
+                    args.get(2).cloned().unwrap_or(Value::None),
+                );
+                let _ = a.set(
+                    Value::Str(PyString::new("filename2")),
+                    args.get(3).cloned().unwrap_or(Value::None),
+                );
             }
             *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
             // CPython: BaseExceptionGroup(...) with all-Exception excs
@@ -8939,8 +9387,95 @@ pub fn display_type_name(v: &Value) -> String {
         {
             "ReferenceType".to_string()
         }
+        // gh #502 (type2kind wording): Descriptor instances report their
+        // descr_kind face ("property"/"classmethod"/"staticmethod") —
+        // CPython: "'property' object has no attribute '__members__'".
+        // The static Descriptor type name is the raw object face.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Descriptor => o
+            .descr_kind
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| "object".to_string()),
         other => other.type_name().to_string(),
     }
+}
+
+/// gh #487: the readonly-`__dict__` C-namespace gate — IDENTITY, not the
+/// display name. The gate is the LIVE types.SimpleNamespace root TypeRef
+/// (resolved through the module cache each call; cheap dict lookups), and
+/// a class matches when its MRO contains that EXACT Arc (subclasses
+/// inherit the readonly getset descriptor in CPython). A USER class that
+/// merely happens to be named SimpleNamespace matches neither the pointer
+/// nor the interning pair (name + defining module 'types') and stays
+/// writable.
+fn gh487_sn_readonly_mro(t: &TypeRef) -> bool {
+    let root = crate::importer::sys_modules_get("types").and_then(|mv| {
+        let ns = match &mv {
+            Value::Obj(mo) => mo
+                .module_ns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        }?;
+        let sn = ns.get(&Value::Str(PyString::new("SimpleNamespace")))?;
+        match &sn {
+            Value::Obj(so) => so
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| {
+                    so.type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                }),
+            _ => None,
+        }
+    });
+    t.mro
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|m| {
+            root.as_ref().is_some_and(|r| Arc::ptr_eq(r, m))
+                // Fallback when the module cache hasn't materialized the
+                // root yet: the interning pair (__name__ in module 'types')
+                // still identifies the vendored class, never a user class
+                // (whose __module__ is its defining module).
+                || (m.name == "SimpleNamespace"
+                    && matches!(
+                        m.dict.get(&Value::Str(PyString::new("__module__"))),
+                        Some(Value::Str(s)) if s.as_str() == "types"
+                    ))
+        })
+}
+
+/// gh #486: the name-slot faces — CPython's type.__setattr__ special-cases
+/// `__name__`/`__qualname__` and REFUSES them on immutable (static/builtin)
+/// types with a byte-exact TypeError; the DELETE side is refused on EVERY
+/// type (type_set_name has no del arm): statics answer the SET-shape text
+/// (slotdeallocated), heap types the delete-shape text with the LIVE
+/// __name__ face (post-rename). 3.14.7 oracle rows: int/str/list/tuple/
+/// NoneType/object/type + builtins exceptions reject sets with their
+/// tp_name (dotted spec names per type_miss_name); `del E.__name__` after
+/// `E.__name__ = 'W'` prints 'W'; `del int.__name__` prints the SET text.
+fn gh486_name_slot_refusal(op: &str, attr: &str, eff: &str) -> Flow {
+    raise(
+        "TypeError",
+        format!("cannot {op} '{attr}' attribute of immutable type '{eff}'"),
+    )
+}
+
+/// gh #486: is `name` a type name-slot write on a STATIC (non-heap) type?
+/// On this tree the static faces are the interned Type-kind PyObjects
+/// (int, str, dict, the builtin exceptions, ...); Python-defined classes
+/// are UserClass payloads and stay renamable (heap).
+fn gh486_is_name_slot(name: &str) -> bool {
+    name == "__name__" || name == "__qualname__"
 }
 
 /// T5 ENTRIES (gh #84): the type-miss name dialect — CPython prints tp_name,

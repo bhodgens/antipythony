@@ -50,13 +50,13 @@ confidence-threshold = 0.93
 # dev-only exceptions would go here as [[licenses.exceptions]] with a real
 # crate = "<name>" line; there are none right now, so the block is omitted.
 
-# FINISHER-SWEEP (2026-11-24): the advisory DB grew 46 RustSec entries
-# against our pinned stack the week this sweep ran. wasmtime 47 is
-# version-PINNED (spec 07 EH contract needs >= 47; 48+ breaks the
-# exceptions design) — the wasmtime/wasi/zip/url advisories are
-# inventory, not actionable: they need a coordinated wasmtime upgrade
-# (its own leaf), not silent ignoring. Ignore with notes; revisit when
-# wasmtime >= next-major with these fixes lands.
+# GH #517 (2026-12-19): wasmtime bumped 47.0.4 -> 48.0.12, which clears the
+# entire 2026-11-24 sweep set and the 2026-12 second wave (RUSTSEC-2026-0633
+# ..0648, incl. RUSTSEC-2026-0691/0692/0693 fixed by 48.0.12). Residual
+# advisories that fired via the wasmtime 47 graph (zstd/zstd-safe/url) were
+# cleared by semver-compatible `cargo update` (zstd 0.13.4, zstd-safe 7.4.0,
+# url 2.5.9). The ignore list is intentionally EMPTY — new advisories must
+# fail the gate instead of silently accumulating.
 
 [advisories]
 version = 2

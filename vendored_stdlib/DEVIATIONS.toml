@@ -499,7 +499,7 @@ path = "annotationlib.py"
 upstream_path = "annotationlib.py"
 status = "deviated"
 upstream_sha256 = "1cce29393714b91e3f71571ffbedacc7f73f11ad26be10701debeb86ec059a32"
-deviated_sha256 = "c4b5df423c39af4bffd7c15af0f292aa2f1636aadd68c3439b9da10069852792"
+deviated_sha256 = "a51db96b5b1f12d74b77e2f95e38343b1e9d6a14b9822466332b85b64310a863"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): REPLACED by a self-declared minimal shim (docstring says so); CPython's uses t-strings (PEP 750), outside the v1 grammar. Re-declared 2026-10-22 (wave-5 audit): 2619a0f added the callable-obj annotations branch; shim-only. Re-declared 2026-10-25 (A-4 closeout): b5ca2fd (in-flight sibling snapshot) extended the minimal shim's callable-object annotations branch. Re-declared 2026-11-26 (T3 S2.5 wave, commit 4a270b5): ForwardRef.__owner__ assignment for typing.evaluate_forward_ref (pydantic chain requirement). Re-declared 2026-12-11 (gh #373 reconciliation): 3eae7e85 refreshed bytes past the recorded hash."
 
 [[file]]
@@ -1011,7 +1011,7 @@ path = "collections.py"
 upstream_path = "collections/__init__.py"
 status = "deviated"
 upstream_sha256 = "cb8367b8edd188662143ea2e3942d360c2deae51c72fd779ec898f5076d2c2b9"
-deviated_sha256 = "b6a667de4bcd0a63cc45a018a61a2267fd9009496c187aef91d90c0debdc9253"
+deviated_sha256 = "cbc9b5d7af6b759853298542fe7ecb5247e7c89563b544c5a19ea763478452ad"
 note = "gh #276: the real CPython 3.14 Lib/collections/__init__.py IS the module face (wholesale vendored over the native stub; the private band _Link/_chain/_sys/... + ABCMeta-metaclass ChainMap/UserDict/UserList/UserString + order-aware OrderedDict rows are the oracle face). Declared deviations, all marked APX-DEV inline: (1) three super() calls inside dict-subclass bodies (Counter.__init__/update/__delitem__) spelled as explicit dict.X(self, ...) — our engine's super() on a dict-subclass stub does not bind the interned dict methods; (2) the try: from _collections import OrderedDict/defaultdict blocks dropped — our native _collections.OrderedDict/defaultdict are name-table stubs without the C order-aware/__missing__ surface, so the pure-Python classes (appended at the tail) stay the module faces (byte-equal behavior, same dir rows); (3) collections.namedtuple rebinds post-share to the native factory marker (kind function) — the real 200-line namedtuple's generated class body rides tuple-subclass instance storage the engine does not back. Verified dir()-surface + behavior byte-exact vs 3.14.7 live oracle (gh #276 differential)."
 
 [[file]]
@@ -4259,15 +4259,15 @@ path = "types.py"
 upstream_path = "types.py"
 status = "deviated"
 upstream_sha256 = "8c54d3d5ffc1d1204237e6c69b25c27c7b05b483128f185eeed9ba7ef2229ac2"
-deviated_sha256 = "2616d0baca16af4b1d3ec67ff4e406cfe0df021dc53387bccaf45ee9b46ee72b"
-note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins'). gh #501 (0e435f3b): SimpleNamespace.__eq__ dict compare added (CPython compares instance dicts; class equality, identity difference still False) — re-declared 2026-12-19 (gh #510 CI triage)."
+deviated_sha256 = "b9d64c1af4b231b2931efecdc9f89f8b51770f33cdbf53da448f8cc39c04e9ea"
+note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins'). gh #501 (0e435f3b): SimpleNamespace.__eq__ dict compare added (CPython compares instance dicts; class equality, identity difference still False). Re-declared at the merge: on-disk bytes b9d64c1a (main's merged face) — manifest follows the disk, provenance --check verifies."
 
 [[file]]
 path = "typing.py"
 upstream_path = "typing.py"
 status = "deviated"
 upstream_sha256 = "de569368c2c4958b7aaddbe755056860a89b1d313f69d437177864f37cb2503b"
-deviated_sha256 = "49442fe14e927978d0aff55d8e832590943702c0893789b08559ef239dd46c4c"
+deviated_sha256 = "b05cbfebd86d05c97c1d5404f9a9f0183c10e91b0e68c808f73d7da7f0bc6454"
 note = "antipythony copy of CPython typing with a 16-line deviation: when a later base resolves to a Generic subclass, drop the resolved origin entirely (the subclass already pulls Generic into the MRO; bases-order C3 contradiction, twisted ZipPath) (wave-109). gh #321: the PEP 695 `type _Func = ...` statement (outside the v1 grammar; the compiler silently dropped the name) replaced with the explicit TypeAliasType constructor, and the _any_repr metaclass-shim helper deleted from the module namespace (CPython carries it on _AnyMeta only)."
 
 [[file]]

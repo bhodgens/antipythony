@@ -1617,8 +1617,29 @@ class UserString(_collections_abc.Sequence):
 class defaultdict(dict):
     """dict subclass that calls a factory function to supply missing values."""
 
-    def __init__(self, default_factory=None, **kwargs):
-        dict.__init__(self, **kwargs)  # APX-DEV: super() on a dict-subclass stub is unresolved
+    # gh #498 face 2: CPython's signature is
+    # (default_factory=None, /, [initial], **kwargs) — the SECOND positional
+    # is the dict-initializer form (defaultdict(int, {'a': 1})); a first
+    # argument that is neither callable nor None raises
+    # TypeError('first argument must be callable or None').
+    def __init__(self, default_factory=None, *args, **kwargs):
+        if default_factory is not None and not callable(default_factory):
+            raise TypeError('first argument must be callable or None')
+        # gh #498: the 2-positional dict-initializer form
+        # (defaultdict(int, {'a': 1})). The dict-subclass stub's
+        # dict.__init__ takes no positional initializer — iterate like the
+        # OrderedDict body below does.
+        dict.__init__(self)  # APX-DEV: super() on a dict-subclass stub is unresolved
+        if args:
+            initial = args[0]
+            if hasattr(initial, 'items'):
+                for k, v in initial.items():
+                    self[k] = v
+            else:
+                for k, v in initial:
+                    self[k] = v
+        for k, v in kwargs.items():
+            self[k] = v
         self.default_factory = default_factory
 
     def __missing__(self, key):
@@ -1692,5 +1713,12 @@ class OrderedDict(dict):
         k, v = items[-1] if last else items[0]
         del self[k]
         return (k, v)
+
+    # gh #498 face 1: CPython's OrderedDict.copy preserves the subclass
+    # (type(OrderedDictSub().copy()) is the subclass; a subclass-free copy
+    # comes back as OrderedDict). The v0 dict.copy face returned a plain
+    # dict-shaped value; route through self.__class__ like CPython.
+    def copy(self):
+        return self.__class__(self)
 
 

@@ -1224,6 +1224,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // byte-verified vs CPython 3.14.7 on this host).
         #[cfg(target_os = "macos")]
         ("fcntl", build_fcntl),
+        // gh #483 (T4 S5): the native array module face (anyio/_backends/
+        // _asyncio.py imports it at module scope; S-05-19 cext family).
+        ("array", crate::array::build_array),
         ("io", build_io),
         ("importlib._abc", build_importlib__abc),
         ("importlib", build_importlib),
@@ -9531,30 +9534,70 @@ pub fn call_string(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> O
                 ));
             }
         };
+        // gh #512: per-word transform is str.capitalize — FIRST char
+        // uppercased, the REST lowercased (CPython Lib/string.py:
+        // `(sep or ' ').join(map(str.capitalize, s.split(sep)))`). The
+        // old hand-rolled upper-only path left 'foo BAR' -> 'Foo BAR'.
+        // pystr capitalize (call_builtin_values "pystr" arm) is byte-exact
+        // vs oracle 3.14.7 ('foo BAR'.capitalize() == 'Foo bar'), so
+        // mirror its two-tier shape here: ASCII byte fast path, then the
+        // code-point walk (first char upper, remainder lower; a
+        // non-char/None cp maps to itself).
+        fn ap_capitalize(p: &str) -> String {
+            if p.is_ascii() {
+                let src = p.as_bytes();
+                let mut out = String::with_capacity(src.len());
+                for (i, &b) in src.iter().enumerate() {
+                    let c = if i == 0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b.to_ascii_lowercase()
+                    };
+                    out.push(c as char);
+                }
+                return out;
+            }
+            let cps: Vec<u32> = p.chars().map(|c| c as u32).collect();
+            let mut out: Vec<u32> = Vec::with_capacity(cps.len());
+            if let Some(&first) = cps.first() {
+                match char::from_u32(first) {
+                    Some(c) => out.extend(c.to_uppercase().map(|c| c as u32)),
+                    None => out.push(first),
+                }
+                for &cp in &cps[1..] {
+                    match char::from_u32(cp) {
+                        Some(c) => out.extend(c.to_lowercase().map(|c| c as u32)),
+                        None => out.push(cp),
+                    }
+                }
+            }
+            let mut utf16: Vec<u16> = Vec::with_capacity(out.len() * 2);
+            for &cp in &out {
+                match char::from_u32(cp) {
+                    Some(c) => utf16.extend(c.to_string().encode_utf16()),
+                    None => utf16.push(0xFFFD),
+                }
+            }
+            String::from_utf16_lossy(&utf16)
+        }
         let parts: Vec<String> = match &sep {
             // sep given: split ONLY on that sep — pieces are capitalize()d
             // with NO further whitespace handling ("  a  -  b " sep "-"
             // -> "  a  -  b ": split keeps the empty/whitespace pieces).
-            Some(sep) => text
-                .split(sep.as_str())
-                .map(|p| {
-                    let mut c = p.chars();
-                    match c.next() {
-                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-                        None => String::new(),
-                    }
-                })
-                .collect(),
+            Some(sep) => {
+                // gh #513: CPython capwords evaluates s.split(sep) FIRST —
+                // an empty sep raises ValueError('empty separator') from
+                // the str.split face (byte-exact vs oracle 3.14.7: both
+                // string.capwords(' a b ', '') and ' a b '.split('')).
+                if sep.is_empty() {
+                    return Err(raise("ValueError", "empty separator"));
+                }
+                text.split(sep.as_str()).map(ap_capitalize).collect()
+            }
             None => text
                 .split(char::is_whitespace)
                 .filter(|p| !p.is_empty())
-                .map(|p| {
-                    let mut c = p.chars();
-                    match c.next() {
-                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-                        None => String::new(),
-                    }
-                })
+                .map(ap_capitalize)
                 .collect(),
         };
         Ok(s(parts.join(&sep.unwrap_or_else(|| " ".to_string()))))
@@ -9776,6 +9819,16 @@ pub(crate) fn str_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
         Value::Str(x) => Ok(x.as_bytes().to_vec()),
         _ => Ok(str_arg(v, fname)?.into_bytes()),
     }
+}
+
+/// gh #516: does this io stream object carry a REAL encode boundary — an fd
+/// or a filesystem path (open()-produced streams)? StringIO/BytesIO are
+/// in-memory WTF-8 buffers with no boundary (CPython accepts a lone
+/// surrogate there); fd/path-backed TextIOWrappers encode on every
+/// write-through, so a strict codec must reject surrogates at write time.
+fn attrs_has_fd_or_path(o: &ap_obj::PyObject) -> bool {
+    let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    a.get(&s("<fd>")).is_some() || a.get(&s("<path>")).is_some()
 }
 
 /// B2/F1 step 11: byte offset of CODE-POINT index `i` in a WTF-8 payload.
@@ -16734,10 +16787,14 @@ fn io_flow(e: std::io::Error) -> Flow {
 
 /// A-3: io_flow with the offending path — CPython's OSError carries the
 /// filename (args[2]) and str() renders "[Errno N] msg: 'path'".
+/// gh #508: CPython's OSError.__new__ STRIPS the filename from `.args`
+/// once consumed (args=(2, 'msg') with .filename='/p'), so the path rides
+/// the os_filename field instead of args — repr(e) / e.args render the
+/// 2-form byte-exactly while str() keeps the suffix.
 fn io_flow_path(e: std::io::Error, path: &str) -> Flow {
     match io_flow(e) {
         Flow::Raise(mut ev) => {
-            ev.args.push(s(path.to_string()));
+            ev.os_filename = Some(s(path.to_string()));
             Flow::Raise(ev)
         }
         other => other,
@@ -29836,6 +29893,18 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             .map(|v| v.clone())
                             .unwrap_or_else(|| s("strict")),
                     );
+                    // gh #516: the write arm's encode-boundary probe reads the
+                    // INTERNAL <errors> policy (same value as the public face).
+                    let _ = attrs.set(
+                        s("<errors>"),
+                        kw(kwargs, "errors")
+                            .filter(|v| !matches!(v, Value::None))
+                            .map(|v| match str_arg(v, "errors") {
+                                Ok(e) => s(e),
+                                Err(_) => s("strict".to_string()),
+                            })
+                            .unwrap_or_else(|| s("strict".to_string())),
+                    );
                 }
                 // T2 (pytest EncodedFile(TemporaryFile)): a wrap of a REAL-fd
                 // stream must carry the fd (fileno() delegates through the
@@ -29953,6 +30022,13 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     }
                 };
                 let enc_str = encoding.clone().unwrap_or_else(|| "utf-8".to_string());
+                // gh #516: carry the error policy on the stream (the write arm
+                // consults it at the encode boundary — surrogatepass /
+                // surrogateescape keep lone surrogates legal).
+                let errs_str = match kw(kwargs, "errors") {
+                    None | Some(Value::None) => "strict".to_string(),
+                    Some(v) => str_arg(v, "errors")?,
+                };
                 if mode.contains('w') {
                     std::fs::write(&path, b"").map_err(|e| os_error(&path, &e))?;
                     // W112: 'wb'/'bw' families produce a BINARY stream -
@@ -29972,6 +30048,8 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     if let Value::Obj(o) = &st {
                         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = attrs.set(s("<path>"), s(path.clone()));
+                        // gh #516: the stream's error policy.
+                        let _ = attrs.set(s("<errors>"), s(errs_str.clone()));
                         // 02.08-full part 1: write-mode streams raise
                         // UnsupportedOperation on read (s005 pin).
                         let _ = attrs.set(s("<not-readable>"), Value::Bool(true));
@@ -30009,6 +30087,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     if let Value::Obj(o) = &st {
                         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = attrs.set(s("<path>"), s(path.clone()));
+                        let _ = attrs.set(s("<errors>"), s(errs_str.clone()));
                         let _ = attrs.set(s("<append>"), Value::Bool(true));
                         let _ = attrs.set(s("<not-readable>"), Value::Bool(true));
                         if let Ok(cp) = std::ffi::CString::new(path.clone()) {
@@ -30057,6 +30136,9 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             let _ = attrs.set(s("<fd>"), i(fd as i64));
                             if mode.contains('+') {
                                 let _ = attrs.set(s("<path>"), s(path.clone()));
+                                // gh #516: writable '+' streams encode at the
+                                // boundary too.
+                                let _ = attrs.set(s("<errors>"), s(errs_str.clone()));
                             }
                             // gh #431 NOTE: path-open streams deliberately do
                             // NOT get <fdlazy>: the seed buffer holds the whole
@@ -30286,13 +30368,69 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         // write in CPython (StringIO is in-memory and does
                         // not encode at a boundary).
                         let text = str_bytes_arg(data_v, "write")?;
-                        let enc = {
+                        let (enc, errs) = {
                             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                            match a.get(&s("<encoding>")) {
+                            let enc = match a.get(&s("<encoding>")) {
                                 Some(Value::Str(x)) => x.as_str().to_string(),
                                 _ => "utf-8".to_string(),
-                            }
+                            };
+                            // gh #516: the stream's error policy (open(errors=)
+                            // / TextIOWrapper(errors=)); CPython's default is
+                            // 'strict'. surrogatepass/surrogateescape keep a
+                            // lone surrogate legal at the encode boundary.
+                            let errs = match a.get(&s("<errors>")) {
+                                Some(Value::Str(x)) => x.as_str().to_string(),
+                                _ => "strict".to_string(),
+                            };
+                            (enc, errs)
                         };
+                        // gh #516: a STRICT utf-8/ascii stream at a REAL
+                        // encode boundary (fd/path write-through, or a
+                        // TextIOWrapper whose inner BytesIO round-trips
+                        // bytes — CPython raises at the write) rejects lone
+                        // surrogates at write time with CPython's exact
+                        // message shape (code-point position in the written
+                        // text). The old path carried raw WTF-8 bytes to the
+                        // boundary — our write succeeded where the oracle
+                        // raised. StringIO (no <fd>, no path, no inner) is a
+                        // pure in-memory WTF-8 buffer: CPython's StringIO
+                        // accepts a lone surrogate, no boundary crossed.
+                        let crosses_boundary = attrs_has_fd_or_path(&o);
+                        let has_inner = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&s("<textio_inner>"))
+                            .is_some();
+                        if (crosses_boundary || has_inner)
+                            && errs == "strict"
+                            && matches!(enc.as_str(), "utf-8" | "utf8" | "ascii" | "us-ascii")
+                        {
+                            let mut pos = 0usize;
+                            for cp in ap_obj::wtf8::code_points(&text) {
+                                let surrogate = (0xD800..=0xDFFF).contains(&cp);
+                                let non_ascii_ascii_only =
+                                    enc.as_str() != "utf-8" && enc.as_str() != "utf8" && cp > 0x7F;
+                                if surrogate || non_ascii_ascii_only {
+                                    return Err(raise(
+                                        "UnicodeEncodeError",
+                                        if surrogate {
+                                            format!(
+                                                "'{}' codec can't encode character '\\u{:04x}' in position {}: surrogates not allowed",
+                                                if enc.as_str() == "ascii" || enc.as_str() == "us-ascii" { "ascii" } else { "utf-8" },
+                                                cp, pos
+                                            )
+                                        } else {
+                                            format!(
+                                                "'ascii' codec can't encode character '\\u{:04x}' in position {}: ordinal not in range(128)",
+                                                cp, pos
+                                            )
+                                        },
+                                    ));
+                                }
+                                pos += 1;
+                            }
+                        }
                         match enc.as_str() {
                             "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => {
                                 let mut out = Vec::with_capacity(text.len());

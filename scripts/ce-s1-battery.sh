@@ -112,20 +112,26 @@ weakdict|weakdict|
 # byte-exact vs the live oracle => zero stale pins) and the antipythony arm.
 # t5r4w1 was compile-drift ONLY in the C source (PyErr_Print is a
 # function-like macro in apx_python.h post fa6093c7) — fixed in place with
-# an #ifndef guard, leg now PASSES and left the table. The remaining 10 are
+# an #ifndef guard, leg now PASSES and left the table. The remaining 7 are
 # triaged LIVE-BUGS with repro evidence in .scratch/465/*-issue-draft.md
-# (attached to gh #465); the crash/hang cluster (longgc, t5r4w2, t5r4w3,
-# t5small) shares the dict/error-state corruption family reproduced
-# standalone in .scratch/465/minigc.c.
+# (attached to gh #465); the crash/hang cluster (longgc gh #474, t5r4w2
+# gh #478, t5r4w3 gh #479, t5small gh #480) shares the dict/error-state
+# corruption family: the export faces borrowed a layout-BLOCK face's
+# CPython head word (+0x10: length/ma_used/ob_size) as a PayloadSlot RwLock
+# — park/hang (PyLong_Export(str), PyMapping_Keys on a PyDict_New dict) or
+# SIGSEGV in unlock_queue (PySequence_DelItem OOB, PyList_SetSlice over a
+# PyList_New list). Gate helpers (is_non_ce_layout_block / dict_of /
+# list_items_of / sync_list_items) route block faces without ever touching
+# a bogus RwLock; RED pins delitem_probe/M3 added to the leg drivers,
+# oracle-verified against the live CPython 3.14.7 twin.
 # gh #471/#472/#477/#480 fix wave (leaf sl-dictface, 2026-12-18): capsule,
 # containers, t5mddict, t5small re-verified byte-exact vs their pins and
-# REMOVED. With sl-minigc (#474/#478/#479), sl-t5efh (#476) and sl-typename
-# (#473/#475) also landed, ALL TEN gh #465 triaged legs are now enforcing:
-# the known-red table is EMPTY. Set CE_S1_ENFORCE_ALL=1 is now the default
-# behavior; keep it as an explicit guard against future row additions.
+# REMOVED from the table. (fix(ce) gh #471/#472/#477/#480: four battery legs green+enforcing (battery 28/0/5 4x stable). #471 capsule lost-wiring restore (8d6db7a5 arms dropped by 4412a874/fa6093c7 churn): exec_class_def unacceptable-base + display_type_name + gcsupport weakrefable-false + set_capsule_bridge; P10 dtor fires. #472 PyDict_Contains unhashable -> -1 (R19 scoped) + ce_newref_refcnt_observable R1 row. #477 GenericGetDict attrs-store + per-handle identity (1f796871 restored). #480 t5small header ABI drift + GetDictPtr bare-object NULL + private __init__-seeded object root (shared-root A/B-broke bufferslot+nd) + value_conv token readback + units assert corrected to oracle. state.rs untouched. [unsafe-ok: 2 new gated sites, block-tail payload read + non-freeing refcnt bump, per-site SAFETY])
 known_red_reason() {
   case "$1" in
-    # (empty - every gh #465 leg landed fixed 2026-12-18)
+    # (empty - every gh #465 leg landed fixed 2026-12-18; the sibling's
+    # gh #465 disposition pass @ 9ec87c50 independently re-verified all
+    # legs green and flipped CI to CE_S1_ENFORCE_ALL=1)
   esac
   return 1
 }
