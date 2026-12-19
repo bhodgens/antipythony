@@ -38194,6 +38194,9 @@ pub fn call_builtin_values(
                     for k in d.keys() {
                         let _ = d.pop(&k);
                     }
+                    // Plan 10 S2 slice 3: the CLEARED event (key=NULL),
+                    // probed event id 4 — the methods.rs twin route fires.
+                    crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), None, None, 4);
                     return Ok(Value::None);
                 }
                 Err(raise(
