@@ -14,6 +14,14 @@
 //! - type name "PyCapsule"; not subclassable / not weakrefable
 //!   (CPython: `type 'PyCapsule' is not an acceptable base type` /
 //!   `cannot create weak reference to 'PyCapsule' object`).
+//!   WIRING LIVES OUTSIDE THIS FILE — the enforcement sites are the
+//!   exec_class_def base-walk arm + `display_type_name` (classes.rs), the
+//!   `weakrefable` false arm + the ap_gc::set_capsule_bridge install in
+//!   gcsupport::install, and the gcmod has_del/finalizer capsule probes
+//!   (ap-gc). 8d6db7a5 landed them; fa6093c7's restore missed the hunks in
+//!   the pre-existing files and the merge churn dropped them silently
+//!   (gh #471 battery leg, fixed + re-pinned 2026-12-18, sl-dictface) —
+//!   if this leg goes red again, grep those sites FIRST, not this file.
 //! - eq/hash: identity semantics (object defaults).
 //! - destructor-at-dealloc: the destructor fires when the capsule is
 //!   garbage-collected. The wiring rides the SAME seam the __del__ bridge

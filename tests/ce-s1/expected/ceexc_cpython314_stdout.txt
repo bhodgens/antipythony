@@ -1,0 +1,7 @@
+M1 True 1 T1 [1, 2]
+M2 identity True
+M3 attrs T2 {'k': 9}
+M6 cattr 4271
+M4 method DESC:T2
+M5 isinstance True True True
+INITCOUNT 2

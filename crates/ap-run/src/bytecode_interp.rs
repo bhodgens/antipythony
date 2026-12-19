@@ -581,9 +581,12 @@ fn exc_enter(interp: &Arc<Interpreter>, frame: &Arc<Frame>, exc: ExceptionValue,
         .map(|a| (*a).clone());
     // exec_try's tb_snapshot: the frame's entry base (callee pushes die).
     {
+        // gh #441 (3) mirror: push_front deque — callee pushes since frame
+        // entry live at the FRONT; drain them (the old split_off(tb_base)
+        // kept the newest and dropped the outer tail).
         let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-        let at = tb_base.min(d.len());
-        let _ = d.split_off(at);
+        let pushed = d.len().saturating_sub(tb_base.min(d.len()));
+        d.drain(0..pushed);
     }
     let tb_snapshot = tb_base;
     BC_PARKED_EXC.with(|c| {
@@ -649,7 +652,34 @@ fn check_except(interp: &Arc<Interpreter>, ty: &Value) -> Result<Value, Flow> {
     };
     let matches = crate::interp::exc_matches_pub(interp, ty, &exc)?;
     if matches {
-        Ok(exception_instance_value(&exc))
+        let bound = exception_instance_value(&exc);
+        // gh #466: the handler binds THIS instance — point the parked EV
+        // (and the current latch) at it so a bare `raise` in the handler
+        // re-propagates the SAME attrs the user mutates (add_note writes
+        // __notes__ into the bound object's attrs; the render reads them
+        // off ev.instance). Identity no-op when the EV already carried an
+        // instance (Python-level raises).
+        if let Value::Obj(_) = &bound {
+            BC_PARKED_EXC.with(|c| {
+                if let Some(slot) = &mut *c.borrow_mut() {
+                    slot.0.instance = Some(bound.clone());
+                }
+            });
+            let prev = interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(cur) = prev {
+                let mut cur = (*cur).clone();
+                cur.instance = Some(bound.clone());
+                *interp
+                    .current_exception
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(cur));
+            }
+        }
+        Ok(bound)
     } else {
         Ok(Value::None) // filler: the dispatch arm discards it (no-match arc)
     }
@@ -659,7 +689,20 @@ fn check_except(interp: &Arc<Interpreter>, ty: &Value) -> Result<Value, Flow> {
 fn check_except_bare() -> Value {
     let parked = BC_PARKED_EXC.with(|c| c.borrow().as_ref().map(|(e, _, _)| e.clone()));
     match parked {
-        Some(exc) => exception_instance_value(&exc),
+        Some(exc) => {
+            let bound = exception_instance_value(&exc);
+            // gh #466: same bind write-back as check_except (the bare
+            // handler mutates the bound object; a later bare raise must
+            // re-propagate those attrs).
+            if let Value::Obj(_) = &bound {
+                BC_PARKED_EXC.with(|c| {
+                    if let Some(slot) = &mut *c.borrow_mut() {
+                        slot.0.instance = Some(bound.clone());
+                    }
+                });
+            }
+            bound
+        }
         None => Value::None,
     }
 }
@@ -678,9 +721,11 @@ fn pop_exc(
     let saved = BC_PARKED_EXC.with(|c| c.borrow_mut().take());
     if let Some((_, prev, tb_snapshot)) = saved {
         {
+            // gh #441 (3) mirror (pop_exc handled path): drain the FRONT
+            // entries the try pushed, keep the older outer tail.
             let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-            let at = tb_snapshot.min(d.len());
-            let _ = d.split_off(at);
+            let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+            d.drain(0..pushed);
         }
         *interp
             .current_exception
@@ -1279,8 +1324,16 @@ fn run_frame(
                         // fp-exceptions: a RAISE in flight routes through
                         // this frame's exception table (zero-cost until
                         // raised). No arc -> propagate (frame Err exit).
+                        // gh #451 (F1): sync the frame line FIRST — the
+                        // catch-seam insert in exc_enter reads
+                        // frame.last_line when the EV carries no
+                        // raise_line, and without the sync the catching
+                        // frame records the STALE line of the last
+                        // instrumented op (the def line on a cold frame)
+                        // instead of the raising line.
                         if let Flow::Raise(ref exc) = f {
                             if let Some(entry) = code.excs.find_handler(pc as u32) {
+                                sync_frame_line(frame, cur_line);
                                 stack.truncate(entry.stack_depth as usize);
                                 exc_enter(interp, frame, exc.clone(), tb_base);
                                 pc = entry.handler as usize;
@@ -1302,6 +1355,9 @@ fn run_frame(
                 let f = $f;
                 if let Flow::Raise(ref exc) = f {
                     if let Some(entry) = code.excs.find_handler(pc as u32) {
+                        // gh #451 (F1): sync before the catch-seam insert
+                        // (hop! same fix) — stale last_line = def line.
+                        sync_frame_line(frame, cur_line);
                         stack.truncate(entry.stack_depth as usize);
                         exc_enter(interp, frame, exc.clone(), tb_base);
                         pc = entry.handler as usize;
@@ -3091,10 +3147,12 @@ fn run_frame(
     // propagated OUT of a bytecode handler chain) — the matching tb_frames
     // entries die with it (exec_try's unwind truncation discipline).
     let parked_at_exit = BC_PARKED_EXC.with(|c| c.borrow_mut().take());
-    if let Some((_, _, tb_snapshot)) = parked_at_exit {
+    if let Some((_parked_exc, _prev, tb_snapshot)) = parked_at_exit {
+        // gh #441 (3) mirror (park-discard at frame exit): drain the FRONT
+        // entries pushed since the snapshot, keep the older outer tail.
         let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-        let at = tb_snapshot.min(d.len());
-        let _ = d.split_off(at);
+        let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+        d.drain(0..pushed);
     }
     // Frame exit: prune every iterator this frame registered (break /
     // return / unwind paths; exhaustion already pruned inside pull_iter).

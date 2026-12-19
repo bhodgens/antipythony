@@ -78,6 +78,10 @@ const CPYTHON_OFF_M_SLOTS: usize = CPYTHON_OFF_M_METHODS + 8; // 72
 /// PyModuleDef_Slot layout: { int slot; void *pfunc; } = 16 bytes/row.
 const CPY_MOD_CREATE: c_int = 1; // Py_mod_create (moduleobject.h:74)
 const CPY_MOD_EXEC: c_int = 2; // Py_mod_exec (moduleobject.h:75)
+const CPY_MOD_MULTI_INTERP: c_int = 3; // Py_mod_multiple_interpreters (>=3.12)
+const CPY_MOD_GIL: c_int = 4; // Py_mod_gil (>=3.13)
+/// `_Py_mod_LAST_SLOT` (moduleobject.h): ids outside 1..=4 are unknown.
+const CPY_MOD_LAST_SLOT: c_int = 4;
 
 /// The dlopen'd-image record: module short name -> dl handle, so the
 /// importer's post-dlopen face can dlsym the init without reopening.
@@ -201,14 +205,51 @@ unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
     }
 }
 
-/// Walk the CPython-layout m_slots table: run Py_mod_create (best-effort
-/// consult — CPython passes it (spec, module); our face passes the minted
-/// handle and ignores a NULL return), then EVERY Py_mod_exec slot with the
-/// module handle. Returns Ok(()) or the exec-slot error as (class, msg)
-/// via the err state.
+/// Walk the CPython-layout m_slots table with CPython 3.14 semantics
+/// (gh #444, truth table probed on /opt/homebrew/bin/python3.14 3.14.7 —
+/// see tests/ce-s1/mphase_truth_probe.py):
+///
+/// PHASE 1 (validate, no calls — CPython validates during
+/// PyModule_FromDefAndSpec2 *before* any slot function runs):
+///   * slot id < 0 or > 4  -> SystemError "module %s uses unknown slot ID %i"
+///   * duplicate create / multiple-interpreters / gil rows -> SystemError
+///     "module %s has multiple create slots" /
+///     "module %s has more than one 'multiple interpreters' slots" /
+///     "module %s has more than one 'gil' slot"
+///   (slot *values* are never range-checked: negative multi-interp/gil
+///    sentinels import OK — probed, mphasezneg/mphasaneg both succeed.)
+/// PHASE 2 (run):
+///   * Py_mod_create, when present: CPython calls
+///     PyObject *(*create)(PyObject *spec, PyModuleDef *def) and USES the
+///     returned object as the module; a NULL return with no exception set is
+///     SystemError "creation of module %s failed without setting an
+///     exception" (probed: mphasece). We mint our own layout module before
+///     the walk (spec is not modeled), so a create that returns NULL with no
+///     error reproduces CPython's failure; a create returning an own handle
+///     is recorded (trace) and exec continues against the minted module
+///     (recorded divergence — the minted handle is the only object our
+///     registry can key).
+///   * EVERY Py_mod_exec runs, in table order, as
+///     `int (*)(PyObject *module)` — EXACTLY ONE ARG (moduleobject.c
+///     exec_dynamic; the old seam transmuted a 2-arg fn and passed a dummy
+///     0, an ABI lie even though arm64 hides it), against the REAL-layout
+///     module block (mint_layout_module — ob_type + md_dict head words are
+///     populated so C-internal derefs like PyModule_GetState see a genuine
+///     PyModuleObject face).
+///     rc != 0 WITH an error state   -> propagate (class, msg) (CPython:
+///                                        the slot's exception propagates)
+///     rc != 0 WITHOUT an error state -> SystemError "execution of module
+///                                        %s failed without setting an
+///                                        exception" (probed: mphasefail)
+///     rc == 0 with a NEWLY-set error state -> SystemError "execution of
+///                                        module %s raised unreported
+///                                        exception" (only errors that
+///                                        appeared during THIS slot count;
+///                                        pre-existing stale state from
+///                                        bridge probes is not misreported)
 // SAFETY: def passed is_cpython_layout_def; m_slots is NULL or a
 // {slot, pfunc} array terminated by slot==0 (the PyModuleDef contract).
-unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String> {
+unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (String, String)> {
     let slots =
         // SAFETY: def passed is_cpython_layout_def — m_slots lies inside the mapped
         // image; 0 (absent) handled below.
@@ -216,71 +257,208 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
     if slots == 0 {
         return Ok(());
     }
+    let name = {
+        // SAFETY: def passed is_cpython_layout_def (m_name readable at +40).
+        let name_ptr = unsafe {
+            std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME) as *const u64) as *const c_char
+        };
+        // SAFETY: m_name is a static NUL-terminated string per the contract.
+        unsafe { CStr::from_ptr(name_ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
     // PyModuleDef_Slot = { int slot; void *pfunc; } — 16-byte stride.
-    let mut row = slots;
-    for _ in 0..64 {
-        // SAFETY: row walks the mapped, NULL-terminated PyModuleDef_Slot array
-        // (16-byte stride) with a 64-row bound; the c_int slot word is in bounds.
-        let slot_id = unsafe { *((row) as *const c_int) };
-        if slot_id == 0 {
-            break;
+    // Bounded row scan (64 rows — real defs carry <= ~10 slot rows).
+    let collect = |rows: &mut Vec<(c_int, usize)>| -> Result<(), (String, String)> {
+        let mut row = slots;
+        for _ in 0..64 {
+            // SAFETY: row walks the mapped, NULL-terminated PyModuleDef_Slot array
+            // (16-byte stride) with a 64-row bound; the c_int slot word is in bounds.
+            let slot_id = unsafe { *((row) as *const c_int) };
+            if slot_id == 0 {
+                return Ok(());
+            }
+            // SAFETY: same bounded walk; +8 is the pfunc word of the current slot row.
+            let pfunc = unsafe { std::ptr::read_unaligned((row + 8) as *const u64) } as usize;
+            rows.push((slot_id, pfunc));
+            row += 16;
         }
-        // SAFETY: same bounded walk; +8 is the pfunc word of the current slot row.
-        let pfunc = unsafe { std::ptr::read_unaligned((row + 8) as *const u64) } as usize;
+        // Unterminated table: stop scanning (CPython would fault here; we
+        // proceed with what we collected rather than walk off the mapping).
+        Ok(())
+    };
+    // ---- PHASE 1: validation pass (no slot calls) ----
+    let mut rows: Vec<(c_int, usize)> = Vec::new();
+    collect(&mut rows)?;
+    let mut seen_create = false;
+    let mut seen_multi = false;
+    let mut seen_gil = false;
+    for (slot_id, _) in &rows {
+        match *slot_id {
+            CPY_MOD_CREATE => {
+                if seen_create {
+                    return Err((
+                        "SystemError".to_string(),
+                        format!("module {name} has multiple create slots"),
+                    ));
+                }
+                seen_create = true;
+            }
+            CPY_MOD_EXEC => {}
+            CPY_MOD_MULTI_INTERP => {
+                if seen_multi {
+                    return Err((
+                        "SystemError".to_string(),
+                        format!("module {name} has more than one 'multiple interpreters' slots"),
+                    ));
+                }
+                seen_multi = true;
+            }
+            CPY_MOD_GIL => {
+                if seen_gil {
+                    return Err((
+                        "SystemError".to_string(),
+                        format!("module {name} has more than one 'gil' slot"),
+                    ));
+                }
+                seen_gil = true;
+            }
+            // gh #444 gap (c): CPython hard-errors on ids outside
+            // 1..=_Py_mod_LAST_SLOT; the old walk's `_ => {}` silently
+            // tolerated them, mis-initializing a future-slot wheel.
+            other => {
+                debug_assert!(other > CPY_MOD_LAST_SLOT || other < 0);
+                return Err((
+                    "SystemError".to_string(),
+                    format!("module {name} uses unknown slot ID {other}"),
+                ));
+            }
+        }
+    }
+    // ---- PHASE 2: run pass ----
+    for (slot_id, pfunc) in rows {
         match slot_id {
             CPY_MOD_CREATE => {
-                // CPython: int (*create)(PyObject *spec, PyModuleDef *def)
-                // -> module. Our face: the module already exists (we mint
-                // the ns handle ourselves); a create fn that returns its
-                // OWN module object is unsupported here — recorded, not
-                // fatal (recorded divergence: Py_mod_create ownership).
                 if pfunc != 0 {
+                    // CPython: PyObject *(*create)(PyObject *spec, PyModuleDef *def)
                     let f: unsafe extern "C" fn(usize, usize) -> usize = std::mem::transmute(pfunc);
-                    let _made = f(0, def);
-                    // A create fn returning non-zero-and-not-ours would
-                    // need deeper bridge surgery; the exec slots below
-                    // still run against OUR handle.
+                    // Stale error state from earlier bridge probes is not
+                    // this slot's (t5-scalar R40 lesson).
+                    let had_err = crate::state::err_peek().is_some()
+                        || crate::exports_errtb::errtb_peek().is_some();
+                    // spec is not modeled by this seam (we mint the module
+                    // ourselves); CPython passes the real ModuleSpec.
+                    let made = f(0, def);
+                    if made == 0 {
+                        // create returned NULL. Propagate an error the
+                        // create ITSELF set; otherwise CPython's
+                        // SystemError (probed: mphasece).
+                        let own_err = if had_err {
+                            None
+                        } else {
+                            crate::state::err_take().or_else(|| {
+                                crate::exports_errtb::errtb_peek().map(|(c, m)| {
+                                    crate::exports_errtb::errtb_clear();
+                                    (c, m)
+                                })
+                            })
+                        };
+                        if had_err {
+                            crate::state::err_clear();
+                            crate::exports_errtb::errtb_clear();
+                        }
+                        return match own_err {
+                            Some((class, msg)) => Err((class, msg)),
+                            None => Err((
+                                "SystemError".to_string(),
+                                format!(
+                                    "creation of module {name} failed without setting an exception"
+                                ),
+                            )),
+                        };
+                    }
+                    // Recorded divergence (enum §5.1): a create returning its
+                    // OWN module object would be THE module in CPython; our
+                    // registry keys the minted handle, so exec continues
+                    // against the mint (trace-visible).
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!(
+                            "[gh444] create slot for {name} returned {made:#x}; exec continues on mint {:x}",
+                            h as usize
+                        );
+                    }
                 }
             }
             CPY_MOD_EXEC => {
                 if pfunc != 0 {
-                    let f: unsafe extern "C" fn(PyObjPtr, c_int) -> c_int =
-                        std::mem::transmute(pfunc);
-                    let rc = f(h as PyObjPtr, 0);
+                    // gh #444 gap (a): the Py_mod_exec ABI is
+                    // `int (*)(PyObject *module)` — ONE argument. The old
+                    // seam transmuted `fn(PyObjPtr, c_int)` and passed a
+                    // dummy 0: an ABI lie arm64 hides but that silently
+                    // mis-reads a real arg on other ABIs and misdocuments
+                    // the contract for every future slot consumer.
+                    let f: unsafe extern "C" fn(PyObjPtr) -> c_int = std::mem::transmute(pfunc);
+                    // gh #189 lesson: read BOTH machines — the rich ERRTB
+                    // AND the S0 state (PyErr_SetString writes only S0).
+                    // Errors that existed BEFORE this slot are not this
+                    // slot's responsibility (bridge-internal probes can
+                    // leave stale state — t5-scalar R40 note).
+                    let pre_err =
+                        || crate::exports_errtb::errtb_peek().or_else(crate::state::err_peek);
+                    let pre = pre_err().is_some();
+                    let rc = f(h as PyObjPtr);
                     if rc != 0 {
-                        // gh #189 debug face (t5-exec round 2): surface the
-                        // error state the exec slot set (trace-gated). READ
-                        // BOTH machines: the rich ERRTB AND the S0 machine
-                        // (state::ERR — what PyErr_SetString writes). The
-                        // round-1 face read only errtb_peek, so the numpy
-                        // PyCapsule_Import ImportError (a plain SetString
-                        // raise into S0) displayed as `<no error state>` —
-                        // an instrumentation false-negative, NOT a silent
-                        // exec. Root cause of that stop: PyCapsule_Import
-                        // NULL'd without honoring its caller's contract;
-                        // fixed in exports_capsule.rs this leaf.
-                        // t5-scalar R40: the R39 face's PyErr_Clear
-                        // both-machines fix removed a stale-ERRTB masking
-                        // artifact — a cleared-and-swallowed in-slot error
-                        // (numpy's LONGDOUBLE fallback arm calls PyErr_Clear
-                        // and continues) now CORRECTLY shows no error state
-                        // here; the slot itself decides success via rc.
-                        let peek = crate::exports_errtb::errtb_peek()
-                            .or_else(crate::state::err_peek)
-                            .map(|(c, m)| format!("{c}: {m}"))
-                            .unwrap_or_else(|| "<no error state>".to_string());
+                        // Consume the error either machine holds (S0
+                        // authoritative; the old debug face's peek chain).
+                        let taken = crate::state::err_take().or_else(|| {
+                            crate::exports_errtb::errtb_peek().map(|(c, m)| {
+                                crate::exports_errtb::errtb_clear();
+                                (c, m)
+                            })
+                        });
                         if std::env::var_os("APX_CE_TRACE").is_some() {
+                            let peek = taken
+                                .as_ref()
+                                .map(|(c, m)| format!("{c}: {m}"))
+                                .unwrap_or_else(|| "<no error state>".to_string());
                             eprintln!("[gh189] exec slot rc!=0: {peek}");
                         }
-                        return Err("exec slot failed".to_string());
+                        // CPython (moduleobject.c exec_dynamic): rc != 0
+                        // WITH an exception propagates it; WITHOUT, it is
+                        // SystemError "execution of module %s failed
+                        // without setting an exception" (probed: mphasefail).
+                        return match taken {
+                            Some((class, msg)) => Err((class, msg)),
+                            None => Err((
+                                "SystemError".to_string(),
+                                format!("execution of module {name} failed without setting an exception"),
+                            )),
+                        };
+                    }
+                    // rc == 0 but the slot LEFT a new error pending: CPython
+                    // raises SystemError "... raised unreported exception"
+                    // (moduleobject.c, _PyErr_FormatFromCause). Only fires
+                    // when the state appeared DURING this slot.
+                    if !pre && pre_err().is_some() {
+                        let (class, msg) = crate::state::err_take()
+                            .or_else(crate::exports_errtb::errtb_peek)
+                            .unwrap_or_else(|| ("Error".to_string(), String::new()));
+                        if std::env::var_os("APX_CE_TRACE").is_some() {
+                            eprintln!("[gh444] exec slot rc==0 unreported: {class}: {msg}");
+                        }
+                        return Err((
+                            "SystemError".to_string(),
+                            format!("execution of module {name} raised unreported exception"),
+                        ));
                     }
                 }
             }
-            // Py_mod_multiple_interpreters / Py_mod_gil / future slots:
-            // advisory metadata — CPython itself just records them.
+            // Py_mod_multiple_interpreters / Py_mod_gil: advisory metadata —
+            // CPython records them (validated for duplicates in phase 1,
+            // values NOT range-checked: negative sentinels import fine,
+            // probed). Single-interpreter hosting makes them inert here.
             _ => {}
         }
-        row += 16;
     }
     Ok(())
 }
@@ -312,6 +490,21 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
         };
         (n, d)
     };
+    // gh #444 gap (c): CPython's PyModule_FromDefAndSpec2 rejects a
+    // multiphase def (m_slots != NULL — the caller's precondition to
+    // reach this fn) whose m_size is negative:
+    // `SystemError: module %s: m_size may not be negative for
+    // multi-phase initialization` (probed: mphasemi). The old seam
+    // silently tolerated the illegal def and skipped the state alloc.
+    // SAFETY: def passed is_cpython_layout_def (m_size at +56 in-bounds).
+    let m_size_precheck: isize =
+        unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME + 16) as *const isize) };
+    if m_size_precheck < 0 {
+        return Err((
+            "SystemError".to_string(),
+            format!("module {name}: m_size may not be negative for multi-phase initialization"),
+        ));
+    }
     let ns = ap_obj::dict::PyDict::new();
     let _ = ns.set(
         ap_obj::value::Value::Str(ap_obj::value::PyString::new("__name__")),
@@ -394,12 +587,12 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
     }
     // SAFETY: def passed is_cpython_layout_def above — the callee's precondition
     // (mapped def, NULL-terminated slots) holds.
-    if let Err(e) = unsafe { run_slots_cpython_layout(h, def) } {
+    if let Err(err) = unsafe { run_slots_cpython_layout(h, def) } {
         rollback(h as usize, &name);
-        return Err((
-            "ImportError".to_string(),
-            format!("extension '{name}' exec slot failed: {e}"),
-        ));
+        // gh #444: propagate the slot's own (class, msg) — CPython raises
+        // the exec slot's exception / SystemError verbatim, not a wrapped
+        // ImportError ("exec slot failed" was the pre-leaf text).
+        return Err(err);
     }
     Ok(h)
 }
@@ -484,6 +677,14 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
             let ok = unsafe { apx_image_base_of(init, &mut base) };
             let trace = std::env::var_os("APX_CE_TRACE").is_some();
             if ok == 1 && base > 0x10000 {
+                // gh #448 — PER-IMAGE OFFSET RE-DERIVATION (the class-A kill):
+                // parse this exact .so's LC_SYMTAB and re-derive every
+                // descr-band word offset by symbol name BEFORE any wire face
+                // runs (the campaign's live re-derivation discipline; the
+                // homebrew numpy 2.4.6 image carries the same symbols at
+                // shifted addresses vs the 2.4.3 image the constants came
+                // from). Fallback = the 2.4.3 constants on parse failure.
+                crate::numpy_image::derive_and_set(&path, trace);
                 // t5-scalar R15 — THE WALK-BAND TAIL WIRE, FIRST (it must
                 // run BEFORE the LONG-descr wire below: the LONG +0x3c8
                 // store of the R14 face lands INSIDE CFLOAT_Descr+0x8 —
@@ -534,7 +735,7 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 }
                 let mut base: usize = 0;
                 if unsafe { apx_image_base_of(init, &mut base) } == 1 && base > 0x10000 {
-                    let ld = base + 0x2f5218;
+                    let ld = base + (crate::numpy_image::long_descr());
                     let a8 = unsafe { std::ptr::read_unaligned((ld + 0x3a8) as *const usize) };
                     let c8 = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
                     let o8 = unsafe { std::ptr::read_unaligned((ld + 0x8) as *const usize) };
@@ -843,5 +1044,561 @@ int pinmod_exec_ran(void) { return exec_ran; }
         assert_eq!(n, "probe_mod");
         rekey_module("probe_mod", "pkg.probe_mod");
         assert!(crate::api::module_ns("pkg.probe_mod").is_some());
+    }
+
+    // ---------------------------------------------------------------------
+    // gh #444 pins — the CPython 3.14 multiphase-init semantics of the slot
+    // walk. Truth table probed against /opt/homebrew/bin/python3.14 3.14.7
+    // with tests/ce-s1/mphase.c (see mphase_truth_probe.py); these pins
+    // reproduce the same outcomes in-process via hand-laid CPython-layout
+    // defs (the wheel_shaped_so precedent) — no dlopen needed.
+    // ---------------------------------------------------------------------
+
+    thread_local! {
+        /// Per-thread pin state (the slot walk runs on the calling thread;
+        /// cargo runs tests concurrently — process-global counters cross-talk).
+        static PIN: std::cell::Cell<PinState> = const { std::cell::Cell::new(PinState::FRESH) };
+    }
+
+    #[derive(Clone, Copy)]
+    struct PinState {
+        arg_words: i32,
+        order: i32,
+        ran_n: i32,
+        create_n: i32,
+        seen_module: usize,
+    }
+    impl PinState {
+        const FRESH: PinState = PinState {
+            arg_words: -1,
+            order: 0,
+            ran_n: 0,
+            create_n: 0,
+            seen_module: 0,
+        };
+    }
+
+    fn pin_set(f: impl FnOnce(&mut PinState)) {
+        PIN.with(|c| {
+            let mut s = c.get();
+            f(&mut s);
+            c.set(s);
+        });
+    }
+    fn pin_get<T>(f: impl FnOnce(&PinState) -> T) -> T {
+        PIN.with(|c| f(&c.get()))
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RawSlot {
+        slot: c_int,
+        _pad: c_int,
+        pfunc: usize,
+    }
+
+    /// Leak a CPython 3.14 layout PyModuleDef (104B): refcnt@0, fake
+    /// type@8, m_index@32, m_name@40, m_size@56, m_slots@72.
+    fn leaked_cpython_def(name: &'static str, m_size: i64, slots: &[RawSlot]) -> usize {
+        let name_bytes: &'static [u8] =
+            Box::leak(format!("{name}\0").into_bytes().into_boxed_slice());
+        let slots_box: &'static mut [RawSlot] = Box::leak(slots.to_vec().into_boxed_slice());
+        let img: &'static mut [u64; 13] = Box::leak(Box::new([0u64; 13]));
+        img[0] = 1; // ob_refcnt
+        img[1] = 0x1_0000_0000; // fake &PyModuleDef_Type (dressed shape)
+        img[4] = 0; // m_index = 0 (HEAD_INIT — PyModuleDef_Init interning case)
+        img[5] = name_bytes.as_ptr() as u64; // m_name @40
+        img[7] = m_size as u64; // m_size @56
+        img[9] = slots_box.as_ptr() as u64; // m_slots @72
+        img.as_mut_ptr() as usize
+    }
+
+    extern "C" fn pin_exec_a(module: PyObjPtr) -> c_int {
+        // SAFETY: module is the seam's minted layout-module block (the
+        // one-arg ABI under test — reading +8 (ob_type) / +0x10 (md_dict)
+        // is exactly what a real CPython exec slot does with its
+        // PyModuleObject* internals).
+        let ok = unsafe {
+            (std::ptr::read_unaligned(module as *const u64) != 0)
+                && (std::ptr::read_unaligned((module as usize + 8) as *const u64) != 0)
+                && (std::ptr::read_unaligned((module as usize + 0x10) as *const u64) != 0)
+        };
+        pin_set(|s| {
+            s.order |= 1;
+            s.ran_n += 1;
+            s.arg_words = ok as i32;
+            s.seen_module = module as usize;
+        });
+        0
+    }
+    extern "C" fn pin_exec_b(_module: PyObjPtr) -> c_int {
+        pin_set(|s| {
+            s.order |= 2;
+            s.ran_n += 1;
+        });
+        0
+    }
+    extern "C" fn pin_exec_rc_fail(_module: PyObjPtr) -> c_int {
+        pin_set(|s| s.ran_n += 1);
+        -1
+    }
+    extern "C" fn pin_exec_rc_fail_with_err(module: PyObjPtr) -> c_int {
+        let _ = module;
+        pin_set(|s| s.ran_n += 1);
+        crate::state::err_set("ValueError", "pin slot error");
+        -1
+    }
+    extern "C" fn pin_exec_unreported_err(module: PyObjPtr) -> c_int {
+        let _ = module;
+        pin_set(|s| s.ran_n += 1);
+        crate::state::err_set("RuntimeError", "pin unreported");
+        0
+    }
+    extern "C" fn pin_create_null(_spec: usize, _def: usize) -> usize {
+        pin_set(|s| s.create_n += 1);
+        0
+    }
+
+    fn reset_pins() {
+        pin_set(|s| *s = PinState::FRESH);
+        crate::state::err_clear();
+    }
+
+    /// Gap (a): the exec slot receives ONE argument — the real-layout
+    /// module block (ob_type + md_dict head words populated) — and the
+    /// handle equals the minted module handle in the registry.
+    #[test]
+    fn gh444_exec_slot_receives_one_arg_real_layout_module() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let def = leaked_cpython_def("gh444_exec1", 0, &slots);
+        let h = module_from_cpython_def(def).expect("exec-only def must convert");
+        assert_eq!(pin_get(|s| s.ran_n), 1, "exec slot ran");
+        // The arg the slot got IS the registry handle (one arg, real
+        // module object — not a wrapper, not the def).
+        assert_eq!(
+            pin_get(|s| s.seen_module),
+            h as usize,
+            "exec slot must receive the minted module handle itself"
+        );
+        // Layout face: ob_type(+8) and md_dict(+0x10) words are non-null.
+        assert_eq!(
+            pin_get(|s| s.arg_words),
+            1,
+            "slot saw non-null head words — real PyModuleObject face at +8 (ob_type) and +0x10 (md_dict)"
+        );
+        assert!(crate::exports_pyfunc::is_pymodule_block(h));
+    }
+
+    /// CPython: EVERY Py_mod_exec row runs, in table order.
+    #[test]
+    fn gh444_every_exec_slot_runs_in_table_order() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_b as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let def = leaked_cpython_def("gh444_twoexec", 0, &slots);
+        module_from_cpython_def(def).expect("two-exec def must convert");
+        assert_eq!(pin_get(|s| s.ran_n), 2);
+        assert_eq!(pin_get(|s| s.order), 3, "both A and B ran");
+    }
+
+    /// Gap (c): unknown slot id -> SystemError BEFORE any slot runs
+    /// (CPython validates during FromDefAndSpec2, probed: mphasebad).
+    #[test]
+    fn gh444_unknown_slot_id_system_error_before_exec() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: 9,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let def = leaked_cpython_def("gh444_badslot", 0, &slots);
+        let r = module_from_cpython_def(def);
+        let (class, msg) = r.expect_err("unknown slot must fail");
+        assert_eq!(class, "SystemError");
+        assert_eq!(msg, "module gh444_badslot uses unknown slot ID 9");
+        assert_eq!(pin_get(|s| s.ran_n), 0, "validation precedes any slot call");
+        // rollback: no half-minted registration (gh #110 contract).
+        assert!(crate::api::module_ns("gh444_badslot").is_none());
+    }
+
+    /// Gap (c): duplicate create / gil / multiple-interpreters rows.
+    #[test]
+    fn gh444_duplicate_slot_system_errors() {
+        reset_pins();
+        let dup_create = [
+            RawSlot {
+                slot: CPY_MOD_CREATE,
+                _pad: 0,
+                pfunc: pin_create_null as usize,
+            },
+            RawSlot {
+                slot: CPY_MOD_CREATE,
+                _pad: 0,
+                pfunc: pin_create_null as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_dupc", 0, &dup_create))
+            .expect_err("dup create must fail");
+        assert_eq!(
+            (c.as_str(), m.as_str()),
+            ("SystemError", "module gh444_dupc has multiple create slots")
+        );
+
+        reset_pins();
+        let dup_gil = [
+            RawSlot {
+                slot: CPY_MOD_GIL,
+                _pad: 0,
+                pfunc: 1,
+            },
+            RawSlot {
+                slot: CPY_MOD_GIL,
+                _pad: 0,
+                pfunc: 1,
+            },
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_dupg", 0, &dup_gil))
+            .expect_err("dup gil must fail");
+        assert_eq!(
+            (c.as_str(), m.as_str()),
+            (
+                "SystemError",
+                "module gh444_dupg has more than one 'gil' slot"
+            )
+        );
+        assert_eq!(pin_get(|s| s.ran_n), 0, "no exec ran");
+
+        reset_pins();
+        let dup_mi = [
+            RawSlot {
+                slot: CPY_MOD_MULTI_INTERP,
+                _pad: 0,
+                pfunc: 0,
+            },
+            RawSlot {
+                slot: CPY_MOD_MULTI_INTERP,
+                _pad: 0,
+                pfunc: 1,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_dupmi", 0, &dup_mi))
+            .expect_err("dup multi-interp must fail");
+        assert_eq!(
+            (c.as_str(), m.as_str()),
+            (
+                "SystemError",
+                "module gh444_dupmi has more than one 'multiple interpreters' slots"
+            )
+        );
+    }
+
+    /// Probed truth: multi-interpreters=0 (NOT_SUPPORTED) is ALLOWED under
+    /// a normal interpreter (numpy's real def uses it); negative sentinel
+    /// VALUES import fine — CPython never range-checks slot values.
+    #[test]
+    fn gh444_multi_interp_zero_and_negative_values_import_ok() {
+        reset_pins();
+        let mi0 = [
+            RawSlot {
+                slot: CPY_MOD_MULTI_INTERP,
+                _pad: 0,
+                pfunc: 0,
+            },
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        module_from_cpython_def(leaked_cpython_def("gh444_mi0", 0, &mi0))
+            .expect("multi-interp=0 (numpy's real value) must import");
+        assert_eq!(pin_get(|s| s.ran_n), 1);
+
+        reset_pins();
+        let mineg = [
+            RawSlot {
+                slot: CPY_MOD_MULTI_INTERP,
+                _pad: 0,
+                pfunc: (-1isize) as usize,
+            },
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        module_from_cpython_def(leaked_cpython_def("gh444_mineg", 0, &mineg))
+            .expect("negative multi-interp sentinel must import (probed: mphasezneg OK)");
+    }
+
+    /// Gap (c): m_size < 0 with m_slots -> SystemError (probed: mphasemi).
+    #[test]
+    fn gh444_negative_m_size_with_slots_system_error() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_negsize", -1, &slots))
+            .expect_err("m_size=-1 multiphase must fail");
+        assert_eq!(c, "SystemError");
+        assert_eq!(
+            m,
+            "module gh444_negsize: m_size may not be negative for multi-phase initialization"
+        );
+        assert_eq!(pin_get(|s| s.ran_n), 0);
+    }
+
+    /// Create slot returning NULL without an exception -> SystemError
+    /// (probed: mphasece "creation of module mphasece failed without
+    /// setting an exception"); the old seam ignored the NULL and exec'd.
+    #[test]
+    fn gh444_create_returning_null_without_error_system_error() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_CREATE,
+                _pad: 0,
+                pfunc: pin_create_null as usize,
+            },
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_createnull", 0, &slots))
+            .expect_err("NULL create must fail like CPython");
+        assert_eq!(c, "SystemError");
+        assert_eq!(
+            m,
+            "creation of module gh444_createnull failed without setting an exception"
+        );
+        assert_eq!(pin_get(|s| s.create_n), 1, "create ran");
+        assert_eq!(pin_get(|s| s.ran_n), 0, "exec skipped after create failure");
+        assert!(
+            crate::api::module_ns("gh444_createnull").is_none(),
+            "rolled back"
+        );
+    }
+
+    /// Gap (a)/(b): exec rc != 0 WITHOUT an error -> SystemError verbatim
+    /// (probed: mphasefail); the old seam wrapped it as ImportError
+    /// "exec slot failed: exec slot failed".
+    #[test]
+    fn gh444_exec_rc_fail_without_error_is_system_error() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_rc_fail as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_rcfail", 0, &slots))
+            .expect_err("failing exec must fail the import");
+        assert_eq!(c, "SystemError");
+        assert_eq!(
+            m,
+            "execution of module gh444_rcfail failed without setting an exception"
+        );
+        assert!(crate::api::module_ns("gh444_rcfail").is_none());
+    }
+
+    /// exec rc != 0 WITH an error -> the slot's exception propagates
+    /// verbatim (class + msg), not the old ImportError wrapper.
+    #[test]
+    fn gh444_exec_rc_fail_with_error_propagates_class() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_rc_fail_with_err as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_prop", 0, &slots))
+            .expect_err("failing exec must fail the import");
+        assert_eq!(c, "ValueError", "the slot's class propagates");
+        assert_eq!(m, "pin slot error");
+    }
+
+    /// exec rc == 0 leaving a NEW error -> SystemError "...raised
+    /// unreported exception" (moduleobject.c _PyErr_FormatFromCause arm).
+    #[test]
+    fn gh444_exec_rc_zero_unreported_error_system_error() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_unreported_err as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let (c, m) = module_from_cpython_def(leaked_cpython_def("gh444_unrep", 0, &slots))
+            .expect_err("unreported pending error must surface");
+        assert_eq!(c, "SystemError");
+        assert_eq!(
+            m,
+            "execution of module gh444_unrep raised unreported exception"
+        );
+    }
+
+    /// PyModuleDef_Init interning: m_index 0 -> dressed + assigned; the
+    /// m_index==0 guard makes the second call idempotent (no re-assign),
+    /// and two different defs get two different indices.
+    #[test]
+    fn gh444_pymoduledef_init_interning_idempotent() {
+        let mut img1 = [0u64; 13];
+        img1[0] = 7; // stale refcnt — Init must overwrite to 1
+        let p1 = img1.as_mut_ptr() as usize;
+        let mut img2 = [0u64; 13];
+        let p2 = img2.as_mut_ptr() as usize;
+        // SAFETY: both are live 104-byte buffers owned by this test.
+        unsafe {
+            crate::exports_pydantic::PyModuleDef_Init(p1 as *mut std::ffi::c_void);
+            let (rc1, idx1) = (
+                std::ptr::read_unaligned(p1 as *const i64),
+                std::ptr::read_unaligned((p1 + 32) as *const i64),
+            );
+            assert_eq!(rc1, 1, "refcnt dressed to 1");
+            assert_ne!(idx1, 0, "m_index interned non-zero");
+            crate::exports_pydantic::PyModuleDef_Init(p1 as *mut std::ffi::c_void);
+            let idx1b = std::ptr::read_unaligned((p1 + 32) as *const i64);
+            assert_eq!(idx1b, idx1, "second Init must NOT re-assign (idempotent)");
+            crate::exports_pydantic::PyModuleDef_Init(p2 as *mut std::ffi::c_void);
+            let idx2 = std::ptr::read_unaligned((p2 + 32) as *const i64);
+            assert_ne!(idx2, idx1, "two defs must not share one index");
+        }
+    }
+
+    /// Reload-skip: a second import of the SAME name must not re-run
+    /// exec — the already-registered fast path short-circuits BEFORE the
+    /// dlopen/slot walk (enum §5.8; the native_ce_module/module_registered
+    /// seam — this pin locks the registry-side invariant the seam reads).
+    #[test]
+    fn gh444_registered_module_short_circuits_slot_rerun() {
+        reset_pins();
+        let slots = [
+            RawSlot {
+                slot: CPY_MOD_EXEC,
+                _pad: 0,
+                pfunc: pin_exec_a as usize,
+            },
+            RawSlot {
+                slot: 0,
+                _pad: 0,
+                pfunc: 0,
+            },
+        ];
+        let def = leaked_cpython_def("gh444_reload", 0, &slots);
+        let h1 = module_from_cpython_def(def).expect("first convert");
+        assert_eq!(pin_get(|s| s.ran_n), 1);
+        // The seam's fast-path predicate (ce_bridge::native_ce_module ->
+        // ap_ce::api::module_registered): a registered name never takes
+        // the dlopen route again.
+        assert!(crate::api::module_registered("gh444_reload"));
+        // Re-converting the same def would double-exec; CPython avoids it
+        // via md_state — our equivalent guard is the registry fast path.
+        // (Structural pin: the registry row survives the first import.)
+        let h2 = registry_name_of_handle(h1).expect("row present");
+        assert_eq!(h2, "gh444_reload");
     }
 }

@@ -301,6 +301,34 @@ PyObject *drop_live(PyObject *mod, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* gh #479 (RED pin): DelItem over the C-side list BLOCK face (the
+   PyList_New mint). Valid del answers 0 + mutates; out-of-range answers
+   the CPython dialect (-1 + IndexError set) — never a SIGSEGV inside the
+   payload RwLock unlock (the crash the OOB path took pre-fix: the block's
+   ob_size word borrowed as a PayloadSlot). Same rows on both arms. */
+#ifndef APX_CPYTHON_BUILD
+int PySequence_DelItem(PyObject *, Py_ssize_t);
+#endif
+PyObject *delitem_probe(PyObject *mod, PyObject *args) {
+    (void)mod; (void)args;
+    PyObject *lst = PyList_New(0);
+    PyList_Append(lst, PyLong_FromLong(1));
+    PyList_Append(lst, PyLong_FromLong(2));
+    PyList_Append(lst, PyLong_FromLong(3));
+    int ok = PySequence_DelItem(lst, 1);
+    PyErr_Clear();
+    int oob = PySequence_DelItem(lst, 9);
+    int err = PyErr_Occurred() != NULL;
+    PyErr_Clear();
+    PyObject *t = PyTuple_New(4);
+    PyTuple_SetItem(t, 0, PyLong_FromLong(ok));
+    PyTuple_SetItem(t, 1, PyLong_FromLong(oob));
+    PyTuple_SetItem(t, 2, PyLong_FromLong(err));
+    PyTuple_SetItem(t, 3, PyLong_FromSsize_t(PyList_Size(lst)));
+    Py_DECREF(lst);
+    return t;
+}
+
 static PyMethodDef methods[] = {
     {"layout", layout, 4, ""},
     {"export_compact", export_compact, 1, ""},
@@ -311,6 +339,7 @@ static PyMethodDef methods[] = {
     {"asnative_need", asnative_need, 1, ""},
     {"fromnative", fromnative, 1, ""},
     {"writer", writer, 1, ""},
+    {"delitem_probe", delitem_probe, 4, ""},
     {"writer_bad", writer_bad, 4, ""},
     {"writer_discard", writer_discard, 4, ""},
     {"unstable_long", unstable_long, 1, ""},

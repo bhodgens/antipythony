@@ -578,6 +578,16 @@ fn find_on_path(name: &str) -> Option<Found> {
                 file: file.to_string_lossy().into_owned(),
             });
         }
+        // gh #444: bare-file extension candidates at the path root
+        // (<dir>/<name>.so — the build-ext / wheel layout). find_submodule
+        // already had this arm (T5-R2); the TOP-LEVEL finder was missing
+        // it, so a .so living directly on a sys.path entry never reached
+        // the Found::Extension dlopen route and died as ModuleNotFoundError.
+        if let Some(f) = extension_candidate(bp, name) {
+            return Some(Found::Extension {
+                file: f.to_string_lossy().into_owned(),
+            });
+        }
     }
     // Leaf tier1-linecache: standalone-binary arm — no sys.path entry served
     // the face and the vendored tree is absent, so the embedded store answers
@@ -1115,7 +1125,44 @@ fn run_loaded(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(loaded.frame.clone());
-    let r = exec_block(interp, &loaded.frame, stmts, &loaded.reg);
+    let mut r = exec_block(interp, &loaded.frame, stmts, &loaded.reg);
+    if let Err(Flow::Raise(ref mut exc)) = r {
+        // gh #441 (4): the module frame is part of an import-time traceback
+        // (CPython: `import pkg` failing in a nested module body shows the
+        // FULL chain driver -> pkg/__init__.py -> pkg/level1.py ->
+        // pkg/level2.py). The tree module-frame prepend at interp.rs
+        // (exec_module) only fires for the DRIVER frame — imported module
+        // bodies run through run_loaded with no tb hook, so every inner
+        // <module> frame was dropped (probe_a: oracle 4 frames, ours 1).
+        // Mirror the exec_module shape exactly: prepend ("(<module>, line,
+        // file)") to exc.tb AND the global deque. The line is the module
+        // frame's own last_line cell (the failing statement's line, the
+        // exec_block/eval arms maintain it while the body runs); the file
+        // is this module's __file__ (load_into binds it).
+        let line = loaded.frame.last_line.get().max(1);
+        let file = loaded
+            .frame
+            .globals
+            .get(&Value::Str(PyString::new("__file__")))
+            .and_then(|fv| match fv {
+                Value::Str(s) => Some(s.as_str().to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| interp.script_path.clone());
+        let dup = exc
+            .tb
+            .first()
+            .is_some_and(|(q, l, f)| q == "<module>" && *l == line && f == &file);
+        if !dup {
+            exc.tb
+                .insert(0, ("<module>".to_string(), line, file.clone()));
+            interp
+                .tb_frames
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push_front(("<module>".to_string(), line, file));
+        }
+    }
     interp
         .py_frames
         .lock()

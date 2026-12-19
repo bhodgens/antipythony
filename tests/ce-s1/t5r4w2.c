@@ -233,6 +233,34 @@ static PyObject *probe10(PyObject *self, PyObject *args) {
     return PyUnicode_FromString(msg);
 }
 
+static PyObject *probe11(PyObject *self, PyObject *args) {
+    (void)self; (void)args;
+    char msg[256];
+    /* gh #478 (RED pin): PyMapping_Keys on NON-mapping block faces (the
+       str/list layout blocks are PyDict-object heads, not payload slots —
+       the pre-fix raw borrow parked the worker forever). CPython routes
+       through getattr("keys") and answers AttributeError; both arms must
+       see a NULL return + error set, never a hang. */
+    PyObject *s = PyUnicode_FromString("abc");
+    PyObject *ks = PyMapping_Keys(s);
+    int s_null = ks == NULL;
+    int s_err = PyErr_Occurred() != NULL;
+    PyErr_Clear();
+    PyObject *l = PyList_New(0);
+    PyList_Append(l, PyLong_FromLong(1));
+    PyObject *kl = PyMapping_Keys(l);
+    int l_null = kl == NULL;
+    int l_err = PyErr_Occurred() != NULL;
+    PyErr_Clear();
+    snprintf(msg, sizeof(msg), "M3 keys_str_null=%d keys_str_err=%d keys_list_null=%d keys_list_err=%d",
+             s_null, s_err, l_null, l_err);
+    Py_XDECREF(kl);
+    Py_XDECREF(ks);
+    Py_DECREF(l);
+    Py_DECREF(s);
+    return PyUnicode_FromString(msg);
+}
+
 static PyMethodDef t5r4w2_functions[] = {
     {"probe", probe, 1, "M1 mapping check"},
     {"probe2", probe2, 1, "M2 getitem/keys"},
@@ -244,6 +272,7 @@ static PyMethodDef t5r4w2_functions[] = {
     {"probe8", probe8, 1, "H1 attr family"},
     {"probe9", probe9, 1, "A1 file descriptor"},
     {"probe10", probe10, 1, "T1 type modified"},
+    {"probe11", probe11, 1, "M3 keys non-mapping"},
     {0, 0, 0, 0},
 };
 

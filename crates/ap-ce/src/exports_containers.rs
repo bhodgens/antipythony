@@ -49,6 +49,11 @@ fn dict_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
         // SAFETY: h passed is_pydict_block (a live minted block).
         return unsafe { crate::exports_pyfunc::pydict_block_ns(h) };
     }
+    // gh #478: every other layout-BLOCK face is not a dict either (its
+    // +0x10 word is a head field, borrowing it as an RwLock wedges).
+    if crate::exports_pyfunc::is_non_ce_layout_block(h) {
+        return None;
+    }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
@@ -58,6 +63,13 @@ fn dict_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
             _ => None,
         }
     }
+}
+
+/// gh #478: the block-aware dict gate, published for the sibling band
+/// (exports_t5r4's PyMapping_Keys route) so no caller re-implements the
+/// raw payload borrow on a DICT-BLOCK face.
+pub fn dict_of_pub(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
+    dict_of(h)
 }
 
 fn list_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyList>> {
@@ -148,7 +160,7 @@ fn rearm_numpy_common_cache(mp: PyObjPtr) -> Option<CeHandle> {
         }
         return None;
     }
-    let cache_addr = base + 0x32c9c8;
+    let cache_addr = base + (crate::numpy_image::common_cache());
     // The seam contract: only re-arm when the receiver IS the cache word's
     // content — a non-null receiver must EQUAL the word's current value
     // (numpy's own stale-product shape); a NULL receiver is accepted ONLY
@@ -216,7 +228,29 @@ fn v_of(h: CeHandle) -> Option<Value> {
 /// mutation family works on the runtime list then syncs back).
 fn sync_list_from_value(h: CeHandle, l: &ap_obj::int::Gc<PyList>) {
     let items: Vec<CeHandle> = l.items().iter().map(h_from_value).collect();
-    // SAFETY: h is the live minted list handle this sync targets (the caller
+    sync_list_items(h, items);
+}
+
+/// gh #479: the list write-back face shared by the in-place mutators.
+/// LIST-BLOCK receivers (the PyList_New mint) carry their items in the
+/// registry cell — writing their +0x10 region as a PayloadSlot RwLock
+/// corrupted the block (measured SIGSEGV inside std rwlock unlock_queue
+/// on PyList_SetSlice over a PyList_New'd list). Plain CePayload::List
+/// handles keep the payload write.
+fn sync_list_items(h: CeHandle, items: Vec<CeHandle>) {
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        unsafe {
+            crate::exports_pyfunc::pylist_block_replace(
+                h,
+                items.iter().map(|x| *x as usize).collect(),
+            );
+            // ob_size@0x10 stays macro-consistent with the registry Vec.
+            std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, items.len() as u64);
+        }
+        return;
+    }
+    // SAFETY: h is a live minted CeObject handle (never freed); short write.
     unsafe {
         if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
             *slot = items;
@@ -925,7 +959,17 @@ unsafe fn contains_answer(d: ap_obj::int::Gc<PyDict>, key: PyObjPtr) -> c_int {
         return 0;
     };
     if dict_key_hash(&kv).is_err() {
-        return 0;
+        // gh #472: CPython-exact raise face for the UNHASHABLE key (the
+        // TypeError is set by dict_key_hash; rc -1 lets the ce bridge's
+        // handle_to_result NULL path surface it as the real exception —
+        // returning 0 here with the indicator SET was the uncleared-error
+        // leak: the next call-boundary check wrapped it in SystemError).
+        // The t5-scalar R19 MISS(0) posture is KEPT for the null/non-dict
+        // receiver and unconsummated-handle arms above (numpy's cbz
+        // polarity never passes an unhashable key — its dedupe keys are
+        // live dtype objects); CPython's own PyDict_Contains raises for
+        // unhashable, so this arm is strictly more faithful.
+        return -1;
     }
     let hit = d.contains_key(&kv);
     if hit {
@@ -1528,6 +1572,11 @@ fn list_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
         // SAFETY: h passed is_pylist_block (the mint gate).
         return unsafe { crate::exports_pyfunc::pylist_block_items(h) };
     }
+    // gh #479: other layout-BLOCK faces are not CePayload::List receivers —
+    // their +0x10 word is a head field; the borrow below would park/corrupt.
+    if crate::exports_pyfunc::is_non_ce_layout_block(h) {
+        return None;
+    }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
@@ -1563,7 +1612,15 @@ pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
             err_set("IndexError", "list index out of range");
             return std::ptr::null_mut();
         }
-        ce_newref(r);
+        // gh #472 (R1 row): the new-reference bump must be OBSERVABLE
+        // through Py_Refcnt even on layout-BLOCK faces — the generic
+        // ce_newref no-ops on a str block (the pybind immortal-encoding
+        // posture), which silently swallowed the GetItemRef +1 contract.
+        // CPython's GetItemRef is REFCNT(op)+=1 on the real object; mirror
+        // that on the block's own refcnt word (word 0 of the CPython
+        // layout head; never drives reclamation here — the GC owns
+        // lifetime — so the bump is purely the observable contract).
+        ce_newref_refcnt_observable(r);
         return r as PyObjPtr;
     }
     let Some(items) = list_items_of(h) else {
@@ -1575,8 +1632,25 @@ pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
         return std::ptr::null_mut();
     }
     let r = items[i as usize];
-    ce_newref(r);
+    ce_newref_refcnt_observable(r);
     r as PyObjPtr
+}
+
+/// gh #472: the GetItemRef new-reference bump with the refcnt word kept
+/// observable on layout-BLOCK faces (str blocks carry their refcount in
+/// word 0 of the CPython head — the same field Py_REFCNT reads). Plain
+/// CeObject handles ride the normal ce_newref.
+fn ce_newref_refcnt_observable(h: CeHandle) {
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        // SAFETY: h passed is_pystr_block — a live minted block; word 0 is
+        // the mint's own refcnt field (the minter wrote 1 there).
+        unsafe {
+            let w = h as *mut std::sync::atomic::AtomicIsize;
+            (*w).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
+    ce_newref(h);
 }
 
 /// PyList_SetItem: STEALS on success (no INCREF — the item handle moves
@@ -1627,10 +1701,7 @@ pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr
         return -1;
     }
     items[i as usize] = newitem as CeHandle;
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1738,10 +1809,7 @@ pub unsafe extern "C" fn PyList_SetSlice(
     // keeps the tail from lo, giving the measured insert shape.
     let tail_from = lo.max(hi) as usize;
     out.extend_from_slice(&items[tail_from..]);
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = out;
-    }
+    sync_list_items(o as CeHandle, out);
     0
 }
 
@@ -1808,10 +1876,7 @@ pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr)
     let len = items.len() as isize;
     let idx = if i < 0 { (len + i).max(0) } else { i.min(len) } as usize;
     items.insert(idx, newitem as CeHandle);
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1852,10 +1917,7 @@ pub unsafe extern "C" fn PyList_Extend(o: PyObjPtr, iterable: PyObjPtr) -> c_int
         }
     };
     items.extend(add.iter().map(|v| h_from_value(v)));
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1874,10 +1936,7 @@ pub unsafe extern "C" fn PyList_Clear(o: PyObjPtr) -> c_int {
         return -1;
     };
     items.clear();
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 
@@ -1936,10 +1995,7 @@ pub unsafe extern "C" fn PyList_Sort(o: PyObjPtr) -> c_int {
         }
         sorted.push(pool.remove(pick));
     }
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = sorted;
-    }
+    sync_list_items(o as CeHandle, sorted);
     0
 }
 
@@ -1958,10 +2014,7 @@ pub unsafe extern "C" fn PyList_Reverse(o: PyObjPtr) -> c_int {
         return -1;
     };
     items.reverse();
-    let h = o as CeHandle;
-    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
-        *slot = items;
-    }
+    sync_list_items(o as CeHandle, items);
     0
 }
 

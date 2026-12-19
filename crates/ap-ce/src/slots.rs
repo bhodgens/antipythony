@@ -50,6 +50,13 @@ pub struct SpecRecord {
     /// GH #93: the Py_tp_doc C string (the class __doc__; CPython's FromSpec
     /// contract). Leaked/immortal on the C side — copied to a &'static str.
     pub tp_doc: Option<&'static str>,
+    /// --- leaf slice-A (gh #439 residual) --- the bf_getbuffer/bf_releasebuffer
+    /// slot fns the spec declared (None = no exporter). The shim walker
+    /// carries the ids; apx_type_register records them here AND seeds the
+    /// minted block's tp_as_buffer suite; PyObject_GetBuffer routes slot
+    /// exporters through these (exports_buffer.rs).
+    pub bf_getbuffer: Option<crate::exports_buffer::GetBufferProc>,
+    pub bf_releasebuffer: Option<crate::exports_buffer::ReleaseBufferProc>,
 }
 
 impl SpecRecord {
@@ -65,6 +72,8 @@ impl SpecRecord {
             class_value: None,
             type_ref: None,
             tp_doc: None,
+            bf_getbuffer: None,
+            bf_releasebuffer: None,
         }
     }
 }
@@ -94,6 +103,42 @@ fn object_root_ref() -> Arc<TypeRef> {
             None,
         )
         .expect("object root mro")
+    })
+    .clone()
+}
+
+/// gh #480: the object-type face for the t5small _PyType_Lookup fallback
+/// (a bare `object` instance — CPython walks PyBaseObject_Type, whose
+/// dict holds the C slot wrappers). NOT the shared `object_root_ref`
+/// A/B-PROVEN: seeding __init__ into the shared root leaks into ap-run's
+/// class machinery (FromSpec specs inherit this root; the BuiltinFn
+/// marker named "object.__init__" reaches call_value's name dispatch and
+/// NameErrors the bufferslot/nd legs). A PRIVATE root for the lookup
+/// face keeps the object dict seeded without touching anyone's MRO.
+pub fn object_root_type_ref() -> Arc<TypeRef> {
+    static ROOT: std::sync::OnceLock<Arc<TypeRef>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let t = TypeObject::create(
+            "object".to_string(),
+            "object".to_string(),
+            Vec::new(),
+            PyDict::new(),
+            TypeFlags::default(),
+            None,
+        )
+        .expect("object lookup root mro");
+        // CPython's object type dict carries __init__ (the slot wrapper;
+        // _PyType_Lookup(t, "__init__") finds it even though calling bare
+        // object.__init__ raises). The pin's objcore row probes exactly
+        // that presence face.
+        let _ = t.dict.set(
+            ap_obj::value::Value::Str(ap_obj::value::PyString::new("__init__")),
+            ap_obj::value::Value::Obj(PyObject::new(
+                ap_obj::ObjKind::BuiltinFn,
+                "object.__init__".to_string(),
+            )),
+        );
+        t
     })
     .clone()
 }
@@ -360,6 +405,37 @@ pub struct SpecSnapshot {
     pub tp_dealloc: Option<SlotFn>,
     pub methods: Vec<(String, i32, SlotFn)>,
     pub getsets: Vec<(String, Option<SlotFn>, Option<SlotFn>)>,
+}
+
+/// --- leaf slice-A (gh #439 residual) --- the bf slot pair for a spec
+/// (Copy fn pointers; (None, _) = no slot exporter). Hot path (every
+/// PyObject_GetBuffer), so this is a single locked word pair read.
+pub fn bf_slots_for_spec(
+    spec_index: usize,
+) -> (
+    Option<crate::exports_buffer::GetBufferProc>,
+    Option<crate::exports_buffer::ReleaseBufferProc>,
+) {
+    let tab = spec_table().lock().unwrap_or_else(|p| p.into_inner());
+    match tab.get(spec_index) {
+        Some(r) => (r.bf_getbuffer, r.bf_releasebuffer),
+        None => (None, None),
+    }
+}
+
+/// --- leaf slice-A --- record the bf slot pair on a registered spec
+/// (called once by apx_type_register after the walker saw the ids).
+/// fn pointers are Copy, so no snapshot clone is needed.
+pub fn set_bf_slots(
+    spec_index: usize,
+    get: Option<crate::exports_buffer::GetBufferProc>,
+    rel: Option<crate::exports_buffer::ReleaseBufferProc>,
+) {
+    let mut tab = spec_table().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(r) = tab.get_mut(spec_index) {
+        r.bf_getbuffer = get;
+        r.bf_releasebuffer = rel;
+    }
 }
 
 impl SpecSnapshot {

@@ -90,6 +90,10 @@ pub fn errtb_set(class: &str, msg: impl Into<String>) {
 pub fn errtb_set_instance(v: &Value) {
     let (class, text) = crate::runtime_ctx::exc_describe(v);
     err_set(&class, text.clone());
+    // gh #455 FACE 1: park the ORIGINAL instance on the S0 machine too, so
+    // the bridge's err_take_full raise path hands `except` the same object
+    // (attrs/identity/methods) instead of reminting from (class, msg).
+    crate::state::err_park_instance(v);
     ERRTB.with(|e| {
         *e.borrow_mut() = ErrTb {
             set: true,
@@ -108,15 +112,16 @@ pub fn errtb_set_instance(v: &Value) {
 pub fn errtb_take() -> Option<ErrTb> {
     ERRTB.with(|e| {
         let mut b = e.borrow_mut();
-        // S0 is authoritative: always consume it first.
-        let s0 = crate::state::err_take();
-        if let Some((class, msg)) = s0 {
+        // S0 is authoritative: always consume it first. gh #455: take the
+        // FULL state so the original instance parks with the rich view.
+        let s0 = crate::state::err_take_full();
+        if let Some((class, msg, s0_inst)) = s0 {
             // Rich state matches the S0 indicator only when both are set
             // with the same class (a Restore that parked an instance).
             let instance = if b.set && b.class == class {
-                b.instance.take()
+                b.instance.take().or(s0_inst)
             } else {
-                None
+                s0_inst
             };
             *b = ErrTb::default();
             return Some(ErrTb {
@@ -135,8 +140,14 @@ pub fn errtb_take() -> Option<ErrTb> {
 /// Put rich state back (Restore semantics). The S0 machine gets re-set so
 /// PyErr_Occurred / the bridge's err_take keep seeing the indicator.
 pub fn errtb_restore(st: ErrTb) {
+    let parked = st.instance.clone();
     if st.set {
         err_set(&st.class, st.value_text.clone());
+        // gh #455: a Restore that carries an instance re-parks it on the
+        // S0 machine so the bridge's err_take_full sees the SAME object.
+        if let Some(v) = parked {
+            crate::state::err_park_instance(&v);
+        }
     }
     ERRTB.with(|e| *e.borrow_mut() = st);
 }
@@ -335,6 +346,23 @@ unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
             return unsafe { std::ffi::CStr::from_ptr(tp as *const std::ffi::c_char) }
                 .to_string_lossy()
                 .into_owned();
+        }
+        return "Exception".to_string();
+    }
+    // gh #455 FACE 1: a Python-defined class passed to PyErr_SetObject is a
+    // Type-TOKEN/heaptype BLOCK face (from_value's UserClass mint) — NOT a
+    // CeObject at its raw address. The old fallthrough reinterpreted the
+    // block's words as a payload and answered "Exception", so the
+    // SetObject class-patch OVERWROTE the real class. Route the block face
+    // through to_value (the block_class_values cache answers the ORIGINAL
+    // runtime class Value) and ask the runtime for its class name.
+    if crate::state::is_type_token(h) || crate::state::is_heaptype_block(h) {
+        if let Some(val) = crate::value_conv::to_value(h) {
+            if let Some(name) = crate::runtime_ctx::class_name_of(&val) {
+                if !name.is_empty() {
+                    return name;
+                }
+            }
         }
         return "Exception".to_string();
     }
@@ -571,9 +599,15 @@ fn errtb_patch_class(class: &str) {
         }
     });
     // Mirror into the S0 machine (err_set overwrites wholesale; re-set with
-    // the current text under the new class).
+    // the current text under the new class). gh #455: err_set clears the
+    // parked instance, so re-park the ERRTB's instance right after — a
+    // SetObject class-patch keeps the ORIGINAL object for the bridge.
+    let parked = ERRTB.with(|e| e.borrow().instance.clone());
     if let Some((_, text)) = errtb_peek() {
         err_set(class, text);
+        if let Some(v) = parked {
+            crate::state::err_park_instance(&v);
+        }
     }
 }
 

@@ -6,7 +6,7 @@
  *   - real TYPES (FromSpec-built / PyErr_NewException) so TypeVar bounds and
  *     runtime type-unions over them work (`SchemaValidator | ...` at
  *     pydantic/_internal/_mock_val_ser.py:17 was the W6' wall),
- *   - __version__ = "2.50.1" (pydantic.version's compatibility gate),
+ *   - __version__ = "2.50.5" (pydantic.version's compatibility gate),
  *   - PydanticUndefined / MISSING singletons,
  *   - core_schema: a submodule-shaped object whose factory fns build schema
  *     dict markers ({type: <kind>, ...}) and whose PEP 562 __getattr__ mints
@@ -916,7 +916,7 @@ static PyMethodDef pc_methods[] = {
 
 static PyModuleDef pydantic_core_module = {
     "pydantic_core",
-    "pydantic-core 2.50.1 shim (Plan 10.04 real member set)",
+    "pydantic-core 2.50.5 shim (Plan 10.04 real member set)",
     -1,
     pc_methods,
 };
@@ -1058,7 +1058,7 @@ static PyObject *pc_init(void) {
     if (!missing) return 0;
     PyModule_AddObject(m, "MISSING", missing);
     /* Version surface (the W6 wall: pydantic/version.py:7 reads this). */
-    PyObject *ver = PyUnicode_FromString("2.50.1");
+    PyObject *ver = PyUnicode_FromString("2.50.5");
     if (!ver) return 0;
     PyModule_AddObject(m, "__version__", ver);
     PyObject *bp = PyUnicode_FromString("release");

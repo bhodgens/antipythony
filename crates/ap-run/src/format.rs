@@ -39,7 +39,16 @@ pub fn format_value(
             value,
             Value::Obj(o) if matches!(
                 o.kind,
-                ap_obj::ObjKind::UserInstance | ap_obj::ObjKind::UserClass
+                ap_obj::ObjKind::UserInstance
+                    | ap_obj::ObjKind::UserClass
+                    // gh #446: a NamedTuple-kind instance (collections/typing
+                    // namedtuple product) is a real user class too — CPython
+                    // format(nt()) == str(nt()) dispatches the class MRO's
+                    // __str__/__repr__, and a user-defined __format__ must
+                    // win here the same way it does for UserInstance.
+                    // Pre-fix the arm's two-kind list made f"{nt}" fall
+                    // through to default_instance_repr (`<NT object at>`).
+                    | ap_obj::ObjKind::NamedTuple
             )
         ) && crate::classes::special_lookup(&interp, value, "__format__")
             .map(|(_, owner)| owner.name != "object")
@@ -212,7 +221,14 @@ pub fn format_value(
                 // name for everything else.
                 let tn = if let Some(interp) = crate::builtins_modules::current_interp() {
                     match other {
-                        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                        // gh #446: NamedTuple-kind receivers name their own
+                        // class (CPython: unsupported format string passed
+                        // to B.__format__) — value.type_name() is the static
+                        // "object" fallback for this kind.
+                        Value::Obj(o)
+                            if o.kind == ap_obj::ObjKind::UserInstance
+                                || o.kind == ap_obj::ObjKind::NamedTuple =>
+                        {
                             crate::classes::class_of_value(&interp, other)
                                 .map(|t| t.name.clone())
                                 .unwrap_or_else(|| other.type_name().to_string())

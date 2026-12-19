@@ -246,11 +246,132 @@ fn build_ext_two_conversions_byte_exact_vs_cpython() {
 // G10 (bughunt fixwave) pin: a tp_new that returns a substitute object
 // (Py_None / the ctor argument) must become the call result — CPython's
 // type_call honors the return. Byte-exact vs CPython 3.14.
+// gh #462: g10new.c carries the CACHED-INSTANCE arm too (variant B: tp_new
+// returns a PyType_GenericAlloc'd singleton — identity + type name + tp_init
+// re-run), the shape the sl-regr fix restored.
 #[test]
 fn build_ext_tp_new_return_honored_byte_exact_vs_cpython() {
     let dir = scratch_dir("g10new");
     let (ap_so, cpy_so, py) = build_both(&dir, "g10new.c");
     assert_differential(&py, &dir, "g10new_probe.py", &ap_so, &cpy_so);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// gh #462 (CI blind spot): the weakdict differential (tests/ce-s1 — the
+// PyErr_PrintEx print-and-clear + dict-watcher CLEARED-fire + token
+// type-name pins) was manual-only, so all three landed-then-lost
+// regressions shipped silently. Wire it: same-source dual-compile, both
+// arms run the driver; per-stream byte-exact antipythony-vs-CPython AND
+// the merged stream (stderr ++ stdout — the committed pin is a 2>&1
+// capture where unbuffered stderr lands before the run-end stdout drain)
+// byte-exact vs expected/weakdict_cpython314_stdout.txt (all 19 lines).
+#[test]
+fn build_ext_weakdict_tier_byte_exact_vs_cpython() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .canonicalize()
+        .expect("repo root");
+    let src_dir = root.join("tests").join("ce-s1");
+    let src = src_dir.join("weakdict.c");
+    let driver = src_dir.join("weakdict_driver.py");
+    let dir = scratch_dir("weakdict");
+
+    // Antipythony arm: the verb.
+    let ap_so = dir.join("libweakdict.so");
+    let out = Command::new(antipythony())
+        .arg("build-ext")
+        .arg(&src)
+        .arg("-o")
+        .arg(&ap_so)
+        .env("APX_INCLUDE", repo_include())
+        .output()
+        .expect("spawn antipythony build-ext");
+    assert!(
+        out.status.success(),
+        "build-ext failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // CPython arm: the same source against real Python.h (the ce-s1 compat
+    // header lives beside the source — -I the source dir).
+    let py = common::reference_or_skip().expect("reference resolved by caller");
+    let pycfg = py_config().unwrap_or_else(|| format!("{py}-config"));
+    let args = cpy_compile_args(&pycfg).expect("python3.14-config failed");
+    let cpy_so = dir.join("weakdict.so");
+    let cc = Command::new("cc")
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg("-DAPX_CPYTHON_BUILD")
+        .arg(format!("-I{}", src_dir.display()))
+        .args(args.includes.split_whitespace())
+        .arg("-O2")
+        .arg(&src)
+        .arg("-o")
+        .arg(&cpy_so)
+        .args(args.ldflags.split_whitespace())
+        .output()
+        .expect("spawn cc (CPython arm)");
+    assert!(
+        cc.status.success(),
+        "CPython-arm cc failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    // Both arms from the scratch dir (the fresh .so importable; cwd-scoped
+    // so sibling ce-s1 build stubs never shadow it).
+    let ap_out = common::fenced_output(
+        Command::new(antipythony())
+            .arg("run")
+            .arg(&driver)
+            .current_dir(&dir)
+            .env("LANG", "C")
+            .env_remove("APX_EXT_DIR"),
+    );
+    let cpy = Command::new(&py)
+        .arg(&driver)
+        .current_dir(&dir)
+        .env("LANG", "C")
+        .env("PYTHONPATH", &dir)
+        .output()
+        .expect("spawn CPython");
+
+    let ap_rc = ap_out.status.code().unwrap_or(-1);
+    let cpy_rc = cpy.status.code().unwrap_or(-1);
+    assert_eq!(ap_rc, cpy_rc, "weakdict rc diverges");
+    assert_eq!(
+        ap_out.stdout, cpy.stdout,
+        "weakdict stdout diverges (antipythony vs CPython 3.14)\n--- antipythony ---\n{}\n--- cpython ---\n{}\n--- AP stderr ---\n{}",
+        String::from_utf8_lossy(&ap_out.stdout),
+        String::from_utf8_lossy(&cpy.stdout),
+        String::from_utf8_lossy(&ap_out.stderr),
+    );
+    assert_eq!(
+        ap_out.stderr,
+        cpy.stderr,
+        "weakdict stderr diverges\n--- antipythony ---\n{}\n--- cpython ---\n{}",
+        String::from_utf8_lossy(&ap_out.stderr),
+        String::from_utf8_lossy(&cpy.stderr),
+    );
+
+    // Pin gate: the merged (stderr ++ stdout) stream byte-exact vs the
+    // committed 19-line pin.
+    let pin = std::fs::read(
+        src_dir
+            .join("expected")
+            .join("weakdict_cpython314_stdout.txt"),
+    )
+    .expect("read weakdict pin");
+    let mut merged = ap_out.stderr.clone();
+    merged.extend_from_slice(&ap_out.stdout);
+    assert_eq!(
+        pin,
+        merged,
+        "weakdict arm diverges from the committed merged pin\n--- pin ---\n{}\n--- merged ---\n{}",
+        String::from_utf8_lossy(&pin),
+        String::from_utf8_lossy(&merged),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

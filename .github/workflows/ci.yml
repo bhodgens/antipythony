@@ -153,6 +153,30 @@ jobs:
         env:
           AP_FUZZ_STRICT: "1"
         run: cargo test --workspace
+      - name: ce-s1 driver battery (gh #453)
+        # The tests/ce-s1 C-API regression legs (g1_vectorcall..weakdict) were
+        # MANUAL-ONLY — zero workflow references, which is how the g10_tp_new
+        # cached-instance tp_new divergence sat undetected (issue #453). This
+        # step compiles each leg via `antipythony build-ext` against the debug
+        # binary built above and byte-diffs stdout against
+        # tests/ce-s1/expected/*.txt. Platform-safe: the darwin/ELF link-flag
+        # split lives in build_ext.rs (cfg!(target_os)), the script hardcodes
+        # no -undefined dynamic_lookup — so no OS matrix needed here (the rust
+        # job already runs ubuntu; conformance adds the macos arm).
+        # Tiering (scripts/ce-s1-battery.sh): 19 legs GREEN block immediately.
+        # g10_tp_new + weakdict are EXPECTED-RED until gh #462 lands (fix in
+        # parallel via sl-regr — flip them blocking in that merge). 11 more
+        # legs are red against their committed pins for separate untriaged
+        # causes (capsule/containers/g6_dynexc/longgc/pydantic_diff/t5efh/
+        # t5mddict/t5r4w1/t5r4w2/t5r4w3/t5small) — reported non-blocking with
+        # reasons until each gets its own fix; set CE_S1_ENFORCE_ALL=1 to
+        # escalate all rows once those land.
+        # Bin path resolves via `cargo metadata` target_directory — never a
+        # hardcoded target-* name (the conformance-job lesson: the committed
+        # .cargo/config.toml redirect value moves; runs 45812388868/49593967022).
+        run: |
+          TDIR=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
+          bash scripts/ce-s1-battery.sh "$TDIR/debug/antipythony"
       - name: cargo doc -D warnings (robustness-ci 05.03)
         # Broken intra-doc links + missing_docs where opted in
         # ([workspace.lints.rustdoc] + ap-conform/ap-ir crate warns).
