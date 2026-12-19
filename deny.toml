@@ -50,43 +50,15 @@ confidence-threshold = 0.93
 # dev-only exceptions would go here as [[licenses.exceptions]] with a real
 # crate = "<name>" line; there are none right now, so the block is omitted.
 
-# FINISHER-SWEEP (2026-11-24): the advisory DB grew 46 RustSec entries
-# against our pinned stack the week this sweep ran. wasmtime 47 is
-# version-PINNED (spec 07 EH contract needs >= 47; 48+ breaks the
-# exceptions design) — the wasmtime/wasi/zip/url advisories are
-# inventory, not actionable: they need a coordinated wasmtime upgrade
-# (its own leaf), not silent ignoring. Ignore with notes; revisit when
-# wasmtime >= next-major with these fixes lands.
+# GH #517 (2026-12-19): wasmtime bumped 47.0.4 -> 48.0.12, which clears the
+# entire 2026-11-24 sweep set and the 2026-12 second wave (RUSTSEC-2026-0633
+# ..0648, incl. RUSTSEC-2026-0691/0692/0693 fixed by 48.0.12). Residual
+# advisories that fired via the wasmtime 47 graph (zstd/zstd-safe/url) were
+# cleared by semver-compatible `cargo update` (zstd 0.13.4, zstd-safe 7.4.0,
+# url 2.5.9). The ignore list is intentionally EMPTY — new advisories must
+# fail the gate instead of silently accumulating.
 
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # wasmtime 47.0.4 family (PINNED by spec 07 EH contract; upgrade = own leaf)
-    "RUSTSEC-2026-0314", "RUSTSEC-2026-0315", "RUSTSEC-2026-0316",
-    "RUSTSEC-2026-0321", "RUSTSEC-2026-0322", "RUSTSEC-2026-0323",
-    "RUSTSEC-2026-0324", "RUSTSEC-2026-0325", "RUSTSEC-2026-0326",
-    "RUSTSEC-2026-0327", "RUSTSEC-2026-0352", "RUSTSEC-2026-0353",
-    "RUSTSEC-2026-0354", "RUSTSEC-2026-0355", "RUSTSEC-2026-0356",
-    "RUSTSEC-2026-0357", "RUSTSEC-2026-0358", "RUSTSEC-2026-0359",
-    "RUSTSEC-2026-0361", "RUSTSEC-2026-0362", "RUSTSEC-2026-0363",
-    "RUSTSEC-2026-0364", "RUSTSEC-2026-0367", "RUSTSEC-2026-0368",
-    "RUSTSEC-2026-0369", "RUSTSEC-2026-0378", "RUSTSEC-2026-0379",
-    "RUSTSEC-2026-0391", "RUSTSEC-2026-0398", "RUSTSEC-2026-0403",
-    "RUSTSEC-2026-0422", "RUSTSEC-2026-0423", "RUSTSEC-2026-0424",
-    "RUSTSEC-2026-0429", "RUSTSEC-2026-0545", "RUSTSEC-2026-0548",
-    "RUSTSEC-2026-0566", "RUSTSEC-2026-0567", "RUSTSEC-2026-0568",
-    "RUSTSEC-2026-0569", "RUSTSEC-2026-0570", "RUSTSEC-2026-0571",
-    "RUSTSEC-2026-0572", "RUSTSEC-2026-0573", "RUSTSEC-2026-0587",
-    "RUSTSEC-2026-0592",
-    # Second wasmtime-47 advisory wave (2026-12, GHSA 15562-15581 set):
-    # same pinned-wasmtime inventory posture as the 2026-11-24 sweep above.
-    # All 14 fire only via wasmtime 47.0.4 ("version requirements that
-    # preclude updating" — spec 07 EH contract pins ^47). Fixes land in the
-    # coordinated wasmtime upgrade leaf.
-    "RUSTSEC-2026-0633", "RUSTSEC-2026-0634", "RUSTSEC-2026-0635",
-    "RUSTSEC-2026-0636", "RUSTSEC-2026-0637", "RUSTSEC-2026-0638",
-    "RUSTSEC-2026-0639", "RUSTSEC-2026-0640", "RUSTSEC-2026-0641",
-    "RUSTSEC-2026-0642", "RUSTSEC-2026-0643", "RUSTSEC-2026-0646",
-    "RUSTSEC-2026-0647", "RUSTSEC-2026-0648",
-]
+ignore = []

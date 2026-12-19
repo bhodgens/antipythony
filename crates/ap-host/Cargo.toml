@@ -17,8 +17,8 @@ workspace = true  # robustness-ci 02.01 - see root Cargo.toml [workspace.lints]
 
 [dependencies]
 ap-codegen-wasm = { path = "../ap-codegen-wasm" }
-wasmtime = "47"
-wasmtime-wasi = "47"
+wasmtime = "48.0.12"
+wasmtime-wasi = "48.0.12"
 # Surface validation on raw bytes (version stamp / threading / imports —
 # BEFORE compile; same parser family as the emitter's dev-deps).
 wasmparser = "0.263"
@@ -28,7 +28,7 @@ wasmparser = "0.263"
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 async-trait = "0.1"
 bytes = "1"
-wasmtime-wasi-io = "47"
+wasmtime-wasi-io = "48.0.12"
 
 [dev-dependencies]
 ap-ir = { path = "../ap-ir" }

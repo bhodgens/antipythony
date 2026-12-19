@@ -32,7 +32,7 @@ clap = { version = "4", features = ["derive"] }
 [dev-dependencies]
 # packaging_differential: fixture wheel construction (native-component add
 # refusal probe). Built as a zip in-test, never committed.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # 2026-11-06 OOM mitigation: tests/common fence (proc_pid_rusage + flock).
 libc = "0.2"
 
