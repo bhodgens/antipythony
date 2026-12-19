@@ -13912,6 +13912,20 @@ fn call_value_inner_impl(
                                                     && o.name == "implementation"
                                                 {
                                                     "module".to_string()
+                                                } else if o.kind == ap_obj::ObjKind::Namespace
+                                                    && matches!(
+                                                        o.name.as_str(),
+                                                        "<traceback>" | "<frame>"
+                                                    )
+                                                {
+                                                    // gh #524: traceback/frame are
+                                                    // CPython C types - the type FACE
+                                                    // strips the internal mint's
+                                                    // <angle> brackets.
+                                                    o.name
+                                                        .trim_start_matches('<')
+                                                        .trim_end_matches('>')
+                                                        .to_string()
                                                 } else if (o.kind == ap_obj::ObjKind::Iterator
                                                     && matches!(
                                                         o.name.as_str(),
@@ -23558,6 +23572,17 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                 return Ok(Some(crate::builtins::interned_type(interp, &bare)));
             }
+            // gh #524: the frame-family payloads' CLASS face is the interned
+            // bare-name type (CPython: tb.__class__ is traceback; the
+            // degenerate answer was <class 'object'>). <code> KEEPS the
+            // degenerate answer - changing it broke vendored types.py's
+            // coroutine decorator chain (co surface rides the raw face).
+            if o.kind == ap_obj::ObjKind::Namespace
+                && matches!(o.name.as_str(), "<traceback>" | "<frame>")
+            {
+                let bare = o.name.trim_start_matches('<').trim_end_matches('>');
+                return Ok(Some(crate::builtins::interned_type(interp, bare)));
+            }
             // gh #371: struct_time instances answer __class__ with the
             // interned "time.struct_time" Type VALUE (the module slot
             // object) — the t.__class__ is time.struct_time identity.
@@ -26702,6 +26727,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // through every read to the 'object' miss; delegate the miss
                 // to the origin's face, keeping None (the caller raises with
                 // the receiver's own type name).
+                if name == "__class__"
+                    && matches!(o.name.as_str(), "<traceback>" | "<frame>" | "<code>")
+                {
+                    // gh #524: the frame-family payloads' CLASS face is the
+                    // interned bare-name type (CPython: tb.__class__ is
+                    // traceback; the generic answer was <class 'object'>).
+                    let bare = o.name.trim_start_matches('<').trim_end_matches('>');
+                    return Ok(Some(crate::builtins::interned_type(interp, bare)));
+                }
                 if matches!(o.name.as_str(), "GenericAlias" | "_GenericAlias")
                     && name != "__class__"
                 {

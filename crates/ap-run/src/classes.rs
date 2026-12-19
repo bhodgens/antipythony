@@ -5912,6 +5912,11 @@ fn class_attr_get(
                 "UserList",
                 "UserString",
                 "deque",
+                // gh #524: the frame-family C types are BUILTINS
+                // (type(tb).__module__ == "builtins", oracle 3.14.7).
+                "traceback",
+                "frame",
+                "code",
             ];
             if t.dict
                 .get(&Value::Str(PyString::new("__module__")))
