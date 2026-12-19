@@ -4419,13 +4419,18 @@ fn lookup_name(interp: &Arc<Interpreter>, frame: &Arc<Frame>, name: &str) -> ERe
             {
                 return Ok(v);
             }
-            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SfcDbg)
-                && name == "attr_dict"
-            {
-                eprintln!(
-                    "[LOADMISS] name={} scope={} src={}",
-                    name, frame.scope_path, interp.source
-                );
+            // gh #20 sweep: the object-virtual markers minted by the
+            // class/set instance faces (classes.rs) are reachable as BARE
+            // names through getattr results whose call lowered to a global
+            // name load (typing's base.__annotate__ walk hit
+            // "__object_virtual___annotate____" as a NAME after the attr
+            // machinery answered the marker). Resolve the synthetic name to
+            // the marker object itself (the object-virtual call arm
+            // handles it; answering None there matches object.__annotate__
+            // == None semantics).
+            if name.starts_with("__object_virtual_") && name.ends_with("__") {
+                let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, name.to_string());
+                return Ok(Value::Obj(m));
             }
             Err(raise("NameError", format!("name '{name}' is not defined")))
         }
@@ -10370,6 +10375,36 @@ fn call_value_inner_impl(
                     // register(func) probe). v0 returns __annotations__
                     // (source-string values, get_type_hints resolves).
                     if o.name == "__ap_fn_annotate__" || o.name == "__ap_mod_annotate__" {
+                        // gh #20 sweep: shared VALUE-format evaluator for the
+                        // class-receiver face (below). Eval each STRING row
+                        // against the caller frame's globals (CPython's
+                        // annotationlib Format.VALUE semantics); non-str rows
+                        // pass through.
+                        fn eval_anns_value(
+                            interp: &std::sync::Arc<Interpreter>,
+                            d: &ap_obj::dict::PyDict,
+                        ) -> Result<Value, Flow> {
+                            let globals = crate::interp::module_frame_pub().globals.clone();
+                            let nd = PyDict::new();
+                            for (k, av) in d.items() {
+                                if let Value::Str(sv) = &av {
+                                    match crate::builtins::builtin_eval(
+                                        interp,
+                                        &[av.clone(), Value::Dict(globals.clone())],
+                                    ) {
+                                        Ok(ev) => {
+                                            let _ = nd.set(k, ev);
+                                        }
+                                        Err(_) => {
+                                            let _ = nd.set(k, av.clone());
+                                        }
+                                    }
+                                } else {
+                                    let _ = nd.set(k, av.clone());
+                                }
+                            }
+                            Ok(Value::Dict(nd))
+                        }
                         // 02.08f (s026): get_type_hints passes Format.VALUE —
                         // string annotations (a: "int") must be EVAL'D against
                         // the function's globals, not returned as ForwardRef.
@@ -10487,6 +10522,30 @@ fn call_value_inner_impl(
                             // re-locks the SAME object attrs and same-thread
                             // deadlocks (fn.__annotate__(1) hangs forever).
                             // Clone the anns value out; drop the guard first.
+                            // gh #20 sweep: a CLASS receiver (exec_class_def
+                            // mints the marker bound to the class VALUE)
+                            // stores __annotations__ in its TypeRef dict, not
+                            // instance attrs — consult the class protocol
+                            // (class_attr_get answers the OWN dict first, the
+                            // CPython own-annotations semantics) before the
+                            // attrs read. Without this the class marker
+                            // answered {} and vendored typing's
+                            // _TypedDictMeta.__annotate__ chain lost every
+                            // base's rows (Child.__annotations__ == {'b'}).
+                            if ro.kind == ap_obj::ObjKind::UserClass {
+                                if let Ok(Some(cv)) =
+                                    crate::classes::attr_get_opt(interp, &recv, "__annotations__")
+                                {
+                                    if !fmt_is_value {
+                                        return Ok(cv);
+                                    }
+                                    if let Value::Dict(d) = &cv {
+                                        let nd = eval_anns_value(interp, d)?;
+                                        return Ok(nd);
+                                    }
+                                    return Ok(cv);
+                                }
+                            }
                             let v = {
                                 let guard = ro.attrs.lock().unwrap_or_else(|p| p.into_inner());
                                 guard
@@ -12237,7 +12296,22 @@ fn call_value_inner_impl(
                         // __ne__ its own negated semantics.
                         // 02.08f (s026): object.__annotate__ answers None
                         // (no annotations on object itself).
-                        if base.trim_start_matches('_') == "__annotate__" {
+                        // gh #20 sweep: the reachable-name form of this
+                        // marker (a BARE `__object_virtual___annotate____`
+                        // global lookup, e.g. typing's
+                        // `base_annotate is None` / getattr chain touching
+                        // dict.__annotate__ from an except-guarded path)
+                        // NameError'd because only the __ap_-prefixed
+                        // markers had a call arm. Answer None here too (the
+                        // object-virtual contract: no annotations).
+                        // gh #20 sweep fix: trim_start_matches('_') strips
+                        // ALL leading underscores ("___annotate__" ->
+                        // "annotate"), so the old == "__annotate__"
+                        // comparison was DEAD and every object-virtual
+                        // annotate call fell through to the generic
+                        // NameError (typing's base.__annotate__ walk on
+                        // dict/object died inside _TypedDictMeta.__new__).
+                        if base.trim_start_matches('_') == "annotate" {
                             return Ok(Value::None);
                         }
                         if base.trim_start_matches('_') == "__ne__" {
