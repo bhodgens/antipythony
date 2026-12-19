@@ -25308,10 +25308,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // [0:argcount] / [argcount:+kwonly] / next/varargs /
                     // next/varkw, so declaration order made def f(a,b,*args,
                     // c,**kw) report varargs='c' and args=[a,b,args].
-                    let mut posnames: Vec<Value> = Vec::new();
-                    let mut kwnames: Vec<Value> = Vec::new();
-                    let mut vararg_name: Option<Value> = None;
-                    let mut varkw_name: Option<Value> = None;
                     let mut defaults: Vec<Value> = Vec::new();
                     let mut kwdefaults: Option<Gc<PyDict>> = None;
                     if let Some(def) = &sig {
@@ -25349,7 +25345,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 ParamKind::PosOnly => {
                                     posonly += 1;
                                     argcount += 1;
-                                    posnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
                                     if let Some(d) = &p.default {
                                         if let Ok(v) = eval_default(interp, o, d) {
                                             defaults.push(v);
@@ -25358,7 +25354,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 ParamKind::PosOrKw => {
                                     argcount += 1;
-                                    posnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
                                     if let Some(d) = &p.default {
                                         if let Ok(v) = eval_default(interp, o, d) {
                                             defaults.push(v);
@@ -25367,11 +25363,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 ParamKind::VarArg => {
                                     saw_vararg = true;
-                                    vararg_name = Some(Value::Str(PyString::new(p.name.clone())));
+                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
                                 }
                                 ParamKind::KwOnly => {
                                     kwonly += 1;
-                                    kwnames.push(Value::Str(PyString::new(p.name.clone())));
+                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
                                     let kd = kwdefaults.get_or_insert_with(PyDict::new);
                                     if let Some(d) = &p.default {
                                         if let Ok(v) = eval_default(interp, o, d) {
@@ -25382,14 +25378,28 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 ParamKind::KwArg => {
                                     saw_kwarg = true;
-                                    varkw_name = Some(Value::Str(PyString::new(p.name.clone())));
+                                    varnames.push(Value::Str(PyString::new(p.name.clone())));
                                 }
                             }
                         }
-                        varnames.extend(posnames);
-                        varnames.extend(kwnames);
-                        varnames.extend(vararg_name);
-                        varnames.extend(varkw_name);
+                        for p in kwonly_params.iter().copied() {
+                            kwonly += 1;
+                            varnames.push(Value::Str(PyString::new(p.name.clone())));
+                            let kd = kwdefaults.get_or_insert_with(PyDict::new);
+                            if let Some(d) = &p.default {
+                                if let Ok(v) = eval_default(interp, o, d) {
+                                    let _ = kd.set(Value::Str(PyString::new(p.name.clone())), v);
+                                }
+                            }
+                        }
+                        if let Some(p) = vararg_p {
+                            saw_vararg = true;
+                            varnames.push(Value::Str(PyString::new(p.name.clone())));
+                        }
+                        if let Some(p) = kwarg_p {
+                            saw_kwarg = true;
+                            varnames.push(Value::Str(PyString::new(p.name.clone())));
+                        }
                         // CO_VARARGS 0x04, CO_VARKEYWORDS 0x08.
                         if saw_vararg {
                             co_flags |= 0x04;
