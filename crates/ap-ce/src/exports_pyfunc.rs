@@ -868,6 +868,15 @@ pub fn is_non_ce_layout_block(h: CeHandle) -> bool {
         || is_pytuple_block(h)
         || is_pylist_block(h)
         || is_pydict_block(h)
+        // gh #435: the R42 PyCapsule block face was the one block population
+        // the #474/#478/#479 sweep missed — its +0x10 word is the capsule
+        // `pointer` SLOT, and the capsule_state block route borrowed it as a
+        // PayloadSlot RwLock (futex wedge, ubuntu-only because the glibc
+        // FutexRwLock parks on the aliased pointer where the darwin
+        // FutexCodeWord path happened to acquire). Admitting it here routes
+        // every block-aware consumer (dict_of/list_of gates, bump/decref
+        // no-op population) through the same posture as the sibling faces.
+        || crate::exports_capsule::is_pycapsule_block(h)
         || crate::state::is_heaptype_block(h)
 }
 
