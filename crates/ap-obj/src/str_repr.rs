@@ -556,9 +556,18 @@ pub fn percent_format_mode(
             's' => {
                 // B2/F1: a str argument contributes its BYTES (a lone
                 // surrogate is one code point; `as_str()` is the fence).
+                // gh #446: a user-class argument formats through its
+                // runtime str() (type(x).__str__) via the installed hook —
+                // the value-layer to_str is repr for Obj payloads, which
+                // made "%s" % u render the wrapper repr (and "%s" % nt the
+                // namedtuple repr even when __str__ was defined).
                 let mut s: Vec<u8> = match &arg {
                     Value::Str(x) => x.as_bytes().to_vec(),
-                    other => crate::ops::to_str(other)?.into_bytes(),
+                    other => match STR_HOOK.get().map(|f| f(other)) {
+                        Some(Ok(Some(txt))) => txt.into_bytes(),
+                        Some(Err(e)) => return Err(e),
+                        _ => crate::ops::to_str(other)?.into_bytes(),
+                    },
                 };
                 if let Some(p) = precision {
                     s = truncate_cps(&s, p).to_vec();
@@ -1390,6 +1399,19 @@ pub(crate) static INDEX_HOOK: std::sync::OnceLock<fn(&Value, char) -> Result<Int
 
 pub fn set_index_hook(f: fn(&Value, char) -> Result<Int, PyException>) {
     let _ = INDEX_HOOK.set(f);
+}
+
+/// gh #446: the %s str() dispatch — CPython "%s" % x calls str(x), i.e.
+/// type(x).__str__ (user-defined, else the repr fallback). ap-obj cannot
+/// consult the class MRO (classes lives in ap-run), so ap-run installs
+/// this hook: Ok(Some(text)) when the value's runtime str() differs from
+/// the value-layer to_str, Ok(None) for everything else (builtins and the
+/// already-stashed repr_text carriers keep the existing route).
+pub(crate) static STR_HOOK: std::sync::OnceLock<fn(&Value) -> Result<Option<String>, PyException>> =
+    std::sync::OnceLock::new();
+
+pub fn set_str_hook(f: fn(&Value) -> Result<Option<String>, PyException>) {
+    let _ = STR_HOOK.set(f);
 }
 
 /// %b/%s bytes-like resolution (builtins first — bytes/bytearray/memoryview

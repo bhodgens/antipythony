@@ -547,6 +547,18 @@ pub unsafe extern "C" fn _PyObject_GetDictPtr(obj: PyObjPtr) -> *mut PyObjPtr {
     // instances/classes; the payload dict for dict handles).
     let dict_value = match crate::value_conv::to_value(obj as CeHandle) {
         Some(ap_obj::value::Value::Dict(d)) => Some(ap_obj::value::Value::Dict(d)),
+        // gh #480: CPython's `object` instances are dict-LESS —
+        // _PyObject_GetDictPtr(&bare_object) answers NULL (the oracle pin's
+        // getdict-null=1 row; the t5small probe mints exactly this shape
+        // through _PyObject_New(NULL), whose payload is the bare Namespace
+        // "object"). The generic attrs-store route kept the non-null
+        // posture for every other object shape (user instances,
+        // SimpleNamespace, modules — all dict-bearing on CPython).
+        Some(ap_obj::value::Value::Obj(o))
+            if o.kind == ap_obj::ObjKind::Namespace && o.name == "object" =>
+        {
+            None
+        }
         Some(ap_obj::value::Value::Obj(o)) => {
             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone();
             Some(ap_obj::value::Value::Dict(attrs))
@@ -617,9 +629,24 @@ pub unsafe extern "C" fn _PyType_Lookup(o: PyObjPtr, name: PyObjPtr) -> PyObjPtr
     // Resolve the class payload: a class handle (UserClass Opaque or a
     // FromSpec Type record) or an instance (its type's payload).
     let type_ref = class_type_ref_of(&v);
-    let Some(t) = type_ref else {
-        err_set("SystemError", "_PyType_Lookup: object has no type dict");
-        return std::ptr::null_mut();
+    let t = match type_ref {
+        Some(t) => t,
+        // gh #480: a bare object mint (the _PyObject_New(NULL) Namespace
+        // "object" payload) has no class_ref — on CPython the probe passes
+        // &PyBaseObject_Type, so the lookup walks the object type. Route
+        // the name-"object" payload through the process object-root
+        // TypeRef (the same root FromSpec specs inherit); everything else
+        // keeps the documented SystemError posture.
+        None => {
+            if matches!(&v, ap_obj::value::Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Namespace && o.name == "object")
+            {
+                crate::slots::object_root_type_ref()
+            } else {
+                err_set("SystemError", "_PyType_Lookup: object has no type dict");
+                return std::ptr::null_mut();
+            }
+        }
     };
     match t.lookup(key.as_str()) {
         Some(found) => {

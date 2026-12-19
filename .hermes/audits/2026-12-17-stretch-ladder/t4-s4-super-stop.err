@@ -1,0 +1,17 @@
+Traceback (most recent call last):
+  File "/Volumes/tmp/apwt/sl-470/vendored_stdlib/_collections_abc.py", line 801, in Mapping.get
+    return self[key]
+  File "/Volumes/tmp/apwt/sl-470/vendored_stdlib/os.py", line 35, in _Environ.__getitem__
+    raise KeyError(key) from None
+KeyError: 'APX_SFCDBG'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Volumes/tmp/apwt/sl-470/.scratch/t4gate/t4_ladder.py", line 35, in <module>
+    app = FastAPI()
+  File "/Volumes/tmp/apwt/sl-470/.scratch/t4gate/site-packages/fastapi/applications.py", line 964, in FastAPI.__init__
+    ] = webhooks or routing.APIRouter()
+  File "/Volumes/tmp/apwt/sl-470/.scratch/t4gate/site-packages/fastapi/routing.py", line 2714, in APIRouter.__init__
+    super().__init__(
+RuntimeError: super(): no arguments

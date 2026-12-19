@@ -1,0 +1,9 @@
+T BufSlot
+P1 (0, 8, 1, 0, 1, 'NULL', 'NULL', 'NULL', 'ABCDEFGH', -1, -1)
+P2 (0, 8, 1, 0, 1, 'B', 'set', 'set', 'ABCDEFGH', 8, 1)
+P3 (0, 8, 1, 0, 1, 'NULL', 'set', 'NULL', 'ABCDEFGH', 8, -1)
+P4 True
+P5 1 0
+P6 TypeError: a bytes-like object is required, not 'int'
+P7 (1, 0, 8)
+P8 (5, 5)

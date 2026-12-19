@@ -410,7 +410,11 @@ fn leak_cstr(s: &str) -> *const std::ffi::c_char {
 pub fn mint_layout_pycfunc(
     name: &str,
     flags: i32,
-    meth: crate::ffi_types::PyCFunctionRaw,
+    // gh #475 (pydantic_diff X9 row): CPython 3.14's PyCFunction_NewEx /
+    // PyCMethod_New BUILD the method object even with a NULL ml_meth (it
+    // faults only at CALL time); the def is copied into a leaked
+    // runtime-owned RawMethodDef, so Option mirrors the ABI field exactly.
+    meth: Option<crate::ffi_types::PyCFunctionRaw>,
     self_: *mut c_void,
     meth_index: usize,
 ) -> *mut c_void {
@@ -419,7 +423,7 @@ pub fn mint_layout_pycfunc(
     // assigns; free(NULL) is a defined no-op).
     let def: &'static mut RawMethodDef = Box::leak(Box::new(RawMethodDef {
         ml_name: leak_cstr(name),
-        ml_meth: Some(meth),
+        ml_meth: meth,
         ml_flags: flags,
         _pad: 0,
         ml_doc: std::ptr::null(),
@@ -655,7 +659,7 @@ pub fn mint_pycfunc_block_for(module: &str, name: &str) -> CeHandle {
     let block = mint_layout_pycfunc(
         name,
         1, /* METH_VARARGS */
-        foreign_fn_noop,
+        Some(foreign_fn_noop),
         donor,
         usize::MAX,
     );
@@ -846,6 +850,34 @@ pub fn is_pystr_block(h: CeHandle) -> bool {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .contains(&(h as usize))
+}
+
+/// gh #474/#478/#479: the layout-BLOCK face gate — TRUE when `h` is NOT a
+/// CeObject (its +0x10 region carries a plain CPython head word, not the
+/// PayloadSlot RwLock). Every payload borrow in the export layer must sit
+/// behind this gate: borrowing a block's head words as an RwLock either
+/// parks the worker forever (contended queue on a garbage state word) or
+/// corrupts the block on unlock (the measured SIGSEGV inside
+/// std rwlock::unlock_queue). Mirrors the bump_refcnt/ce_xdecrec no-op
+/// population exactly (state.rs).
+pub fn is_non_ce_layout_block(h: CeHandle) -> bool {
+    is_pystr_block(h)
+        || is_pymodule_block(h)
+        || is_pyfunc_block(h)
+        || is_funcrec_block(h)
+        || is_pytuple_block(h)
+        || is_pylist_block(h)
+        || is_pydict_block(h)
+        // gh #435: the R42 PyCapsule block face was the one block population
+        // the #474/#478/#479 sweep missed — its +0x10 word is the capsule
+        // `pointer` SLOT, and the capsule_state block route borrowed it as a
+        // PayloadSlot RwLock (futex wedge, ubuntu-only because the glibc
+        // FutexRwLock parks on the aliased pointer where the darwin
+        // FutexCodeWord path happened to acquire). Admitting it here routes
+        // every block-aware consumer (dict_of/list_of gates, bump/decref
+        // no-op population) through the same posture as the sibling faces.
+        || crate::exports_capsule::is_pycapsule_block(h)
+        || crate::state::is_heaptype_block(h)
 }
 
 /// The byte length of a str block's inline data (exact, not NUL-scanned).
@@ -3035,11 +3067,52 @@ pub fn seed_fromspec_getattro(block: CeHandle, getattr: crate::ffi_types::PyCFun
         return;
     }
     // SAFETY: block is the live minted allocation (BLOCK_BYTES + 64 covers
-    // +0x90); single unaligned word store at the documented slot offset.
+    // +0x90); single unaligned word store at the documented tp_getattro offset.
     unsafe {
         std::ptr::write_unaligned(
             (block as usize + 0x90) as *mut u64,
             getattr as *const () as u64,
+        );
+    }
+}
+
+/// --- leaf slice-A (gh #439 residual) --- PyTypeObject tp_as_buffer offset
+/// (CPython 3.14 arm64, offsetof-probed live: tp_as_buffer@0xa0; the
+/// PyBufferProcs suite is {bf_getbuffer@0, bf_releasebuffer@8}).
+pub const TP_AS_BUFFER: usize = 0xa0;
+
+/// Seed the tp_as_buffer@0xa0 word of a FromSpec heaptype BLOCK with a
+/// persistent PyBufferProcs suite carrying the spec's bf slot fns
+/// (CPython's FromSpec contract: the declared slots land in the type's
+/// tp_as_buffer). A foreign C walk of the block — or CPython's inlined
+/// GetBuffer on a static-type consumer — sees the extension's exporters.
+/// No-op when the spec declared neither slot (the block keeps its zeroed,
+/// ABI-valid "no buffer suite" word).
+///
+/// # Safety
+/// FFI-adjacent: `block` must be a live minted FromSpec heaptype block;
+/// the stores are in-bounds word writes at documented offsets, and the
+/// suite is a leaked (process-lifetime) allocation.
+pub fn seed_fromspec_buffer(
+    block: CeHandle,
+    get: Option<crate::exports_buffer::GetBufferProc>,
+    rel: Option<crate::exports_buffer::ReleaseBufferProc>,
+) {
+    if (block as usize) < 0x1000 || (get.is_none() && rel.is_none()) {
+        return;
+    }
+    // The suite: 2 words, leaked to process lifetime (the ce model never
+    // frees minted type blocks, so the suite outruns every consumer).
+    let suite: &'static mut [u64; 2] = Box::leak(Box::new([
+        get.map(|f| f as *const () as u64).unwrap_or(0),
+        rel.map(|f| f as *const () as u64).unwrap_or(0),
+    ]));
+    // SAFETY: block covers TP_AS_BUFFER (BLOCK_BYTES + pad); single
+    // unaligned word store at the documented tp_as_buffer offset.
+    unsafe {
+        std::ptr::write_unaligned(
+            (block as usize + TP_AS_BUFFER) as *mut u64,
+            suite.as_ptr() as u64,
         );
     }
 }

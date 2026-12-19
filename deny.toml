@@ -89,4 +89,10 @@ ignore = [
     "RUSTSEC-2026-0639", "RUSTSEC-2026-0640", "RUSTSEC-2026-0641",
     "RUSTSEC-2026-0642", "RUSTSEC-2026-0643", "RUSTSEC-2026-0646",
     "RUSTSEC-2026-0647", "RUSTSEC-2026-0648",
+    # Third wasmtime-47 advisory wave (2026-12, 0691/0692/0693: async-fiber
+    # stack limit, Winch table.* stack-pointer desync, cross-thread GC root
+    # miss) — same pinned-wasmtime inventory posture as the two waves above;
+    # all fire only via wasmtime 47.0.4, upgrades land in the coordinated
+    # wasmtime upgrade leaf (spec 07 EH contract pins ^47).
+    "RUSTSEC-2026-0691", "RUSTSEC-2026-0692", "RUSTSEC-2026-0693",
 ]

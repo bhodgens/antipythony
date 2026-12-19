@@ -272,7 +272,12 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
                 return Ok(o.name.clone());
             }
             let tmp = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing._GenericAlias");
-            park_generic_alias_repr(&tmp, v, &Value::None);
+            // gh #470: EMPTY-TUPLE key = the "no args" sentinel: the old
+            // None key rendered repr(None) = 'None' -> 'X[None]' (the []
+            // trim below missed it; CPython _type_repr(type) is just
+            // module.qualname). A real `C[None]` subscript keeps its None
+            // arg and renders 'None' through the normal path.
+            park_generic_alias_repr(&tmp, v, &Value::Tuple(Gc::new(Tuple(Vec::new()))));
             let txt = tmp
                 .repr_text
                 .lock()
@@ -283,6 +288,130 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
         }
     }
     ap_obj::ops::repr(v)
+}
+
+/// gh #456 (PEP 585): mint the `types.GenericAlias` for a builtin `type`
+/// subscription (`dict[str, int]`, `type[int]`, …) — CPython semantics:
+/// __args__ FLATTENED (the subscript args are the elements, not the arg
+/// tuple wrapped as one element), Namespace name "GenericAlias" (CPython
+/// type(a).__name__), __parameters__ ALWAYS present (() for concrete
+/// args), and repr `dict[str, int]` (module-qualified origin via
+/// arg_type_repr; builtins stripped). Shared by the Type arm AND the
+/// UserClass arm for the builtin `type` ROOT (classes are UserClass-kind
+/// in this engine). typing.Dict and the _GenericAlias placeholders are
+/// untouched.
+pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value {
+    let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "GenericAlias");
+    let args_vec: Vec<Value> = match key {
+        Value::Tuple(tp) => tp.0.clone(),
+        one => vec![one.clone()],
+    };
+    {
+        let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = attrs.set(
+            Value::Str(PyString::new("__origin__")),
+            Value::Obj(o.clone()),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("__args__")),
+            Value::Tuple(Gc::new(Tuple(args_vec.clone()))),
+        );
+        // T1-d: typing._GenericAlias.__getitem__ needs __parameters__
+        // (TypeVar members of __args__) to compute substitutions for
+        // re-subscription (defer.py
+        // (_DeferredListResultListT = list[_DeferredListResultItemT[T]]).
+        let mut tvs: Vec<Value> = Vec::new();
+        let collect_tvs = |v: &Value, tvs: &mut Vec<Value>| {
+            if let Value::Obj(vo) = v {
+                if let Some(Value::Str(flag)) = vo
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .first()
+                    .cloned()
+                {
+                    if flag.as_str() == "__ap_typevar__" {
+                        tvs.push(v.clone());
+                    }
+                }
+            }
+        };
+        for av in &args_vec {
+            collect_tvs(av, &mut tvs);
+        }
+        let _ = attrs.set(
+            Value::Str(PyString::new("__parameters__")),
+            Value::Tuple(Gc::new(Tuple(tvs))),
+        );
+        // gh #459: CPython types.GenericAlias exposes the Unpack member
+        // pair on EVERY alias (generic_alias.c getset list): __unpacked__
+        // False and __typing_unpacked_tuple_args__ None for concrete
+        // aliases. The vendored typing._eval_type GenericAlias arm reads
+        // `t.__unpacked__` unguarded (typing.py:470) — a mint without the
+        // member raised AttributeError('object' object has no attribute
+        // '__unpacked__'), and pydantic's tuple(genexp) consumption chain
+        // (gh #459 wall) hid that raise behind the collectors' silent
+        // truncation, surfacing the bogus "Expected two type arguments
+        // ... got 1". Park both members False/None (oracle byte).
+        let _ = attrs.set(
+            Value::Str(PyString::new("__unpacked__")),
+            Value::Bool(false),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("__typing_unpacked_tuple_args__")),
+            Value::None,
+        );
+    }
+    // CPython GenericAlias.__repr__: `origin[arg, arg]` with _type_repr
+    // (module.qualname, builtins stripped). Empty args -> `list[()]`
+    // (CPython prints the empty tuple form).
+    {
+        let args_txt = args_vec
+            .iter()
+            .map(arg_type_repr)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_default()
+            .join(", ");
+        let inner = if args_vec.is_empty() {
+            "()".to_string()
+        } else {
+            args_txt
+        };
+        // Origin display: builtin interned Types (dict/list/…) strip the
+        // module; a USER-root shape (the builtin `type` here) is bare
+        // "type" in CPython too (arg_type_repr defaults module-less
+        // Type payloads to __main__, which is WRONG for the PEP 585
+        // origin — CPython reprs type[int] as 'type[int]').
+        let origin_txt = match o {
+            oo if oo.kind == ap_obj::ObjKind::Type || oo.kind == ap_obj::ObjKind::UserClass => {
+                let module = {
+                    let attrs = oo.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    match attrs.get(&Value::Str(PyString::new("__module__"))) {
+                        Some(Value::Str(s)) => Some(s.as_str().to_string()),
+                        _ => None,
+                    }
+                }
+                .or_else(|| {
+                    oo.class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|t| match t.dict.get_str("__module__") {
+                            Some(Value::Str(s)) => Some(s.as_str().to_string()),
+                            _ => None,
+                        })
+                });
+                match module {
+                    Some(m) if m != "builtins" => format!("{}.{}", m, oo.name),
+                    _ => oo.name.clone(),
+                }
+            }
+            _ => ap_obj::ops::repr(&Value::Obj(o.clone())).unwrap_or_else(|_| "object".to_string()),
+        };
+        *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(format!("{}[{}]", origin_txt, inner));
+    }
+    Value::Obj(ga)
 }
 
 /// obj[key] read.
@@ -657,16 +786,26 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
         // T1-d: re-subscription of a _GenericAlias alias (list[T][int]) —
         // substitute __parameters__ with the new args (v0 identity sub).
         (Value::Obj(o), _k)
-            if o.kind == ap_obj::ObjKind::Namespace && o.name == "_GenericAlias" =>
+            if o.kind == ap_obj::ObjKind::Namespace
+                && (o.name == "_GenericAlias" || o.name == "GenericAlias") =>
         {
-            let has_params = o
+            // gh #456: PEP 585 aliases ALWAYS carry __parameters__ (empty
+            // when concrete) — only TypeVar-bearing aliases re-substitute;
+            // gate on NON-EMPTY, and keep the source alias's name (the
+            // PEP 585 mint is "GenericAlias", the placeholder legacy is
+            // "_GenericAlias").
+            let params_nonempty = o
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&Value::Str(PyString::new("__parameters__")))
-                .is_some();
-            if has_params {
-                let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
+                .map(|pv| match pv {
+                    Value::Tuple(t) => !t.0.is_empty(),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if params_nonempty {
+                let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, &o.name);
                 {
                     let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     let origin = o
@@ -703,6 +842,28 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                             }
                         }
                     }
+                    // gh #456: the substituted alias reprs like a fresh
+                    // mint (list[T][int] -> `list[int]` in CPython) —
+                    // re-park repr_text from the new args (the source
+                    // alias's parked repr still names the TypeVars).
+                    // Built BEFORE new_args moves into the attrs write.
+                    let substituted_repr = o
+                        .repr_text
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .and_then(|txt| {
+                            txt.find('[').map(|pos| {
+                                let origin = txt[..pos].to_string();
+                                let args_txt = new_args
+                                    .iter()
+                                    .map(arg_type_repr)
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .unwrap_or_default()
+                                    .join(", ");
+                                format!("{}[{}]", origin, args_txt)
+                            })
+                        });
                     let _ = attrs.set(
                         Value::Str(PyString::new("__args__")),
                         Value::Tuple(Gc::new(Tuple(new_args))),
@@ -712,15 +873,21 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                         Value::Str(PyString::new("__parameters__")),
                         Value::Tuple(Gc::new(Tuple(Vec::new()))),
                     );
+                    if let Some(txt) = substituted_repr {
+                        *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
+                    }
                 }
                 return Ok(Value::Obj(ga));
             }
-            // No __parameters__ (fully-substituted alias): v0 inert —
-            // return a fresh alias carrying the same origin/args.
-            let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
+            // No non-empty __parameters__ (fully-substituted / concrete
+            // alias): v0 inert — return a fresh alias carrying the same
+            // origin/args (gh #456: keep the source name and carry
+            // __parameters__ + the parked repr so dict[str,int][int]-style
+            // re-subscription stays CPython-flat in shape).
+            let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, &o.name);
             {
                 let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                for src_key in ["__origin__", "__args__"] {
+                for src_key in ["__origin__", "__args__", "__parameters__"] {
                     if let Some(vv) = o
                         .attrs
                         .lock()
@@ -731,49 +898,25 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                 }
             }
+            // gh #456: carry the source alias's parked repr so the inert
+            // re-subscription product still renders (oracle raises
+            // "not a generic class" here; ours stays v0-inert, but the
+            // GENERIC-OBJECT repr must not leak back).
+            if let Some(txt) = o
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
+            }
             Ok(Value::Obj(ga))
         }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::Type => {
-            let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
-            {
-                let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = attrs.set(
-                    Value::Str(PyString::new("__origin__")),
-                    Value::Obj(o.clone()),
-                );
-                let _ = attrs.set(
-                    Value::Str(PyString::new("__args__")),
-                    Value::Tuple(Gc::new(Tuple(vec![key.clone()]))),
-                );
-                // T1-d: typing._GenericAlias.__getitem__ needs
-                // __parameters__ (TypeVar members of __args__) to compute
-                // substitutions for re-subscription (defer.py
-                // (_DeferredListResultListT = list[_DeferredListResultItemT[T]]).
-                let mut tvs: Vec<Value> = Vec::new();
-                let collect_tvs = |v: &Value, tvs: &mut Vec<Value>| {
-                    if let Value::Obj(vo) = v {
-                        if let Some(Value::Str(flag)) = vo
-                            .slice_parts
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .first()
-                            .cloned()
-                        {
-                            if flag.as_str() == "__ap_typevar__" {
-                                tvs.push(v.clone());
-                            }
-                        }
-                    }
-                };
-                collect_tvs(key, &mut tvs);
-                if !tvs.is_empty() {
-                    let _ = attrs.set(
-                        Value::Str(PyString::new("__parameters__")),
-                        Value::Tuple(Gc::new(Tuple(tvs))),
-                    );
-                }
-            }
-            Ok(Value::Obj(ga))
+            // gh #456 (PEP 585): the builtin `type.__getitem__` mint —
+            // shared helper (the UserClass arm routes the builtin `type`
+            // ROOT through it too).
+            Ok(mint_pep585_alias(o, key))
         }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::UserClass => {
             // 02.03b: metaclass __getitem__ (enum: Color["GREEN"]).
@@ -798,6 +941,23 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 &[obj.clone(), key.clone()],
                             );
                         }
+                    }
+                }
+                // gh #456: the builtin `type` ROOT is a UserClass-kind
+                // value in this engine — CPython type[int] is a real
+                // GenericAlias, not the inert placeholder. Gate on the
+                // ROOT identity (metaclass of `type` is `type` itself)
+                // so a user-defined `class type:` keeps the placeholder.
+                if o.name == "type" {
+                    let meta_is_self = t
+                        .metaclass
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|m| std::ptr::eq(m, &t) || m.name == "type")
+                        .unwrap_or(true);
+                    if meta_is_self {
+                        return Ok(mint_pep585_alias(o, key));
                     }
                 }
                 // T1 (scrapy fix pass): __class_getitem__ (PEP 560) —
@@ -894,6 +1054,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     Key::Other(Value::Tuple(t)) => t.0.clone(),
                     _ => vec![key.clone()],
                 };
+                // gh #467: CPython raises for an empty union subscription
+                // (Union[()] -> "Cannot take a Union of no types.") before
+                // any marker build.
+                if parts.is_empty() {
+                    return Err(raise("TypeError", "Cannot take a Union of no types."));
+                }
                 // Flatten nested unions ((X|Y)|Z -> [X, Y, Z]), CPython
                 // Union-constructor semantics.
                 let mut arms: Vec<Value> = Vec::new();
@@ -914,11 +1080,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                     arms.push(v);
                 }
-                return Ok(crate::interp::make_union_pub(
-                    ap_obj::ObjKind::Namespace,
-                    "_Union",
-                    arms,
-                ));
+                return crate::interp::make_union_pub(ap_obj::ObjKind::Namespace, "_Union", arms);
             }
             let g = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing._GenericAlias");
             *g.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1066,6 +1228,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 other => Ok(other),
             }
         }
+        // gh #483: array subscripts — a[i] → element, a[x:y] → same-kind
+        // array (the array.rs protocol op carries the exact dialects).
+        (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
+            let st = crate::array::arr_state(obj)?;
+            crate::array::arr_getitem(obj, &st, key)
+        }
         // Plan 10 S2: memoryview subscripts — m[i] → element int,
         // m[a:b] → NEW view windowing the same buffer; released views
         // raise the CPython ValueError.
@@ -1104,18 +1272,10 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
                     if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
                         if let Some(interp) = crate::builtins_modules::current_interp() {
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push((gowner, obj.clone(), false));
+                            interp.super_push((gowner, obj.clone(), false));
                             let r =
                                 crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .pop();
+                            interp.super_pop();
                             return r;
                         }
                         return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
@@ -1185,20 +1345,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                             if fo.kind == ap_obj::ObjKind::Function)
                         {
                             if let Some(interp) = crate::builtins_modules::current_interp() {
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push((gowner, obj.clone(), false));
+                                interp.super_push((gowner, obj.clone(), false));
                                 let r = crate::interp::call_value_pub3(
                                     &gf,
                                     &[obj.clone(), key.clone()],
                                 );
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .pop();
+                                interp.super_pop();
                                 return r;
                             }
                             return crate::interp::call_value_pub3(
@@ -1305,20 +1457,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                             // Wave-78: direct ctx push — CID.__getitem__ calls
                             // super().__getitem__ (same as the set/del paths).
                             if let Some(interp) = crate::builtins_modules::current_interp() {
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push((gowner, obj.clone(), false));
+                                interp.super_push((gowner, obj.clone(), false));
                                 let r = crate::interp::call_value_pub3(
                                     &gf,
                                     &[obj.clone(), key.clone()],
                                 );
-                                interp
-                                    .super_stack
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .pop();
+                                interp.super_pop();
                                 return r;
                             }
                             return crate::interp::call_value_pub3(
@@ -1348,20 +1492,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                         if let Some(interp) =
                                             crate::builtins_modules::current_interp()
                                         {
-                                            interp
-                                                .super_stack
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner())
-                                                .push((mowner, obj.clone(), false));
+                                            interp.super_push((mowner, obj.clone(), false));
                                             let r = crate::interp::call_value_pub3(
                                                 &mf,
                                                 &[obj.clone(), key.clone()],
                                             );
-                                            interp
-                                                .super_stack
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner())
-                                                .pop();
+                                            interp.super_pop();
                                             return r;
                                         }
                                         return crate::interp::call_value_pub3(
@@ -1386,18 +1522,10 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
                     if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
                         if let Some(interp) = crate::builtins_modules::current_interp() {
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push((gowner, obj.clone(), false));
+                            interp.super_push((gowner, obj.clone(), false));
                             let r =
                                 crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
-                            interp
-                                .super_stack
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .pop();
+                            interp.super_pop();
                             return r;
                         }
                         return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
@@ -1484,6 +1612,12 @@ fn normalize_index(i: i64, len: i64) -> Option<i64> {
 /// obj[key] = v store.
 pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
     match obj {
+        // gh #483: array item/slice assignment (array.rs ops; CPython
+        // coercion + dialects).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
+            let st = crate::array::arr_state(obj)?;
+            crate::array::arr_setitem(obj, &st, key, &v)
+        }
         // Plan 10 S2: memoryview item assignment — read-only views raise
         // the CPython TypeError; writable views are v0-rejected.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
@@ -1496,6 +1630,18 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
             }
             if st.readonly {
                 return Err(raise("TypeError", "cannot modify read-only memory"));
+            }
+            // --- sl-460 (gh #460) --- N-D slot-export views: multi-index
+            // assignment through the stride face (the method dispatch
+            // owns the write-back; payload views keep the v0 reject).
+            if st.ndim > 1 && !st.shape.is_empty() {
+                let r = crate::buffers::call_memoryview_method(
+                    "__setitem__",
+                    &[obj.clone(), key.clone(), v.clone()],
+                    &[],
+                )
+                .ok_or_else(|| raise("BufferError", "memoryview: setitem failed (v0)"))?;
+                return r.map(|_| ());
             }
             let _ = (key, v);
             Err(raise(
@@ -1740,11 +1886,7 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                     // contention, leaving it for the next nested call to
                     // steal. Direct push + builtin_super's skip-sentinel
                     // makes the ctx visible to super() inside __setitem__.
-                    interp
-                        .super_stack
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push((owner, obj.clone(), false));
+                    interp.super_push((owner, obj.clone(), false));
                     let r = crate::interp::call_value(
                         &interp,
                         &caller,
@@ -1758,11 +1900,7 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                     // super() chain running while a dict-subclass
                     // __setitem__ override dispatches (EnumDict pattern).
                     // One push pairs with exactly one pop.
-                    interp
-                        .super_stack
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .pop();
+                    interp.super_pop();
                     return r.map(|_| ());
                 }
                 if crate::classes::is_dict_derived(&t) {
@@ -1817,6 +1955,11 @@ impl<T> Tap for T {}
 /// del obj[key].
 pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
     match obj {
+        // gh #483: array item/slice deletion (array.rs op).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
+            let st = crate::array::arr_state(obj)?;
+            crate::array::arr_delitem(obj, &st, key)
+        }
         Value::List(l) => {
             let k = subscript_key(key)?;
             let i = match k {
@@ -1932,18 +2075,10 @@ pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
                 if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
                     eprintln!("SUPER-DELSTAGE owner={}", owner.name);
                 }
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((owner, obj.clone(), false));
+                interp.super_push((owner, obj.clone(), false));
                 let r =
                     crate::interp::call_value_pub(&interp, &f, &[obj.clone(), key.clone()], &[]);
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pop();
+                interp.super_pop();
                 return r.map(|_| ());
             }
             {
@@ -2346,17 +2481,12 @@ pub fn call_method(
                                         if let Some(interp) =
                                             crate::builtins_modules::current_interp()
                                         {
-                                            interp
-                                                .super_stack
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner())
-                                                .push((mowner, objv.clone(), false));
+                                            // gh #497 API: thread-scoped super
+                                            // state (the old interpreter-global
+                                            // .super_stack Mutex field is gone).
+                                            interp.super_push((mowner, objv.clone(), false));
                                             let r = call();
-                                            interp
-                                                .super_stack
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner())
-                                                .pop();
+                                            interp.super_pop();
                                             Some(r)
                                         } else {
                                             Some(call())
@@ -3444,6 +3574,20 @@ pub fn call_method(
                 None => Some(Err(raise("KeyError", "popitem(): dictionary is empty"))),
             }
         }
+        // gh #497 (T4 residual face): dict-SUBCLASS instances bind the
+        // surface `copy` onto their backing dict (interp attr route), but
+        // call_method had no (Dict, "copy") arm — the bind list admitted
+        // the name, the dispatch fell through, and the callee resolved to
+        // None: opentelemetry Context.copy() died with "'NoneType' object
+        // is not callable" inside fastapi's NativeTelemetry.__call__.
+        // CPython dict.copy returns a PLAIN shallow copy (subclass ignored).
+        (Value::Dict(d), "copy") => {
+            let nd = ap_obj::dict::PyDict::new();
+            d.foreach(|k, v| {
+                let _ = nd.set(k.clone(), v.clone());
+            });
+            Some(Ok(Value::Dict(nd)))
+        }
         (Value::Set(s), "clear") => {
             for it in s.iter().collect::<Vec<_>>() {
                 let _ = s.pop_discard(&it);
@@ -3649,17 +3793,11 @@ pub fn call_method(
                 crate::interp::call_value_pub3(mf, &[objv.clone(), k.clone()])
             };
             if let Some(interp) = crate::builtins_modules::current_interp() {
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((mowner, objv.clone(), false));
+                // gh #497 API: thread-scoped super state (the old
+                // interpreter-global .super_stack Mutex field is gone).
+                interp.super_push((mowner, objv.clone(), false));
                 let r = call(&mf);
-                interp
-                    .super_stack
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pop();
+                interp.super_pop();
             Some(r)
             } else {
                 Some(call(&mf))

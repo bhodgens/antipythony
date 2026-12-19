@@ -132,6 +132,15 @@ pub struct PyObject {
     /// reference cycles (the payload must NOT hold a strong Gc back to this
     /// object; Weak handles are the contract). None on every other object.
     pub native_state: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
+    /// gh #470: VALUE-side mirror of the class's live __name__ slot
+    /// (post-mint `C.__name__ = s`). Every face that reads `PyObject::name`
+    /// for a CLASS (repr, union arm_repr, type(x).__name__) must go through
+    /// eff_name() so the slot wins; the mint-time `name` field stays as the
+    /// Gc-immutability anchor. None on every non-class object and on every
+    /// never-renamed class.
+    pub name_slot: std::sync::RwLock<Option<String>>,
+    /// gh #470: __qualname__ slot mirror (repr/instance-repr face).
+    pub qualname_slot: std::sync::RwLock<Option<String>>,
 }
 
 impl Drop for PyObject {
@@ -181,6 +190,10 @@ impl PyObject {
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
             native_state: Mutex::new(None),
+            // gh #470: class identity slot mirrors (None until a
+            // post-mint __name__/__qualname__ write).
+            name_slot: std::sync::RwLock::new(None),
+            qualname_slot: std::sync::RwLock::new(None),
         });
         crate::gc_gate::gc_register_pub(&Value::Obj(o.clone()));
         o
@@ -240,6 +253,10 @@ impl PyObject {
             type_ref: RwLock::new(None),
             kind_override: std::sync::atomic::AtomicU8::new(0),
             native_state: Mutex::new(None),
+            // gh #470: class identity slot mirrors (None until a
+            // post-mint __name__/__qualname__ write).
+            name_slot: std::sync::RwLock::new(None),
+            qualname_slot: std::sync::RwLock::new(None),
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
         });
@@ -331,6 +348,10 @@ impl PyObject {
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
             native_state: Mutex::new(None),
+            // gh #470: class identity slot mirrors (None until a
+            // post-mint __name__/__qualname__ write).
+            name_slot: std::sync::RwLock::new(None),
+            qualname_slot: std::sync::RwLock::new(None),
         });
         crate::gc_gate::gc_register_pub(&Value::Obj(o.clone()));
         o
@@ -428,6 +449,21 @@ impl PyObject {
             ObjKind::NamedTuple => self.name.clone(),
             ObjKind::UserInstance => self.name.clone(),
             ObjKind::Descriptor => self.name.clone(),
+            // gh #457 (T4 wall): live dict views and deque are Opaque
+            // shells — CPython reports their REAL type names (type(d.keys())
+            // .__name__ == "dict_keys", type(deque()).__name__ == "deque").
+            // The generic Opaque fallthrough flattened them to "object",
+            // poisoning every "'{}' object is not iterable"-style error text
+            // AND the type() face (the builtin_tuple/iterable_of fallthroughs
+            // read this same name).
+            ObjKind::Opaque
+                if matches!(
+                    self.name.as_str(),
+                    "dict_keys" | "dict_values" | "dict_items" | "deque" | "array.array"
+                ) =>
+            {
+                self.name.clone()
+            }
             ObjKind::Opaque if self.name == "JSONDecoder" || self.name == "JSONEncoder" => {
                 // gh #382 residual 1 (fix-stdlib-sweep2 ruling): json's
                 // _default_decoder/_default_encoder are INSTANCES of the C
@@ -482,12 +518,51 @@ impl PyObject {
     /// CPython's type.__repr__/object.__repr__ display name: `module.name`
     /// with the `builtins` qualifier DROPPED (repr(int) is <class 'int'>)
     /// and `__main__` KEPT (repr(C) in a script is <class '__main__.C'>).
+    /// gh #470: the TAIL is the live __qualname__ face (CPython type_repr
+    /// reads ht_qualname; a post-mint `C.__qualname__ = s` moves repr, a
+    /// `C.__name__ = s` write does NOT — 3.14 oracle Q2/R2/R3).
     fn class_display_name(&self) -> String {
+        let tail = self.class_repr_tail_pub();
         match self.class_module_name() {
-            Some(m) if m == "builtins" => self.name.clone(),
-            Some(m) => format!("{}.{}", m, self.name),
-            None => format!("{}.{}", crate::MODULE_NAME, self.name),
+            Some(m) if m == "builtins" => tail,
+            Some(m) => format!("{}.{}", m, tail),
+            None => format!("{}.{}", crate::MODULE_NAME, tail),
         }
+    }
+
+    /// gh #470: the repr tail for a class/instance receiver: payload
+    /// __qualname__ (with the post-mint slot winning) when a payload
+    /// exists; else the value-side slot mirror; else the mint-time name.
+    /// Also closes the nested-class gap (repr(Outer.Inner) is
+    /// `<class '__main__.Outer.Inner'>`, the dotted qualname — the old
+    /// self.name path rendered the bare tail).
+    pub fn class_repr_tail_pub(&self) -> String {
+        let payload = match self.kind {
+            ObjKind::UserInstance => self
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade()),
+            ObjKind::UserClass => self
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        };
+        if let Some(t) = payload {
+            return t.eff_qualname();
+        }
+        if matches!(self.kind, ObjKind::UserClass | ObjKind::Type) {
+            if let Some(q) = &*self.qualname_slot.read().unwrap_or_else(|p| p.into_inner()) {
+                return q.clone();
+            }
+            if let Some(n) = &*self.name_slot.read().unwrap_or_else(|p| p.into_inner()) {
+                return n.clone();
+            }
+        }
+        self.name.clone()
     }
 
     /// Public wrapper for ap-run's default_instance_repr (gh #422): the
@@ -495,6 +570,48 @@ impl PyObject {
     /// module-qualified default forms this module's fmt_repr answers.
     pub fn class_display_name_pub(&self) -> String {
         self.class_display_name()
+    }
+
+    /// gh #470: live `__name__` for a CLASS value: the post-mint slot wins
+    /// over the mint-time name field (which Gc immutability freezes).
+    /// Non-class objects and never-renamed classes answer `name`.
+    pub fn eff_name(&self) -> String {
+        if matches!(self.kind, ObjKind::UserClass | ObjKind::Type) {
+            let g = self.name_slot.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(s) = &*g {
+                return s.clone();
+            }
+        }
+        self.name.clone()
+    }
+
+    /// gh #470: live `__qualname__` tail (repr/instance-repr face). Falls
+    /// back to the __name__ slot then the mint-time name (CPython: a class
+    /// never renamed has qualname == name for the top-level case; the
+    /// mint-time dotted qualname lives on the TypeObject payload, mirrored
+    /// here by qualname_slot writes only).
+    pub fn eff_qualname(&self) -> String {
+        if matches!(self.kind, ObjKind::UserClass | ObjKind::Type) {
+            let g = self.qualname_slot.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(q) = &*g {
+                return q.clone();
+            }
+        }
+        self.name.clone()
+    }
+
+    /// gh #470: type.__setattr__ slot write on the class VALUE mirror.
+    /// `is_name` selects __name__ (identity face) else __qualname__
+    /// (repr face).
+    pub fn set_name_slot(&self, s: &str, is_name: bool) {
+        if is_name {
+            *self.name_slot.write().unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
+        } else {
+            *self
+                .qualname_slot
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
+        }
     }
 
     /// Public wrapper for the generator mint (gh #426): the generator
@@ -532,6 +649,13 @@ impl PyObject {
         // (ast.walk's deque.popleft-heavy BFS at 6401 nodes/walk spent
         // seconds in repr rendering alone). Lazy keeps repr() semantics
         // identical while mutations become O(1)-ish.
+        if self.kind == ObjKind::Opaque && self.name == "array.array" {
+            // gh #483: array renders from the live buffer (same lazy
+            // posture as deque; repr(array('i',[1,2])) == "array('i', [1, 2])").
+            if let Some((tc, isz, data)) = crate::dict::array_view(self) {
+                return crate::dict::array_repr_text(tc, data.as_ref(), isz);
+            }
+        }
         if self.kind == ObjKind::Opaque && self.name == "deque" {
             let items = self
                 .attrs

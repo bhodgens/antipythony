@@ -1697,7 +1697,24 @@ pub unsafe extern "C" fn PyMapping_Keys(mp: PyObjPtr) -> PyObjPtr {
     // SAFETY: h is non-null (checked above) and a live minted handle or block
     // face — a foreign block's payload word read as an RwLock could only
     // mis-classify (never a Dict match); borrow is short (serialization protocol).
-    let is_dict = unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::Dict(_))) };
+    // gh #478: the PyDict_New mint is the DICT-BLOCK face (ma_used@0x10, NOT
+    // a PayloadSlot) — the raw borrow below parked forever in
+    // lock_contended on that head word (the measured PyMapping_Keys HANG).
+    // dict_of is the block-aware gate (routes is_pydict_block through the
+    // co-allocated CeObject payload).
+    if crate::exports_containers::dict_of_pub(h).is_some() {
+        // SAFETY: forwarding to the container band's owner with the same
+        // handle; it re-validates the payload itself.
+        return unsafe { crate::exports_containers::PyDict_Keys(mp) };
+    }
+    // gh #478: any other layout-BLOCK face (str/list/tuple/module/...) is
+    // not a CePayload::Dict — skip the raw borrow (head word != RwLock) and
+    // ride the generic .keys() attr route below, whose value_of/to_value is
+    // already block-aware (CPython answers AttributeError through it).
+    // SAFETY: h is non-null (checked above) and a live minted CeObject (not
+    // a block face — gated); short read borrow (serialization protocol).
+    let is_dict = !crate::exports_pyfunc::is_non_ce_layout_block(h)
+        && unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::Dict(_))) };
     if is_dict {
         // SAFETY: forwarding to the container band's owner with the same
         // handle; it re-validates the payload itself.
@@ -2262,9 +2279,42 @@ pub unsafe extern "C" fn PySequence_DelItem(o: PyObjPtr, i: isize) -> c_int {
     // del route works on a runtime Value CLONE — the handle's CePayload::
     // List would not see the deletion; the containers band's sync model).
     let h = o as CeHandle;
+    // gh #479: the PyList_New mint is the LIST-BLOCK face (registry-cell
+    // items; +0x10 is ob_size, NOT a PayloadSlot) — the raw borrow_mut below
+    // corrupted the block's head words (measured SIGSEGV inside std rwlock
+    // unlock_queue, the gh #420 list-block family). Route through the
+    // block-aware faces.
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        let Some(mut items) = (unsafe { crate::exports_pyfunc::pylist_block_items(h) }) else {
+            err_set(
+                "SystemError",
+                "PySequence_DelItem: list block has no items cell",
+            );
+            return -1;
+        };
+        let idx = if i < 0 { items.len() as isize + i } else { i };
+        if idx >= 0 && (idx as usize) < items.len() {
+            items.remove(idx as usize);
+            // SAFETY: h passed is_pylist_block (registry cell + ob_size word
+            // live inside the mint's pinned 0x40-byte block).
+            unsafe {
+                crate::exports_pyfunc::pylist_block_replace(
+                    h,
+                    items.iter().map(|x| *x as usize).collect(),
+                );
+                std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, items.len() as u64);
+            }
+            return 0;
+        }
+        err_set("IndexError", "list assignment index out of range");
+        return -1;
+    }
     let is_list = !h.is_null()
-        // SAFETY: h null-checked in the && chain; short read borrow (serialization
-        // protocol) and a foreign block face can only mis-answer non-List.
+        && !crate::exports_pyfunc::is_non_ce_layout_block(h)
+        // SAFETY: h null-checked in the && chain, block faces gated out;
+        // short read borrow (serialization protocol) and a foreign block
+        // face can only mis-answer non-List.
         && unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::List(_))) };
     if is_list {
         // SAFETY: h is non-null (checked above); the borrow_mut is short.

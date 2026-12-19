@@ -1209,6 +1209,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("_abc", crate::abc_mod::build_abc),
         ("base64", build_base64),
         ("binascii", build_binascii),
+        // gh #483 (T4 S5): the native array module face (anyio/_backends/
+        // _asyncio.py imports it at module scope; S-05-19 cext family).
+        ("array", crate::array::build_array),
         // gh #495 (T4 S5): native fcntl band. The anyio BlockingPortal
         // (start_blocking_portal) runs an asyncio loop in a worker thread;
         // the loop's self-pipe wakeup rides socketpair()'s _nb() ->
@@ -6315,15 +6318,38 @@ pub fn call_itertools(name: &str, args: &[Value], kwargs: &[(String, Value)]) ->
                                 "islice expected at least 2 arguments, got 0",
                             ));
                         }
-                        2 => (0, Some(as_int_i64(&args[1])?), 1),
+                        2 => (
+                            0,
+                            match args.get(1) {
+                                Some(Value::None) => None,
+                                Some(v) => Some(as_int_i64(v)?),
+                                None => None,
+                            },
+                            1,
+                        ),
                         _ => (
-                            as_int_i64(&args[1])?,
+                            match args.get(1) {
+                                // gh #468 T3 follow: CPython islice accepts
+                                // None for start AND stop (islice(it, None,
+                                // N) == islice(it, 0, N) — rich's
+                                // render_lines crop). The old arm died
+                                // "TypeError: 'NoneType' object cannot be
+                                // interpreted as an integer".
+                                Some(Value::None) | None => 0,
+                                Some(v) => as_int_i64(v)?,
+                            },
                             match args.get(2) {
                                 Some(Value::None) => None,
                                 Some(v) => Some(as_int_i64(v)?),
                                 None => None,
                             },
-                            args.get(3).map(as_int_i64).transpose()?.unwrap_or(1),
+                            match args.get(3) {
+                                // CPython islice(it, s, e, None): a
+                                // present-but-None step is step=1 (only a
+                                // ZERO/negative step errors).
+                                None | Some(Value::None) => 1,
+                                Some(v) => as_int_i64(v)?,
+                            },
                         ),
                     };
                     if step < 1 {
@@ -10277,12 +10303,27 @@ fn collections_namedtuple(
     // property descriptor whose fget is a native marker carrying the
     // field name; the instance read path (NamedTuple attr surface)
     // handles instance traffic, this covers C.field reads.
-    for f in &fields {
+    // gh #469(a): CPython mints _tuplegetter (a READ-ONLY data
+    // descriptor: __get__ present, no __set__/__delete__), NOT a plain
+    // property — `p.x = 5` on a namedtuple instance dies with
+    // AttributeError "can't set attribute" (3.14 oracle). The
+    // descr_kind "tuplegetter" rides the same fget-call read arm as
+    // property (descr_get), rejects in descr_set/descr_delete with the
+    // byte-exact texts, and reports __class__ as _tuplegetter. Riding
+    // the #468 MRO-first descr order (entry lookup unchanged), the
+    // proptype 31/0 member/property precedence seam is untouched
+    // (that pins only property|member kinds).
+    for (fi, f) in fields.iter().enumerate() {
         let getter = PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_namedtuple_getter__");
         *getter.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![s(f.clone())];
-        let prop = PyObject::new(ap_obj::ObjKind::Descriptor, "property");
-        *prop.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) = Some("property".to_string());
+        let prop = PyObject::new(ap_obj::ObjKind::Descriptor, "_tuplegetter");
+        *prop.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("tuplegetter".to_string());
         *prop.self_value.lock().unwrap_or_else(|p| p.into_inner()) = Some(Value::Obj(getter));
+        let _ = prop.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+            Value::Str(PyString::new("__doc__")),
+            s(format!("Alias for field number {fi}")),
+        );
         let _ = ns.set(s(f.clone()), Value::Obj(prop));
     }
     // __init__: positional + kw into per-field attrs.
@@ -10327,6 +10368,14 @@ fn collections_namedtuple(
                 s("__ap_namedtuple_fields__"),
                 list(fields.iter().map(|f| s(f.clone())).collect()),
             );
+            // gh #469(a): CPython's generated namedtuple class body carries
+            // __slots__ = () — instances have NO dict (field writes die in
+            // the tuplegetter, unknown-name writes with the no-__dict__
+            // dialect; a SUBCLASS of the NT gains the usual type() dict).
+            // The marker is set in the class's OWN dict only, never MRO-
+            // inherited by the read below (t.dict direct), so subclasses
+            // correctly answer has-dict.
+            let _ = t.dict.set(s("__ap_nt_no_dict__"), Value::Bool(true));
             let _ = t.dict.set(s("__tupleclass__"), Value::Bool(true));
             // CPython 3.14: namedtuple classes carry _replace(self, **changes)
             // AND the copy.replace protocol alias __replace__ = _replace (3.14
@@ -11062,6 +11111,45 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                     .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
                 l.clear();
                 Ok(Value::None)
+            }
+            // gh #497 (T4): deque.remove(value) — first matching item,
+            // ValueError miss (CPython text: 'X is not in deque'); the
+            // comparison rides py_eq like deque.index above.
+            "deque.remove" => {
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let target = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "remove() requires exactly one argument"))?;
+                let (items, _) = deque_state(recv)?;
+                let mut hit = None;
+                for (idx, x) in items.iter().enumerate() {
+                    if py_eq(x, target) {
+                        hit = Some(idx);
+                        break;
+                    }
+                }
+                match hit {
+                    Some(idx) => {
+                        let l = deque_items_list(recv)
+                            .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                        l.remove_at(idx);
+                        Ok(Value::None)
+                    }
+                    None => Err(raise("ValueError", "deque.remove(x): x not in deque")),
+                }
+            }
+            "deque.count" => {
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let target = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "count() requires exactly one argument"))?;
+                let (items, _) = deque_state(recv)?;
+                let n = items.iter().filter(|x| py_eq(x, target)).count();
+                Ok(i(n as i64))
             }
             "deque.__iter__" => {
                 let recv = args
@@ -13507,6 +13595,13 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
+        // gh #452: the _readlink_flags row was RE-ADDED by merge 52193da2
+        // after gh #301 removed it — CPython 3.14.7 (darwin AND linux)
+        // posix has no such module attribute (posixmodule.c defines none;
+        // verified against the live oracle), the comment above documents
+        // the removal, and no vendored file reads it. Deleting the row
+        // restores the 256-name oracle surface (fw2_misc posix pin green
+        // against BOTH the recorded bytes and the live reference).
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -14112,6 +14207,13 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
 pub(crate) fn get_or_make_module_cached(name: &str) -> Option<Value> {
     let interp = current_interp()?;
     get_or_make_module(&interp, name)
+}
+
+/// gh #487: cache-ONLY module lookup (never triggers a build — the SN
+/// identity probe runs inside attr-set paths where re-entrant module
+/// materialization could recurse).
+pub(crate) fn module_from_cache(name: &str) -> Option<Value> {
+    module_cache_get(name)
 }
 
 // ===========================================================================
@@ -21775,21 +21877,25 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     let interp = current_interp().ok_or_else(|| {
                         raise("SystemError", "_random method outside an interpreter")
                     })?;
-                    let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-                    let n = st.len();
-                    // builtin_super's zero-arg shape: skip one __plain_fn__
-                    // sentinel when a real method ctx sits beneath.
-                    let ctx = match st.last() {
-                        Some((t, _, _))
-                            if t.name == "__plain_fn__" && t.qualname == "__mcap__" && n >= 2 =>
-                        {
-                            Some(&st[n - 2])
+                    let ctx = interp.with_super_stack(|st| {
+                        let n = st.len();
+                        // builtin_super's zero-arg shape: skip one
+                        // __plain_fn__ sentinel when a real method ctx
+                        // sits beneath. Clone (cheap) inside the borrow.
+                        match st.last() {
+                            Some((t, _, _))
+                                if t.name == "__plain_fn__"
+                                    && t.qualname == "__mcap__"
+                                    && n >= 2 =>
+                            {
+                                Some(st[n - 2].clone())
+                            }
+                            Some(other) => Some(other.clone()),
+                            None => None,
                         }
-                        Some(other) => Some(other),
-                        None => None,
-                    };
+                    });
                     let obj = ctx
-                        .map(|(_, obj, _)| obj.clone())
+                        .map(|(_, obj, _)| obj)
                         .ok_or_else(|| {
                             raise(
                                 "TypeError",
@@ -31490,6 +31596,9 @@ pub fn call_native(
         // A-4 item 1: bytearray method markers ("bytearray.append" etc; the
         // receiver rides args[0], same convention as the deque markers).
         "bytearray" => call_bytearray_method(fname, args, kwargs),
+        // gh #483: array.array bound markers ("array.append" etc; receiver
+        // rides args[0]) — the face dispatch lives in array.rs.
+        "array" => crate::array::call_array(fname, args, kwargs),
         // gh #249 (S2 restore): memoryview bound markers ("memoryview.tobytes"
         // etc; receiver rides args[0]) — the full consumer dispatch in
         // buffers.rs.
@@ -31890,8 +31999,26 @@ pub fn call_native(
         "weakref" => crate::gcsupport::call_weakref(fname, args, kwargs),
         "weakref.finalize" => crate::gcsupport::call_weakref_finalize(args, kwargs),
         // 10.02: registered C-extension modules (PyModule_AddFunctions
-        // route) dispatch through the ap-ce bridge.
-        _ => crate::ce_bridge::call_ce_module_fn(mod_name, fname, args),
+        // route) dispatch through the ap-ce bridge. gh #454 (restore of
+        // e4914d55, lost in fa6093c7 revert collateral): Python kwargs
+        // ride a TRAILING dict positional (the bridge contract; C reads
+        // it via the kwd_dict helper). Scoped like the original landing:
+        // only the pydantic seam rows consume the trailing dict, so
+        // other ce modules keep their current (kwargs-less) shape.
+        _ => {
+            let call_args: Vec<Value> = if mod_name.contains("pydantic") && !kwargs.is_empty() {
+                let mut v2 = args.to_vec();
+                let d = PyDict::new();
+                for (k, val) in kwargs {
+                    let _ = d.set(Value::Str(PyString::new(k.clone())), val.clone());
+                }
+                v2.push(Value::Dict(d));
+                v2
+            } else {
+                args.to_vec()
+            };
+            crate::ce_bridge::call_ce_module_fn(mod_name, fname, &call_args)
+        }
     }
 }
 
@@ -32743,6 +32870,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
             return crate::buffers::memoryview_attr(obj, o, name);
         }
+        // gh #483: the array.array Opaque surface — .typecode/.itemsize
+        // plain values, methods bind as "array.<m>" dotted markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            return crate::array::array_attr(obj, name);
+        }
         // Issue #16: `with select.epoll() as ep:` — special_call consults
         // native_attr for Opaque objects before the type-MRO path, so the
         // context dunders bind as dotted markers here (x86_64-linux-gnu).
@@ -32780,6 +32912,10 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
         // plain values, methods (tobytes/release/cast/...) as bound markers.
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
             return crate::buffers::memoryview_attr(obj, o, name);
+        }
+        // gh #483: array.array Opaque surface (second native_attr site).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            return crate::array::array_attr(obj, name);
         }
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" {
             if matches!(name, "is_file" | "is_dir" | "is_symlink" | "stat") {
@@ -33332,7 +33468,12 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     }
                     let mname = match name {
                         "append" | "appendleft" | "pop" | "popleft" | "extend" | "clear"
-                        | "rotate" | "index" | "__iter__" => {
+                        | "rotate" | "index" | "__iter__"
+                        // gh #497 (T4): anyio's WorkerThread.stop does
+                        // idle_workers.remove(self) — deque.remove was
+                        // missing from the surface AND the dispatch.
+                        | "remove" | "count" =>
+                        {
                             format!("collections.deque.{name}")
                         }
                         _ => return None,
@@ -33554,7 +33695,10 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     .get(&s("<encoding>")),
                 // 02.04: weakref/finalize token surfaces (alive, detach,
                 // __call__ handling rides the call path in interp.rs).
-                "_weakref_token" | "_finalize_token" => match name {
+                // Plan 10 S2 slice 3 (gh #462 restore): __class__ answers the
+                // weakref.ref marker for both token shapes.
+                "_weakref_token" | "_weakref_proxy" | "_finalize_token" => match name {
+                    "__class__" => Some(marker("weakref.ref")),
                     "alive" => Some(Value::Bool(crate::gcsupport::finalize_alive(o))),
                     "detach" | "__call__" => {
                         let mname = format!("weakref.{name}");
@@ -35298,7 +35442,7 @@ pub fn call_builtin_values(
                         };
                         let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
                         let it = crate::interp::iterable_of_public(&keys_v)?;
-                        for k in crate::iter::collect(&it) {
+                        for k in crate::iter::collect_result(&it)? {
                             let getitem =
                                 match crate::builtins::attr_get_pub(&interp, &other, "__getitem__")
                                 {
@@ -38474,6 +38618,9 @@ pub fn call_builtin_values(
                     for k in d.keys() {
                         let _ = d.pop(&k);
                     }
+                    // Plan 10 S2 slice 3: the CLEARED event (key=NULL),
+                    // probed event id 4 — the methods.rs twin route fires.
+                    crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), None, None, 4);
                     return Ok(Value::None);
                 }
                 Err(raise(
@@ -39637,6 +39784,17 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 ));
             }
         }
+        // gh #483: array iterates its DECODED elements (ints/floats/chars).
+        if o.name == "array.array" {
+            if let Ok(st) = crate::array::arr_state(v) {
+                let elems = crate::array::element_values(&st);
+                return Some(crate::iter::PyIterator::new(
+                    crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
+                        elems.into_iter(),
+                    ))),
+                ));
+            }
+        }
         // gh #249: memoryview iterates its window bytes as ints (CPython
         // memoryview.__iter__ over format 'B'); released views raise the
         // ValueError at iter() time.
@@ -39648,9 +39806,16 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             if st.released {
                 return None; // attr gate raises the ValueError before iter
             }
-            let start = st.start.max(0) as usize;
-            let end = (start + st.len.max(0) as usize).min(st.data.len());
-            let ints: Vec<Value> = st.data[start..end].iter().map(|b| i(*b as i64)).collect();
+            // gh #483: a non-byte-format view iterates its DECODED
+            // ELEMENTS (memoryview(A('i',[7,8])) -> 7, 8 — probe11), not
+            // the raw window bytes; byte views keep the per-byte ints.
+            let ints: Vec<Value> = if st.itemsize > 1 {
+                crate::buffers::mv_elements(&st)
+            } else {
+                let start = st.start.max(0) as usize;
+                let end = (start + st.len.max(0) as usize).min(st.data.len());
+                st.data[start..end].iter().map(|b| i(*b as i64)).collect()
+            };
             return Some(crate::iter::PyIterator::new(
                 crate::iter::IterState::Native(Box::new(NativeIterState::Seq(ints.into_iter()))),
             ));
@@ -40023,9 +40188,11 @@ fn call_importlib(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                     if pkg_str.is_empty() {
                         return Err(raise(
                             "TypeError",
-                            "the 'package' argument is required to perform a relative \
-                             import for module"
-                                .to_string(),
+                            format!(
+                                "the 'package' argument is required to perform a relative \
+                                 import for '{}'",
+                                mod_name
+                            ),
                         ));
                     }
                     let mut level = 0usize;
@@ -40037,18 +40204,43 @@ fn call_importlib(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                         }
                     }
                     let tail = mod_name[level..].to_string();
-                    let mut bits: Vec<&str> = pkg_str.rsplit('.').take(level).collect();
-                    bits.reverse();
-                    if bits.len() < level {
+                    // gh #447 W7: CPython _bootstrap._resolve_name is
+                    // `bits = package.rsplit('.', level - 1)`; if fewer than
+                    // `level` parts remain the import is beyond the top-level
+                    // package; otherwise base = bits[0] — level 1 keeps the
+                    // package VERBATIM (only extra dots drop trailing
+                    // components). The old rsplit('.').take(level) kept the
+                    // last `level` components and rejoined them, so every
+                    // multi-component package resolved exactly one dot short
+                    // ('._streams','anyio.abc' -> 'abc._streams').
+                    // Rust str::rsplit has no maxsplit; drop (level - 1)
+                    // trailing components by trimming from the right.
+                    let mut rest = pkg_str.as_str();
+                    let mut drops = level - 1;
+                    while drops > 0 {
+                        match rest.rfind('.') {
+                            Some(pos) => {
+                                rest = &rest[..pos];
+                                drops -= 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    let bits_len = if rest.is_empty() {
+                        0
+                    } else {
+                        rest.matches('.').count() + 1 + (level - 1 - drops)
+                    };
+                    if bits_len < level {
                         return Err(raise(
                             "ImportError",
                             "attempted relative import beyond top-level package".to_string(),
                         ));
                     }
                     mod_name = if tail.is_empty() {
-                        bits.join(".")
+                        rest.to_string()
                     } else {
-                        format!("{}.{}", bits.join("."), tail)
+                        format!("{}.{}", rest, tail)
                     };
                 }
                 let interp =

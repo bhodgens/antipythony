@@ -174,6 +174,40 @@ pub unsafe extern "C" fn PyObject_ClearWeakRefs(_object: PyObjPtr) {
     );
 }
 
+/// PyWeakref_GetObject(ref) — the LEGACY accessor (deprecated 3.13,
+/// still exported on 3.14). --- leaf slice-C (gh #439 residual) --- the
+/// probed 3.14.7 contract (nd.c oracle arm + weakrefobject.c:981):
+/// live weakref -> the referent (BORROWED; the C wrapper INCREFs for the
+/// Python-visible new ref), dead weakref -> Py_None (the immortal
+/// singleton), NULL / non-weakref input -> PyErr_BadInternalCall, i.e.
+/// SystemError `Objects/weakrefobject.c:972: bad argument to internal
+/// function` (line 972 = the function's check site in the 3.14.7 tree —
+/// probed byte-exact, NOT the 1015 ClearWeakRefs row).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyWeakref_GetObject`
+/// must uphold the CPython contract this symbol implements.
+/// reference: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value; the borrowed-ref posture is
+/// documented (callers must not stash it across collections).
+/// Error paths write the thread-local indicator, never panic across the FFI.
+#[no_mangle]
+pub unsafe extern "C" fn PyWeakref_GetObject(reference: PyObjPtr) -> PyObjPtr {
+    crate::weakref_ctx::ensure_installed();
+    let Some(v) = weakref_value(reference as CeHandle) else {
+        err_set(
+            "SystemError",
+            "Objects/weakrefobject.c:972: bad argument to internal function",
+        );
+        return std::ptr::null_mut();
+    };
+    match crate::weakref_ctx::weakref_ref_call(&v) {
+        Some(target) => from_value(&target) as PyObjPtr,
+        None => crate::state::py_none() as PyObjPtr,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The S2-dict-watchers trio
 // ---------------------------------------------------------------------------

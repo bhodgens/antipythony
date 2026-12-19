@@ -85,6 +85,14 @@ fn int_parts(h: CeHandle) -> Option<(bool, num_bigint::BigInt)> {
         if h as usize == crate::state::py_none() as usize {
             return None;
         }
+        // gh #474: layout-BLOCK faces (str/list/dict/tuple/module/funcrec/
+        // pyfunc/heaptype) are NOT CeObjects — their +0x10 word is a plain
+        // CPython head field (length/ob_size/ma_used), never a PayloadSlot.
+        // Borrowing it as an RwLock read the garbage state word and parked
+        // forever in lock_contended (the measured PyLong_Export(str) wedge).
+        if crate::exports_pyfunc::is_non_ce_layout_block(h) {
+            return None;
+        }
         match o.payload.borrow().as_ref() {
             Some(CePayload::Int(i)) => {
                 let neg = i.is_negative();
@@ -127,6 +135,23 @@ fn expect_int(h: CeHandle, api: &str) -> bool {
 unsafe fn type_name_of(h: CeHandle) -> String {
     if h.is_null() {
         return "<null>".to_string();
+    }
+    // gh #474: the error path of expect_int runs on the non-int receiver —
+    // exactly the str-BLOCK shape (mint_layout_str is the from_value face
+    // for runtime strings). Its +0x10 word is the PyASCIIObject length, not
+    // a PayloadSlot; the borrow below would park the worker forever (the
+    // wedge behind the PyLong_Export(str) hang).
+    // gh #474: Py_None mints at the _Py_NoneStruct address — keep the
+    // oracle's NoneType name even though that singleton block face has no
+    // Str/Type payload arm (the pre-fix path hung before reaching here).
+    if h as usize == crate::state::py_none() as usize {
+        return "NoneType".to_string();
+    }
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        return "str".to_string();
+    }
+    if crate::exports_pyfunc::is_non_ce_layout_block(h) {
+        return "object".to_string();
     }
     let o = &*h;
     match o.payload.borrow().as_ref() {

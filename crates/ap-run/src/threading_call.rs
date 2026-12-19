@@ -1000,6 +1000,56 @@ pub fn call_threading_method(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
+    // gh #497: `class WorkerThread(threading.Thread)` (anyio's asyncio
+    // threadpool) — subclass instances carry their native state on the
+    // Opaque("thread") parked by ThreadInit under <thread_obj>; the seeded
+    // base-dict markers bind to the INSTANCE, so unwrap before dispatch.
+    let mut sub: Option<Value> = None;
+    if let Value::Obj(o) = recv {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            let parked = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&s("__ap_thread_obj__"));
+            match parked {
+                Some(t) => sub = Some(t.clone()),
+                None => {
+                    // gh #497: a Thread-derived instance whose ctor never
+                    // ran Thread.__init__ (`class Plain(Thread): pass` —
+                    // the seeded marker __init__ is not a user function,
+                    // instantiate skips it) materializes its native state
+                    // on the FIRST method call, like CPython's bootstrap
+                    // lazily seeding the entry.
+                    let derived = crate::classes::instance_class(interp, o)
+                        .map(|t| {
+                            t.mro
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .any(|m| m.name == "Thread")
+                        })
+                        .unwrap_or(false);
+                    if derived && method != "ThreadInit" {
+                        let _ = thread_init(recv, &[], &[]);
+                        let t = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&s("__ap_thread_obj__"));
+                        sub = t;
+                    }
+                }
+            }
+        }
+    }
+    let recv = sub.as_ref().unwrap_or(recv);
+    // ThreadInit arrives with the SUBCLASS instance as the receiver (the
+    // super scan binds the seeded marker to the subject): build the native
+    // state INTO the instance rather than unwrapping.
+    if method == "ThreadInit" {
+        return Some(thread_init(&recv.clone(), args, kwargs));
+    }
     let r: BResult = match recv {
         Value::Obj(o) => match o.name.as_str() {
             "thread" => thread_method(interp, o, method, args, kwargs),
@@ -1019,6 +1069,107 @@ pub fn call_threading_method(
         _ => None2Err(method),
     };
     Some(r)
+}
+
+/// gh #497: `Thread.__init__(self, group=None, target=None, name=None,
+/// args=(), kwargs=None, *, daemon=None)` invoked from a SUBCLASS ctor
+/// through the seeded base-dict marker (`super().__init__(name=...,
+/// context=...)` in anyio's WorkerThread). Parks the native Opaque
+/// thread value on the instance (<thread_obj>, so every seeded method
+/// routes through the real thread machinery) and the user target under
+/// <user_target>/<user_args>/<user_kwargs> (CPython's base run() executes
+/// it; a subclass `run` override wins over the seeded marker via MRO).
+/// Unknown kwargs (3.14's `context=`) are accepted like the native ctor.
+fn thread_init(inst_v: &Value, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    let inst = inst_v.clone();
+    let rest = args;
+    // Positional: group target name args kwargs — group MUST be None
+    // (same contract as thread_ctor; kwargs= may arrive positionally too).
+    let mut pos = rest.iter();
+    if let Some(g) = pos.next() {
+        if !matches!(g, Value::None) {
+            return Err(raise(
+                "AssertionError",
+                "group argument must be None for now",
+            ));
+        }
+    }
+    let mut target = pos.next().cloned().unwrap_or(Value::None);
+    let pos_name = pos.next().and_then(|v| match v {
+        Value::Str(s2) => Some(s2.as_str().to_string()),
+        _ => None,
+    });
+    let pos_args = pos.next().and_then(|v| match v {
+        Value::Tuple(t) => Some(t.0.clone()),
+        _ => None,
+    });
+    let pos_kwargs = pos.next();
+    target = kw(kwargs, "target").cloned().unwrap_or(target);
+    let name = kw(kwargs, "name")
+        .and_then(|v| match v {
+            Value::Str(s2) => Some(s2.as_str().to_string()),
+            _ => None,
+        })
+        .or(pos_name);
+    let targs = match kw(kwargs, "args") {
+        Some(Value::Tuple(t)) => t.0.clone(),
+        _ => pos_args.unwrap_or_default(),
+    };
+    let mut tkwargs: Vec<(String, Value)> = match pos_kwargs {
+        Some(Value::Dict(d)) => d
+            .items()
+            .into_iter()
+            .filter_map(|(k, v)| match &k {
+                Value::Str(ks) => Some((ks.as_str().to_string(), v.clone())),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    };
+    if let Some(Value::Dict(d)) = kw(kwargs, "kwargs") {
+        for (k, v) in d.items() {
+            if let Value::Str(ks) = &k {
+                tkwargs.push((ks.as_str().to_string(), v.clone()));
+            }
+        }
+    }
+    let daemon = match kw(kwargs, "daemon") {
+        Some(Value::Bool(b)) => *b,
+        _ => false,
+    };
+    let tv = crate::threading::make_thread_value(
+        name,
+        Some(target.clone()),
+        targs.clone(),
+        tkwargs.clone(),
+        daemon,
+        "Thread",
+        None,
+    );
+    if let (Value::Obj(io), Value::Obj(to)) = (&inst, &tv) {
+        attr_set(io, "__ap_thread_obj__", tv.clone());
+        // Back-pointer so the worker bootstrap can dispatch the instance's
+        // (possibly overridden) run() instead of a bare target.
+        attr_set(to, "<inst>", inst.clone());
+        // The Opaque carries its OWN serial at construction; keep the
+        // instance-side mirrors for the seeded getset delegates.
+        let serial = attr_v(to, "<serial>");
+        if let Some(sv) = serial {
+            attr_set(io, "__ap_thread_serial__", sv);
+        }
+        // gh #497: CPython's Thread stores the resolved bootstrap values on
+        // the instance (_name/_daemon/_ident/_native_id; the public faces
+        // are properties). Mirror the PUBLIC names onto the subclass
+        // instance dict so `w.name` / `w.daemon` / `w.ident` read like
+        // CPython without threading a delegation hook into the generic
+        // attribute walk.
+        let resolved_name = attr_v(to, "<name>").unwrap_or(Value::None);
+        attr_set(io, "name", resolved_name);
+        attr_set(io, "daemon", Value::Bool(daemon));
+        attr_set(io, "ident", Value::None);
+        attr_set(io, "native_id", Value::None);
+    }
+    Ok(Value::None)
 }
 
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract

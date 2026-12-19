@@ -1,0 +1,15 @@
+STAGE S0 import pydantic_core
+S0 OK type
+STAGE S1 import pydantic
+S1 OK 2.14.4
+STAGE S2 from pydantic import BaseModel
+STAGE S2-instantiate
+S2 OK user hello 1
+STAGE S3 import httpx
+S3 OK Client
+STAGE S4 build request (offline)
+S4 OK POST http://127.0.0.1:1/v1/chat
+S4B OK 30 bytes
+STAGE S5 import rich + render
+S5 OK 123
+DONE True

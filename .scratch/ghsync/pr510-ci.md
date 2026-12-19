@@ -1,0 +1,6 @@
+First CI pass: 3 reds, all triaged as pre-existing/infra (A/B evidence in the fix commit e-m below), fixed-forward in one commit:
+- **cargo deny** - new wasmtime-47 advisory wave (RUSTSEC-2026-0691/0692/0693) hit the DB after main's last green deny run; added to the existing pinned-wasmtime ignore posture (3rd wave, same treatment as the two above).
+- **fast lints (stdlib-provenance)** - _pydecimal STALE DECLARATION: main fails this exact gate line too (run 49997522659); the gh #425 edit changed bytes without re-declaring. Re-declared sha a0bb9630 via the sanctioned review path; --check now OK 604/159.
+- **rust job (build_ext_gate weakdict)** - first CI *exposure*, not a regression: main's job aborts earlier (gh418), and the campaign's gh418 fix let CI reach this suite. The live-CPython stderr arm embeds the oracle build's own C line token (weakrefobject.c:1015 homebrew vs :1043 setup-python; identical messages otherwise). Fixed by masking exactly that token's digits on both sides; the committed merged pin still byte-locks the engine's emitted line.
+
+Integration 10c GO battery ran on this tip: release 3345p (2 documented pre-existing suites: gh429, gh226_locale), debug clean, ce-s1 battery 33/0/0-red, corpus 245/257 redset = the 12 known, T3 sha-identical, T4 ladder 3/3 byte-exact 200, T5 zero-signal, scrapy graceful rc=1.

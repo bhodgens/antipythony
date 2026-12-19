@@ -39,6 +39,18 @@ pub struct TypeFlags {
     pub builtin_exc: bool,
 }
 
+/// gh #470: the post-mint `__name__`/`__qualname__` type slots (CPython
+/// tp_name / ht_qualname on the heap type). All-None = never renamed.
+/// Every identity read goes through TypeObject::eff_name/eff_qualname,
+/// never the raw mint-time fields, so a metaclass `tp_dict.__name__ = X`
+/// repair lands on EVERY face at once (slot reads, repr, union arms,
+/// isinstance/dict keys derived from them).
+#[derive(Default)]
+pub struct NameSlots {
+    pub name: std::sync::RwLock<Option<String>>,
+    pub qualname: std::sync::RwLock<Option<String>>,
+}
+
 /// The class payload behind a `ObjKind::UserClass` / exception type object.
 pub struct TypeObject {
     /// Simple name (S-03-04 `__name__`).
@@ -76,6 +88,14 @@ pub struct TypeObject {
     /// pattern (Relaxed — ANY observed change invalidates the guarded IC;
     /// no ordering consumer). Seeded 1.
     pub type_version: std::sync::atomic::AtomicU64,
+    /// gh #470: type SLOTS for post-mint `C.__name__ = s` /
+    /// `C.__qualname__ = s` writes (CPython type.__setattr__ special-cases
+    /// these; they are NOT dict entries). All-None default = never renamed
+    /// (the mint-time `name`/`qualname` fields govern); Some = the live slot
+    /// value every identity face must answer (__name__/__qualname__ reads,
+    /// repr, union member arms, pydantic dispatch keys). Written ONLY via
+    /// name_slot_set/qualname_slot_set.
+    pub slots: NameSlots,
     /// 02.05b Risk 4 ("Class-surgery version" domain, audit row 10): bumped
     /// alongside `type_version` when class STRUCTURE changes. In this
     /// runtime bases/MRO are immutable post-creation (C3 computed once at
@@ -122,6 +142,7 @@ impl TypeObject {
             metaclass: std::sync::RwLock::new(metaclass),
             class_value: std::sync::RwLock::new(None),
             type_version: std::sync::atomic::AtomicU64::new(1),
+            slots: NameSlots::default(),
             surgery_version: std::sync::atomic::AtomicU64::new(1),
         });
         // The class's OWN mro starts with itself (S-03-15): splice after
@@ -129,6 +150,51 @@ impl TypeObject {
         mro.insert(0, rc.clone());
         *rc.mro.lock().unwrap() = mro;
         Ok(rc)
+    }
+
+    /// gh #470: the live `__name__` slot (CPython tp_name for the identity
+    /// face): post-mint `C.__name__ = s` wins over the mint-time field.
+    pub fn eff_name(&self) -> String {
+        self.slots
+            .name
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.name.clone())
+    }
+
+    /// gh #470: the live `__qualname__` slot (CPython ht_qualname — the
+    /// face repr(type) and the instance repr derive from).
+    pub fn eff_qualname(&self) -> String {
+        self.slots
+            .qualname
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.qualname.clone())
+    }
+
+    /// gh #470: the live repr face: CPython's `<class 'module.X'>` and the
+    /// default instance repr derive from ht_qualname (eff_qualname above).
+    /// A __name__-only write must NOT move this face (3.14 oracle Q2:
+    /// name='DNew', repr still '<class '__main__.D'>').
+
+    /// gh #470: type.__setattr__ slot write for `C.__name__` /
+    /// `C.__qualname__` (CPython special-cases these as SLOTS, not dict
+    /// entries). `is_name` selects __name__ (identity face: type(x).__name__,
+    /// pydantic dispatch keys), else __qualname__ (repr/instance-repr face).
+    /// The two slots are INDEPENDENTLY live (3.14 oracle: renaming one
+    /// never moves the other's face).
+    pub fn set_name_slot(&self, s: &str, is_name: bool) {
+        if is_name {
+            *self.slots.name.write().unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
+        } else {
+            *self
+                .slots
+                .qualname
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(s.to_string());
+        }
     }
 
     /// First class in the MRO whose dict contains `name` (S-03-09 scan).

@@ -31,13 +31,30 @@ static PyObject *apx_Lease_New(void *dtor) {
     static char apx_lease_payload[16];
     return PyCapsule_New((void *)apx_lease_payload, "leased", dtor);
 }
+/* gh #480: the one object-pointer spelling for the three immortal
+ * singleton symbols, valid on both arms: CPython derefs the struct
+ * global (& gives the object). */
+#define APX_NONE_OBJ ((PyObject *)&_Py_NoneStruct)
+#define APX_TRUE_OBJ ((PyObject *)&_Py_TrueStruct)
+#define APX_FALSE_OBJ ((PyObject *)&_Py_FalseStruct)
 #else
 /* The antipythony build: declare the unprefixed faces we probe. Data
  * cells are extern (flat-namespace resolution against the exporter). */
 extern apx_PyObject *PyMemoryView_Type;
-extern apx_PyObject *_Py_NoneStruct;
-extern apx_PyObject *_Py_TrueStruct;
-extern apx_PyObject *_Py_FalseStruct;
+/* gh #480: _Py_NoneStruct/_Py_TrueStruct/_Py_FalseStruct are NOT pointer
+ * cells any more — T5-RELSGV exported them as INLINE CeObject statics (the
+ * CPython ABI contract: the symbol address IS the object, so
+ * py_none() == &sym holds exactly as Py_None == &_Py_NoneStruct holds on
+ * CPython). Declare them as byte-array symbols so the bare symbol name is
+ * the object pointer on this arm; reading the old `PyObject *` cell value
+ * yielded the refcnt word and broke the identity rows (stable=0/
+ * none-is-macro=0). */
+extern char _Py_NoneStruct[1];
+extern char _Py_TrueStruct[1];
+extern char _Py_FalseStruct[1];
+#define APX_NONE_OBJ ((PyObject *)(void *)_Py_NoneStruct)
+#define APX_TRUE_OBJ ((PyObject *)(void *)_Py_TrueStruct)
+#define APX_FALSE_OBJ ((PyObject *)(void *)_Py_FalseStruct)
 extern apx_PyObject *_Py_NotImplementedStruct;
 extern apx_PyObject *_Py_EllipsisObject;
 extern apx_PyObject *_PyWeakref_RefType;

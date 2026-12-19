@@ -132,4 +132,21 @@ pub fn install() {
     ap_obj::str_repr::set_bytes_like_hook(bytes_like_dispatch);
     ap_obj::str_repr::set_ascii_repr_hook(ascii_repr_dispatch);
     ap_obj::str_repr::set_index_hook(index_dispatch);
+    ap_obj::str_repr::set_str_hook(str_dispatch);
+}
+
+/// gh #446: %s on a user-class value — CPython formats via str(x) (the
+/// class MRO's __str__, falling back to __repr__). Only Obj payloads with a
+/// real class face route here; everything else answers Ok(None) and keeps
+/// the value-layer to_str (repr-stash) route the gh #429 pins recorded.
+fn str_dispatch(v: &Value) -> Result<Option<String>, PyException> {
+    if let Value::Obj(o) = v {
+        if matches!(
+            o.kind,
+            ap_obj::ObjKind::UserInstance | ap_obj::ObjKind::NamedTuple
+        ) {
+            return Ok(Some(crate::builtins::py_str_of(v)?));
+        }
+    }
+    Ok(None)
 }

@@ -43,6 +43,108 @@ thread_local! {
     static NEXT_FRAME_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
+/// gh #497: one frame's worth of zero-arg-super context —
+/// (start-class, self/cls, is-classmethod-receiver).
+pub type SuperCtxEntry = (std::sync::Arc<ap_obj::classes::TypeObject>, Value, bool);
+
+/// gh #497: per-(interpreter, thread) zero-arg-super state. CPython keeps
+/// the implicit super() context on the CURRENT THREAD's frame chain; a
+/// single interpreter driven from several threads (anyio portal,
+/// ThreadPoolExecutor, TestClient's portal thread) must therefore keep a
+/// SEPARATE stack + staged-pending slot per thread, or a call on thread B
+/// steals/corrupts the context a call on thread A staged. The table lives
+/// in a thread-local keyed by Interpreter::super_ctx_id, so it needs no
+/// Mutex at all on the hot path and dies with the thread.
+pub(crate) struct SuperState {
+    pub stack: Vec<SuperCtxEntry>,
+    pub pending: Option<SuperCtxEntry>,
+}
+
+thread_local! {
+    static SUPER_STATE: RefCell<HashMap<u64, SuperState>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Monotone id minting for Interpreter::super_ctx_id.
+static NEXT_SUPER_CTX_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Interpreter {
+    /// Run `f` with this interpreter's per-thread super state. DROPS of
+    /// values that leave the stack/pending slot MUST happen in the caller
+    /// (returned from `f`), never inside the borrow — a Drop can trigger a
+    /// GC weakref callback that re-enters call_function and would
+    /// double-borrow the RefCell (same discipline as the old
+    /// "build the sentinel BEFORE borrowing super_stack" comments).
+    fn with_super_state<R>(&self, f: impl FnOnce(&mut SuperState) -> R) -> R {
+        SUPER_STATE.with(|m| {
+            let mut b = m.borrow_mut();
+            // Bound the per-thread table: interpreters come and go in
+            // long-lived threads (test harnesses); an entry with no live
+            // context is pure dead weight and safe to evict.
+            if b.len() > 64 {
+                b.retain(|_, st| !st.stack.is_empty() || st.pending.is_some());
+            }
+            let st = b.entry(self.super_ctx_id).or_insert(SuperState {
+                stack: Vec::new(),
+                pending: None,
+            });
+            f(st)
+        })
+    }
+    /// Push a super context for a call entered ON THIS THREAD.
+    pub fn super_push(&self, ctx: SuperCtxEntry) {
+        self.with_super_state(|st| st.stack.push(ctx));
+    }
+    /// Pop the innermost super context (returns it; the caller drops it
+    /// after the borrow is released).
+    pub fn super_pop(&self) -> Option<SuperCtxEntry> {
+        self.with_super_state(|st| st.stack.pop())
+    }
+    /// Current depth of this thread's super context stack.
+    pub fn super_len(&self) -> usize {
+        self.with_super_state(|st| st.stack.len())
+    }
+    /// Restore the stack to `n` entries (importer's SuperStackGuard). The
+    /// drained tail is dropped OUTSIDE the borrow.
+    pub fn super_truncate(&self, n: usize) {
+        let drained = self.with_super_state(|st| {
+            if st.stack.len() != n {
+                Some(st.stack.split_off(n))
+            } else {
+                None
+            }
+        });
+        drop(drained);
+    }
+    /// Stage a context for the NEXT call_function on this thread.
+    pub fn set_pending_super(&self, ctx: SuperCtxEntry) {
+        let old = self.with_super_state(|st| st.pending.replace(ctx));
+        drop(old);
+    }
+    /// Take the staged context (consumed by the callee it was staged for).
+    pub fn take_pending_super(&self) -> Option<SuperCtxEntry> {
+        self.with_super_state(|st| st.pending.take())
+    }
+    /// Clear a staged context without consuming it (the call errored).
+    pub fn clear_pending_super(&self) {
+        let old = self.with_super_state(|st| st.pending.take());
+        drop(old);
+    }
+    /// Read the top of this thread's stack without disturbing it
+    /// (builtin_super's zero-arg resolution + the _random receiver peek).
+    /// The closure sees a slice from bottom to top; it must CLONE (cheap
+    /// refcount bumps, no allocation, no Drop) whatever it returns.
+    pub fn with_super_stack<R>(&self, f: impl FnOnce(&[SuperCtxEntry]) -> R) -> R {
+        SUPER_STATE.with(|m| {
+            let b = m.borrow();
+            match b.get(&self.super_ctx_id) {
+                Some(st) => f(&st.stack),
+                None => f(&[]),
+            }
+        })
+    }
+}
+
 pub fn next_frame_id() -> u64 {
     NEXT_FRAME_ID.with(|c| {
         let id = c.get();
@@ -927,9 +1029,21 @@ pub struct Interpreter {
     pub type_class: Mutex<Option<std::sync::Arc<ap_obj::classes::TypeObject>>>,
     /// Active super() context per frame depth: (start-class, self/cls)
     /// stacked so zero-arg super() inside a method resolves (S-03-17/18).
-    /// 02.09b P7 (decision 2): Mutex — the super() context stack is shared
-    /// executor state (every worker's method calls push/pop it).
-    pub super_stack: Mutex<Vec<(std::sync::Arc<ap_obj::classes::TypeObject>, Value, bool)>>,
+    /// gh #497: THREAD-SCOPED. This used to be one interpreter-global
+    /// Mutex<Vec> shared by every worker/portal thread: a method-call
+    /// sentinel pushed by call_function on thread A sat on the SAME stack
+    /// thread B's calls pushed/popped/peeked, so a zero-arg super() deep
+    /// in B (anyio portal -> Task.cancel -> `super().set_result`) resolved
+    /// against A's frame context — producing the three ladder faces
+    /// ("super(): no arguments", "'object' has no attribute 'set_result'",
+    /// and a super().__init__ that skipped Handle.__init__, losing
+    /// _source_traceback on _ThreadSafeHandle). CPython keeps this state on
+    /// the per-thread C frame chain; the accessors below (super_push/
+    /// super_pop/super_len/super_truncate/super_peek_skipped) key the
+    /// process-global table by (this interpreter, current thread) and drop
+    /// evicted entries OUTSIDE the borrow (re-entrant GC weakref callbacks
+    /// may themselves call super_push).
+    pub super_ctx_id: u64,
     /// A6 (memperf audit): interned plain-function super() sentinels —
     /// (non-mcap, mcap). One full TypeObject + fresh PyDict used to be
     /// built on EVERY function call as the super_stack sentinel; nothing
@@ -941,8 +1055,10 @@ pub struct Interpreter {
     ),
     /// Context staged by instantiate() for the __new__/__init__ call it is
     /// about to make (picked up by call_function after its sentinel push).
-    pub pending_super_ctx:
-        Mutex<Option<(std::sync::Arc<ap_obj::classes::TypeObject>, Value, bool)>>,
+    /// gh #497: thread-scoped like super_stack (set_pending_super /
+    /// take_pending_super) — a ctx staged by a caller thread before a hop
+    /// must never be consumed by an unrelated call_function on another
+    /// thread (the portal-race steal).
     pub source: String,
     pub script_path: String,
     /// Self handle (set at run_module entry) so &Interpreter surfaces can
@@ -1077,7 +1193,7 @@ impl Interpreter {
             user_class_values: Mutex::new(HashMap::new()),
             object_class: Mutex::new(None),
             type_class: Mutex::new(None),
-            super_stack: Mutex::new(Vec::new()),
+            super_ctx_id: NEXT_SUPER_CTX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             plain_super_ctx: {
                 // 02.09a P4: build the sentinel in two steps so the MRO
                 // Mutex can be seeded with the Arc itself (write-once, same
@@ -1096,6 +1212,8 @@ impl Interpreter {
                         // audit: "nothing mutates a sentinel") — counters
                         // stay at seed and never guard an IC.
                         type_version: std::sync::atomic::AtomicU64::new(1),
+                        // gh #470: sentinel slots never rename.
+                        slots: ap_obj::classes::NameSlots::default(),
                         surgery_version: std::sync::atomic::AtomicU64::new(1),
                     });
                     // Seed the write-once MRO = [self] BEFORE any observer
@@ -1105,7 +1223,6 @@ impl Interpreter {
                 };
                 (mk(""), mk("__mcap__"))
             },
-            pending_super_ctx: Mutex::new(None),
             source,
             script_path,
             self_rc: Mutex::new(None),

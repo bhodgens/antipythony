@@ -816,10 +816,45 @@ pub fn thread_start(interp: &Arc<Interpreter>, o: &Gc<PyObject>) -> EvalResult {
             .collect(),
         _ => vec![],
     };
+    // gh #497: a threading.Thread SUBCLASS (anyio's WorkerThread) starts
+    // through the same machinery, but CPython's bootstrap runs self.run(),
+    // NOT a bare target — resolve the instance's `run` through normal MRO
+    // lookup (a subclass override wins; the seeded base marker falls back
+    // to the parked target). The worker then calls the bound method.
+    let inst = o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&s("<inst>"));
+    let (target, args, kwargs) = match &inst {
+        Some(Value::Obj(io)) if io.kind == ap_obj::ObjKind::UserInstance => {
+            let iv = inst.clone().unwrap_or(Value::None);
+            let runv = crate::interp::attr_get_public(interp, &iv, "run")
+                .ok()
+                .flatten();
+            match runv {
+                Some(rv) if !matches!(rv, Value::None) => (rv, vec![], vec![]),
+                _ => (target, args, kwargs),
+            }
+        }
+        _ => (target, args, kwargs),
+    };
 
     let ident = new_ident_pub();
     let native_placeholder = (current_os_tid().wrapping_mul(7919).wrapping_add(17)).max(1) as i64;
     let native = native_placeholder;
+    // gh #497: stamp the public ident face on a subclass instance at start
+    // (CPython: self._ident set by the bootstrap; `w.name`/`w.ident` reads
+    // the instance mirror parked by thread_init).
+    if let Some(Value::Obj(io)) = inst.as_ref() {
+        if io.kind == ap_obj::ObjKind::UserInstance {
+            let _ = io
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(s("ident"), Value::Int(ap_obj::Int::from_i64(ident)));
+        }
+    }
     // E7: a Timer's worker parks on its per-(addr, serial) CancelEvent;
     // register it at start so cancel_timer / wait_cancellable rendezvous
     // without ever polling the global map. A pre-cancelled flag (cancel()
@@ -1525,6 +1560,18 @@ pub fn local_set(addr: usize, name: &str, v: Value) {
         .entry(key)
         .or_insert_with(|| PyDict::new());
     d.set(s(name), v).ok();
+}
+
+/// gh #497: `del threadlocals.current_token` (anyio claim_worker_thread's
+/// finally). True on a removed name, false on a miss (CPython raises the
+/// '_thread._local' AttributeError on the miss).
+pub fn local_del(addr: usize, name: &str) -> bool {
+    let key = tls_key();
+    let mut l = LOCALS.lock().unwrap();
+    l.get_mut(&addr)
+        .and_then(|m| m.get_mut(&key))
+        .and_then(|d| d.pop(&s(name)))
+        .is_some()
 }
 
 // ===========================================================================

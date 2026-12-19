@@ -108,6 +108,52 @@ pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> PyObjPtr {
     new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(v))) as PyObjPtr
 }
 
+/// PyObject *PyLong_FromString(const char *str, char **pend, int base)
+///
+/// gh #476 lost-fix restore (verbatim-in-shape from 87692c68; dropped by
+/// merge 3b995349's bughunt-opens x main conflict resolution).
+///
+/// The decimal/probe face: parse `str` in `base` (0/8/10/16 and the rest
+/// of CPython's bases via the runtime int parser; 99999999999999999999-
+/// shaped probe strings are the t5efh differential's demand). pend ==
+/// NULL (the probe dialect); parse failure -> NULL + ValueError (the
+/// CPython contract).
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromString(
+    str: *const std::ffi::c_char,
+    pend: *mut *mut std::ffi::c_char,
+    base: c_int,
+) -> PyObjPtr {
+    if str.is_null() {
+        err_set("ValueError", "PyLong_FromString: NULL string");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: str is the caller's NUL-terminated C string per the
+    // signature; CStr borrow ends before any mint.
+    let s = unsafe { std::ffi::CStr::from_ptr(str) }
+        .to_string_lossy()
+        .into_owned();
+    // Parse via the runtime int parser (Int::parse_base — CPython's
+    // bases 0/2..36 incl. the base-0 prefix dialect).
+    let parsed = ap_obj::int::Int::parse_base(s.trim(), base.max(0) as u32).ok();
+    match parsed {
+        Some(i) => {
+            if !pend.is_null() {
+                // SAFETY: pend is the caller's char** out-slot.
+                unsafe { *pend = (str as *mut std::ffi::c_char).byte_add(s.trim_end().len()) };
+            }
+            new_handle(CeKind::Int, CePayload::Int(i)) as PyObjPtr
+        }
+        None => {
+            err_set(
+                "ValueError",
+                format!("invalid literal for int() with base {base}"),
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
 ///
 /// # Safety
 ///
@@ -1704,6 +1750,8 @@ pub unsafe extern "C" fn apx_type_register(
     basicsize: c_long,
     tp_doc: *const c_char,
     tp_getattr: *mut c_void,
+    bf_getbuffer: *mut c_void,
+    bf_releasebuffer: *mut c_void,
 ) -> c_long {
     use crate::ffi_types::{GetterRaw, InitRaw, PyCFunctionRaw, SetterRaw};
     if name.is_null() {
@@ -1822,6 +1870,33 @@ pub unsafe extern "C" fn apx_type_register(
         doc,
     ) {
         Ok(idx) => {
+            // --- leaf slice-A (gh #439 residual) --- the bf slot pair:
+            // recorded in the SpecRecord (the GetBuffer/Release route
+            // reads it) AND seeded into the minted block's tp_as_buffer
+            // suite at the probed 3.14 arm64 offsets (tp_as_buffer@0xa0 —
+            // PyBufferProcs{bf_getbuffer@0,bf_releasebuffer@8}). A foreign
+            // C walk of the PyTypeObject sees the extension's own
+            // exporters.
+            {
+                use crate::exports_buffer::{GetBufferProc, ReleaseBufferProc};
+                let get: Option<GetBufferProc> = if bf_getbuffer.is_null() {
+                    None
+                } else {
+                    // SAFETY: the pointer came from the extension's
+                    // PyType_Slot table compiled against the CPython
+                    // getbufferproc ABI (self, view, flags) -> int; the
+                    // pun preserves the honored ABI.
+                    Some(unsafe { std::mem::transmute(bf_getbuffer) })
+                };
+                let rel: Option<ReleaseBufferProc> = if bf_releasebuffer.is_null() {
+                    None
+                } else {
+                    // SAFETY: same table; releasebufferproc is
+                    // (self, view) -> void.
+                    Some(unsafe { std::mem::transmute(bf_releasebuffer) })
+                };
+                crate::slots::set_bf_slots(idx as usize, get, rel);
+            }
             // GH #93 (build-ext FromSpec heaptype block): the two-argument
             // dialect face used to return the raw spec-table index with NO
             // block registered — every build-ext extension's
@@ -1838,6 +1913,13 @@ pub unsafe extern "C" fn apx_type_register(
             let block = crate::exports_pyfunc::mint_fromspec_heaptype_block(idx as usize, &n, bs);
             if let Some(ga) = getattr_fn {
                 crate::exports_pyfunc::seed_fromspec_getattro(block, ga);
+            }
+            // --- leaf slice-A --- seed tp_as_buffer@0xa0 on the SAME mint
+            // (the set_bf_slots above registered the pair in the spec
+            // table; read it back — a no-op when the spec carried none).
+            {
+                let (bg, br) = crate::slots::bf_slots_for_spec(idx as usize);
+                crate::exports_pyfunc::seed_fromspec_buffer(block, bg, br);
             }
             idx as c_long
         }
