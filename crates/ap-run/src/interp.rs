@@ -3223,6 +3223,29 @@ fn exception_instance(exc: &ExceptionValue) -> Value {
     }
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, exc.class.clone());
     *o.args.lock().unwrap_or_else(|p| p.into_inner()) = exc.args.clone();
+    // gh #508: OSError-face instances materialize errno/strerror/filename/
+    // filename2 so `except OSError as e: e.filename` reads the raise path
+    // (the args tuple itself carries only (errno, strerror) — CPython's
+    // OSError.__new__ strips the consumed filename slots).
+    if exc.oserror_derived || exc.class == "OSError" {
+        let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(en) = exc.args.first().cloned() {
+            let _ = a.set(Value::Str(PyString::new("errno")), en);
+        }
+        if let Some(se) = exc.args.get(1).cloned() {
+            let _ = a.set(Value::Str(PyString::new("strerror")), se);
+        }
+        if let Some(f) = &exc.os_filename {
+            let _ = a.set(Value::Str(PyString::new("filename")), f.clone());
+        } else {
+            let _ = a.set(Value::Str(PyString::new("filename")), Value::None);
+        }
+        if let Some(f2) = &exc.os_filename2 {
+            let _ = a.set(Value::Str(PyString::new("filename2")), f2.clone());
+        } else {
+            let _ = a.set(Value::Str(PyString::new("filename2")), Value::None);
+        }
+    }
     // gh #268 wall 3: carry the prerendered marker onto the instance so
     // py_str_of's KeyError arm returns args[0] verbatim (see the py_str_of
     // note — the twin's parked KeyError flattens the key through the
@@ -3617,6 +3640,26 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
                 .any(|m| m.name == "OSError")
         })
         .unwrap_or(ev.oserror_derived);
+    // gh #508: carry the materialized filename face back into the EV so a
+    // re-raised OSError keeps its "[Errno N] msg: 'path'" str() (the args
+    // tuple no longer carries the path — it rides the attrs).
+    if ev.oserror_derived || o.name == "OSError" {
+        {
+            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(f) = a
+                .get(&Value::Str(PyString::new("filename")))
+                .filter(|f| !matches!(f, Value::None))
+            {
+                ev.os_filename = Some(f.clone());
+            }
+            if let Some(f2) = a
+                .get(&Value::Str(PyString::new("filename2")))
+                .filter(|f| !matches!(f, Value::None))
+            {
+                ev.os_filename2 = Some(f2.clone());
+            }
+        }
+    }
     // gh #500: the same live-MRO decision for KeyError's repr-args[0]
     // __str__ — a USER KeyError subclass (zoneinfo
     // ZoneInfoNotFoundError) inherits it; the name-table default in
@@ -7503,6 +7546,19 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             let norm = |v: &Value| -> Value {
                 if !matches!(v, Value::Obj(_)) {
                     return v.clone();
+                }
+                // gh #508: %s is str(arg) in CPython — an Exception-kind arg
+                // must contribute its str face (args text), not the value
+                // layer's default object repr (ap-obj's to_str falls back to
+                // repr for Obj payloads it cannot dispatch).
+                if let Value::Obj(io) = v {
+                    if io.kind == ap_obj::ObjKind::Exception
+                        || crate::interp::is_exception_instance_pub(v)
+                    {
+                        if let Ok(s) = crate::builtins::py_str_of(v) {
+                            return Value::Str(PyString::from_wtf8(s.as_bytes().to_vec()));
+                        }
+                    }
                 }
                 for slot in ["__int__", "__index__"] {
                     if let Some((f, _)) = crate::classes::special_lookup(&interp, v, slot) {
@@ -13723,7 +13779,16 @@ fn call_type_ctor(
             );
         }
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, name);
-        *o.args.lock().unwrap_or_else(|p| p.into_inner()) = args.to_vec();
+        // gh #508: CPython's OSError.__new__ consumes filename/filename2
+        // (args[2..]) into the instance face and STRIPS them from .args —
+        // OSError(2, 'msg', '/p') shows args=(2, 'msg') with .filename='/p'.
+        // Trim at construction so repr(e)/e.args render the 2-form.
+        let ctor_args: Vec<Value> = if name == "OSError" && args.len() >= 3 {
+            args[..2].to_vec()
+        } else {
+            args.to_vec()
+        };
+        *o.args.lock().unwrap_or_else(|p| p.into_inner()) = ctor_args;
         // gh #41: CPython's OSError.__new__ applies the errno->subclass
         // dispatch table (exceptions.c get_oserror) at CONSTRUCTION: any
         // direct OSError(errno, ...) call with a mapped errno returns the
@@ -13742,7 +13807,14 @@ fn call_type_ctor(
                 let mapped = crate::exc_hier::os_error_subclass_for_errno(eno).unwrap_or("");
                 if !mapped.is_empty() {
                     let o2 = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, mapped);
-                    *o2.args.lock().unwrap_or_else(|p| p.into_inner()) = args.to_vec();
+                    // gh #508: the mapped-subclass path keeps the same
+                    // trimmed args contract (filename stripped from args).
+                    let ctor_args2: Vec<Value> = if args.len() >= 3 {
+                        args[..2].to_vec()
+                    } else {
+                        args.to_vec()
+                    };
+                    *o2.args.lock().unwrap_or_else(|p| p.into_inner()) = ctor_args2;
                     {
                         let attrs = o2.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = attrs.set(
@@ -17167,7 +17239,26 @@ fn str_of_value(interp: &Arc<Interpreter>, _frame: &Arc<Frame>, v: &Value) -> Re
                     }
                 }
             }
-            let exc = ExceptionValue::new(&o.name, args);
+            let mut exc = ExceptionValue::new(&o.name, args);
+            // gh #508: the OSError filename face rides the instance attrs
+            // (materialized by exception_instance from os_filename) — carry
+            // it into the EV so str(e) renders "[Errno N] msg: 'path'"
+            // despite the trimmed args tuple.
+            {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(f) = a
+                    .get(&Value::Str(PyString::new("filename")))
+                    .filter(|f| !matches!(f, Value::None))
+                {
+                    exc.os_filename = Some(f.clone());
+                }
+                if let Some(f2) = a
+                    .get(&Value::Str(PyString::new("filename2")))
+                    .filter(|f| !matches!(f, Value::None))
+                {
+                    exc.os_filename2 = Some(f2.clone());
+                }
+            }
             exc.py_str().map_err(Flow::from_py)
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
@@ -24350,6 +24441,18 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             "filename" => 2,
                             _ => 3,
                         };
+                        // gh #508: an explicitly materialized attr WINS —
+                        // OSError.__new__ strips filename/filename2 from
+                        // args, so args[idx] is empty while the instance
+                        // attrs carry the real face (exception_instance /
+                        // instantiate write them from the consumed slots;
+                        // shutil's `err.filename = path` writes them too).
+                        {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(v) = a.get(&Value::Str(PyString::new(name))) {
+                                return Ok(Some(v.clone()));
+                            }
+                        }
                         return Ok(Some(items.get(idx).cloned().unwrap_or(Value::None)));
                     }
                 }
@@ -24439,6 +24542,17 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     ) || mro_has_os_err;
                     if !is_os_err {
                         return Ok(None);
+                    }
+                    // gh #508: an explicitly materialized attr WINS —
+                    // OSError.__new__ strips filename/filename2 from args,
+                    // so args[idx] is empty while the instance attrs carry
+                    // the real face (exception_instance writes them from
+                    // the EV; shutil's `err.filename = path` writes them).
+                    {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(v) = a.get(&Value::Str(PyString::new(name))) {
+                            return Ok(Some(v.clone()));
+                        }
                     }
                     let v = args.get(idx).cloned().unwrap_or(Value::None);
                     Ok(Some(v))

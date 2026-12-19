@@ -16620,10 +16620,14 @@ fn io_flow(e: std::io::Error) -> Flow {
 
 /// A-3: io_flow with the offending path — CPython's OSError carries the
 /// filename (args[2]) and str() renders "[Errno N] msg: 'path'".
+/// gh #508: CPython's OSError.__new__ STRIPS the filename from `.args`
+/// once consumed (args=(2, 'msg') with .filename='/p'), so the path rides
+/// the os_filename field instead of args — repr(e) / e.args render the
+/// 2-form byte-exactly while str() keeps the suffix.
 fn io_flow_path(e: std::io::Error, path: &str) -> Flow {
     match io_flow(e) {
         Flow::Raise(mut ev) => {
-            ev.args.push(s(path.to_string()));
+            ev.os_filename = Some(s(path.to_string()));
             Flow::Raise(ev)
         }
         other => other,

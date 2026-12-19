@@ -225,6 +225,14 @@ pub struct ExceptionValue {
     /// (zoneinfo.ZoneInfoNotFoundError); the static name table can't know
     /// them, so instance recovery records the isinstance(KeyError) answer.
     pub keyerror_derived: bool,
+    /// gh #508: the OSError face's filename/filename2 (CPython's
+    /// OSError.__new__ strips them from `.args` once consumed —
+    /// OSError(2, 'msg', '/p') shows args=(2, 'msg') with .filename='/p').
+    /// Carried HERE (not in args) so repr/args render the 2-form while
+    /// str() still renders "[Errno N] msg: 'path'" and the instance
+    /// materialization writes .filename/.filename2 from it.
+    pub os_filename: Option<ap_obj::value::Value>,
+    pub os_filename2: Option<ap_obj::value::Value>,
 }
 
 impl ExceptionValue {
@@ -277,6 +285,8 @@ impl ExceptionValue {
             // resolution for user subclasses, same protocol as above).
             keyerror_derived: class == "KeyError"
                 || crate::exc_hier::is_subclass(class, "KeyError"),
+            os_filename: None,
+            os_filename2: None,
         }
     }
 
@@ -417,6 +427,14 @@ impl ExceptionValue {
             if self.args.len() == 2 {
                 if let Some(errno) = self.args[0].as_int().and_then(|n| n.to_i64()) {
                     let strerror = ap_obj::ops::to_str(&self.args[1])?;
+                    // gh #508: path-carrying raises (io_flow_path) keep the
+                    // filename in os_filename (stripped from args); direct
+                    // OSError(errno, strerror, path) constructions keep the
+                    // legacy 3-args shape. Both render the CPython suffix.
+                    if let Some(f) = &self.os_filename {
+                        let fname = ap_obj::ops::repr(f)?;
+                        return Ok(format!("[Errno {}] {}: {}", errno, strerror, fname));
+                    }
                     return Ok(format!("[Errno {}] {}", errno, strerror));
                 }
             }

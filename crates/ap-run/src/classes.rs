@@ -4509,12 +4509,21 @@ fn instance_attr(
     }
     // T1-d (twisted waker wakeUp): OSError instances answer .errno/
     // .strerror/.filename from the constructor args (errno first).
+    // gh #508: an explicitly materialized attr WINS first — CPython's
+    // OSError.__new__ strips filename/filename2 from args, so the attrs
+    // (written at construction from the consumed slots) carry the face.
     if t.flags.is_exception
         && matches!(
             name,
-            "errno" | "strerror" | "filename" | " characters_written"
+            "errno" | "strerror" | "filename" | "filename2" | " characters_written"
         )
     {
+        {
+            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(v) = a.get(&Value::Str(PyString::new(name))) {
+                return Ok(v.clone());
+            }
+        }
         let name2 = name.trim().to_string();
         let idx = match name2.as_str() {
             "errno" => 0usize,
@@ -6534,6 +6543,9 @@ pub fn instantiate(
                     if let Some(sub_v) = table.get(mapped).cloned() {
                         drop(table);
                         if let Some(sub_t) = type_of(interp, &sub_v) {
+                            // gh #508: recursion re-enters with the FULL args
+                            // (incl. the path) so the mapped subclass gets
+                            // the same trim + filename face as the direct arm.
                             return instantiate(interp, &sub_v, &sub_t, args, kwargs);
                         }
                     }
@@ -6543,12 +6555,52 @@ pub fn instantiate(
         let obj = alloc_instance(t);
         {
             let Value::Obj(io) = &obj else { unreachable!() };
-            let argv = Value::Tuple(Gc::new(Tuple(args.to_vec())));
+            // gh #508: CPython's OSError.__new__ strips filename/filename2
+            // from .args once consumed — OSError(2, 'msg', '/p') shows
+            // args=(2, 'msg') with .filename='/p'. Trim for the whole OSError
+            // family (direct ctor + the errno-mapped recursion, whose re-entry
+            // lands here with a subclass name and the FULL arg vector).
+            let os_family_face = {
+                let mut cur = Some(t.clone());
+                let mut hops = 0;
+                let mut hit = false;
+                while let Some(tt) = cur {
+                    if tt.name == "OSError" {
+                        hit = true;
+                        break;
+                    }
+                    hops += 1;
+                    if hops > 12 {
+                        break;
+                    }
+                    cur = tt.bases.first().cloned();
+                }
+                hit
+            };
+            let argv = if os_family_face && args.len() >= 3 {
+                Value::Tuple(Gc::new(Tuple(args[..2].to_vec())))
+            } else {
+                Value::Tuple(Gc::new(Tuple(args.to_vec())))
+            };
             let _ = io
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .set(Value::Str(PyString::new("args")), argv);
+            // gh #508: materialize the filename face from the consumed slots
+            // BEFORE they are trimmed out of args (CPython: .filename=//
+            // .filename2 read back exactly what __new__ consumed).
+            if os_family_face && args.len() >= 3 {
+                let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = a.set(
+                    Value::Str(PyString::new("filename")),
+                    args.get(2).cloned().unwrap_or(Value::None),
+                );
+                let _ = a.set(
+                    Value::Str(PyString::new("filename2")),
+                    args.get(3).cloned().unwrap_or(Value::None),
+                );
+            }
             *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
             // CPython: BaseExceptionGroup(...) with all-Exception excs
             // derives to ExceptionGroup (e008).
