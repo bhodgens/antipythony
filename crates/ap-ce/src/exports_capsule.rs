@@ -226,8 +226,19 @@ fn capsule_state(h: CeHandle) -> Option<(Value, bool)> {
         // CeObject rides at the pinned tail offset in the mint's allocation.
         let ce = unsafe { pycapsule_block_ce_object(h) };
         let v = crate::value_conv::to_value(ce);
+        // gh #435: borrow the PAYLOAD CeObject (ce), never the block (h).
+        // A PyCapsule block is 16 bytes of CPython header slots + the
+        // co-allocated CeObject tail, so `(&*h).payload` aliases the
+        // capsule POINTER slot (+0x10) — reading a raw C pointer as the
+        // RwLock futex state word is the gh #474 wedge class (glibc
+        // parks: the ubuntu 240s fence kill of the gh418_421 battery;
+        // the darwin allocator happened to acquire the same garbage, so
+        // it never reproduced on the authoring host). The consume state
+        // is recorded on `ce`'s Opaque attrs at runtime (capsule_ctx),
+        // so `ce` is ALSO the semantically correct source — the old
+        // h-read answered `_ => false` off the alias.
         let consumed = unsafe {
-            match (&*h).payload.borrow().as_ref() {
+            match (&*ce).payload.borrow().as_ref() {
                 Some(CePayload::Opaque(o)) => o
                     .attrs
                     .lock()
@@ -800,5 +811,71 @@ impl NonNullExt for CeHandle {
         } else {
             Some(self)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit gates
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gh #435 RED-first seam pin (the ubuntu-only fence kill of the
+    /// gh418_421 battery): `capsule_state`'s R42 block route must borrow
+    /// the CO-ALLOCATED CeObject payload (`ce`), never the block handle
+    /// (`h`). A PyCapsule block is 16 bytes of CPython header slots + the
+    /// co-allocated CeObject, so `h`'s `payload` field sits AT THE CAPSULE
+    /// `pointer` SLOT (+0x10) — interpreting that raw C pointer as an
+    /// RwLock futex state word is the gh #474 wedge class verbatim
+    /// ("borrowing a block's head words as an RwLock parks the worker
+    /// forever"); on hosts whose word happens to be acquire-able the read
+    /// just answers the wrong store (always false). This pin goes RED
+    /// either way on the pre-fix code: assert-fail (wrong answer) or hang
+    /// (wedge), GREEN deterministically after the ce-borrow fix, on every
+    /// host.
+    #[test]
+    fn capsule_state_block_route_borrows_the_payload_ce_object() {
+        let payload = [0u8; 4];
+        let block = mint_pycapsule_block(payload.as_ptr() as usize, Some("s".to_string()), 0);
+        assert!(!block.is_null(), "block mint failed");
+        assert!(is_pycapsule_block(block), "block not registered");
+
+        // Fresh route shape: resolves, unconsumed.
+        let st = capsule_state(block).expect("block route resolves a value");
+        assert!(!st.1, "a fresh capsule is unconsumed");
+
+        // Seed the consume state WHERE THE RUNTIME RECORDS IT: the ce
+        // object's Opaque attrs (capsule_ctx's seam ops live there).
+        let ce = unsafe { pycapsule_block_ce_object(block) };
+        assert!(!ce.is_null(), "block payload ce missing");
+        unsafe {
+            match (*ce).payload.borrow_mut().as_mut() {
+                Some(CePayload::Opaque(o)) => o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(
+                        ap_obj::value::Value::Str(ap_obj::value::PyString::new("<consumed>")),
+                        ap_obj::value::Value::Bool(true),
+                    )
+                    .expect("seed <consumed>"),
+                other => panic!("capsule payload is not Opaque: {other:?}"),
+            }
+        }
+
+        // The block route must answer the SEEDED state. The pre-fix h-read
+        // borrowed the pointer-slot alias: glibc parks the worker (the
+        // 240s fence kill this pin exists for); darwin's acquire-able
+        // garbage word answers false — both are RED here.
+        let (_v, consumed) = capsule_state(block).expect("block route resolves a value");
+        assert!(
+            consumed,
+            "gh #435: the block route read consume state OFF THE +0x10 POINTER SLOT \
+             (a raw C word aliased as a PayloadSlot RwLock — the futex wedge that \
+             fence-kills the gh418_421 battery on ubuntu), not from the co-allocated \
+             CeObject payload"
+        );
     }
 }
