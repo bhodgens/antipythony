@@ -85,17 +85,20 @@ stop; descr/fields/names/subdtype keep the existing None/shape faces).
 
 ## RESIDUAL (honest, priced to R53)
 
-A silent SIGSEGV remains at ~1/60-1/120 face-live release runs (one
-rc=139 in a 60-run sweep; 0 in a following 120-run sweep; NO .ips
-produced — the crash reporter emitted nothing for it; GuardMalloc
-aborts the whole process immediately on unrelated guards so the
-libgmalloc route is not usable whole-process). Face-OFF posture: 0 SIG
-in 20 release runs (and the parent-tip base class was measured at
-2/40, so the residual may be the same pre-existing latent crash
-surfacing less often post-hardening — NOT proven either way; treat as
-open). Next-round instrument: env-gated in-runtime sigaction fault
-catcher (re-derive uc_mcontext offsets live) or a targeted lldb batch
-attach loop; do NOT re-run libgmalloc whole-process.
+A silent SIGSEGV remains at ~1/100 face-live runs across BOTH
+binaries (measured: release face-live 1/139 visible + 1/60 + 0/40 +
+0/120 + 0/100 + debug face-live 1/56-visible; face-OFF release 0/70).
+NO .ips is produced (checked DiagnosticReports AND Retired after each
+hit — the reporter emits nothing for this crash; GuardMalloc aborts
+the whole process immediately on unrelated guards so libgmalloc is
+not usable whole-process). Post-hardening rate ~1/100 vs the measured
+parent-tip base ~2/40 (5%): the R52 heads are hardening, NOT the
+residual — treat the residual as OPEN with its own attribution
+question (it may be a THIRD latent crash, lower-rate, unrelated to
+both decoded families). Next-round instrument: env-gated in-runtime
+sigaction fault catcher (re-derive uc_mcontext offsets live) or a
+targeted lldb batch attach loop; do NOT re-run libgmalloc
+whole-process.
 
 ## GATE (final; both binaries mtime-verified newer than all sources)
 
