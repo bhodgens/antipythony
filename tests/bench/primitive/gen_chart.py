@@ -90,6 +90,9 @@ def main():
     parts.append('<style>.v{font-size:11px;fill:#333}.t{font-size:12px}'
                  '.err{font-size:11px;fill:%s;font-weight:bold}</style>'
                  % ERR_COLOR)
+    # Opaque white canvas: GitHub renders README images on a dark theme in
+    # dark mode, and a transparent SVG disappears against it.
+    parts.append('<rect width="100%" height="100%" fill="white"/>')
     parts.append('<text x="10" y="26" font-size="17" font-weight="bold">'
                  'antipythony primitive throughput vs CPython 3.14 '
                  '(GB/s, log scale)</text>')
