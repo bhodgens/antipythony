@@ -281,7 +281,25 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                     }
                 }
             }
-            let exc = crate::exc_hier::ExceptionValue::new(&o.name, args);
+            let mut exc = crate::exc_hier::ExceptionValue::new(&o.name, args);
+            // gh #508: the OSError filename face rides the instance attrs —
+            // carry it into the EV so str(e) renders "[Errno N] msg: 'path'"
+            // despite the trimmed args tuple (twin of interp str_of_value).
+            {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(f) = a
+                    .get(&ap_obj::Value::Str(ap_obj::PyString::new("filename")))
+                    .filter(|f| !matches!(f, ap_obj::value::Value::None))
+                {
+                    exc.os_filename = Some(f.clone());
+                }
+                if let Some(f2) = a
+                    .get(&ap_obj::Value::Str(ap_obj::PyString::new("filename2")))
+                    .filter(|f| !matches!(f, ap_obj::value::Value::None))
+                {
+                    exc.os_filename2 = Some(f2.clone());
+                }
+            }
             return exc.py_str();
         }
         // Real-class exception instances (S-03-32 UserInstance payloads):
@@ -7435,6 +7453,74 @@ fn dir_surface(v: &Value) -> Vec<String> {
                 "hexdigest",
                 "name",
                 "update",
+            ]);
+        }
+    }
+    // gh #508 sibling face: dir() on an OSError-family exception instance
+    // lists the CPython BaseException/OSError members (probed 3.14.7:
+    // add_note/args/characters_written/errno/filename/filename2/strerror/
+    // with_traceback beyond the dunders).
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Exception
+            && (o.name == "OSError"
+                || matches!(
+                    o.name.as_str(),
+                    "ConnectionError"
+                        | "TimeoutError"
+                        | "BlockingIOError"
+                        | "InterruptedError"
+                        | "PermissionError"
+                        | "FileNotFoundError"
+                        | "FileExistsError"
+                        | "NotADirectoryError"
+                        | "IsADirectoryError"
+                        | "ProcessLookupError"
+                        | "ChildProcessError"
+                        | "BrokenPipeError"
+                        | "ConnectionAbortedError"
+                        | "ConnectionRefusedError"
+                        | "ConnectionResetError"
+                ))
+        {
+            return dir_table(&[
+                "__cause__",
+                "__class__",
+                "__context__",
+                "__delattr__",
+                "__dict__",
+                "__dir__",
+                "__doc__",
+                "__eq__",
+                "__format__",
+                "__ge__",
+                "__getattribute__",
+                "__getstate__",
+                "__gt__",
+                "__hash__",
+                "__init__",
+                "__init_subclass__",
+                "__le__",
+                "__lt__",
+                "__ne__",
+                "__new__",
+                "__reduce__",
+                "__reduce_ex__",
+                "__repr__",
+                "__setattr__",
+                "__setstate__",
+                "__sizeof__",
+                "__str__",
+                "__subclasshook__",
+                "__suppress_context__",
+                "__traceback__",
+                "add_note",
+                "args",
+                "characters_written",
+                "errno",
+                "filename",
+                "filename2",
+                "strerror",
+                "with_traceback",
             ]);
         }
     }
