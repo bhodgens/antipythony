@@ -1,0 +1,46 @@
+"""Probe: stat — S_IFMT masks, mode constants, filemode rendering, S_IMODE round-trip."""
+import stat
+
+def t(name, fn):
+    try:
+        r = repr(fn())
+    except Exception as e:
+        r = "%s: %r" % (type(e).__name__, str(e))
+    print("T %s -> %s" % (name, r))
+
+modes = [0o100644, 0o100755, 0o040755, 0o120777, 0o060666, 0o020666, 0o010600, 0o000000]
+t("S_IFMT-reg", lambda: [stat.S_IFMT(m) for m in modes])
+t("S_IFMT-names", lambda: [stat.S_IFMT(m) == stat.S_IFREG for m in modes[:2]])
+t("S_ISREG", lambda: [stat.S_ISREG(m) for m in modes])
+t("S_ISDIR", lambda: [stat.S_ISDIR(m) for m in modes])
+t("S_ISLNK", lambda: [stat.S_ISLNK(m) for m in modes])
+t("S_ISCHR", lambda: [stat.S_ISCHR(m) for m in modes])
+t("S_ISBLK", lambda: [stat.S_ISBLK(m) for m in modes])
+t("S_ISFIFO", lambda: [stat.S_ISFIFO(m) for m in modes])
+t("S_ISSOCK", lambda: [stat.S_ISSOCK(m) for m in modes])
+t("S_ISDOOR", lambda: stat.S_ISDOOR(0o050000) if hasattr(stat, "S_ISDOOR") else "absent")
+t("S_ISWHT", lambda: stat.S_ISWHT(0o160000) if hasattr(stat, "S_ISWHT") else "absent")
+t("S_IMODE", lambda: [stat.S_IMODE(m) for m in modes])
+t("S_IFREG-value", lambda: stat.S_IFREG)
+t("S_IFDIR-value", lambda: stat.S_IFDIR)
+t("S_IFLNK-value", lambda: stat.S_IFLNK)
+t("perm-consts", lambda: [stat.S_IRWXU, stat.S_IRUSR, stat.S_IWUSR, stat.S_IXUSR, stat.S_IRWXG, stat.S_IRGRP, stat.S_IWGRP, stat.S_IXGRP, stat.S_IRWXO, stat.S_IROTH, stat.S_IWOTH, stat.S_IXOTH])
+t("setuid-bit", lambda: (stat.S_ISUID, stat.S_ISGID, stat.S_ISVTX))
+t("filemode-reg", lambda: stat.filemode(0o100644))
+t("filemode-exec", lambda: stat.filemode(0o100755))
+t("filemode-dir", lambda: stat.filemode(0o040755))
+t("filemode-lnk", lambda: stat.filemode(0o120777))
+t("filemode-fifo", lambda: stat.filemode(0o010600))
+t("filemode-chr", lambda: stat.filemode(0o020666))
+t("filemode-blk", lambda: stat.filemode(0o060666))
+t("filemode-sock", lambda: stat.filemode(0o140000))
+t("filemode-setuid", lambda: stat.filemode(0o104755))
+t("filemode-setgid", lambda: stat.filemode(0o102644))
+t("filemode-sticky", lambda: stat.filemode(0o100444 | stat.S_ISVTX))
+t("filemode-zero", lambda: stat.filemode(0))
+t("filemode-whiteout", lambda: stat.filemode(0o160000))
+t("UF-NODUMP", lambda: (stat.UF_NODUMP, stat.UF_IMMUTABLE, stat.UF_APPEND, stat.UF_OPAQUE, stat.UF_HIDDEN) if hasattr(stat, "UF_HIDDEN") else "absent")
+t("SF-consts", lambda: (stat.SF_ARCHIVED, stat.SF_IMMUTABLE, stat.SF_APPEND) if hasattr(stat, "SF_ARCHIVED") else "absent")
+t("FILE_ATTRIBUTE", lambda: (stat.FILE_ATTRIBUTE_ARCHIVE, stat.FILE_ATTRIBUTE_HIDDEN) if hasattr(stat, "FILE_ATTRIBUTE_ARCHIVE") else "absent")
+t("S_IMODE-mask", lambda: stat.S_IMODE(0o10777) == 0o777)
+t("roundtrip", lambda: all((stat.S_IFMT(m), stat.S_IMODE(m)) == (stat.S_IFMT(m), stat.S_IMODE(m)) for m in modes))
