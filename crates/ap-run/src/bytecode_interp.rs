@@ -99,7 +99,7 @@ thread_local! {
     /// Option<Value> slots (Str consts only). Same key/lifetime discipline
     /// as BC_IC: the BC_CACHE pin keeps the pointer stable for the process;
     /// entries die with the thread.
-    static CONST_STR_MEMO: RefCell<HashMap<usize, RefCell<Vec<Option<Value>>>>> =
+    static CONST_STR_MEMO: RefCell<HashMap<usize, RefCell<Vec<Option<(String, Value)>>>>> =
         RefCell::new(HashMap::new());
     /// def-ptr -> compiled body (None = lowerer fallback — decided ONCE per
     /// function, never re-attempted per call).
@@ -3229,8 +3229,16 @@ fn const_value_memoized(code_arc_ptr: usize, code: &CodeObject, idx: u32) -> Res
             let mut vec = entry.borrow_mut();
             let i = idx as usize;
             if i < vec.len() {
-                if let Some(v) = &vec[i] {
-                    return Ok(v.clone());
+                if let Some((src, v)) = &vec[i] {
+                    // gh #506: verify against the live pool string (stale
+                    // CodeObject-address reuse guard — see
+                    // const_value_memoized).
+                    if let Const::Str(cur) = code.consts.get(idx) {
+                        if cur == src {
+                            return Ok(v.clone());
+                        }
+                    }
+                    vec[i] = None;
                 }
             } else {
                 vec.resize(i + 1, None);
@@ -3239,9 +3247,10 @@ fn const_value_memoized(code_arc_ptr: usize, code: &CodeObject, idx: u32) -> Res
             // fill; a None slot is a first-touch).
             if let Const::Str(s) = code.consts.get(idx) {
                 let v = Value::Str(PyString::new(s.clone()));
-                vec[i] = Some(v.clone());
+                vec[i] = Some((s.clone(), v.clone()));
                 Ok(v)
             } else {
+                vec[i] = None;
                 const_value(code, idx)
             }
         })

@@ -220,6 +220,11 @@ pub struct ExceptionValue {
     /// errno special case fires on isinstance(OSError), which includes
     /// every user subclass; this flag is the same decision, byte-exact.
     pub oserror_derived: bool,
+    /// gh #500: the same live-MRO decision for KeyError — CPython's
+    /// KeyError.__str__ (repr of args[0]) is inherited by USER subclasses
+    /// (zoneinfo.ZoneInfoNotFoundError); the static name table can't know
+    /// them, so instance recovery records the isinstance(KeyError) answer.
+    pub keyerror_derived: bool,
 }
 
 impl ExceptionValue {
@@ -268,6 +273,10 @@ impl ExceptionValue {
             // walks the real TypeRef MRO and overwrites this).
             oserror_derived: crate::exc_hier::is_subclass(class, "OSError")
                 && parent_of(class).is_some(),
+            // gh #500: KeyError subclasses (built-in family + live-MRO
+            // resolution for user subclasses, same protocol as above).
+            keyerror_derived: class == "KeyError"
+                || crate::exc_hier::is_subclass(class, "KeyError"),
         }
     }
 
@@ -424,7 +433,10 @@ impl ExceptionValue {
         match self.args.len() {
             0 => Ok(String::new()),
             1 => {
-                if self.class == "KeyError" {
+                // gh #500: KeyError's repr-args[0] __str__ is INHERITED by
+                // subclasses (zoneinfo.ZoneInfoNotFoundError str() carries
+                // the quotes) — subclass check, not exact-name match.
+                if self.class == "KeyError" || self.keyerror_derived {
                     if self.prerendered_str {
                         // gh #268 wall 3: args[0] is the seam-flattened
                         // key repr (from_py's prerendered_str marker) —

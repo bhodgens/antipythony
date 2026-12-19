@@ -1908,6 +1908,11 @@ pub fn exec_class_def(
     // defined in module M reports __module__ == M; enum.global_enum's
     // sys.modules[cls.__module__].__dict__.update depends on it). Builtin
     // exceptions keep their pinned home modules.
+    // gh #500: an EXPLICIT class-body `__module__ = "..."` assignment is
+    // CPython-authoritative (zoneinfo._zoneinfo.ZoneInfo sets
+    // __module__ = "zoneinfo" in its class body while living in the
+    // zoneinfo._zoneinfo module) — stamp the defining-module default ONLY
+    // when the body left no explicit value.
     let module_name: String = if t.flags.builtin_exc {
         match t.name.as_str() {
             "PatternError" => "re".to_string(),
@@ -1915,15 +1920,23 @@ pub fn exec_class_def(
             _ => "builtins".to_string(),
         }
     } else {
-        match frame.globals.get(&Value::Str(PyString::new("__name__"))) {
-            Some(Value::Str(modn)) => modn.as_str().to_string(),
-            _ => ap_obj::MODULE_NAME.to_string(),
+        match t.dict.get(&Value::Str(PyString::new("__module__"))) {
+            Some(Value::Str(explicit)) => explicit.as_str().to_string(),
+            _ => match frame.globals.get(&Value::Str(PyString::new("__name__"))) {
+                Some(Value::Str(modn)) => modn.as_str().to_string(),
+                _ => ap_obj::MODULE_NAME.to_string(),
+            },
         }
     };
-    let _ = t.dict.set(
-        Value::Str(PyString::new("__module__")),
-        Value::Str(PyString::new(module_name.clone())),
-    );
+    if t.dict
+        .get(&Value::Str(PyString::new("__module__")))
+        .is_none()
+    {
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__module__")),
+            Value::Str(PyString::new(module_name.clone())),
+        );
+    }
 
     // gh #348 deep band (PEP 649): a class WITH annotations synthesizes its
     // __annotate__ marker into the class DICT (CPython 3.14: every

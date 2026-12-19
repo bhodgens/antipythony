@@ -17008,7 +17008,21 @@ pub fn call_posixpath(
                 }
             }
             "isabs" => {
-                let p = path_bytes_arg(required(args, "isabs")?, "isabs")?;
+                // gh #500: CPython's isabs rejects non-path args with the
+                // os.fspath wording (path_bytes_arg's own message is the
+                // generic "isabs() argument must be str" shape).
+                let arg = required(args, "isabs")?;
+                let p = match path_bytes_arg(arg, "isabs") {
+                    Ok(p) => p,
+                    Err(Flow::Raise(mut e)) if e.class == "TypeError" => {
+                        e.args = vec![Value::Str(PyString::new(format!(
+                            "expected str, bytes or os.PathLike object, not {}",
+                            arg.type_name()
+                        )))];
+                        return Err(Flow::Raise(e));
+                    }
+                    Err(other) => return Err(other),
+                };
                 Ok(Value::Bool(p.starts_with(b"/")))
             }
             // A-2 item 5: realpath with REAL symlink resolution — iterative
@@ -17178,7 +17192,22 @@ pub fn call_posixpath(
     // when called through the os.path face, not fall through
     // Err(Flow::Next) (which silently swallows the statement). Route the
     // fall-through to the genericpath dispatcher for posixpath too.
-    if r.is_err() && (module == "genericpath" || module == "posixpath" || module == "os.path") {
+    // gh #500: ONLY for names the genericpath dispatcher OWNS — forwarding
+    // a face's own TypeError (os.path.isabs(42) -> expected-str TypeError)
+    // into the dispatcher replaced the real error with a bogus
+    // "genericpath fn isabs unbound" SystemError.
+    const GENERICPATH_OWNED: &[&str] = &[
+        "samestat",
+        "exists",
+        "isdir",
+        "isfile",
+        "getsize",
+        "commonprefix",
+    ];
+    if r.is_err()
+        && (module == "genericpath" || module == "posixpath" || module == "os.path")
+        && GENERICPATH_OWNED.contains(&name)
+    {
         return call_genericpath(name, args, _kwargs);
     }
     Some(r)
@@ -17249,10 +17278,11 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 }
                 Ok(s(prefix))
             }
-            _ => Err(raise(
-                "SystemError",
-                format!("genericpath fn {name} unbound"),
-            )),
+            // gh #500: an unknown name is NOT ours — fall through (None) so
+            // the caller keeps the ORIGINAL error from the real face
+            // (os.path.isabs(42) surfaces the face's TypeError, not a
+            // bogus SystemError from this dispatcher).
+            _ => Err(Flow::Next),
         }
     })();
     match r {

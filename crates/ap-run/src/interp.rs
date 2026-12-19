@@ -3617,6 +3617,19 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
                 .any(|m| m.name == "OSError")
         })
         .unwrap_or(ev.oserror_derived);
+    // gh #500: the same live-MRO decision for KeyError's repr-args[0]
+    // __str__ — a USER KeyError subclass (zoneinfo
+    // ZoneInfoNotFoundError) inherits it; the name-table default in
+    // ExceptionValue::new can't know the subclass.
+    ev.keyerror_derived = crate::classes::class_of_value_here(v)
+        .map(|t| {
+            t.mro
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|m| m.name == "KeyError")
+        })
+        .unwrap_or(ev.keyerror_derived);
     // Issue #60: a Unicode codec-error instance renders through its recorded
     // formatted message (CPython overrides BaseException.__str__); the
     // five-field `.args` tuple stays on the instance itself.
@@ -24613,6 +24626,24 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     && (crate::methods::builtin_method_routed(name) || builtin_method_exists(name))
                 {
                     if let Some(d) = crate::classes::dict_backing(obj) {
+                        // gh #506: a dict-SUBCLASS __missing__ hook (urllib
+                        // parse._Quoter) must survive the BOUND __getitem__
+                        // surface. Binding the raw backing Dict here routed
+                        // q.__getitem__(k) straight to d.get(k) -> KeyError,
+                        // silently skipping __missing__ (the `obj[k]`
+                        // subscript path honors it — methods.rs
+                        // subscript_get). When the class MRO carries
+                        // __missing__, bind the INSTANCE and let the
+                        // instance-shaped call arm run the CPython dict-
+                        // subclass protocol (get -> miss -> __missing__).
+                        if name == "__getitem__" && dict_subclass_has_missing(obj) {
+                            let m = ap_obj::PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                name,
+                                obj.clone(),
+                            );
+                            return Ok(Some(Value::Obj(m)));
+                        }
                         let m = ap_obj::PyObject::with_self(
                             ap_obj::ObjKind::BoundMethod,
                             name,
@@ -25676,6 +25707,39 @@ pub fn user_lt_public(a: &Value, b: &Value) -> Option<Result<bool, Flow>> {
 pub fn user_eq_public(a: &Value, b: &Value) -> Option<Result<bool, Flow>> {
     let interp = current_interp_for_bindings();
     user_compare(&interp, CmpOp::Eq, a, b)
+}
+
+/// gh #506: does the class MRO of this dict-derived instance define a
+/// `__missing__` hook? (urllib.parse._Quoter / collections.defaultdict
+/// family — the BOUND __getitem__ surface must keep the CPython dict-
+/// subclass protocol alive instead of collapsing to the raw backing get.)
+fn dict_subclass_has_missing(obj: &Value) -> bool {
+    let Value::Obj(o) = obj else {
+        return false;
+    };
+    if o.kind != ap_obj::ObjKind::UserInstance {
+        return false;
+    }
+    let t = o
+        .type_ref
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|w| w.upgrade());
+    let Some(t) = t else {
+        return false;
+    };
+    if !crate::classes::is_dict_derived(&t) {
+        return false;
+    }
+    t.lookup_with_owner("__missing__").is_some()
+}
+
+/// gh #506: does the class MRO of this dict-derived instance define a
+/// `__missing__` hook? Public face for the methods.rs bound-__getitem__
+/// instance arm (same predicate as the attr-binding site below).
+pub fn dict_subclass_has_missing_public(obj: &Value) -> bool {
+    dict_subclass_has_missing(obj)
 }
 
 /// Does this name exist in the v0 builtin-method surface? Permissive by

@@ -224,10 +224,10 @@ note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 3 lines - warn-
 [[file]]
 path = "_pydatetime.py"
 upstream_path = "_pydatetime.py"
-status = "pristine"
+status = "deviated"
 upstream_sha256 = "00e8b7b2a3c8a75f15ac016c8f4f97101394d679cba63a055205358ff3df656b"
-deviated_sha256 = "00e8b7b2a3c8a75f15ac016c8f4f97101394d679cba63a055205358ff3df656b"
-note = ""
+deviated_sha256 = "a3a41cafb951b3c449e533a99e2fe1d0fd25f7e1027e9a0fcf79b55574941424"
+note = "gh #500: datetime __repr__ argument order deviated to the CPython C _datetime face (fold BEFORE tzinfo) — the vendored pure-py body is the served face and upstream Lib order (tzinfo first) diverged byte-exact from the C oracle."
 
 
 
@@ -236,8 +236,8 @@ path = "_pydecimal.py"
 upstream_path = "_pydecimal.py"
 status = "deviated"
 upstream_sha256 = "b9da2f4c7c740b8ff0d9fa57a0c567898569e5ee740b83c8aef7222fe953e103"
-deviated_sha256 = "ba859245f9bb60e59e92d2bdc21b3c9a79ef74311d1bc26a889918054e75d2e5"
-note = "T1 chain: import-time surface adjustments"
+deviated_sha256 = "a0bb96306bd4304bb8266944f6a07c13852da12449744ae387c110ef72486708"
+note = "T1 chain: import-time surface adjustments; re-declared with gh #425 (a6790692) lazy itertools.chain edit in the decimal format path"
 
 
 
@@ -5874,19 +5874,19 @@ note = ""
 path = "zoneinfo/_tzpath.py"
 upstream_path = "zoneinfo/_tzpath.py"
 status = "deviated"
-upstream_sha256 = ""
-deviated_sha256 = "5ad9c18b612f8171130c3f33205520cb900272773b92ee28598ea5111731f39b"
-note = "antipythony shim with a CPython counterpart (F-STRUCT-1, tier1-struct1): CPython's zoneinfo._tzpath is a C-accelerated module; the shim serves the pure-py reset_tzpath/TZPATH/available_timezones/InvalidTZPathWarning surface zoneinfo/__init__ consumes."
+upstream_sha256 = "e5026fcd64e30a41c2d6c7609e6d77757c4da9f431f5a1e14b1bccaf914489c3"
+deviated_sha256 = "04d6c0a7710d40a00a54f3aef69fb6c99f51c6faf806de5fc80158240f5dd100"
+note = "gh #500: vendored from pristine CPython 3.14.7 Lib/zoneinfo/_tzpath.py (find_tzfile/_validate_tzfile_path/available_timezones full face). Two mechanical deviations vs upstream: (1) _TEST_PATH module global folded into the _validate_tzfile_path default arg expression because the runtime re-evaluates def default exprs by NAME at call time (CPython binds at def) and the upstream trailing `del _TEST_PATH` would NameError every validate; (2) the del line and _TEST_PATH assignment dropped accordingly. dir(_tzpath) face stays byte-exact (no _TEST_PATH name)."
 
 
 
 [[file]]
 path = "zoneinfo/_zoneinfo.py"
 upstream_path = "zoneinfo/_zoneinfo.py"
-status = "pristine"
+status = "deviated"
 upstream_sha256 = "0279b3226e70f7ec2a8b0127f4bcab524587486ae1f80b26eb46ee87ba95bfe4"
-deviated_sha256 = "0279b3226e70f7ec2a8b0127f4bcab524587486ae1f80b26eb46ee87ba95bfe4"
-note = ""
+deviated_sha256 = "fb467d119d2172076ae0eba5a85e6658909905b686b8c9d6e34af8b149d9389e"
+note = "gh #500: ZoneInfo.__repr__ deviated to the CPython C _zoneinfo face (module-qualified 'zoneinfo.ZoneInfo(key=...)') — the vendored pure-py body is the served face and the upstream bare-name repr diverged from the C oracle."
 
 
 

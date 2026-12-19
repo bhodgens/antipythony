@@ -332,6 +332,16 @@ fn strip_order(fmt: &str) -> (&str, bool) {
     }
 }
 
+/// gh #500: BYTE ORDER of a format prefix — '<'/'=' little (native LE on
+/// this host), '>'/'!' big, no prefix/'@' native (LE here). Kept SEPARATE
+/// from strip_order: its second element is the standard-SIZE flag, which
+/// unpack/pack were wrongly consuming as a little-endian switch (every
+/// big-endian read came back bytes-reversed — zoneinfo's TZif ">6l" header
+/// parsed 1 as 16777216 and the v2 seek landed mid-file).
+fn fmt_is_little(fmt: &str) -> bool {
+    !fmt.starts_with('>') && !fmt.starts_with('!')
+}
+
 fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
     let (f, std_size) = strip_order(fmt);
     let mut total = 0usize;
@@ -422,7 +432,9 @@ fn scalar_width(c: char, std_size: bool) -> Option<usize> {
 }
 
 fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
-    let (f, little) = strip_order(fmt);
+    let (f, std_size) = strip_order(fmt);
+    // gh #500: byte ORDER is a prefix property, NOT the std-size flag.
+    let little = fmt_is_little(fmt);
     let mut out: Vec<u8> = Vec::new();
     let mut vi = 0usize;
     let mut chars = f.chars().peekable();
@@ -516,7 +528,7 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                     }
                 }
                 _ => {
-                    let width = match scalar_width(c, little) {
+                    let width = match scalar_width(c, std_size) {
                         Some(w) => w,
                         None => {
                             // Issue #4 (umbrella): CPython wording.
@@ -583,7 +595,9 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
 }
 
 fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
-    let (f, little) = strip_order(fmt);
+    let (f, std_size) = strip_order(fmt);
+    // gh #500: byte ORDER is a prefix property, NOT the std-size flag.
+    let little = fmt_is_little(fmt);
     let expect = match calcsize(fmt)? {
         Value::Int(x) => x.to_i64().unwrap_or(0) as usize,
         _ => 0,
@@ -655,7 +669,7 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                 off += 1;
                 continue;
             }
-            let width = match scalar_width(c, little) {
+            let width = match scalar_width(c, std_size) {
                 Some(w) => w,
                 None => {
                     // Issue #4 (umbrella): CPython wording.
