@@ -8670,9 +8670,7 @@ fn call_value_inner_impl(
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner())
                                             .iter()
-                                            .flat_map(|b| {
-                                                b.flags.slots.clone().unwrap_or_default()
-                                            })
+                                            .flat_map(|b| b.flags.slots.clone().unwrap_or_default())
                                             .filter(|s| s != "__dict__" && s != "__weakref__")
                                             .collect()
                                     })
@@ -8692,9 +8690,8 @@ fn call_value_inner_impl(
                                         let _ = d.set(k.clone(), v.clone());
                                     }
                                 }
-                                let has_dict = t_slot
-                                    .as_ref()
-                                    .is_some_and(|t| t.has_instance_dict());
+                                let has_dict =
+                                    t_slot.as_ref().is_some_and(|t| t.has_instance_dict());
                                 let state = if slot_count > 0 && !has_dict {
                                     Value::Tuple(Gc::new(Tuple(vec![
                                         Value::None,
@@ -11182,21 +11179,22 @@ fn call_value_inner_impl(
                                     // class's slot names: dict-state holds
                                     // the NON-slot attrs, slotstate the slot
                                     // attrs (re-applied via setattr).
-                                    let slot_names: Vec<String> = crate::classes::class_of_value(
-                                        interp, &recv,
-                                    )
-                                    .map(|t| {
-                                        t.mro
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .iter()
-                                            .flat_map(|b| {
-                                                b.flags.slots.clone().unwrap_or_default()
+                                    let slot_names: Vec<String> =
+                                        crate::classes::class_of_value(interp, &recv)
+                                            .map(|t| {
+                                                t.mro
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .iter()
+                                                    .flat_map(|b| {
+                                                        b.flags.slots.clone().unwrap_or_default()
+                                                    })
+                                                    .filter(|s| {
+                                                        s != "__dict__" && s != "__weakref__"
+                                                    })
+                                                    .collect()
                                             })
-                                            .filter(|s| s != "__dict__" && s != "__weakref__")
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
+                                            .unwrap_or_default();
                                     let mut d = PyDict::new();
                                     let mut slots_d = PyDict::new();
                                     let mut slot_count = 0usize;

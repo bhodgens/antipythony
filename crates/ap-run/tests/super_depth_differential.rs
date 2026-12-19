@@ -63,11 +63,7 @@ fn assert_differential(src: &str, tag: &str) {
         Some(py) => py,
         None => return,
     };
-    let dir = std::env::temp_dir().join(format!(
-        "ap_gh481_{}_{}",
-        std::process::id(),
-        tag
-    ));
+    let dir = std::env::temp_dir().join(format!("ap_gh481_{}_{}", std::process::id(), tag));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let tmp = dir.join("case.py");
     std::fs::write(&tmp, src).expect("write temp case");
@@ -266,11 +262,7 @@ fn tier_arms_depth_ladder() {
     };
     let src = ladder_src(8, false);
     for tier in ["bytecode", "jit", "0"] {
-        let dir = std::env::temp_dir().join(format!(
-            "ap_gh481_{}_t{}",
-            std::process::id(),
-            tier
-        ));
+        let dir = std::env::temp_dir().join(format!("ap_gh481_{}_t{}", std::process::id(), tier));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let tmp = dir.join("case.py");
         std::fs::write(&tmp, &src).expect("write temp case");

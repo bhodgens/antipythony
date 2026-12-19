@@ -277,11 +277,7 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
             // trim below missed it; CPython _type_repr(type) is just
             // module.qualname). A real `C[None]` subscript keeps its None
             // arg and renders 'None' through the normal path.
-            park_generic_alias_repr(
-                &tmp,
-                v,
-                &Value::Tuple(Gc::new(Tuple(Vec::new()))),
-            );
+            park_generic_alias_repr(&tmp, v, &Value::Tuple(Gc::new(Tuple(Vec::new()))));
             let txt = tmp
                 .repr_text
                 .lock()
@@ -1062,10 +1058,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 // (Union[()] -> "Cannot take a Union of no types.") before
                 // any marker build.
                 if parts.is_empty() {
-                    return Err(raise(
-                        "TypeError",
-                        "Cannot take a Union of no types.",
-                    ));
+                    return Err(raise("TypeError", "Cannot take a Union of no types."));
                 }
                 // Flatten nested unions ((X|Y)|Z -> [X, Y, Z]), CPython
                 // Union-constructor semantics.
