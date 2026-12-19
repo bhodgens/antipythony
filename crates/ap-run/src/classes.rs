@@ -5319,6 +5319,41 @@ fn class_attr_get(
             }
         }
     }
+    // ===========================================================================
+    // T5-R53 — THE SCALAR-CLASS METHOD BAND (the 'type' object has no
+    // attribute 'as_integer_ratio' stop). numpy's
+    // _add_newdocs_scalars.py fetches METHOD names off the numerictypes
+    // scalar classes: `add_newdoc('numpy._core.numerictypes', float_name,
+    // ('as_integer_ratio', …))` — the tuple form does
+    // getattr(new, attr), so the class token itself is read (half/single/
+    // double/longdouble -> as_integer_ratio + is_integer; integer ->
+    // is_integer; int8..ulonglong -> bit_count). THE R47 REGISTRY-IDENTITY
+    // GATE REUSED: the answer fires ONLY on a class Value that is a minted
+    // foreign block token whose block sits in the dtypemeta class registry
+    // (scalar_class_block_for_token) — the add_newdoc-for-scalar-class
+    // band's own receivers. Plain UserClasses / interned classes decline
+    // (None), so the dtypes C registration band keeps parent-exact
+    // AttributeErrors (the R46 name-table lesson). _add_docstring wraps
+    // the attach in try/except, so the BuiltinFn marker kind (the R46/R48
+    // lesson) is attach-safe by construction.
+    let scalarclass_face_on = std::env::var_os("APX_CE_R53_SCALAR_OFF").is_none();
+    if scalarclass_face_on && matches!(name, "as_integer_ratio" | "is_integer" | "bit_count") {
+        if let Value::Obj(cvo) = cls_v {
+            if let Some(_blk) = ap_ce::state::scalar_class_block_for_token(cvo) {
+                if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                    eprintln!(
+                        "[r53] class_attr_get SCALAR-METHOD t={} name={}",
+                        t.name, name
+                    );
+                }
+                let w = ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("numpy.scalar.{name}"),
+                );
+                return Ok(Value::Obj(w));
+            }
+        }
+    }
     if std::env::var_os("APX_CE_R46_TRACE").is_some() {
         eprintln!(
             "[r46] class_attr_get MISS t={} name={} foreign={}",

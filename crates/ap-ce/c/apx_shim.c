@@ -574,10 +574,36 @@ void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
     *ok = 1;
 }
 
-int apx_cstr_plausible(const void *addr) {
-    if ((uintptr_t)addr < 4096) {
-        return 0;
+/* T5-R53 (the ~1/100 silent SIGSEGV, decoded by the in-runtime catcher):
+ * fault-free single-WORD read for the tp_members/tp_getset first-row
+ * probes. The walk's >= 0x1000 gate passes the immortal-refcnt TAG
+ * 0x50000c0000000 (a huge number), and the first row-read then faults
+ * with NO .ips (Data Abort L0, esr 0x92000004). vm_read_overwrite
+ * answers KERN_INVALID_ADDRESS instead of faulting: *ok = 1 when the
+ * 8 bytes at addr are readable, 0 otherwise. Word value unspecified
+ * when *ok = 0. */
+void apx_read_word(unsigned long addr, int *ok, unsigned long *out);
+
+void apx_read_word(unsigned long addr, int *ok, unsigned long *out) {
+    *ok = 0;
+    if (addr < 4096) {
+        return;
     }
+    unsigned long buf = 0;
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)addr, (vm_size_t)8,
+        (vm_address_t)(uintptr_t)&buf, &got);
+    if (kr != KERN_SUCCESS || got < 8) {
+        return;
+    }
+    if (out) {
+        *out = buf;
+    }
+    *ok = 1;
+}
+
+int apx_cstr_plausible(const void *addr) {
     unsigned char buf[256];
     vm_size_t got = 0;
     kern_return_t kr = vm_read_overwrite(

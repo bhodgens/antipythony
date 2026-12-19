@@ -2392,6 +2392,43 @@ pub fn heaptype_block_for_class_value(
 /// fetches (getattr(scope, name) on the class scope must MISS the way
 /// CPython's does — a marker round-trips into a NULL-m_self PyCFunction
 /// block and pybind's GET_SELF read nulls).
+/// T5-R53: the scalar-CLASS method band identity gate (the R47
+/// registry-identity posture reused). The class Value must be a minted
+/// foreign block token (block_class_values, Arc identity) whose block is
+/// registered in the dtypemeta class registry — the scalar classes
+/// (numpy.half/numpy.double/numpy.int64 et al) got there through to_value's
+/// DType-registration arms. Tokens without a registry block (plain
+/// UserClasses, interned classes) answer None = decline (parent-exact
+/// AttributeError); tokens WITH a block answer Some(block) and the caller
+/// may serve only names the band actually fetches.
+pub fn scalar_class_block_for_token(o: &std::sync::Arc<ap_obj::object::PyObject>) -> Option<usize> {
+    let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
+    let block = block_class_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find_map(|(&blk, v)| match v {
+            ap_obj::value::Value::Obj(io) => {
+                if std::sync::Arc::as_ptr(io) as *const u8 as usize == me {
+                    Some(blk)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })?;
+    let registered = dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .any(|&b| b == block);
+    if registered {
+        Some(block)
+    } else {
+        None
+    }
+}
+
 pub fn is_foreign_type_class_value(o: &std::sync::Arc<ap_obj::object::PyObject>) -> bool {
     let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
     block_class_values()

@@ -8407,7 +8407,19 @@ fn call_value_inner_impl(
                             }
                             "getitem" => match d.get(&key) {
                                 Some(v) => Ok(v),
-                                None => Err(raise("KeyError", format!("{:?}", key))),
+                                None => {
+                                    // T5-R53: env-gated miss trace (the
+                                    // KeyError(None) wall hunt).
+                                    if std::env::var_os("APX_R53_TRACE_KERR").is_some() {
+                                        if let Value::Obj(so) = &subject {
+                                            eprintln!(
+                                                "[r53-kerr] dict-miss subject={} key={:?}",
+                                                so.name, key
+                                            );
+                                        }
+                                    }
+                                    Err(raise("KeyError", format!("{:?}", key)))
+                                }
                             },
                             "delitem" => {
                                 let _ = d.pop(&key);

@@ -426,6 +426,18 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             match d.get_hashed(key, h) {
                 Some(v) => Ok(v),
                 None => {
+                    // T5-R53: env-gated miss trace (the KeyError(None) hunt).
+                    if std::env::var_os("APX_R53_TRACE_KERR").is_some() {
+                        eprintln!(
+                            "[r53-kerr] dict-sub-miss key={:?} keys={:?}",
+                            key,
+                            d.items()
+                                .iter()
+                                .take(8)
+                                .map(|(k, _)| format!("{:?}", k))
+                                .collect::<Vec<_>>()
+                        );
+                    }
                     // KeyError: str is the repr of the key (handled in
                     // ExceptionValue::py_str).
                     Err(Flow::Raise(ExceptionValue::new(
@@ -1346,6 +1358,11 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     match d.get(key) {
                         Some(v) => return Ok(v),
                         None => {
+                            // T5-R53: env-gated miss trace (the
+                            // KeyError(None) wall hunt).
+                            if std::env::var_os("APX_R53_TRACE_KERR").is_some() {
+                                eprintln!("[r53-kerr] sub-miss obj={} key={:?}", io.name, key);
+                            }
                             return Err(raise("KeyError", format!("{:?}", key)));
                         }
                     }
@@ -1369,6 +1386,9 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     match d.get(key) {
                         Some(v) => return Ok(v),
                         None => {
+                            if std::env::var_os("APX_R53_TRACE_KERR").is_some() {
+                                eprintln!("[r53-kerr] sub-miss obj={} key={:?}", io.name, key);
+                            }
                             return Err(raise("KeyError", format!("{:?}", key)));
                         }
                     }

@@ -862,90 +862,142 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                 // {name*, type@8, offset@16, flags@24, doc*@32} (live-table
                 // ground truth: broadcast = {numiter, nd, ndim} at stride
                 // 40), name at +0, NULL-name sentinel.
-                let tpmem = unsafe { std::ptr::read_unaligned((vh as usize + 0xf0) as *const u64) }
-                    as usize;
-                if tpmem >= 0x1000 {
-                    let mut mnames: Vec<String> = Vec::new();
-                    let mut mi = 0usize;
-                    loop {
-                        let name_ptr =
-                            unsafe { std::ptr::read_unaligned((tpmem + mi * 40) as *const u64) };
-                        if name_ptr < 0x1000 {
-                            break;
+                //
+                // T5-R53 (the ~1/100 silent SIGSEGV, CAUGHT by the
+                // in-runtime sigaction catcher, run 114/150 face-live
+                // release): the +0xf0 word on a junk-shaped foreign block
+                // can be the IMMORTAL REFCNT TAG 0x50000c0000000 (the
+                // _Py_STATIC_IMMORTAL_INITIAL_REFCNT word that opens a
+                // foreign static PyObject head — the R30 live-word ground
+                // truth). The >= 0x1000 plausibility gate passes it (the
+                // tag is a huge number), the first tp_members row read
+                // then dereferences [0x50000c0000000] and the process dies
+                // with NO .ips (Data Abort L0, esr 0x92000004 — the
+                // reporter emits nothing). The R48 junk-tp_dict registry
+                // already knows these blocks: EXCLUDE them here (the
+                // tp_getset walk below the same call site has the same
+                // latent fault — gate both on the same exclusion).
+                if crate::state::is_junk_tp_dict_block(vh as usize) {
+                    // Skipped: junk-shaped foreign block, the +0xf0/+0xf8
+                    // words are not walkable tables (numpy's own
+                    // try/except surfaces make every skip parent-exact —
+                    // the R48 consumer-face posture).
+                    if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                        eprintln!("[r53] TPMEMBER-WALK SKIPPED junk block={:#x}", vh as usize);
+                    }
+                } else {
+                    let tpmem =
+                        unsafe { std::ptr::read_unaligned((vh as usize + 0xf0) as *const u64) }
+                            as usize;
+                    // T5-R53: the junk-registry exclusion above is keyed on
+                    // blocks that crossed to_value — a junk block that never
+                    // crossed (the caught run's shape) still reaches here.
+                    // FAULT-FREE first-row probe (the shim's
+                    // apx_read_word / vm_read_overwrite — never faults): a
+                    // table pointer whose FIRST ROW WORD is unreadable
+                    // (the immortal-tag class, unmapped garbage) is not a
+                    // walkable PyMemberDef table — skip the walk. A real
+                    // table's row 0 is always mapped static image memory.
+                    unsafe extern "C" {
+                        fn apx_read_word(addr: usize, ok: *mut i32, out: *mut u64);
+                    }
+                    let mut row0_ok: i32 = 0;
+                    let mut row0: u64 = 0;
+                    if tpmem >= 0x1000 {
+                        unsafe { apx_read_word(tpmem, &mut row0_ok, &mut row0) };
+                    }
+                    if tpmem >= 0x1000 && row0_ok == 1 && row0 >= 0x1000 {
+                        let mut mnames: Vec<String> = Vec::new();
+                        let mut mi = 0usize;
+                        loop {
+                            let name_ptr = unsafe {
+                                std::ptr::read_unaligned((tpmem + mi * 40) as *const u64)
+                            };
+                            if name_ptr < 0x1000 {
+                                break;
+                            }
+                            // SAFETY: the PyMemberDef name slot points into the
+                            // extension's static strings (CPython ABI).
+                            let mname = unsafe {
+                                std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            };
+                            if !mname.is_empty() {
+                                mnames.push(mname);
+                            }
+                            mi += 1;
+                            if mi > 4096 {
+                                break; // corrupt-table backstop
+                            }
                         }
-                        // SAFETY: the PyMemberDef name slot points into the
-                        // extension's static strings (CPython ABI).
-                        let mname = unsafe {
-                            std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
-                                .to_string_lossy()
-                                .into_owned()
-                        };
-                        if !mname.is_empty() {
-                            mnames.push(mname);
-                        }
-                        mi += 1;
-                        if mi > 4096 {
-                            break; // corrupt-table backstop
+                        for mn in &mnames {
+                            let mut reg = crate::state::foreign_tp_getsets()
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let entry = reg.entry(vh as usize).or_default();
+                            if !entry.iter().any(|n| n == mn) {
+                                entry.push(mn.clone());
+                            }
+                            if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                                eprintln!("[r47] TPMEMBER-ROW type={:#x} name={}", vh as usize, mn);
+                            }
                         }
                     }
-                    for mn in &mnames {
-                        let mut reg = crate::state::foreign_tp_getsets()
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        let entry = reg.entry(vh as usize).or_default();
-                        if !entry.iter().any(|n| n == mn) {
-                            entry.push(mn.clone());
-                        }
-                        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
-                            eprintln!("[r47] TPMEMBER-ROW type={:#x} name={}", vh as usize, mn);
-                        }
+                    let tpgs =
+                        unsafe { std::ptr::read_unaligned((vh as usize + 0xf8) as *const u64) }
+                            as usize;
+                    // T5-R53: the same fault-free first-row probe on the
+                    // tp_getset walk (the twin latent fault).
+                    let mut gs0_ok: i32 = 0;
+                    let mut gs0: u64 = 0;
+                    if tpgs >= 0x1000 {
+                        unsafe { apx_read_word(tpgs, &mut gs0_ok, &mut gs0) };
                     }
-                }
-                let tpgs = unsafe { std::ptr::read_unaligned((vh as usize + 0xf8) as *const u64) }
-                    as usize;
-                if tpgs >= 0x1000 {
-                    let mut names: Vec<String> = Vec::new();
-                    let mut i = 0usize;
-                    loop {
-                        let name_ptr =
-                            unsafe { std::ptr::read_unaligned((tpgs + i * 40) as *const u64) };
-                        if name_ptr < 0x1000 {
-                            break;
+                    if tpgs >= 0x1000 && gs0_ok == 1 && gs0 >= 0x1000 {
+                        let mut names: Vec<String> = Vec::new();
+                        let mut i = 0usize;
+                        loop {
+                            let name_ptr =
+                                unsafe { std::ptr::read_unaligned((tpgs + i * 40) as *const u64) };
+                            if name_ptr < 0x1000 {
+                                break;
+                            }
+                            // SAFETY: tp_name words in a real PyGetSetDef table
+                            // point into the extension's static strings (the
+                            // CPython ABI contract; the same posture the
+                            // tp_methods walk reads).
+                            let gname = unsafe {
+                                std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            };
+                            if !gname.is_empty() {
+                                names.push(gname);
+                            }
+                            i += 1;
+                            if i > 4096 {
+                                break; // corrupt-table backstop (CPython tables are small)
+                            }
                         }
-                        // SAFETY: tp_name words in a real PyGetSetDef table
-                        // point into the extension's static strings (the
-                        // CPython ABI contract; the same posture the
-                        // tp_methods walk reads).
-                        let gname = unsafe {
-                            std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
-                                .to_string_lossy()
-                                .into_owned()
-                        };
-                        if !gname.is_empty() {
-                            names.push(gname);
-                        }
-                        i += 1;
-                        if i > 4096 {
-                            break; // corrupt-table backstop (CPython tables are small)
-                        }
-                    }
-                    if !names.is_empty() {
-                        if std::env::var_os("APX_CE_R47_TRACE").is_some() {
-                            eprintln!(
-                                "[r47] TPGETSET-ROW type={:#x} names={:?}",
-                                vh as usize, names
-                            );
-                        }
-                        // MERGE (not insert — the tp_members walk above may
-                        // have already seeded this entry; an insert would
-                        // clobber the merged member names).
-                        let mut reg = crate::state::foreign_tp_getsets()
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        let entry = reg.entry(vh as usize).or_default();
-                        for n in &names {
-                            if !entry.iter().any(|e| e == n) {
-                                entry.push(n.clone());
+                        if !names.is_empty() {
+                            if std::env::var_os("APX_CE_R47_TRACE").is_some() {
+                                eprintln!(
+                                    "[r47] TPGETSET-ROW type={:#x} names={:?}",
+                                    vh as usize, names
+                                );
+                            }
+                            // MERGE (not insert — the tp_members walk above may
+                            // have already seeded this entry; an insert would
+                            // clobber the merged member names).
+                            let mut reg = crate::state::foreign_tp_getsets()
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let entry = reg.entry(vh as usize).or_default();
+                            for n in &names {
+                                if !entry.iter().any(|e| e == n) {
+                                    entry.push(n.clone());
+                                }
                             }
                         }
                     }

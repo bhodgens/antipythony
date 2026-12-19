@@ -3032,12 +3032,33 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             // makes the skipped attach parent-exact. Type-kind receivers
             // mint through from_value (the same conversion the C call
             // would do) so the registry hit is identity-true.
-            if o.kind == ap_obj::ObjKind::Type {
+            if matches!(o.kind, ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass) {
                 let h = from_value(&args[0]) as usize;
                 if h > 0x1000 && ap_ce::state::is_junk_tp_dict_block(h) {
                     if std::env::var_os("APX_CE_R48_TRACE").is_some() {
                         eprintln!(
                             "[r52] add_docstring SKIPPED (junk-tp_dict class block {:#x} {})",
+                            h, o.name
+                        );
+                    }
+                    return Some(Ok(Value::None));
+                }
+                // T5-R53 (the ~1/100 silent SIGSEGV, caught + decoded by the
+                // in-runtime sigaction catcher): the RECEIVER-class crash
+                // family. A class-kind receiver whose round-trip block is a
+                // MINT (our own block, ob_type word = a CeKind tag) handed
+                // to numpy's C add_docstring dies reading the tag as a
+                // pointer (far=0x7/0xc/0x10, esr 0x92000006, Data Abort —
+                // no .ips). The IDENTITY test is mint-ness (the R48 mint
+                // comments: `is_minted` = our own block): numpy's real
+                // class images are foreign static blocks, NEVER minted. A
+                // probe-based gate is insufficient (mints are shaped
+                // plausibly enough to pass apx_foreign_type_probe). numpy's
+                // _add_docstring try/except makes the skip parent-exact.
+                if h > 0x1000 && ap_ce::state::is_minted(h as ap_ce::state::CeHandle) {
+                    if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                        eprintln!(
+                            "[r53] add_docstring SKIPPED (minted class block {:#x} {})",
                             h, o.name
                         );
                     }

@@ -457,6 +457,25 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 path: path.to_string(),
                 _handle: h as usize,
             });
+        // T5-R53: record the loaded image base in the catcher side file so
+        // catcher-decoded pcs inside late-loaded .so images (numpy's
+        // _multiarray_umath) can be symbolicated offline. Gated on the
+        // same env as the catcher; a missing marker file is a no-op.
+        if std::env::var_os("APX_R53_CATCH")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            if let Some(marker) = std::env::var_os("APX_R53_MARKER") {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(marker)
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(f, "[r53-dlopen] base=0x{:x} {}", h as usize, path);
+                }
+            }
+        }
         let init = libc::dlsym(h, csym.as_ptr());
         if init.is_null() {
             return Err((
