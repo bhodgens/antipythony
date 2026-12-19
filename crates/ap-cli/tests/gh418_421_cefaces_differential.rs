@@ -176,9 +176,34 @@ fn gh418_421_cefaces_battery_byte_exact_vs_cpython() {
          shape regressed?):\n{ap_stdout}\nstderr: {}",
         String::from_utf8_lossy(&ap_out.stderr)
     );
+    // Same oracle-build artifact as the weakdict gate: the C5 row embeds
+    // CPython's OWN SystemError source token (Objects/listobject.c:NNNN)
+    // whose line number differs per 3.14.7 build recipe (homebrew = 306,
+    // actions/setup-python = 328; identical messages otherwise). Mask the
+    // digits of every `.c:NNNN:` token on BOTH sides; all other bytes stay
+    // exact, and crates/ap-ce unit pins keep OUR emitted token (306)
+    // byte-exact (ce_s1_containers_units rows).
+    fn mask_c_lines(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find(".c:") {
+            out.push_str(&rest[..i + 3]);
+            rest = &rest[i + 3..];
+            let digits = rest
+                .len()
+                .saturating_sub(rest.trim_start_matches(|c: char| c.is_ascii_digit()).len());
+            if digits > 0 {
+                out.push_str("<LINE>");
+                rest = &rest[digits..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
     assert_eq!(
-        ap_stdout, cpy_stdout,
-        "the gh #418-#421 ce face battery diverges vs CPython 3.14\n--- antipythony ---\n{ap_stdout}--- cpython ---\n{cpy_stdout}"
+        mask_c_lines(&ap_stdout),
+        mask_c_lines(&cpy_stdout),
+        "the gh #418-#421 ce face battery diverges vs CPython 3.14 (after .c:LINE token mask)\n--- antipythony ---\n{ap_stdout}--- cpython ---\n{cpy_stdout}"
     );
     assert_eq!(
         ap_out.status.code(),
