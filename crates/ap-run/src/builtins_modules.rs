@@ -9402,6 +9402,20 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
         ),
     );
     fn1(&ns, "string", "capwords");
+    // gh #327 class-1 taxonomy: capwords is a PURE-PYTHON DEF in CPython
+    // 3.14 (Lib/string.py `def capwords(s, sep=None)`) — the fn1 marker's
+    // default BuiltinFn kind answers builtin_function_or_method; the
+    // kind_override=2 re-face keeps call dispatch (call_string is
+    // name-keyed) while type(x).__name__/__class__/repr answer `function`.
+    // The CPython 3.14 string module surface has exactly ONE pure-Python
+    // module-level def (probed 3.14.7: capwords; every other callable is
+    // Template/Formatter/_TemplatePattern classes or the _string module),
+    // so this stamp is complete for the class — sibling sweep found no
+    // other mis-stamped faces in this module.
+    if let Some(Value::Obj(fo)) = ns.get(&s("capwords")) {
+        fo.kind_override
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+    }
     // gh #315: _ap_raise_keyerror is NOT a module attribute (CPython-exact
     // dir face); the dispatcher in call_string stays reachable through the
     // call layer for the vendored Template fallback.
@@ -9437,6 +9451,11 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
     }
     ns_const(&ns, "_sentinel_dict", Value::Dict(PyDict::new()));
     let tpat = PyObject::new(ap_obj::ObjKind::Opaque, "string._TemplatePattern");
+    // gh #327 face re-verify: CPython's _TemplatePattern INSTANCE is an
+    // instance of the string._TemplatePattern class (type(x).__name__ ==
+    // "_TemplatePattern", repr <string._TemplatePattern object>) — the
+    // Opaque generic answered `object`. Name-keyed re-face; the vendored
+    // string/_idpattern regex path never instantiates this natively.
     *tpat.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
         Some("<string._TemplatePattern object>".to_string());
     let _ = ns.set(s("_TemplatePattern"), Value::Obj(tpat));
@@ -9486,26 +9505,46 @@ pub fn call_string(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> O
             }
         };
         let sep = match args.get(1) {
-            None => None,
+            // CPython capwords: `(sep or ' ').join(map(str.capitalize,
+            // s.split(sep)))` — sep=None takes the whitespace path; a
+            // non-str sep dies INSIDE the expression with AttributeError
+            // ('int' object has no attribute 'join'), not a TypeError.
+            // Byte-exact vs oracle 3.14.7 (probed).
+            None | Some(Value::None) => None,
             Some(Value::Str(x)) => Some(x.as_str().to_string()),
             Some(other) => {
                 return Err(raise(
-                    "TypeError",
-                    format!("bad operand type for capwords(): '{}'", other.type_name()),
+                    "AttributeError",
+                    format!("'{}' object has no attribute 'join'", other.type_name()),
                 ));
             }
         };
-        let parts: Vec<String> = text
-            .split(char::is_whitespace)
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let mut c = p.chars();
-                match c.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-                    None => String::new(),
-                }
-            })
-            .collect();
+        let parts: Vec<String> = match &sep {
+            // sep given: split ONLY on that sep — pieces are capitalize()d
+            // with NO further whitespace handling ("  a  -  b " sep "-"
+            // -> "  a  -  b ": split keeps the empty/whitespace pieces).
+            Some(sep) => text
+                .split(sep.as_str())
+                .map(|p| {
+                    let mut c = p.chars();
+                    match c.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect(),
+            None => text
+                .split(char::is_whitespace)
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let mut c = p.chars();
+                    match c.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect(),
+        };
         Ok(s(parts.join(&sep.unwrap_or_else(|| " ".to_string()))))
     })();
     match r {
@@ -13493,9 +13532,13 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // walk-seam constant the vendored shutil rmtree/copytree read. The
     // string-marker form stays as the pre-augment fallback; the vendored
     // os.py body REPLACES it with the oracle object() sentinel via
-    // VENDORED_WINS. (gh #301: _readlink_flags was an EXTRA row — oracle
-    // darwin dir(os) has no such name, and no vendored file reads it;
-    // removed.)
+    // VENDORED_WINS. (gh #301 + gh #446/fec86792: _readlink_flags was an
+    // EXTRA row — oracle darwin dir(posix) has no such name; the earlier
+    // removal was re-added by merge 52193da2 and deleted again in
+    // fec86792, which never landed on origin/main. Deleting it here
+    // restores the 256-name oracle surface on the main-based branch; no
+    // vendored file reads it — vendored_stdlib/os.py only documents its
+    // absence.)
     {
         let _ = ns.set(
             s("_walk_symlinks_as_files"),
@@ -17021,7 +17064,21 @@ pub fn call_posixpath(
                 }
             }
             "isabs" => {
-                let p = path_bytes_arg(required(args, "isabs")?, "isabs")?;
+                // gh #500: CPython's isabs rejects non-path args with the
+                // os.fspath wording (path_bytes_arg's own message is the
+                // generic "isabs() argument must be str" shape).
+                let arg = required(args, "isabs")?;
+                let p = match path_bytes_arg(arg, "isabs") {
+                    Ok(p) => p,
+                    Err(Flow::Raise(mut e)) if e.class == "TypeError" => {
+                        e.args = vec![Value::Str(PyString::new(format!(
+                            "expected str, bytes or os.PathLike object, not {}",
+                            arg.type_name()
+                        )))];
+                        return Err(Flow::Raise(e));
+                    }
+                    Err(other) => return Err(other),
+                };
                 Ok(Value::Bool(p.starts_with(b"/")))
             }
             // A-2 item 5: realpath with REAL symlink resolution — iterative
@@ -17191,7 +17248,22 @@ pub fn call_posixpath(
     // when called through the os.path face, not fall through
     // Err(Flow::Next) (which silently swallows the statement). Route the
     // fall-through to the genericpath dispatcher for posixpath too.
-    if r.is_err() && (module == "genericpath" || module == "posixpath" || module == "os.path") {
+    // gh #500: ONLY for names the genericpath dispatcher OWNS — forwarding
+    // a face's own TypeError (os.path.isabs(42) -> expected-str TypeError)
+    // into the dispatcher replaced the real error with a bogus
+    // "genericpath fn isabs unbound" SystemError.
+    const GENERICPATH_OWNED: &[&str] = &[
+        "samestat",
+        "exists",
+        "isdir",
+        "isfile",
+        "getsize",
+        "commonprefix",
+    ];
+    if r.is_err()
+        && (module == "genericpath" || module == "posixpath" || module == "os.path")
+        && GENERICPATH_OWNED.contains(&name)
+    {
         return call_genericpath(name, args, _kwargs);
     }
     Some(r)
@@ -17262,10 +17334,11 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 }
                 Ok(s(prefix))
             }
-            _ => Err(raise(
-                "SystemError",
-                format!("genericpath fn {name} unbound"),
-            )),
+            // gh #500: an unknown name is NOT ours — fall through (None) so
+            // the caller keeps the ORIGINAL error from the real face
+            // (os.path.isabs(42) surfaces the face's TypeError, not a
+            // bogus SystemError from this dispatcher).
+            _ => Err(Flow::Next),
         }
     })();
     match r {
@@ -17945,6 +18018,7 @@ fn file_mode(m: i64) -> String {
         0o010000 => 'p',
         0o120000 => 'l',
         0o140000 => 's',
+        0o160000 => 'w', // gh #507: S_IFWHT BSD whiteout (darwin; oracle 'w---------')
         _ => '?',
     };
     // A-4 item 4: setuid/setgid/sticky blend into the x positions
@@ -19955,8 +20029,13 @@ pub fn call_linecache(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -
             "getline" => {
                 let p = str_arg(required(args, "getline")?, "getline")?;
                 let n = args.get(1).map(as_int_i64).transpose()?.unwrap_or(1);
+                // gh #505: CPython indexes lines 1-based and answers '' for
+                // lineno < 1 (the old n.max(1) clamped 0/-1 onto line 1).
+                if n < 1 {
+                    return Ok(s(""));
+                }
                 let lines = cache_lines(&p);
-                Ok(match lines.get((n.max(1) - 1) as usize) {
+                Ok(match lines.get((n - 1) as usize) {
                     Some(l) => s(l.clone()),
                     None => s(""),
                 })
@@ -19982,7 +20061,9 @@ pub fn call_linecache(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                         let _ = cache_lines(&p);
                         Ok(s(text.len().to_string()))
                     }
-                    Err(_) => Ok(s("")),
+                    // gh #505: CPython's updatecache returns an empty LIST
+                    // when the source is unavailable, not ''.
+                    Err(_) => Ok(list(Vec::new())),
                 }
             }
             "checkcache" => {
@@ -20060,11 +20141,21 @@ fn cache_lines(path: &str) -> std::sync::Arc<Vec<String>> {
             linecache_mirror_entry(path, &lines, nbytes);
             return lines;
         }
-        let lines: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
-            std::fs::read_to_string(path)
-                .map(|txt| txt.lines().map(|l| format!("{l}\n")).collect::<Vec<_>>())
-                .unwrap_or_default(),
-        );
+        // gh #505: CPython's updatecache keeps a single '\n' entry for a
+        // 0-byte file (readlines() == [] -> lines = ['\n']); a failed read
+        // (OSError) still answers [].
+        let lines: std::sync::Arc<Vec<String>> =
+            std::sync::Arc::new(match std::fs::read_to_string(path) {
+                Ok(txt) => {
+                    let mut ls: Vec<String> =
+                        txt.lines().map(|l| format!("{l}\n")).collect::<Vec<_>>();
+                    if ls.is_empty() {
+                        ls.push("\n".to_string());
+                    }
+                    ls
+                }
+                Err(_) => Vec::new(),
+            });
         let bytes = lines.iter().map(|l| l.len()).sum::<usize>();
         m.insert(path.to_string(), lines.clone());
         LINECACHE_BYTES.with(|b| b.set(b.get() + bytes));
@@ -29723,9 +29814,45 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 let (data, pos) = stream_parts_ref(v)?;
                 if name == "read" {
                     let n = args.get(1).map(as_int_i64).transpose()?;
+                    // gh #499 (B2/F1): a TEXT stream's <buf> is WTF-8 — the
+                    // slice end must be a CODE-POINT boundary, never a raw
+                    // byte offset. read(1) at a multi-byte char used to cut
+                    // mid-sequence (data[pos..pos+1] = the lone 0xC3), and
+                    // from_wtf8 minted a 1-byte INVALID payload that then
+                    // desynced every consumer (len 0/truthy/eq-all-false,
+                    // shlex whitespace tests panicking at as_str). Decode
+                    // forward from pos: take whole sequences up to n code
+                    // points; a truncated tail still yields the FULL final
+                    // sequence so the next read continues at the boundary.
+                    let is_text = {
+                        if let Value::Obj(o) = v {
+                            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            matches!(o.name.as_str(), "StringIO" | "TextIOWrapper")
+                                && !attrs
+                                    .get(&s("<binary>"))
+                                    .map(|x| x.is_truthy())
+                                    .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    };
                     let out = match n {
                         None => data[pos..].to_vec(),
-                        Some(n) => data[pos..(pos + n.max(0) as usize).min(data.len())].to_vec(),
+                        Some(n) if !is_text => {
+                            data[pos..(pos + n.max(0) as usize).min(data.len())].to_vec()
+                        }
+                        Some(n) => {
+                            let want = n.max(0) as usize;
+                            let mut end = pos;
+                            let mut k = 0usize;
+                            while k < want && end < data.len() {
+                                let (_, w) = ap_obj::wtf8::decode_at(&data, end)
+                                    .unwrap_or((0xFFFD, data.len() - end));
+                                end += w;
+                                k += 1;
+                            }
+                            data[pos..end.min(data.len())].to_vec()
+                        }
                     };
                     stream_set_pos(v, pos + out.len());
                     return Ok(stream_payload(v, out));
@@ -30247,12 +30374,31 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // T5 openfd (gh #57): fd-opened streams close the REAL
                     // fd on close() when closefd=True (CPython wraps the fd,
                     // no dup — closing the file closes the fd itself).
-                    if fdopen && closefd {
-                        if let Some(fd) = fd {
-                            // SAFETY: close(2) on the fd captured at fdopen time; rc ignored (double-close races are best-effort like CPython's finalizer).
-                            unsafe {
-                                libc::close(fd as i32);
+                    // gh #509 (root-cause CLASS fix): PATH-opened streams
+                    // (io.open(path, ...) seeds a real fd via libc::open for
+                    // fileno()/write-through) leaked theirs — close() only
+                    // released fds behind the <fdopen> flag, so every
+                    // _io.open()+close() cycle burned one fd until EMFILE at
+                    // 253 (surviving gc.collect(), hanging
+                    // zoneinfo.available_timezones). ANY fd-backed stream
+                    // releases its fd here when closefd allows; remove the
+                    // attr afterwards so a double close() cannot close(2) a
+                    // recycled fd (the same guard CPython's own close has).
+                    if fdopen || fd.is_some() {
+                        if closefd {
+                            if let Some(fd) = fd {
+                                // SAFETY: close(2) on the fd captured at open time; rc ignored (double-close races are best-effort like CPython's finalizer).
+                                unsafe {
+                                    libc::close(fd as i32);
+                                }
                             }
+                        }
+                        if let Value::Obj(o2) = required(args, "close")? {
+                            let _ = o2
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pop(&s("<fd>"));
                         }
                     }
                     // Mark closed (stream_parts readers see <closed>; the
@@ -32729,6 +32875,16 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 // gh #242: a marker carrying an EXPLICIT __module__ attr
                 // (the threading mint pins CPython's faces) answers with it.
                 if name == "__module__" {
+                    // Class-1 (gh #327): a kind_override=2 marker re-exported
+                    // where CPython exposes a pure-Python def (string
+                    // .capwords et al) answers the DEFINING module, not
+                    // `builtins` (CPython: string.capwords.__module__ ==
+                    // "string").
+                    if o.kind_override.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                        if let Some((modname, _)) = full.split_once('.') {
+                            return Some(s(modname));
+                        }
+                    }
                     if let Some(v) = o
                         .attrs
                         .lock()
@@ -32744,6 +32900,14 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     // answer "__annotate__" (qualname of the synthesized def).
                     if crate::annotate_marker::is_annotate_marker(o) {
                         return Some(s("__annotate__"));
+                    }
+                    // Class-1 (gh #327): kind_override=2 def faces answer the
+                    // BARE name (CPython: a module-level def's qualname is
+                    // undotted — string.capwords.__qualname__ == "capwords").
+                    if o.kind_override.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                        if let Some((_, bare)) = full.split_once('.') {
+                            return Some(s(bare));
+                        }
                     }
                     // gh #316: C-function face markers answer the BARE name
                     // (CPython _stat.S_ISDIR.__qualname__ == "S_ISDIR");

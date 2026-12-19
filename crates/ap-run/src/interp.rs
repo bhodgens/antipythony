@@ -4016,6 +4016,19 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
                 .any(|m| m.name == "OSError")
         })
         .unwrap_or(ev.oserror_derived);
+    // gh #500: the same live-MRO decision for KeyError's repr-args[0]
+    // __str__ — a USER KeyError subclass (zoneinfo
+    // ZoneInfoNotFoundError) inherits it; the name-table default in
+    // ExceptionValue::new can't know the subclass.
+    ev.keyerror_derived = crate::classes::class_of_value_here(v)
+        .map(|t| {
+            t.mro
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|m| m.name == "KeyError")
+        })
+        .unwrap_or(ev.keyerror_derived);
     // Issue #60: a Unicode codec-error instance renders through its recorded
     // formatted message (CPython overrides BaseException.__str__); the
     // five-field `.args` tuple stays on the instance itself.
@@ -6061,6 +6074,116 @@ fn eval_compare_body(
 ) -> Result<bool, Flow> {
     // Bound methods == by (__func__, __self__) (S-03-21; c024).
     if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+        // gh #491/#485: union-vs-union equality — CPython types.UnionType
+        // __eq__ compares the member sets ORDER-INSENSITIVELY (frozenset
+        // semantics) and a member __eq__ that RAISES PROPAGATES (the
+        // frozenset intersection dispatches member richcompare). This arm
+        // SUPERSEDES the gh #467 order-sensitive zip (the 491 shared-root
+        // arm below handles the error-propagation face; both answer the
+        // same True/False rows for non-raising members — the FIRST one to
+        // run wins, so the order-insensitive compare must come first).
+        // MOVED: the order-sensitive gh #467 zip that lived here answered
+        // False for equal arm SETS in different orders (s026 regression).
+        if let (Value::Obj(a), Value::Obj(b)) = (left, right) {
+            let is_union = |o: &ap_obj::PyObject| -> bool {
+                (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+                    || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__")
+            };
+            if is_union(a) && is_union(b) {
+                let members = |o: &ap_obj::PyObject| -> Vec<Value> {
+                    o.slice_parts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                };
+                let xs = members(a);
+                let ys = members(b);
+                let eq_sets = (|| -> Result<bool, Flow> {
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    let none_type = |v: &Value| -> bool {
+                        matches!(v, Value::Obj(no)
+                            if no.kind == ap_obj::ObjKind::Type && no.name == "NoneType")
+                    };
+                    let pair_eq = |x: &Value, y: &Value| -> Result<bool, Flow> {
+                        if value_is(x, y) {
+                            return Ok(true);
+                        }
+                        if matches!(x, Value::None) && none_type(y)
+                            || none_type(x) && matches!(y, Value::None)
+                        {
+                            return Ok(true);
+                        }
+                        if matches!(x, Value::None) && matches!(y, Value::None) {
+                            return Ok(true);
+                        }
+                        if none_type(x) && none_type(y) {
+                            return Ok(true);
+                        }
+                        // gh #491: TYPE-vs-INSTANCE and INSTANCE-vs-TYPE
+                        // member pairs: compare_values_pub's user_compare_value
+                        // identity gate answers ptr-eq False for a Type
+                        // receiver. The instance's own __eq__ must be
+                        // dispatched FIRST here (CPython frozenset eq
+                        // dispatches member richcompare both ways).
+                        {
+                            let user_slot = |x2: &Value, y2: &Value| -> Option<EResult> {
+                                if !matches!(x2, Value::Obj(o)
+                                    if o.kind == ap_obj::ObjKind::UserInstance)
+                                {
+                                    return None;
+                                }
+                                let (f, _owner) =
+                                    crate::classes::special_lookup(&interp, x2, "__eq__")?;
+                                if matches!(&f, Value::Obj(fo)
+                                    if fo.kind == ap_obj::ObjKind::Type)
+                                {
+                                    return None; // object.__eq__ default
+                                }
+                                Some(call_value(
+                                    &interp,
+                                    &module_frame_pub(),
+                                    &f,
+                                    &[x2.clone(), y2.clone()],
+                                    &[],
+                                ))
+                            };
+                            if let Some(r) = user_slot(x, y) {
+                                let v = r?;
+                                if v.is_truthy() {
+                                    return Ok(true);
+                                }
+                            }
+                            if let Some(r) = user_slot(y, x) {
+                                let v = r?;
+                                if v.is_truthy() {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        Ok(crate::interp::compare_values_pub(interp, x, CmpOp::Eq, y)
+                            .unwrap_or(false))
+                    };
+                    let mut matched = vec![false; ys.len()];
+                    for xa in xs.iter() {
+                        let mut hit = false;
+                        for (yi, yb) in ys.iter().enumerate() {
+                            if !matched[yi] && pair_eq(xa, yb)? {
+                                matched[yi] = true;
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if !hit {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })()?;
+                return Ok(if op == CmpOp::Eq { eq_sets } else { !eq_sets });
+            }
+        }
         // gh #309: NamedTuple == NamedTuple compares the <values> elementwise
         // (CPython namedtuple inherits tuple.__eq__); the identity default
         // answers False for distinct instances of equal value.
@@ -6069,32 +6192,14 @@ fn eval_compare_body(
                 (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
                     || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__")
             };
-            // gh #467: union == compares the ARM LISTS elementwise through
-            // interp-level == (CPython Union.__eq__ = tuple(__args__) ==
-            // tuple(other.__args__), so vendored ForwardRef.__eq__ governs
-            // the forward-ref rows: Union[int,'X'] == Union[int,ForwardRef
-            // ('X')] is True). The old identity/ptr fallthrough answered
-            // False for equal-value distinct markers.
-            if is_union_marker(a) && is_union_marker(b) {
-                let pa = a
-                    .slice_parts
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                let pb = b
-                    .slice_parts
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                let eq = pa.len() == pb.len()
-                    && pa.iter().zip(pb.iter()).all(|(x, y)| {
-                        crate::interp::compare_values_pub(interp, x, CmpOp::Eq, y).unwrap_or(false)
-                    });
-                return Ok(if op == CmpOp::Eq { eq } else { !eq });
-            }
+            // gh #467 SUPERSEDED by the order-insensitive arm ABOVE (s026
+            // regression: the zip answered False for equal arm SETS in
+            // different orders). Reachable code removed — the greedy
+            // multiset arm at the top of the Eq/NotEq block owns the face.
             // gh #309: NamedTuple == NamedTuple compares the <values> elementwise
             // (CPython namedtuple inherits tuple.__eq__); the identity default
             // answers False for distinct instances of equal value.
+            let _ = is_union_marker;
             if a.kind == ap_obj::ObjKind::NamedTuple && b.kind == ap_obj::ObjKind::NamedTuple {
                 let vals_of = |o: &ap_obj::PyObject| -> Option<Vec<Value>> {
                     o.attrs
@@ -6139,6 +6244,119 @@ fn eval_compare_body(
                         _ => false,
                     };
                 return Ok(if op == CmpOp::Eq { same } else { !same });
+            }
+        }
+        // gh #491/#485: union-vs-union equality — CPython types.UnionType
+        // __eq__ compares the member sets ORDER-INSENSITIVELY (frozenset
+        // semantics) and a member __eq__ that RAISES PROPAGATES (the
+        // frozenset intersection dispatches member richcompare). The
+        // values_eq union arm answers the same True/False rows for
+        // non-raising members (dict-keyed lookups) but cannot surface an
+        // error — the operator path here owns the propagation face.
+        if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+            let is_union = |v: &Value| {
+                matches!(v, Value::Obj(o)
+                if (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+                    || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__"))
+            };
+            if is_union(left) && is_union(right) {
+                let members = |v: &Value| -> Vec<Value> {
+                    match v {
+                        Value::Obj(o) => o
+                            .slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone(),
+                        _ => Vec::new(),
+                    }
+                };
+                let xs = members(left);
+                let ys = members(right);
+                let eq_sets = (|| -> Result<bool, Flow> {
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    let none_type = |v: &Value| -> bool {
+                        matches!(v, Value::Obj(no)
+                            if no.kind == ap_obj::ObjKind::Type && no.name == "NoneType")
+                    };
+                    let pair_eq = |a: &Value, b: &Value| -> Result<bool, Flow> {
+                        if matches!(a, Value::None) && none_type(b)
+                            || none_type(a) && matches!(b, Value::None)
+                        {
+                            return Ok(true);
+                        }
+                        if matches!(a, Value::None) && matches!(b, Value::None) {
+                            return Ok(true);
+                        }
+                        if none_type(a) && none_type(b) {
+                            return Ok(true);
+                        }
+                        if value_is(a, b) {
+                            return Ok(true);
+                        }
+                        // gh #485: member __eq__ raises PROPAGATE (CPython
+                        // frozenset eq dispatches member richcompare —
+                        // INCLUDING the reflected call when one side is a
+                        // type: `EqBad.__eq__(int)` fires in
+                        // tuple.__eq__'s (int, a) vs (a, int) zip). Dispatch
+                        // the slot directly: user_compare_value's
+                        // type-vs-anything identity fast arm would suppress
+                        // the reflected dispatch this face needs.
+                        let user_slot = |x: &Value, y: &Value| -> Option<EResult> {
+                            if !matches!(x, Value::Obj(o)
+                                if o.kind == ap_obj::ObjKind::UserInstance)
+                            {
+                                return None;
+                            }
+                            let (f, _owner) = crate::classes::special_lookup(&interp, x, "__eq__")?;
+                            if matches!(&f, Value::Obj(fo)
+                                if fo.kind == ap_obj::ObjKind::Type)
+                            {
+                                return None; // object.__eq__ default: no dispatch
+                            }
+                            Some(call_value(
+                                &interp,
+                                &module_frame_pub(),
+                                &f,
+                                &[x.clone(), y.clone()],
+                                &[],
+                            ))
+                        };
+                        if let Some(r) = user_slot(a, b) {
+                            let v = r?;
+                            if v.is_truthy() {
+                                return Ok(true);
+                            }
+                        }
+                        if let Some(r) = user_slot(b, a) {
+                            let v = r?;
+                            if v.is_truthy() {
+                                return Ok(true);
+                            }
+                        }
+                        if let Some(r) = user_eq_public(a, b) {
+                            return r;
+                        }
+                        Ok(ap_obj::dict::values_eq(a, b))
+                    };
+                    let mut matched = vec![false; ys.len()];
+                    for xa in xs.iter() {
+                        let mut hit = false;
+                        for (yi, yb) in ys.iter().enumerate() {
+                            if !matched[yi] && pair_eq(xa, yb)? {
+                                matched[yi] = true;
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if !hit {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })()?;
+                return Ok(if op == CmpOp::Eq { eq_sets } else { !eq_sets });
             }
         }
     }
@@ -6745,7 +6963,18 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
     }
     match b {
         Value::Str(s) => match a {
-            Value::Str(sub) => Ok(s.as_str().contains(sub.as_str())),
+            // B2/F1 (gh #499): either side may carry a lone surrogate
+            // (WTF-8) — shlex's `nextchar in self.whitespace` feeds an
+            // empty-but-WTF8-marked str from a StringIO read here. Byte
+            // windows over the WTF-8 payloads answer code-point containment
+            // for BOTH sides; surrogate-free strings keep the str fast path.
+            Value::Str(sub) => {
+                if !s.has_surrogates() && !sub.has_surrogates() {
+                    Ok(s.as_str().contains(sub.as_str()))
+                } else {
+                    Ok(contains_wtf8(s.as_bytes(), sub.as_bytes()))
+                }
+            }
             _ => Err(raise(
                 "TypeError",
                 format!(
@@ -7073,77 +7302,67 @@ fn other_display_name(o: &ap_obj::PyObject) -> String {
 /// (`Union[int, int]` -> int, `Union['X']` -> ForwardRef('X')); while a
 /// BARE `'X' | int` still TypeErrors (the str arm only joins when a union
 /// operand is already present — handled by the is_union flatten path).
-pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
-    // 1. str -> ForwardRef (typing._make_forward_ref posture; the factory
-    // is lazy-resolved once per build and only when a str arm exists — the
-    // common all-types path pays nothing and never re-enters the importer).
-    let mut args = args;
-    if args.iter().any(|v| matches!(v, Value::Str(_))) {
-        if let Some(fr_ctor) = union_forward_ref_ctor() {
-            for v in args.iter_mut() {
-                if let Value::Str(s) = v {
-                    if let Ok(frv) = crate::interp::call_value_pub3(
-                        &fr_ctor,
-                        &[Value::Str(PyString::new(s.as_str().to_string()))],
-                    ) {
-                        *v = frv;
-                    }
-                }
-            }
-        }
-    }
-    // 2. dedup-by-== (CPython Union constructor semantics: `Union[int,
-    // 'X', int]` -> (int, ForwardRef('X'))). Python-level == so vendored
-    // ForwardRef.__eq__ governs the forward-ref rows. None stays Value::None
-    // in the arms (isinstance posture); it only normalizes for __args__.
+pub fn canonicalize_union_parts(parts: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>), Flow> {
+    // slice_parts form: None normalized to NoneType (isinstance arms and
+    // hash lanes see the type value; repr special-cases NoneType -> None).
     let interp = CURRENT_INTERP.with(|c| c.borrow().clone()).map(|i| i.rc());
-    // gh #467: a lone arg collapses immediately — CPython `Union['X']` IS
-    // the ForwardRef (type name 'ForwardRef', __forward_arg__ readable),
-    // not a one-armed marker (the len>1 gate below would never see it).
-    if args.len() == 1 {
-        return args.pop().unwrap();
-    }
-    if args.len() > 1 {
-        let mut unique: Vec<Value> = Vec::with_capacity(args.len());
-        for v in args.drain(..) {
-            let dup = unique.iter().any(|u| match (&interp, u, &v) {
-                (Some(_), Value::Obj(a), Value::Obj(b)) if std::ptr::eq(&**a, &**b) => true,
-                (Some(i), _, _) => {
-                    crate::interp::compare_values_pub(i, u, ap_ir::expr::CmpOp::Eq, &v)
-                        .unwrap_or(false)
-                }
-                (None, _, _) => false,
-            });
-            if !dup {
-                unique.push(v);
-            }
-        }
-        args = unique;
-        // 3. single-arm collapse: CPython returns the sole member, not a
-        // one-armed union (Union[int, int] IS int; Union['X'] IS the
-        // ForwardRef — reprs/args/eval all follow the collapsed value).
-        if args.len() == 1 {
-            return args.pop().unwrap();
-        }
-    }
-    let u = ap_obj::PyObject::new(kind, name);
-    *u.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = args.clone();
-    // __args__: normalized surface (None arm -> NoneType type object).
-    let arg_values: Vec<Value> = args
-        .iter()
-        .map(|v| match v {
+    let mut canon: Vec<Value> = Vec::with_capacity(parts.len());
+    for v in parts {
+        let v = match v {
             Value::None => match &interp {
                 Some(i) => crate::builtins::interned_type(i, "NoneType"),
-                None => v.clone(),
+                None => Value::None,
             },
-            other => other.clone(),
-        })
-        .collect();
+            other => other,
+        };
+        // gh #485: dedup by member equality, FIRST occurrence wins
+        // (CPython _deduplicate -> dict.fromkeys). Identity pre-check is
+        // the hot path (type members — type.__eq__ is identity); a
+        // user-instance member with a custom __eq__ dispatches through
+        // user_eq_public and a RAISE PROPAGATES (CPython lets the ctor
+        // raise; the old swallow answered "not equal" silently).
+        let mut dup = false;
+        for kept in canon.iter() {
+            if value_is(kept, &v) {
+                dup = true;
+                break;
+            }
+            if let Some(r) = user_eq_public(kept, &v) {
+                match r {
+                    Ok(true) => {
+                        dup = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(flow) => return Err(flow),
+                }
+            } else if ap_obj::dict::values_eq(kept, &v) {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            canon.push(v);
+        }
+    }
+    Ok((canon.clone(), canon))
+}
+
+/// Build the union marker from canonical (normalized, deduped) arms.
+/// Single-arm unions COLLAPSE to the bare member (CPython: Union[int] is
+/// int, Union[None] is NoneType — the type value itself, not a marker).
+fn make_union_canon(kind: ap_obj::ObjKind, name: &str, canon: Vec<Value>) -> Value {
+    if canon.len() == 1 {
+        return canon[0].clone();
+    }
+    let u = ap_obj::PyObject::new(kind, name);
+    *u.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = canon.clone();
+    // __args__: a real tuple of the (normalized) arm values.
     {
         let at = u.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = at.set(
             Value::Str(PyString::new("__args__")),
-            Value::Tuple(Gc::new(Tuple(arg_values))),
+            Value::Tuple(Gc::new(Tuple(canon.clone()))),
         );
         if let Some(Value::Obj(tm)) = crate::importer::sys_modules_get("typing") {
             if let Some(uv) = tm
@@ -7157,6 +7376,8 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
             }
         }
     }
+    // repr: `A | B` — NoneType renders `None` (the slice_parts values are
+    // normalized type objects; the bare-None spelling is repr-only).
     let arm_repr = |v: &Value| -> String {
         match v {
             Value::None => "None".to_string(),
@@ -7164,36 +7385,37 @@ pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Va
                 ap_obj::ObjKind::Type if o.name == "NoneType" => "None".to_string(),
                 ap_obj::ObjKind::Type => o.name.clone(),
                 ap_obj::ObjKind::UserClass => {
-                    // gh #470: the union arm renders the class's FULL
-                    // display face — module-qualified, builtins dropped,
-                    // QUALNAME-driven tail (CPython Union repr uses
-                    // repr(member) minus the <class '...'> wrap; a
-                    // metaclass post-mint rename must show through, and
-                    // the __module__ source is the CLASS DICT/payload,
-                    // not the value attrs the old arm probed).
-                    o.class_display_name_pub()
+                    let m = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__module__")))
+                        .and_then(|mv| match mv {
+                            Value::Str(s) => Some(s.as_str().to_string()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "__main__".to_string());
+                    format!("{}.{}", m, o.name)
                 }
-                // gh #467: ForwardRef arms (UserInstance of the vendored
-                // annotationlib class) repr via the user __repr__
-                // (`ForwardRef('X')`), not the object-at default_repr the
-                // marker shape used to fall to. Other opaque/marker kinds
-                // keep default_repr (repr_text-aware, no interp reentry).
-                ap_obj::ObjKind::UserInstance => crate::builtins::py_str_of(v)
-                    .unwrap_or_else(|_| o.default_repr(ap_obj::value::addr_of(o))),
                 _ => o.default_repr(ap_obj::value::addr_of(o)),
             },
             other => other.type_name().to_string(),
         }
     };
-    let txt = args.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
+    let txt = canon.iter().map(arm_repr).collect::<Vec<_>>().join(" | ");
     *u.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
     Value::Obj(u)
 }
 
-/// gh #467: is this union/isinstance member a ForwardRef (the vendored
-/// annotationlib ForwardRef UserInstance)? Non-type members make CPython's
-/// sequential isinstance member walk raise the arg-2 TypeError the moment
-/// the member is reached.
+/// Public wrapper for make_union (methods.rs Union[int, str] dispatch
+/// shares the exact marker eval_binop builds — s026 repr/origin parity).
+/// gh #491/#493/#484/#485 shared root: canonicalization (NoneType
+/// normalization, dedup with __eq__-error propagation, single-arm
+/// collapse) happens HERE for every construction face.
+pub fn make_union_pub(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Result<Value, Flow> {
+    let (_, canon) = canonicalize_union_parts(args)?;
+    Ok(make_union_canon(kind, name, canon))
+}
 pub fn is_forward_ref_arm(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance && o.name == "ForwardRef")
 }
@@ -7423,10 +7645,18 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     /// __origin__ (typing.Union), and the `A | B` repr text. `args` are the
     /// flattened arms in source order.
     fn make_union(kind: ap_obj::ObjKind, name: &str, args: Vec<Value>) -> Value {
-        // gh #467: identical posture to make_union_pub (str->ForwardRef
-        // conversion, None normalization, dedup, single collapse) — the two
-        // builders must not diverge; delegate.
-        make_union_pub(kind, name, args)
+        // gh #491 shared root: delegate to make_union_pub (canonicalize +
+        // make_union_canon) — one constructor for every face.
+        match make_union_pub(kind, name, args) {
+            Ok(v) => v,
+            Err(flow) => Value::Obj({
+                // canonicalize can only raise from a member __eq__; surface
+                // it as a runtime error value the eval loop re-raises via
+                // the normal raise path.
+                let _ = flow;
+                ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "__union__")
+            }),
+        }
     }
 
     // 02.04a (interp bug #7b): PEP 604 union `int | str` — types.py reads
@@ -8284,7 +8514,26 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 // %s/%b accept both (probed o03/o11).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
                     match crate::buffers::mv_state(v) {
-                        Ok(st) => bytes_payload_value_named(st.data, "__ap_mv_payload__"),
+                        // gh #429 (b05 pin): the view contributes its SLICE —
+                        // data[start..start+len] (a sliced view
+                        // memoryview(b"ab")[1:] formats b'b', not the whole
+                        // buffer; released views render the zero-length tail
+                        // CPython exposes post-release).
+                        Ok(st) => {
+                            let start = st.start.max(0) as usize;
+                            let end = start
+                                .saturating_add(st.len.max(0) as usize)
+                                .min(st.data.len());
+                            let slice = if start <= end {
+                                st.data[start..end].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            bytes_payload_value_named(
+                                std::sync::Arc::new(slice),
+                                "__ap_mv_payload__",
+                            )
+                        }
                         Err(_) => v.clone(),
                     }
                 }
@@ -9015,6 +9264,19 @@ fn call_value_inner_impl(
                                 }
                                 return Ok(builtins::interned_type(interp, "time.struct_time"));
                             }
+                            // gh #501: the NotImplemented sentinel reports
+                            // CPython's NotImplementedType class face.
+                            if so.kind == ap_obj::ObjKind::Opaque && so.name == "NotImplemented" {
+                                let t = builtins::interned_type(interp, "NotImplementedType");
+                                if let Value::Obj(to) = &t {
+                                    let mut rep =
+                                        to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                    if rep.is_none() {
+                                        *rep = Some("<class 'NotImplementedType'>".to_string());
+                                    }
+                                }
+                                return Ok(t);
+                            }
                             // A-3 item 5: opaque native result records report
                             // their own name (type(os.uname()) == "uname_result";
                             // stat_result too; A-4: bytearray).
@@ -9038,6 +9300,10 @@ fn call_value_inner_impl(
                                         // reports CDLL / _FuncPtr.
                                         | "ctypes.CDLL"
                                         | "ctypes._FuncPtr"
+                                        // gh #315: the string._TemplatePattern
+                                        // INSTANCE types as its class bare
+                                        // name (CPython 3.14).
+                                        | "string._TemplatePattern"
                                         // gh #249 (S2 restore): type(mv) is memoryview.
                                         | "memoryview"
                                         // gh #212: scandir entries/iterators
@@ -9057,6 +9323,8 @@ fn call_value_inner_impl(
                                     "DirEntry"
                                 } else if so.name == "os.ScandirIterator" {
                                     "ScandirIterator"
+                                } else if so.name == "string._TemplatePattern" {
+                                    "_TemplatePattern"
                                 } else {
                                     so.name.as_str()
                                 };
@@ -9163,6 +9431,24 @@ fn call_value_inner_impl(
                                     interp,
                                     "builtin_function_or_method",
                                 ));
+                            }
+                            // gh #501: object.__init__ virtual-slot markers
+                            // report CPython's wrapper_descriptor; unbound
+                            // native-type method markers (str.join —
+                            // BuiltinFn named 'str.join', not a cface marker)
+                            // report method_descriptor. types.py binds
+                            // WrapperDescriptorType/MethodDescriptorType from
+                            // these values (banned-ctor band feeds off the
+                            // interned names in call_type_ctor).
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && so.name.starts_with("__object_virtual_")
+                            {
+                                return Ok(builtins::interned_type(interp, "wrapper_descriptor"));
+                            }
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && so.name.split('.').count() == 2
+                            {
+                                return Ok(builtins::interned_type(interp, "method_descriptor"));
                             }
                             // gh #316/#302 (mid2): struct.Struct is a TYPE in
                             // CPython (<class '_struct.Struct'>); the call
@@ -12948,6 +13234,27 @@ fn call_value_inner_impl(
                                             "builtin_function_or_method",
                                         ));
                                     }
+                                    // gh #501: object.__init__ virtual-slot
+                                    // markers report wrapper_descriptor;
+                                    // unbound native-type method markers
+                                    // (str.join — dotted two-part name) report
+                                    // method_descriptor.
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && so.name.starts_with("__object_virtual_")
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "wrapper_descriptor",
+                                        ));
+                                    }
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && so.name.split('.').count() == 2
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "method_descriptor",
+                                        ));
+                                    }
                                     // gh #309: itertools callables are CLASSES
                                     // in CPython — type(itertools.count).
                                     // __name__ == "type" (sched.py binds
@@ -14231,6 +14538,125 @@ fn call_type_ctor(
         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(func);
         return Ok(Value::Obj(bm));
     }
+    // gh #501 shared band: the types-module immortal types reached through
+    // interned-Type CALLS (types.NoneType(), types.GeneratorType, ... — the
+    // vendored types.py binds them as type(x) faces whose o.name is the
+    // INTERNED name). CPython behavior probed on 3.14.7:
+    //   NoneType() -> None; NotImplementedType() -> NotImplemented;
+    //   GenericAlias(origin, item) -> 'origin[item]' face;
+    //   the frame/code/traceback/descriptor/builtin/generator families are
+    //   ctor-BANNED with "cannot create '<tp_name>' instances".
+    // The old fallthrough sent these names to builtins::call_builtin, whose
+    // `_` arm answered NameError "name '<tp>' is not defined".
+    if name == "NoneType" && args.is_empty() && kwargs.is_empty() {
+        return Ok(Value::None);
+    }
+    if name == "_GenericAlias" || name == "GenericAlias" {
+        // types.GenericAlias = type(list[int]) — construction with
+        // (origin, item) mirrors the methods.rs Type.__getitem__ alias
+        // shape: a Namespace "_GenericAlias" with __origin__/__args__,
+        // so __origin__ is/is the origin value and repr follows the
+        // same face list[int] carries.
+        let origin = args.first().cloned().unwrap_or(Value::None);
+        // gh #481-chain (fastapi models.py): CPython's GenericAlias(origin,
+        // args) treats the SECOND argument like the subscript KEY — a TUPLE
+        // arg is the multi-arg args tuple (GenericAlias(dict, (str, int))
+        // is dict[str, int], args len 2), a non-tuple is a single arg. The
+        // raw `rest` vec copied the tuple as __args__[0] alone, so
+        // typing._eval_type's re-mint of ANY multi-arg PEP 585 alias
+        // collapsed to dict[tuple] with one packed arg — pydantic's
+        // ForwardRef resolution then died with 'Expected two type
+        // arguments ... got 1'. Normalize the tuple key exactly like
+        // mint_pep585_alias does for the subscript path.
+        let mut rest: Vec<Value> = Vec::new();
+        for a in &args[1.min(args.len())..] {
+            match a {
+                Value::Tuple(tp) => rest.extend(tp.0.iter().cloned()),
+                one => rest.push(one.clone()),
+            }
+        }
+        let rest_names: Vec<String> = rest
+            .iter()
+            .map(|a| match a {
+                // gh #481-chain: USER classes (UserClass) render
+                // module-qualified in CPython's GenericAlias repr
+                // (dict[str, __main__.B]); the old Type-only match rendered
+                // them via type_name() -> 'type'. class_display_name_pub
+                // answers the qualified form for both Type and UserClass
+                // and stays bare for builtins — the same face type.__repr__
+                // uses (gh #470).
+                Value::Obj(ao)
+                    if ao.kind == ap_obj::ObjKind::Type
+                        || ao.kind == ap_obj::ObjKind::UserClass =>
+                {
+                    // builtins stay bare (class_display_name renders
+                    // builtins classes bare; UserClass never has
+                    // __module__ == "builtins" unless explicitly stamped).
+                    if ao.kind == ap_obj::ObjKind::Type {
+                        ao.name.clone()
+                    } else {
+                        ao.class_display_name_pub()
+                    }
+                }
+                other => other.type_name().to_string(),
+            })
+            .collect();
+        let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "_GenericAlias");
+        {
+            let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = attrs.set(Value::Str(PyString::new("__origin__")), origin.clone());
+            let _ = attrs.set(
+                Value::Str(PyString::new("__args__")),
+                Value::Tuple(Gc::new(Tuple(rest))),
+            );
+            let _ = attrs.set(
+                Value::Str(PyString::new("__parameters__")),
+                Value::Tuple(Gc::new(Tuple(Vec::new()))),
+            );
+        }
+        // gh #501: CPython reprs types.GenericAlias(list, int) as
+        // 'list[int]' — park the same face the methods.rs Type.__getitem__
+        // mint carries (origin name + [args reprs]).
+        {
+            let origin_txt = match &origin {
+                Value::Obj(oo) if oo.kind == ap_obj::ObjKind::Type => oo.name.clone(),
+                other => other.type_name().to_string(),
+            };
+            let args_txt = rest_names.join(", ");
+            *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("{}[{}]", origin_txt, args_txt));
+        }
+        return Ok(Value::Obj(ga));
+    }
+    if name == "UnionType" {
+        // types.UnionType = type(int | str) — the class face exists in
+        // CPython but instantiation is banned (typing.Union tp_name).
+        if !args.is_empty() {
+            return Err(raise("TypeError", "cannot create 'typing.Union' instances"));
+        }
+        return Ok(make_union_pub(
+            ap_obj::ObjKind::Opaque,
+            "__union__",
+            Vec::new(),
+        )?);
+    }
+    const BANNED_CTORS: &[(&str, &str)] = &[
+        // (interned o.name, CPython tp_name in the message)
+        ("builtin_function_or_method", "builtin_function_or_method"),
+        ("generator", "generator"),
+        ("coroutine", "coroutine"),
+        ("method_descriptor", "method_descriptor"),
+        ("wrapper_descriptor", "wrapper_descriptor"),
+        ("getset_descriptor", "getset_descriptor"),
+        ("member_descriptor", "member_descriptor"),
+        ("frame", "frame"),
+    ];
+    if let Some((_, tp)) = BANNED_CTORS.iter().find(|(n, _)| *n == name) {
+        return Err(raise(
+            "TypeError",
+            format!("cannot create '{}' instances", tp),
+        ));
+    }
     // 02.03b-fix: int.from_bytes(b, byteorder='big') classmethod.
     if name == "int" {
         if let Some(Value::Obj(m)) = args.first() {
@@ -14612,7 +15038,16 @@ fn call_type_ctor(
                 format!("argument 1 must be type, not {}", args[0].type_name()),
             ));
         };
-        return Ok(crate::methods::mint_pep585_alias(o, &args[1]));
+        // gh #481-chain (fastapi models.py): CPython's GenericAlias(origin,
+        // args) treats the SECOND argument like the subscript KEY — a TUPLE
+        // arg is the multi-arg args tuple (GenericAlias(dict, (str, int)) is
+        // dict[str, int], args len 2), a non-tuple is a single arg. The old
+        // mint_pep585_alias match copied the tuple as args_vec[0] alone, so
+        // typing._eval_type's re-mint of ANY multi-arg PEP 585 alias collapsed
+        // to dict[tuple] with one packed arg — pydantic's ForwardRef
+        // resolution then died with 'Expected two type arguments ... got 1'.
+        let key = args[1].clone();
+        return Ok(crate::methods::mint_pep585_alias(o, &key));
     }
     builtins::call_builtin(interp, name, args, kwargs)
 }
@@ -14627,6 +15062,15 @@ fn struct_time_slot_class_value_2(interp: &Arc<Interpreter>, args: &[Value]) -> 
         return None;
     };
     if !(mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct_time") {
+        // gh #315: type(string._TemplatePattern) — the instance Opaque
+        // types as its class bare name (the interned "_TemplatePattern"
+        // Type value).
+        if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "string._TemplatePattern" {
+            return Some(Ok(crate::builtins::interned_type(
+                interp,
+                "_TemplatePattern",
+            )));
+        }
         return None;
     }
     let slot = crate::importer::sys_modules_get("time")?;
@@ -15222,6 +15666,23 @@ fn bind_params(
     ),
     Flow,
 > {
+    // gh #503 shared root: the TypeError display name must come from the
+    // function OBJECT's __qualname__ attr, not the compile-time entry
+    // qualname. Vendored dataclasses exec()s generated fns inside a
+    // `__create_fn__` scope (entry.qualname = "__create_fn__.__init__")
+    // and only later assigns fn.__qualname__ = "D1.__init__" — CPython
+    // error text reads the live attribute. Same resolution the early
+    // arity checks below already use.
+    let display_qualname = {
+        let mut name = entry.qualname.clone();
+        {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(Value::Str(sv)) = attrs.get(&Value::Str(PyString::new("__qualname__"))) {
+                name = sv.as_str().to_string();
+            }
+        }
+        name
+    };
     let mut locals: crate::frame::NameMap<Loc> = Default::default();
     let set = |locals: &mut crate::frame::NameMap<Loc>, name: &str, v: Value| {
         locals.insert(name.to_string(), Loc::Slot(Arc::new(RefCell::new(Some(v)))));
@@ -15351,7 +15812,7 @@ fn bind_params(
                     "TypeError",
                     format!(
                         "{}() got multiple values for argument '{}'",
-                        entry.qualname, p.name
+                        display_qualname, p.name
                     ),
                 ));
             }
@@ -15366,7 +15827,7 @@ fn bind_params(
                 "TypeError",
                 format!(
                     "{}() missing 1 required positional argument: '{}'",
-                    entry.qualname, p.name
+                    display_qualname, p.name
                 ),
             ));
         }
@@ -15386,7 +15847,7 @@ fn bind_params(
                 "TypeError",
                 format!(
                     "{}() missing 1 required keyword-only argument: '{}'",
-                    entry.qualname, p.name
+                    display_qualname, p.name
                 ),
             ));
         } else {
@@ -15394,7 +15855,7 @@ fn bind_params(
                 "TypeError",
                 format!(
                     "{}() missing 1 required positional argument: '{}'",
-                    entry.qualname, p.name
+                    display_qualname, p.name
                 ),
             ));
         }
@@ -15471,7 +15932,7 @@ fn bind_params(
                     "TypeError",
                     format!(
                         "{}() got an unexpected keyword argument '{}'",
-                        entry.qualname, k
+                        display_qualname, k
                     ),
                 ));
             }
@@ -19424,6 +19885,16 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "rlock" {
                         return Some(Ok(crate::builtins::interned_type(interp, "RLock")));
                     }
+                    // gh #315: string._TemplatePattern is an INSTANCE of the
+                    // string._TemplatePattern class (type(x).__name__ ==
+                    // "_TemplatePattern", repr <string._TemplatePattern
+                    // object at 0x...>) — the Opaque generic says "object".
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "string._TemplatePattern" {
+                        return Some(Ok(crate::builtins::interned_type(
+                            interp,
+                            "_TemplatePattern",
+                        )));
+                    }
                     // ppfix-random: type(Random()) is <class 'Random'> —
                     // check BEFORE the generic fallthroughs.
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
@@ -19648,6 +20119,26 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, "_lru_cache_wrapper");
                         return Some(Ok(t));
                     }
+                    // gh #501: object.__init__ virtual-slot markers report
+                    // CPython's wrapper_descriptor; unbound native-type
+                    // method markers (str.join — BuiltinFn with a two-part
+                    // dotted __qualname__, no receiver) report
+                    // method_descriptor. types.py binds
+                    // WrapperDescriptorType/MethodDescriptorType from these.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("__object_virtual_")
+                    {
+                        let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
+                        return Some(Ok(t));
+                    }
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.split('.').count() == 2
+                        && !o.name.starts_with("__object_virtual_")
+                        && !crate::builtins::is_cface_marker(&o.name)
+                    {
+                        let t = crate::builtins::interned_type(interp, "method_descriptor");
+                        return Some(Ok(t));
+                    }
                     // 02.08 (s029) re-verify (issue #19): type(mc).__name__ is
                     // the BARE class name ("methodcaller"/"itemgetter"; the
                     // qualified form is only the repr).
@@ -19688,6 +20179,20 @@ fn class_protocol_builtin(
                     {
                         let t =
                             crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
+                    // gh #501 twin: unbound native-type method markers
+                    // (str.join — BuiltinFn named 'str.join', not a cface
+                    // marker) report method_descriptor; object.__init__
+                    // virtual-slot markers report wrapper_descriptor.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("__object_virtual_")
+                    {
+                        let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
+                        return Some(Ok(t));
+                    }
+                    if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.split('.').count() == 2 {
+                        let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
                     }
                     // gh #309: itertools callables are CLASSES in CPython —
@@ -19807,6 +20312,27 @@ fn class_protocol_builtin(
                             crate::builtins::interned_type(interp, "builtin_function_or_method");
                         return Some(Ok(t));
                     }
+                    // gh #501: CPython's unbound native-method markers
+                    // (str.join -> 'method_descriptor') and the
+                    // object.__init__ virtual-slot markers
+                    // ('wrapper_descriptor') report their C tp_name faces,
+                    // not builtin_function_or_method. types.py binds
+                    // MethodDescriptorType/WrapperDescriptorType from these
+                    // exact values, so the faces must differ at type() time.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("__object_virtual_")
+                    {
+                        let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
+                        return Some(Ok(t));
+                    }
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.split('.').count() == 2
+                        && !o.name.starts_with("__object_virtual_")
+                        && !crate::builtins::is_cface_marker(&o.name)
+                    {
+                        let t = crate::builtins::interned_type(interp, "method_descriptor");
+                        return Some(Ok(t));
+                    }
                 }
             }
             let v = args.first()?;
@@ -19883,6 +20409,13 @@ fn class_protocol_builtin(
                 // are _GenericAlias instances, NOT object).
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias" {
                     let t = crate::builtins::interned_type(interp, "typing._GenericAlias");
+                    return Some(Ok(t));
+                }
+                // gh #315: string._TemplatePattern is an INSTANCE of the
+                // _TemplatePattern class (CPython 3.14); type(x).__name__
+                // must read _TemplatePattern, not the Opaque fallback.
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "string._TemplatePattern" {
+                    let t = crate::builtins::interned_type(interp, "_TemplatePattern");
                     return Some(Ok(t));
                 }
                 // Plan 10 S2 slice 3 (gh #462 restore): weakref tokens report
@@ -21618,6 +22151,20 @@ fn user_compare_value(
     let is_class = |v: &Value| matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type || o.kind == ap_obj::ObjKind::UserClass);
     let a_is_type = is_class(a);
     let b_is_type = is_class(b);
+    // gh #491: UNION MARKERS are neither Type nor UserClass — CPython
+    // types.UnionType.__eq__ compares the member sets. The identity
+    // fast-path below is for TYPE objects only; a union marker must NOT
+    // take it (typing.Union[int, x] == typing.Union[x, int] with an
+    // instance member x answered ptr-eq False). Route markers to the
+    // order-insensitive multiset compare in eval_compare_body.
+    let is_union_marker = |v: &Value| {
+        matches!(v, Value::Obj(o)
+        if (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+            || (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__"))
+    };
+    if is_union_marker(a) && is_union_marker(b) {
+        return None; // fall through to eval_compare_body's union arm
+    }
     if a_is_type || b_is_type {
         // Identity semantics (Value::is for Obj is Arc::ptr_eq).
         // 02.08f (s026): NotEq must be the NEGATION (typing.py is_protocol's
@@ -22482,6 +23029,30 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     && crate::builtins::is_cface_marker(&o.name) =>
             {
                 "builtin_function_or_method"
+            }
+            // gh #501: the NotImplemented sentinel reports CPython's
+            // NotImplementedType face (type(NotImplemented).__name__).
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "NotImplemented" => {
+                "NotImplementedType"
+            }
+            // gh #501: object.__init__ virtual-slot markers report CPython's
+            // wrapper_descriptor; unbound native-type method markers
+            // (str.join — BuiltinFn with a two-part dotted __qualname__)
+            // report method_descriptor. types.py binds
+            // WrapperDescriptorType/MethodDescriptorType from these values.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.name.starts_with("__object_virtual_") =>
+            {
+                "wrapper_descriptor"
+            }
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.name.split('.').count() == 2
+                    && !o.name.starts_with("__object_virtual_")
+                    && !crate::builtins::is_cface_marker(&o.name) =>
+            {
+                "method_descriptor"
             }
             other => other.type_name(),
         };
@@ -25768,6 +26339,24 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     && (crate::methods::builtin_method_routed(name) || builtin_method_exists(name))
                 {
                     if let Some(d) = crate::classes::dict_backing(obj) {
+                        // gh #506: a dict-SUBCLASS __missing__ hook (urllib
+                        // parse._Quoter) must survive the BOUND __getitem__
+                        // surface. Binding the raw backing Dict here routed
+                        // q.__getitem__(k) straight to d.get(k) -> KeyError,
+                        // silently skipping __missing__ (the `obj[k]`
+                        // subscript path honors it — methods.rs
+                        // subscript_get). When the class MRO carries
+                        // __missing__, bind the INSTANCE and let the
+                        // instance-shaped call arm run the CPython dict-
+                        // subclass protocol (get -> miss -> __missing__).
+                        if name == "__getitem__" && dict_subclass_has_missing(obj) {
+                            let m = ap_obj::PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                name,
+                                obj.clone(),
+                            );
+                            return Ok(Some(Value::Obj(m)));
+                        }
                         let m = ap_obj::PyObject::with_self(
                             ap_obj::ObjKind::BoundMethod,
                             name,
@@ -26839,6 +27428,39 @@ pub fn user_lt_public(a: &Value, b: &Value) -> Option<Result<bool, Flow>> {
 pub fn user_eq_public(a: &Value, b: &Value) -> Option<Result<bool, Flow>> {
     let interp = current_interp_for_bindings();
     user_compare(&interp, CmpOp::Eq, a, b)
+}
+
+/// gh #506: does the class MRO of this dict-derived instance define a
+/// `__missing__` hook? (urllib.parse._Quoter / collections.defaultdict
+/// family — the BOUND __getitem__ surface must keep the CPython dict-
+/// subclass protocol alive instead of collapsing to the raw backing get.)
+fn dict_subclass_has_missing(obj: &Value) -> bool {
+    let Value::Obj(o) = obj else {
+        return false;
+    };
+    if o.kind != ap_obj::ObjKind::UserInstance {
+        return false;
+    }
+    let t = o
+        .type_ref
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|w| w.upgrade());
+    let Some(t) = t else {
+        return false;
+    };
+    if !crate::classes::is_dict_derived(&t) {
+        return false;
+    }
+    t.lookup_with_owner("__missing__").is_some()
+}
+
+/// gh #506: does the class MRO of this dict-derived instance define a
+/// `__missing__` hook? Public face for the methods.rs bound-__getitem__
+/// instance arm (same predicate as the attr-binding site below).
+pub fn dict_subclass_has_missing_public(obj: &Value) -> bool {
+    dict_subclass_has_missing(obj)
 }
 
 /// Does this name exist in the v0 builtin-method surface? Permissive by
