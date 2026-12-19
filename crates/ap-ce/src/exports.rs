@@ -134,8 +134,39 @@ pub unsafe extern "C" fn PyLong_FromString(
         .to_string_lossy()
         .into_owned();
     // Parse via the runtime int parser (Int::parse_base — CPython's
-    // bases 0/2..36 incl. the base-0 prefix dialect).
-    let parsed = ap_obj::int::Int::parse_base(s.trim(), base.max(0) as u32).ok();
+    // bases 2..36 incl. the per-base prefix dialect). Base 0 = INFER: the
+    // 0x/0o/0b prefix picks the radix, a bare leading '0' without the
+    // prefix letter is invalid, otherwise plain base-10 — the same
+    // dialect the runtime int() builtin answers (builtins.rs base-0 arm).
+    let parsed = if base == 0 {
+        let tt = s.trim();
+        let unsigned = tt
+            .strip_prefix('-')
+            .or_else(|| tt.strip_prefix('+'))
+            .unwrap_or(tt);
+        let inferred = if unsigned.len() >= 2 && unsigned.as_bytes()[0] == b'0' {
+            match unsigned.as_bytes()[1] {
+                b'x' | b'X' => Some(16u32),
+                b'o' | b'O' => Some(8),
+                b'b' | b'B' => Some(2),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match inferred {
+            Some(b) => ap_obj::int::Int::parse_base(tt, b).ok(),
+            None => {
+                if unsigned.len() >= 2 && unsigned.as_bytes()[0] == b'0' {
+                    None
+                } else {
+                    ap_obj::int::Int::parse_base10(tt).ok()
+                }
+            }
+        }
+    } else {
+        ap_obj::int::Int::parse_base(s.trim(), base.max(0) as u32).ok()
+    };
     match parsed {
         Some(i) => {
             if !pend.is_null() {
