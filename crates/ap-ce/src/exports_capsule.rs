@@ -222,9 +222,24 @@ fn capsule_state(h: CeHandle) -> Option<(Value, bool)> {
     // Value through the block registry (the to_value arm answers the same
     // shape; the direct call avoids the to_value generic walk).
     if is_pycapsule_block(h) {
+        // gh #435 (root cause): h is the BLOCK BASE — a CPython-layout
+        // PyCapsuleObject head (refcnt@0x0, ob_type@0x8, pointer@0x10,
+        // context@0x18), NOT a CeObject. `(&*h).payload` aliases the
+        // raw pointer/context words as a PayloadSlot RwLock; whether
+        // RwLock::read() contends forever depends on the ASLR'd bits
+        // of those words (the writer/notify bits of the Rust futex
+        // RwLock encoding) — the flaky CE-faces battery hang on linux
+        // (a_getctx wedged in read_contended, gdb-proven 2026-12-18).
+        // The REAL payload RwLock lives in the co-allocated CeObject
+        // (block+0x30); borrow THAT.
+        //
         // SAFETY: h passed is_pycapsule_block (a live minted block); the
         // CeObject rides at the pinned tail offset in the mint's allocation.
         let ce = unsafe { pycapsule_block_ce_object(h) };
+        debug_assert!(
+            !ce.is_null(),
+            "capsule block registry hit without a payload CeObject"
+        );
         let v = crate::value_conv::to_value(ce);
         // gh #435: borrow the PAYLOAD CeObject (ce), never the block (h).
         // A PyCapsule block is 16 bytes of CPython header slots + the

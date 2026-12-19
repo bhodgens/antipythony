@@ -591,6 +591,17 @@ pub fn percent_format_mode(
                     None => s.into_bytes(),
                 }
             }
+            // gh #429: %a IS ascii(obj) (PEP 461) — routes through the
+            // installed ASCII_REPR_HOOK (ap-run builtin_ascii); no hook
+            // (pure value-layer callers) falls back to repr. Precision
+            // counts code points like %r.
+            'a' => {
+                let s = bytes_repr_arg(&arg, 'a')?;
+                match precision {
+                    Some(p) => truncate_cps(s.as_bytes(), p).to_vec(),
+                    None => s.into_bytes(),
+                }
+            }
             'd' | 'i' | 'u' => {
                 let (neg, digits_raw) = big_int_of(&arg)?;
                 let digits = match precision {

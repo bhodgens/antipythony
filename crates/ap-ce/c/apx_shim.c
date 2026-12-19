@@ -715,6 +715,13 @@ static int apx_linux_range_readable(const void *addr, size_t len) {
     }
     ssize_t got = pread(fd, sink, len, (off_t)(uintptr_t)addr);
     close(fd);
+    /* gh #435 note (2026-12-18 hang triage): the true root cause of the flaky
+     * CE-faces battery hang is NOT here — it is the aliased payload borrow on
+     * the capsule BLOCK base in ap-ce/src/exports_capsule.rs capsule_state
+     * ((&*h).payload over a CPython-layout head, not a CeObject; gdb-proven
+     * wedged in std RwLock read_contended). This pread site is contract-clean
+     * (full-span->1, anything else->0) and is left unchanged apart from this
+     * note so the next triager does not re-derive the same dead end. */
     return got == (ssize_t)len ? 1 : 0;
 }
 

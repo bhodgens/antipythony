@@ -40,10 +40,11 @@ S_IFREG  = 0o100000  # regular file
 S_IFIFO  = 0o010000  # fifo (named pipe)
 S_IFLNK  = 0o120000  # symbolic link
 S_IFSOCK = 0o140000  # socket file
-# Fallbacks for uncommon platform-specific constants
-S_IFDOOR = 0
-S_IFPORT = 0
-S_IFWHT = 0
+# gh #507: darwin carries real S_IFWHT (0160000, BSD whiteout); the oracle
+# (/opt/homebrew/bin/python3.14) answers S_IFWHT=0o160000,
+# S_ISWHT(0o160000)=True, filemode(0o160000)='w---------'. S_IFDOOR/S_IFPORT
+# stay 0 (unimplemented on darwin, matching the oracle).
+S_IFWHT = 0o160000  # whiteout (BSD)
 
 # Functions to test for each file type
 
@@ -140,7 +141,8 @@ _filemode_table = (
      (S_IFBLK,         "b"),
      (S_IFDIR,         "d"),
      (S_IFCHR,         "c"),
-     (S_IFIFO,         "p")),
+     (S_IFIFO,         "p"),
+     (S_IFWHT,         "w")),  # gh #507: BSD whiteout (darwin)
 
     ((S_IRUSR,         "r"),),
     ((S_IWUSR,         "w"),),
