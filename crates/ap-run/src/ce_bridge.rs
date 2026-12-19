@@ -3019,6 +3019,31 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                 }
                 return Some(Ok(Value::None));
             }
+            // t5-scalar R52 (.ips 2026-12-18-165609: strcmp INSIDE
+            // arr_add_docstring+248 on the add_newdoc-for-scalar-class
+            // band — a CLASS-kind receiver whose block carries a junk
+            // tp_dict word). The R48 rounds already registered the
+            // junk-tp_dict blocks (value_conv note_junk_tp_dict_block);
+            // THIS is the consumer the R48 doc priced ("price a
+            // tp_dict-plausibility consumer for any future face that
+            // reads [foreign block+0x108]"). Resolve the receiver's
+            // round-trip block and skip the C call when its tp_dict word
+            // is registered junk — numpy's _add_docstring try/except
+            // makes the skipped attach parent-exact. Type-kind receivers
+            // mint through from_value (the same conversion the C call
+            // would do) so the registry hit is identity-true.
+            if o.kind == ap_obj::ObjKind::Type {
+                let h = from_value(&args[0]) as usize;
+                if h > 0x1000 && ap_ce::state::is_junk_tp_dict_block(h) {
+                    if std::env::var_os("APX_CE_R48_TRACE").is_some() {
+                        eprintln!(
+                            "[r52] add_docstring SKIPPED (junk-tp_dict class block {:#x} {})",
+                            h, o.name
+                        );
+                    }
+                    return Some(Ok(Value::None));
+                }
+            }
         }
     }
     // Leaf 10.04: call-back registration (module fns may call back too).

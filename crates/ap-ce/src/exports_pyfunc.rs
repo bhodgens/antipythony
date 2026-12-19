@@ -353,6 +353,19 @@ pub fn foreign_type_name(h: CeHandle) -> Option<String> {
     // gate cannot classify mapped-vs-unmapped — only vm_read can.
     // Byte-exact: readable strings answer identically; unreadable words
     // take the existing None contract (the caller's opaque fallback).
+    //
+    // t5-scalar R52 (.ips 2026-12-18-164202, foreign_type_name+28): the
+    // +0x18 load itself was the last RAW deref on this path — an
+    // error-path type receiver whose HEAD pointer (h) is junk/a page-0
+    // block faults ON THE LOAD, before any probe ran (the R48
+    // probe-before-deref rule, one unhardened site; A/B-proven
+    // pre-existing on the parent tip at ~2/40 silent runs, NOT
+    // R52-face-introduced — the face's longer band only raises exposure).
+    // The whole head is now probed fault-free via apx_foreign_type_probe
+    // (vm_read-backed) before the word is loaded.
+    if (h as usize) < 0x1000 || !apx_foreign_type_probe(h) {
+        return None;
+    }
     unsafe extern "C" {
         /// 1 = addr holds a readable printable NUL-terminated C string
         /// (<= 255 bytes), 0 = unmapped/garbage (fault-free).
