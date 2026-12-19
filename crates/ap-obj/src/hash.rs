@@ -124,6 +124,14 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
             {
                 return Err(PyException::unhashable("bytearray"));
             }
+            // gh #483: array.array is UNHASHABLE (CPython 3.14.7 probe:
+            // TypeError: unhashable type: 'array.array').
+            if o.kind == crate::object::ObjKind::Opaque
+                && o.name == "array.array"
+                && crate::dict::array_view(o).is_some()
+            {
+                return Err(PyException::unhashable("array.array"));
+            }
             // Plan 10 S2: memoryview hashes BY CONTENT when read-only
             // (hash(mv) == hash(bytes) per CPython buffer semantics);
             // writable views raise ValueError "cannot hash writable

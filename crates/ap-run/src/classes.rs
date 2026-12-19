@@ -4909,6 +4909,13 @@ pub fn attr_get_opt(
                     return Ok(Some(v));
                 }
             }
+            // gh #483: the array.array Opaque surface (methods bind as
+            // dotted markers; .typecode/.itemsize are plain values).
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+                if let Some(v) = crate::array::array_attr(obj, name) {
+                    return Ok(Some(v));
+                }
+            }
             Ok(None)
         }
         Value::Bytes(_) | Value::Str(_) | Value::Int(_) | Value::Bool(_)

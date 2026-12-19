@@ -7715,6 +7715,20 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // gh #483: array + array / array * int ride the array module face with
+    // CPython's exact dialects (bad argument type for built-in operation,
+    // can only append array (not "list") to array, can't multiply sequence
+    // by non-int of type 'float'). Only Add/Mul when an array side exists.
+    if matches!(op, BinOp::Add | BinOp::Mul)
+        && (crate::array::is_array(a) || crate::array::is_array(b))
+    {
+        if let Some(r) = match op {
+            BinOp::Add => crate::array::array_add_pub(a, b),
+            _ => crate::array::array_mul_pub(a, b),
+        } {
+            return r;
+        }
+    }
     // gh #312 (IntEnum semantics): int-derived instances delegate ALL binops
     // to their int payload — CPython's IntEnum members ARE ints
     // (signal.SIGTERM + 0 == 15, signal.SIGTERM == 15, etc.). Mirrors the
@@ -13364,6 +13378,13 @@ fn call_value_inner_impl(
                     call_type_ctor(interp, &o.name, args, kwargs)
                 }
                 ap_obj::ObjKind::UserClass => {
+                    // gh #483: array.array (a UserClass payload via
+                    // make_class_value) CALLS as the ctor — route to the
+                    // array module face BEFORE the generic instantiate
+                    // path. Pointer identity vs the process-global TypeRef.
+                    if crate::array::is_array_class(f) {
+                        return crate::array::array_ctor(args, kwargs);
+                    }
                     // 02.03 instantiation (S-03-05..08) — except `type` itself,
                     // which CALLS as the metaclass: type(x) -> metaclass of x
                     // (S-03-31 x.__class__ surface).
@@ -13466,6 +13487,17 @@ fn call_value_inner_impl(
                                     if so.kind == ap_obj::ObjKind::Opaque && so.name == "memoryview"
                                     {
                                         return Ok(builtins::interned_type(interp, "memoryview"));
+                                    }
+                                    // gh #483: type(array_instance) IS the
+                                    // array.array class VALUE (identity with
+                                    // the module slots; __name__ "array").
+                                    // The builtin_type/class_protocol arms
+                                    // never see this route (the UserClass
+                                    // `type` call handled it inline).
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "array.array"
+                                    {
+                                        return Ok(crate::array::array_class_value(interp));
                                     }
                                     // gh #281: datetime.datetime_CAPI is a
                                     // PyCapsule in CPython — type(c).__name__
@@ -19661,6 +19693,11 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
                 .unwrap_or(0);
             return Ok(Some(n > 0));
         }
+        // gh #483: bool(array) = element count > 0 (truth.md line 78).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" {
+            let n = crate::array::arr_state(v).map(|st| st.n()).unwrap_or(0);
+            return Ok(Some(n != 0));
+        }
         // Issue #20 follow-up (T3 S2.5): dict VIEW objects (dict_keys /
         // dict_values / dict_items) size truthiness from the live payload —
         // CPython views are sized containers (`if serializers:` over an
@@ -20544,6 +20581,13 @@ fn class_protocol_builtin(
                         }
                     }
                     return Some(Ok(t));
+                }
+            }
+            // gh #483: type(array_instance) IS the array.array class VALUE
+            // (identity with array.ArrayType/array.array module slots).
+            if let Some(Value::Obj(mo)) = args.first() {
+                if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "array.array" {
+                    return Some(Ok(crate::array::array_class_value(interp)));
                 }
             }
             // gh #371: type(struct_time instance) — resolve through the

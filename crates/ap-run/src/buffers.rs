@@ -326,6 +326,35 @@ pub fn memoryview_ctor(args: &[Value]) -> BResult {
             Err((class, msg)) => return Err(raise(&class, msg)),
         }
     }
+    // gh #483: array.array exports its raw buffer with the typecode's
+    // struct format and C itemsize; the view is ELEMENT-counted
+    // (len(view) == nelem, strides == itemsize) like CPython's
+    // memoryview(array('i', [1,2])) — nbytes == byte span (8 for two i's,
+    // live-probed: memoryview(A('i',[1,2])).nbytes == 8, len == 2).
+    if let Value::Obj(o) = &arg {
+        if o.kind == ObjKind::Opaque && o.name == "array.array" {
+            let (tc, isz, data) = crate::array::arr_state(&arg)
+                .map(|st| (st.tc, st.itemsize, st.data))
+                .map_err(|_| {
+                    raise(
+                        "TypeError",
+                        "memoryview: a bytes-like object is required, not 'array.array'",
+                    )
+                })?;
+            let fmt = crate::array::mv_format_of(tc);
+            let nelem = if isz <= 0 {
+                0
+            } else {
+                data.len() / isz as usize
+            };
+            // <len> = element count (CPython len(view)), <nbytes> explicit
+            // byte span via the sl-460 N-D face (shape (nelem,), strides
+            // (itemsize,)); view_bytes multiplies len*itemsize internally.
+            let mv = make_memoryview_obj(data, 0, nelem as i64, true, Some(arg.clone()), &fmt, isz);
+            attach_nd_face(&mv, 1, &[nelem as i64], &[isz], nelem as i64 * isz, false);
+            return Ok(mv);
+        }
+    }
     let (data, readonly, format, itemsize) = exporter_of(&arg)?;
     let n = data.len() as i64;
     Ok(make_memoryview_obj(
@@ -677,7 +706,9 @@ pub fn call_memoryview_method(
                     }
                     return Ok(nest_from_rowmajor(&st.shape, &flat));
                 }
-                let lst: Vec<Value> = view_bytes(&st).into_iter().map(|b| i(b as i64)).collect();
+                // gh #483: tolist decodes per FORMAT (memoryview(A('i',
+                // [7,8])).tolist() == [7, 8]); byte views unchanged.
+                let lst: Vec<Value> = mv_elements(&st);
                 Ok(Value::List(PyList::from_vec(lst)))
             }
             "hex" => {
@@ -872,6 +903,63 @@ fn nd_read_element(st: &MvState, off: i64) -> Option<i64> {
         v = (v << 8) | *st.data.get(o + k)? as i64;
     }
     Some(v)
+}
+
+/// gh #483: decode the view element at index k per the view's FORMAT
+/// (CPython struct-style unpack: byte formats -> ints, multi-byte int
+/// formats LE signed/unsigned, f/d floats, w/u codepoints). Used by
+/// __iter__ and tolist so a format-'i' view iterates [7, 8], not the
+/// raw bytes [7, 0, 0, 0, 8, 0, 0, 0].
+pub fn mv_element_value(st: &MvState, k: i64) -> Option<Value> {
+    let isz = st.itemsize.max(1) as usize;
+    let off = (st.start.max(0) + k * st.itemsize.max(1)) as usize;
+    let bytes = st.data.get(off..off + isz)?;
+    let le_u = |n: usize| -> u64 {
+        let mut v: u64 = 0;
+        for j in 0..n.min(8) {
+            v |= (*bytes.get(j).unwrap_or(&0) as u64) << (8 * j);
+        }
+        v
+    };
+    let f = st.format.as_str();
+    Some(match f {
+        "b" => i(le_u(1) as u8 as i8 as i64),
+        "c" => Value::Bytes(Gc::new(bytes[..1.min(isz)].to_vec())),
+        "B" => i(le_u(1) as i64),
+        "h" => i(le_u(2) as u16 as i16 as i64),
+        "H" => i(le_u(2) as i64),
+        "i" | "l" if f == "i" => i(le_u(4) as u32 as i32 as i64),
+        "I" | "L" if f == "I" => i(le_u(4) as i64),
+        "l" => i(le_u(if isz >= 8 { 8 } else { 4 }) as i64),
+        "L" => i(le_u(if isz >= 8 { 8 } else { 4 }) as i64),
+        "q" => i(le_u(8) as i64),
+        "Q" => i(le_u(8) as i64),
+        "f" => {
+            let mut b4 = [0u8; 4];
+            b4.copy_from_slice(&bytes[..4.min(isz)]);
+            Value::Float(f32::from_le_bytes(b4) as f64)
+        }
+        "d" => {
+            let mut b8 = [0u8; 8];
+            b8[..isz.min(8)].copy_from_slice(&bytes[..isz.min(8)]);
+            Value::Float(f64::from_le_bytes(b8))
+        }
+        "w" | "u" | "W" | "U" => i(le_u(4) as i64),
+        "?" => Value::Bool(le_u(1) != 0),
+        _ => i(le_u(isz) as i64),
+    })
+}
+
+/// The view's element list (format-decoded) for tolist/iter.
+pub fn mv_elements(st: &MvState) -> Vec<Value> {
+    (0..st.len.max(0))
+        .map(|k| mv_element_value(st, k))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_else(|| {
+            // Fallback: byte-window ints (pre-existing posture for
+            // malformed windows).
+            view_bytes(st).into_iter().map(|b| i(b as i64)).collect()
+        })
 }
 
 /// --- sl-460 --- build nested lists from a row-major flat element run.
@@ -1218,7 +1306,11 @@ fn mv_cast(st: &MvState, recv: &Value, fmt: &str) -> BResult {
             format!("memoryview: unknown format '{}'", fmt),
         ));
     }
-    let n_elem = st.len;
+    // gh #483: the CAST domain is the BYTE SPAN (len * itemsize), not the
+    // element count — memoryview(A('i',[1,2])) is a 2-ELEMENT/8-byte view;
+    // .cast('B') yields 8 bytes (probe11: castB nbytes == 8). Pre-array
+    // callers were all itemsize==1 where span == len, so this is exact.
+    let n_elem = st.len.max(0) * st.itemsize.max(1);
     if n_elem % itemsize != 0 {
         return Err(raise(
             "TypeError",

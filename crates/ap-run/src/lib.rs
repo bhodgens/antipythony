@@ -21,6 +21,7 @@ pub mod annotate_marker;
 // Issue #97: the _abc C accelerator face (registry in Rust state, NOT the
 // hand-pokeable _py_abc class attribute).
 pub mod abc_mod;
+pub mod array;
 pub mod opcode_face;
 // gh #240: base64 legacy CLI-helper faces (encode/decode/main) — the
 // verbatim CPython 3.14 def-band installer.

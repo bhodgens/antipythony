@@ -459,7 +459,7 @@ impl PyObject {
             ObjKind::Opaque
                 if matches!(
                     self.name.as_str(),
-                    "dict_keys" | "dict_values" | "dict_items" | "deque"
+                    "dict_keys" | "dict_values" | "dict_items" | "deque" | "array.array"
                 ) =>
             {
                 self.name.clone()
@@ -649,6 +649,13 @@ impl PyObject {
         // (ast.walk's deque.popleft-heavy BFS at 6401 nodes/walk spent
         // seconds in repr rendering alone). Lazy keeps repr() semantics
         // identical while mutations become O(1)-ish.
+        if self.kind == ObjKind::Opaque && self.name == "array.array" {
+            // gh #483: array renders from the live buffer (same lazy
+            // posture as deque; repr(array('i',[1,2])) == "array('i', [1, 2])").
+            if let Some((tc, isz, data)) = crate::dict::array_view(self) {
+                return crate::dict::array_repr_text(tc, data.as_ref(), isz);
+            }
+        }
         if self.kind == ObjKind::Opaque && self.name == "deque" {
             let items = self
                 .attrs
