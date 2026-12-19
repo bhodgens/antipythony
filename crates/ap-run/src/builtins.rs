@@ -3123,6 +3123,44 @@ pub fn is_cface_marker(name: &str) -> bool {
         || name.starts_with("bisect.")
 }
 
+/// gh #501 narrowing (gh #510 CI triage): is this two-part dotted
+/// `Type.member` marker an UNBOUND BUILTIN-TYPE METHOD — the shape CPython
+/// answers `method_descriptor` for (`type(str.join)`,
+/// types.py:MethodDescriptorType)? The original #501 arm keyed on the bare
+/// name SHAPE (any `<x>.<y>` BuiltinFn that is not a cface marker), which
+/// also swallowed NATIVE MODULE FUNCTION markers — `re.compile` (CPython:
+/// function), `_typing.TypeVar`/`typing.Union` ctor faces (CPython: type) —
+/// because those share the two-part dotted shape. The module-function space
+/// is OPEN (every stdlib module mints `<mod>.<fn>` markers) but the
+/// builtin-TYPE space is CLOSED, so invert the arm: a marker reports
+/// method_descriptor only when its prefix is a registered builtin type
+/// name. Everything else falls through to the pre-#501 routes (type-face
+/// arms, cface allow-list, the override-2 `function` taxonomy) which the
+/// batteries pinned green before #501 landed.
+pub fn is_builtin_type_method_marker(name: &str) -> bool {
+    if name.split('.').count() != 2 {
+        return false;
+    }
+    let prefix = name.split('.').next().unwrap_or("");
+    matches!(
+        prefix,
+        // CPython builtin types whose unbound __dict__ members are
+        // method_descriptor objects (probed 3.14.7; str.join, list.append,
+        // dict.get, int.bit_length, bool.to_bytes, type.mro, range.count,
+        // memoryview.cast, coroutine.send, generator.throw, ...).
+        "str" | "bytes" | "bytearray" | "list" | "dict" | "set" | "frozenset" | "tuple" | "int"
+            | "float" | "bool" | "complex" | "object" | "type" | "memoryview" | "range"
+            | "enumerate" | "map" | "filter" | "zip" | "reversed" | "super"
+            // callable-family types minted with the same marker shape
+            // (interp.rs descriptor/fn attr routes, builtins.rs interned
+            // type-dict seeds).
+            | "function" | "method" | "generator" | "coroutine" | "async_generator"
+            | "property" | "classmethod" | "staticmethod"
+            // dict-view type faces (interp.rs type-dict seed route).
+            | "dict_keys" | "dict_values" | "dict_items"
+    )
+}
+
 pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     if std::env::var_os("APX_CE_R46_TRACE").is_some() && args.len() == 1 {
         let kind_dbg = match &args[0] {
@@ -3341,11 +3379,7 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("__object_virtual_") {
                     return Ok(interned_type(interp, "wrapper_descriptor"));
                 }
-                if o.kind == ap_obj::ObjKind::BuiltinFn
-                    && o.name.split('.').count() == 2
-                    && !o.name.starts_with("__object_virtual_")
-                    && !is_cface_marker(&o.name)
-                {
+                if o.kind == ap_obj::ObjKind::BuiltinFn && is_builtin_type_method_marker(&o.name) {
                     return Ok(interned_type(interp, "method_descriptor"));
                 }
             }

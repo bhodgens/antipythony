@@ -9532,7 +9532,7 @@ fn call_value_inner_impl(
                                 return Ok(builtins::interned_type(interp, "wrapper_descriptor"));
                             }
                             if so.kind == ap_obj::ObjKind::BuiltinFn
-                                && so.name.split('.').count() == 2
+                                && builtins::is_builtin_type_method_marker(&so.name)
                             {
                                 return Ok(builtins::interned_type(interp, "method_descriptor"));
                             }
@@ -13456,7 +13456,7 @@ fn call_value_inner_impl(
                                         ));
                                     }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
-                                        && so.name.split('.').count() == 2
+                                        && builtins::is_builtin_type_method_marker(&so.name)
                                     {
                                         return Ok(builtins::interned_type(
                                             interp,
@@ -20500,9 +20500,7 @@ fn class_protocol_builtin(
                         return Some(Ok(t));
                     }
                     if o.kind == ap_obj::ObjKind::BuiltinFn
-                        && o.name.split('.').count() == 2
-                        && !o.name.starts_with("__object_virtual_")
-                        && !crate::builtins::is_cface_marker(&o.name)
+                        && crate::builtins::is_builtin_type_method_marker(&o.name)
                     {
                         let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
@@ -20559,7 +20557,9 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, "wrapper_descriptor");
                         return Some(Ok(t));
                     }
-                    if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.split('.').count() == 2 {
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && crate::builtins::is_builtin_type_method_marker(&o.name)
+                    {
                         let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
                     }
@@ -20694,9 +20694,7 @@ fn class_protocol_builtin(
                         return Some(Ok(t));
                     }
                     if o.kind == ap_obj::ObjKind::BuiltinFn
-                        && o.name.split('.').count() == 2
-                        && !o.name.starts_with("__object_virtual_")
-                        && !crate::builtins::is_cface_marker(&o.name)
+                        && crate::builtins::is_builtin_type_method_marker(&o.name)
                     {
                         let t = crate::builtins::interned_type(interp, "method_descriptor");
                         return Some(Ok(t));
@@ -23399,6 +23397,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             {
                 "function"
             }
+            // gh #510: the __class__ route must AGREE with the type() route
+            // for override-2 (pure-Python-def re-face) markers — re.compile,
+            // string.capwords, importlib.import_module, collections.
+            // namedtuple. The chain's `other => other.type_name()`
+            // fallthrough is Value::type_name (&'static, kind-only), which
+            // ignores the Class-1 kind_override the gh #327 taxonomy flip
+            // stores; the type() routes fall through to PyObject::type_name
+            // and answer `function`. Mirror that here (CPython:
+            // mod.fn.__class__ is type(mod.fn) == <class 'function'> for the
+            // pure-def faces).
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.kind_override.load(std::sync::atomic::Ordering::Relaxed) == 2 =>
+            {
+                "function"
+            }
             // gh #318/#319/#292/#304/#325 fleet: cfunc1-minted C-level module
             // functions answer __class__ with the interned
             // builtin_function_or_method type.
@@ -23449,9 +23463,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             Value::Obj(o)
                 if o.kind == ap_obj::ObjKind::BuiltinFn
-                    && o.name.split('.').count() == 2
-                    && !o.name.starts_with("__object_virtual_")
-                    && !crate::builtins::is_cface_marker(&o.name) =>
+                    && crate::builtins::is_builtin_type_method_marker(&o.name) =>
             {
                 "method_descriptor"
             }
