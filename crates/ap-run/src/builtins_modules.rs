@@ -4916,11 +4916,13 @@ fn re_op_form(
                     is_bytes,
                 });
                 out.push(crate::sre::match_object(mb));
-                pos = if res.end == res.start {
-                    res.end + 1
-                } else {
-                    res.end
-                };
+                // gh #544 (CPython SRE must_advance): after an EMPTY match,
+                // hold the position and mark the matcher so the retry rejects
+                // zero-width results and takes a consuming alternative at the
+                // same spot (\d*? over "0" -> (0,0) then (0,1)); run()
+                // advances by itself once the position is exhausted.
+                m.must_advance = res.end == res.start;
+                pos = res.end;
             }
             Ok(list(out))
         }

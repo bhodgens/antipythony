@@ -1804,6 +1804,14 @@ pub(crate) struct Matcher<'a> {
     pub text: &'a [u32],
     flags: u32,
     steps: Cell<u64>,
+    /// CPython SRE `must_advance`: set by a scan loop right after it emitted
+    /// an EMPTY match at a position. The next run() at that same position
+    /// rejects zero-width results (re-run the engine from the same spot and
+    /// let it backtrack to a consuming alternative, e.g. \d*? -> \d), and
+    /// only advances the start once every attempt at that position is
+    /// exhausted. Without this, `\d*?` over "0" yields ['', ''] matching
+    /// [(0,0),(1,1)] where CPython yields ['', '0', ''] / [(0,0),(0,1),(1,1)].
+    pub must_advance: bool,
 }
 
 use std::cell::Cell;
@@ -2380,6 +2388,13 @@ impl<'a> Matcher<'a> {
         prefilter: Option<&[u32]>,
     ) -> Result<Option<MatchResult>, crate::Flow> {
         let mut start = from;
+        // must_advance pins the RE-RUN to the position where the previous
+        // empty match landed: zero-width results there are rejected (forcing
+        // a consuming alternative), but once the search moves on, empty
+        // matches are allowed again (CPython clears must_advance when the
+        // scan advances; keeping it would reject every later empty match -
+        // the re_fuzz "0\na\n" case stopped after (1,1)).
+        let mv_pin = if self.must_advance { Some(from) } else { None };
         loop {
             // gh #431: skip start positions whose first char cannot begin a
             // match (compile-time first-set prefilter; None = try all).
@@ -2405,7 +2420,14 @@ impl<'a> Matcher<'a> {
             let mut groups = Groups::new(ngroups);
             let mut result_end: Option<usize> = None;
             {
-                let r = self.m(root, start, &mut groups, &mut |_m, e, _g| {
+                // must_advance (CPython SRE_MATCH): reject a zero-width accept
+                // AT THE CONTINUATION, so the matcher backtracks into a
+                // consuming alternative at this same start (\d*? -> \d)
+                // instead of the search skipping the position outright.
+                let r = self.m(root, start, &mut groups, &mut |_m2, e, _g| {
+                    if mv_pin == Some(start) && e == start {
+                        return Ok(None);
+                    }
                     result_end = Some(e);
                     Ok(Some(e))
                 })?;
@@ -2821,6 +2843,7 @@ pub(crate) fn pat_exec(
         text: &chars[..end],
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let anchored = method == "match" || method == "fullmatch";
     let start = pos.min(end);
@@ -2849,6 +2872,7 @@ pub(crate) fn pat_exec(
                 text: &chars[..end],
                 flags: c.flags,
                 steps: Cell::new(0),
+                must_advance: false,
             };
             match m2.run(&wrapped, start, end, true, c.groups, None)? {
                 Some(res2) => res = res2,
@@ -3157,6 +3181,7 @@ pub(crate) fn pat_sub(
         text: &chars,
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let mut out: Vec<u8> = Vec::new();
     let mut last = 0usize;
@@ -3213,15 +3238,17 @@ pub(crate) fn pat_sub(
             out.extend_from_slice(&expand_repl(&mb, repl_parts.as_ref().unwrap())?);
         }
         n += 1;
-        // Advance past the match; empty matches advance one char but still
-        // emit the char that was skipped (CPython empty-match semantics).
+        // CPython empty-match semantics (SRE_STATE must_advance): after an
+        // EMPTY match, re-run at the same spot with zero-width results
+        // rejected, so a consuming alternative at that position is taken
+        // next (\d*? over "0" -> '' then '0'); the start only advances once
+        // that position is exhausted.
         if res.end == res.start {
-            if res.end < chars.len() {
-                ap_obj::wtf8::push_cp(&mut out, chars[res.end]);
-            }
-            last = res.end + 1;
-            pos = res.end + 1;
+            m.must_advance = true;
+            last = res.end;
+            pos = res.end;
         } else {
+            m.must_advance = false;
             last = res.end;
             pos = res.end;
         }
@@ -3247,6 +3274,7 @@ pub(crate) fn pat_split(
         text: &chars,
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let mut out: Vec<Value> = Vec::new();
     let mut last = 0usize;
@@ -3279,16 +3307,13 @@ pub(crate) fn pat_split(
             }
         }
         n += 1;
-        if res.end == res.start {
-            // Empty match (CPython _sre split semantics): the field is
-            // [last:start], last stays at start, and the scan advances one
-            // char — so the char lands in the NEXT field.
-            last = res.start;
-            pos = res.end + 1;
-        } else {
-            last = res.end;
-            pos = res.end;
-        }
+        // CPython _sre pattern_split: last = state.start = state.ptr with
+        // must_advance set when the match was empty (sre.c split_impl); the
+        // position does NOT jump by one - the next search re-attempts this
+        // position with zero-width rejected and moves on by itself.
+        last = res.end; // CPython: last = state.start = state.ptr (match END)
+        pos = res.end;
+        m.must_advance = res.end == res.start;
     }
     if last <= chars.len() {
         out.push(vs_cps(&chars[last.min(chars.len())..]));
@@ -3305,6 +3330,7 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &[u8]) -> Result<Vec<Value>, crate:
         text: &chars,
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let mut out: Vec<Value> = Vec::new();
     let mut pos = 0usize;
@@ -3354,9 +3380,14 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &[u8]) -> Result<Vec<Value>, crate:
             out.push(vtuple(tup));
         }
         if res.end == res.start {
-            pos = res.end + 1;
+            // CPython must_advance: keep the position, reject zero-width on
+            // the retry so a consuming alternative at the same spot lands
+            // next; run() advances the start when the spot is exhausted.
+            pos = res.end;
+            m.must_advance = true;
         } else {
             pos = res.end;
+            m.must_advance = false;
         }
     }
     Ok(out)
@@ -3381,6 +3412,7 @@ pub(crate) fn engine_for<'a>(pat: &PatRc, chars: &'a [u32]) -> Matcher<'a> {
         text: chars,
         flags: pat.compiled.flags,
         steps: Cell::new(0),
+        must_advance: false,
     }
 }
 
