@@ -533,6 +533,56 @@ fn unicode_msg_escape(cp: u32) -> String {
 /// Takes `i64` (not `i32`) so an out-of-range OSError(errno) is classified
 /// exactly like CPython, which compares against 64-bit C `long` without
 /// truncation — casting to i32 could turn e.g. 0x1_0000_0001 into EPERM.
+///
+/// gh #41 linux tail (CI run 50619180687): the table now derives EVERY key
+/// from this platform's libc errno.h constants — the same symbols CPython's
+/// exceptions.c uses — instead of the macOS numeric literals. Darwin's
+/// numeric behavior is unchanged (errno_subclass_table_darwin still pins
+/// it); linux now classifies EAGAIN=11 / ECONNABORTED=103 / ECONNREFUSED=111
+/// / ETIMEDOUT=110 / ESHUTDOWN=108 correctly instead of answering plain
+/// OSError (the pre-fix linux behavior the differential caught).
+#[cfg(unix)]
+pub(crate) fn os_error_subclass_for_errno(errno: i64) -> Option<&'static str> {
+    Some(match errno {
+        x if x == libc::EPERM as i64 || x == libc::EACCES as i64 || {
+            #[cfg(target_os = "macos")]
+            {
+                x == libc::ENOTCAPABLE as i64
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        } =>
+        {
+            "PermissionError"
+        }
+        x if x == libc::ENOENT as i64 => "FileNotFoundError",
+        x if x == libc::ESRCH as i64 => "ProcessLookupError",
+        x if x == libc::EINTR as i64 => "InterruptedError",
+        x if x == libc::ECHILD as i64 => "ChildProcessError",
+        x if x == libc::EEXIST as i64 => "FileExistsError",
+        x if x == libc::ENOTDIR as i64 => "NotADirectoryError",
+        x if x == libc::EISDIR as i64 => "IsADirectoryError",
+        x if x == libc::EPIPE as i64 || x == libc::ESHUTDOWN as i64 => "BrokenPipeError",
+        x if x == libc::EAGAIN as i64
+            || x == libc::EALREADY as i64
+            || x == libc::EINPROGRESS as i64 =>
+        {
+            "BlockingIOError"
+        }
+        x if x == libc::ECONNABORTED as i64 => "ConnectionAbortedError",
+        x if x == libc::ECONNRESET as i64 => "ConnectionResetError",
+        x if x == libc::ETIMEDOUT as i64 => "TimeoutError",
+        x if x == libc::ECONNREFUSED as i64 => "ConnectionRefusedError",
+        _ => return None,
+    })
+}
+
+/// Non-unix builds (wasm32 targets): no OS errno exists there, so no errno
+/// can arise from a syscall; keep the historic numeric classification for
+/// any hand-constructed `OSError(N)` probe value (matches the darwin table).
+#[cfg(not(unix))]
 pub(crate) fn os_error_subclass_for_errno(errno: i64) -> Option<&'static str> {
     Some(match errno {
         1 | 13 | 107 => "PermissionError",
