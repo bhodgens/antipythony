@@ -13038,6 +13038,19 @@ fn call_value_inner_impl(
                                         crate::classes::instance_dict_rebind_pub(io, val.clone())?;
                                         return Ok(Value::None);
                                     }
+                                    // gh #523/#228 posture: Namespace faces
+                                    // (mappingproxy shim, _Union, GenericAlias
+                                    // …) answer their OWN protocol arm below
+                                    // (GenericAlias reject, plain store) — the
+                                    // old arm fell through to the marker tail
+                                    // and my attr_set_protocol delegate
+                                    // re-classified them. Keep them on the
+                                    // protocol too (its Namespace arm matches
+                                    // the old tails) — EXCEPT the strict-NOT
+                                    // ones: object_setattr_slot's Namespace
+                                    // handling == attr_set_protocol's, so no
+                                    // special case is needed here.
+                                    let _ = &io;
                                     let rebind = attr == "__dict__"
                                         && io.kind == ap_obj::ObjKind::UserInstance;
                                     if rebind {
@@ -13103,11 +13116,37 @@ fn call_value_inner_impl(
                                             "readonly attribute".to_string(),
                                         ));
                                     }
-                                    let _ = io
-                                        .attrs
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .set(Value::Str(PyString::new(attr)), val);
+                                    // gh #445/#468/#469: everything past the
+                                    // marker-shape gates IS the instance
+                                    // setattr slot — delegate to
+                                    // attr_set_protocol so the marker call
+                                    // exercises the identical
+                                    // _PyObject_GenericSetAttrWithDict
+                                    // discipline plain `inst.n = v` does
+                                    // (member-descriptor slot store,
+                                    // data-descriptor descr_set BEFORE the
+                                    // slots/no-__dict__ rejects with the gh
+                                    // #469 .name/.obj faces, namedtuple
+                                    // field-write rejection, __dict__
+                                    // non-dict TypeError). The old tail
+                                    // parked EVERY write in io.attrs:
+                                    // object.__setattr__(inst, '_x', v)
+                                    // accepted writes CPython rejects
+                                    // (slot-shadowed "'T' object attribute
+                                    // '_x' is read-only", property
+                                    // no-setter, namedtuple "can't set
+                                    // attribute") and silently DROPPED
+                                    // slot-member stores (the setter body
+                                    // `self._x = v` shape on a slots-only
+                                    // class lost the value).
+                                    {
+                                        let interp_sa = crate::builtins_modules::current_interp()
+                                            .unwrap_or_else(interp_rc);
+                                        return crate::classes::object_setattr_slot(
+                                            &interp_sa, &subject, &attr, val,
+                                        )
+                                        .map(|_| Value::None);
+                                    }
                                 }
                                 return Ok(Value::None);
                             }

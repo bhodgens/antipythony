@@ -9565,6 +9565,52 @@ fn instance_dict_rebind(o: &Gc<ap_obj::PyObject>, v: Value) -> Result<(), Flow> 
     Ok(())
 }
 
+/// gh #445/#468/#469 follow-up: `object.__setattr__(inst, name, v)` is the
+/// SAME slot CPython's dictdescr/inst_setattr route compiles plain `inst.n =
+/// v` to — the marker call must exercise the identical _PyObject_GenericSetAttrWithDict
+/// discipline, not a raw attrs store. Delegates to attr_set_protocol
+/// (member-descriptor slot store, data-descriptor descr_set BEFORE the
+/// slots/no-__dict__ rejects, __dict__ rebind, gh #469 namedtuple/name-obj
+/// faces); the protocol's per-kind arms own every receiver kind exactly as
+/// the plain-assignment route does.
+pub fn object_setattr_slot(
+    interp: &Arc<Interpreter>,
+    obj: &Value,
+    name: &str,
+    v: Value,
+) -> Result<(), Flow> {
+    // CPython's object.__setattr__ IS the default slot body — calling it
+    // must NOT re-dispatch the receiver's __setattr__ override (the vendored
+    // mappingproxy shim's `object.__setattr__(self, '_mapping', d)` inside
+    // its own __setattr__ recursed forever when this delegate routed back
+    // through the override arm). Bypass flag: set around the delegation, the
+    // UserInstance override arm consults it and falls through to the slot
+    // discipline (gh #445/#468/#469 faces unchanged).
+    OBJECT_SETATTR_BYPASS.with(|b| {
+        b.set(b.get() + 1);
+    });
+    let r = attr_set_protocol(interp, obj, name, v);
+    OBJECT_SETATTR_BYPASS.with(|b| {
+        b.set(b.get() - 1);
+    });
+    r
+}
+
+/// >0 while an object.__setattr__ marker delegation is on the stack: the
+/// UserInstance __setattr__-override arm must NOT dispatch (the marker IS
+/// the default slot body — CPython object.c's slot_tp_setattr is only
+/// reached through the instance-call route, never through
+/// object.__setattr__ itself).
+thread_local! {
+    static OBJECT_SETATTR_BYPASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// gh #445/#468/#469 marker delegate: is the object.__setattr__ slot bypass
+/// active on this thread?
+pub fn object_setattr_bypass_active() -> bool {
+    OBJECT_SETATTR_BYPASS.with(|b| b.get() > 0)
+}
+
 fn non_dict_type_error(v: &Value) -> Flow {
     raise(
         "TypeError",
