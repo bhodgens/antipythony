@@ -2,6 +2,43 @@
 # to improve the import time for the ``ast`` module.
 import sys
 from _ast import *
+# gh #504: this runtime's star-import CLONES class objects (W114 identity
+# break) — the cloned Constant/JoinedStr/... here failed every isinstance
+# against nodes from the parse tree (the unparse(JoinedStr) ValueError face).
+# Rebind the node classes by ATTRIBUTE from the live _ast module (identity
+# stable), mirroring the same workaround ast.py carries at its top.
+import _ast as _ast_identity_mod
+for _n in (
+    "AST", "mod", "stmt", "expr", "expr_context", "boolop",
+    "operator", "unaryop", "cmpop", "excepthandler",
+    "Module", "Interactive", "Expression", "FunctionType",
+    "FunctionDef", "AsyncFunctionDef", "ClassDef", "Return",
+    "Delete", "Assign", "AugAssign", "AnnAssign", "TypeAlias",
+    "For", "AsyncFor", "While", "If", "With", "AsyncWith", "Match",
+    "Raise", "Try", "TryStar", "Assert", "Import", "ImportFrom",
+    "Global", "Nonlocal", "Expr", "Pass", "Break", "Continue",
+    "BoolOp", "NamedExpr", "BinOp", "UnaryOp", "Lambda", "IfExp",
+    "Dict", "Set", "ListComp", "SetComp", "DictComp",
+    "GeneratorExp", "Await", "Yield", "YieldFrom", "Compare",
+    "Call", "JoinedStr", "Constant", "Attribute", "Subscript",
+    "Starred", "Name", "List", "Tuple", "Slice",
+    "Load", "Store", "Del", "And", "Or",
+    "Add", "Sub", "Mult", "MatMult", "Div", "Mod", "Pow",
+    "LShift", "RShift", "BitOr", "BitXor", "BitAnd", "FloorDiv",
+    "Invert", "Not", "UAdd", "USub",
+    "Eq", "NotEq", "Lt", "LtE", "Gt", "GtE", "Is", "IsNot",
+    "In", "NotIn",
+    "ExceptHandler", "arguments", "arg", "keyword", "alias",
+    "withitem", "match_case", "comprehension", "FormattedValue",
+    "TemplateStr", "Interpolation",
+    "pattern", "MatchValue", "MatchSingleton", "MatchSequence",
+    "MatchMapping", "MatchClass", "MatchStar", "MatchAs", "MatchOr",
+    "TypeIgnore", "TypeVar", "ParamSpec", "TypeVarTuple",
+):
+    try:
+        globals()[_n] = getattr(_ast_identity_mod, _n)
+    except AttributeError:
+        pass
 from ast import NodeVisitor
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum, auto, _simple_enum
