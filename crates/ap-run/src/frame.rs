@@ -1346,6 +1346,40 @@ impl Interpreter {
         }
     }
 
+    /// gh #519: push the buffered console bytes to the REAL stdout (fd 1)
+    /// NOW — print(flush=True)'s flush face. Same drain discipline as the
+    /// G6 threshold flush: under stdout_capture the drained prefix is
+    /// retained so RunOutcome.stdout stays byte-identical; the default
+    /// keeps nothing (fd 1 already has the bytes).
+    pub fn flush_out_bytes_pub(&self) {
+        let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
+        if buf.is_empty() {
+            return;
+        }
+        if self.stdout_unbuffered && !self.stdout_capture {
+            // Write-through mode: nothing buffered here, the real stdout
+            // handle is the sink — flush it.
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            return;
+        }
+        let n = buf.len();
+        // SAFETY: write(2) on fd 1 (always open in a process) with a valid
+        // (ptr, len) into the live local buf; a short/failed write keeps
+        // the bytes buffered for the end-of-run flush (same posture as the
+        // G6 threshold drain).
+        let ok = unsafe { libc::write(1, buf.as_ptr() as *const libc::c_void, n) };
+        if ok == n as isize {
+            if self.stdout_capture {
+                self.stdout_flushed_prefix
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend_from_slice(&buf[..]);
+            }
+            buf.clear();
+        }
+    }
+
     /// Function entry lookup (module table or nested table by id offset).
     /// 02.04a: module-level ids resolve through the CURRENT registry (the
     /// importer appends imported modules' defs there — the snapshot in

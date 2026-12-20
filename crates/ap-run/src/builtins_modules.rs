@@ -30443,6 +30443,24 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "write" => {
                 let v = required(args, "write")?;
                 if let Value::Obj(o) = v {
+                    // gh #519 face band: a CLOSED stream's write raises
+                    // CPython's "I/O operation on closed file" ValueError —
+                    // print(file=closed) surfaces it with or without
+                    // flush=True (CPython checks the closed flag at the
+                    // write boundary; a direct flush() on a closed StringIO
+                    // stays a no-op returning None, probed 3.14.7).
+                    {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        if a.get(&s("<closed>"))
+                            .map(|x| x.is_truthy())
+                            .unwrap_or(false)
+                        {
+                            return Err(raise(
+                                "ValueError",
+                                "I/O operation on closed file".to_string(),
+                            ));
+                        }
+                    }
                     let data_v = args
                         .get(1)
                         .ok_or_else(|| raise("TypeError", "write() missing required argument"))?;
