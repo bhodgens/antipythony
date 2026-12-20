@@ -1233,9 +1233,15 @@ impl Parser {
                             's' => del |= F_DOTALL,
                             'x' => del |= F_VERBOSE,
                             'a' | 'u' | 'L' => {
+                                // gh #546: CPython raises at the DELIMITER
+                                // (the ')' or ':' that ends the flag group),
+                                // i.e. the parse position AFTER the flag
+                                // char - offset 0, not 1 (re_fuzz
+                                // COMPILE_TEXT: "(?i)(?ai-a)" ref position
+                                // 10 vs our 9; "(?-a:x)" ref 4 vs our 3).
                                 return Err(self.err(
                                     "bad inline flags: cannot turn off flags 'a', 'u' and 'L'",
-                                    1,
+                                    0,
                                 ));
                             }
                             _ => {
