@@ -25,6 +25,21 @@ use std::process::Command;
 
 mod common;
 
+/// Oracle-BUILD artifact (same class as the weakdict/listobject masked line
+/// tokens): two official CPython 3.14.7 builds word the same real-number
+/// TypeError differently - the linux setup-python build says "must be real
+/// number, not str", the darwin/homebrew build says "float argument
+/// required, not str" (CI run 50600747548, both on 3.14.7). Normalize ONLY
+/// this known pair to fixed tokens on BOTH sides before the byte compare;
+/// the exception class and every other byte stay exact.
+fn norm_locale_msg(s: &str) -> String {
+    s.replace(
+        "float argument required, not str",
+        "<REALNUM-STR-TYPEERROR>",
+    )
+    .replace("must be real number, not str", "<REALNUM-STR-TYPEERROR>")
+}
+
 /// Run `src` under both interpreters; assert identical stdout + exit code.
 /// The implementation side takes a FILE (ap-run-eval consumes a .py path,
 /// not -c), written to a unique temp probe per call.
@@ -51,8 +66,8 @@ fn assert_differential(src: &str) {
     let actual = common::fenced_output(Command::new(bin).arg(&tmp));
     let _ = std::fs::remove_file(&tmp);
 
-    let expected_out = String::from_utf8_lossy(&expected.stdout).to_string();
-    let actual_out = String::from_utf8_lossy(&actual.stdout).to_string();
+    let expected_out = norm_locale_msg(&String::from_utf8_lossy(&expected.stdout));
+    let actual_out = norm_locale_msg(&String::from_utf8_lossy(&actual.stdout));
     assert_eq!(
         expected.status.code(),
         actual.status.code(),
@@ -203,8 +218,8 @@ print(exc(locale.setlocale, 99, "C"))
     let tmp = std::env::temp_dir().join("gh226_probe_setlocale.py");
     std::fs::write(&tmp, src).expect("write temp probe");
     let actual = common::fenced_output(Command::new(bin).arg(&tmp));
-    let expected_out = String::from_utf8_lossy(&expected.stdout).to_string();
-    let actual_out = String::from_utf8_lossy(&actual.stdout).to_string();
+    let expected_out = norm_locale_msg(&String::from_utf8_lossy(&expected.stdout));
+    let actual_out = norm_locale_msg(&String::from_utf8_lossy(&actual.stdout));
     assert_eq!(
         expected.status.code(),
         actual.status.code(),
@@ -384,8 +399,8 @@ print(repr(locale.getlocale(locale.LC_MONETARY)))
     let tmp = std::env::temp_dir().join("gh226_probe_getlocale.py");
     std::fs::write(&tmp, src).expect("write temp probe");
     let actual = common::fenced_output(Command::new(bin).arg(&tmp));
-    let expected_out = String::from_utf8_lossy(&expected.stdout).to_string();
-    let actual_out = String::from_utf8_lossy(&actual.stdout).to_string();
+    let expected_out = norm_locale_msg(&String::from_utf8_lossy(&expected.stdout));
+    let actual_out = norm_locale_msg(&String::from_utf8_lossy(&actual.stdout));
     assert_eq!(
         expected.status.code(),
         actual.status.code(),
