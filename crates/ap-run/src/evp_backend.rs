@@ -577,7 +577,40 @@ mod imp {
         false
     }
 
+    /// gh #365 CI tail: the selection DIAG contract must hold on the stub
+    /// too (linux/ubuntu runs here; CI run 50610376428 died on a missing
+    /// "[HASH-BACKEND] mode=rust active=rust" line). Cross-platform shape
+    /// of the macos imp's lines: forced-rust announces itself; hw-wanted
+    /// (auto / hw / unknown) reports the honest rust fallback. Fires once,
+    /// on the first hash call, exactly like the real backend.
+    fn diag_init_once() {
+        static D: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        D.get_or_init(|| {
+            let diag = std::env::var_os("APX_HASH_BACKEND_DIAG")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            if !diag {
+                return;
+            }
+            match std::env::var_os("APX_HASH_BACKEND") {
+                None => eprintln!("[HASH-BACKEND] mode=hw active=rust (fallback)"),
+                Some(v) => {
+                    let s = v.to_string_lossy().into_owned();
+                    if s == "rust" {
+                        eprintln!("[HASH-BACKEND] mode=rust active=rust (forced)");
+                    } else {
+                        if s != "hw" {
+                            eprintln!("[HASH-BACKEND] unknown APX_HASH_BACKEND '{s}', auto");
+                        }
+                        eprintln!("[HASH-BACKEND] mode=hw active=rust (fallback)");
+                    }
+                }
+            }
+        });
+    }
+
     pub fn oneshot(_alg: EvpAlg, _data: &[u8]) -> Option<Vec<u8>> {
+        diag_init_once();
         None
     }
     pub fn backend_name() -> &'static str {
