@@ -5066,9 +5066,12 @@ fn instance_attr(
             // vars(obj) is the LIVE dict (mutations visible), not a copy.
             return Ok(Value::Dict(instance_dict_handle(o)));
         }
-        return Err(raise(
-            "AttributeError",
+        // gh #469(b): the no-dict read miss carries name/obj (oracle:
+        // `S().__dict__` -> AttributeError with .name='__dict__', .obj=S()).
+        return Err(raise_attr_full(
             format!("'{}' object has no attribute '__dict__'", t.name),
+            Some(Value::Str(PyString::new("__dict__"))),
+            Some(obj.clone()),
         ));
     }
     // Slot members: storage IS the instance dict slot (member descriptors
@@ -7151,24 +7154,31 @@ pub fn attr_set_protocol(
             if name == "__dict__" && gh487_sn_readonly_mro(&t) {
                 return Err(raise("AttributeError", "readonly attribute".to_string()));
             }
-            // __setattr__ override wins (S-03-11 last clause).
-            if let Some((sa, owner)) = t.lookup_with_owner("__setattr__") {
-                // The default object.__setattr__ is not materialized; only
-                // user overrides dispatch here.
-                if is_user_function(&sa) {
-                    // T1 (scrapy fix pass): stage the method super context so
-                    // zero-arg super() inside __setattr__ works (typing.py's
-                    // _BaseGenericAlias.__setattr__ calls super().__setattr__).
-                    interp.set_pending_super(((owner, obj.clone(), false)));
-                    let r = call_value(
-                        interp,
-                        &module_frame(interp),
-                        &sa,
-                        &[obj.clone(), Value::Str(PyString::new(name)), v],
-                        &[],
-                    )
-                    .map(|_| ());
-                    return r;
+            // __setattr__ override wins (S-03-11 last clause) — EXCEPT while
+            // an object.__setattr__ marker delegation is on the stack: the
+            // marker IS the default slot body (CPython's
+            // object.__setattr__(obj, ...) never re-enters type(obj).__setattr__;
+            // the vendored mappingproxy shim calls it from inside its own
+            // override and would recurse forever).
+            if !object_setattr_bypass_active() {
+                if let Some((sa, owner)) = t.lookup_with_owner("__setattr__") {
+                    // The default object.__setattr__ is not materialized; only
+                    // user overrides dispatch here.
+                    if is_user_function(&sa) {
+                        // T1 (scrapy fix pass): stage the method super context so
+                        // zero-arg super() inside __setattr__ works (typing.py's
+                        // _BaseGenericAlias.__setattr__ calls super().__setattr__).
+                        interp.set_pending_super(((owner, obj.clone(), false)));
+                        let r = call_value(
+                            interp,
+                            &module_frame(interp),
+                            &sa,
+                            &[obj.clone(), Value::Str(PyString::new(name)), v],
+                            &[],
+                        )
+                        .map(|_| ());
+                        return r;
+                    }
                 }
             }
             // gh #445: `inst.__dict__ = d` is object.c's dictdescr_set —
@@ -7685,12 +7695,15 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                     *o.attrs.lock().unwrap_or_else(|p| p.into_inner()) = PyDict::new();
                     return Ok(());
                 }
-                return Err(raise(
-                    "AttributeError",
+                // gh #469(b): the no-__dict__ setattr/delattr dialect carries
+                // name/obj (oracle: e.obj is the subject, e.name the ident).
+                return Err(raise_attr_full(
                     format!(
                         "'{}' object has no attribute '__dict__' and no __dict__ for setting new attributes",
                         t.name
                     ),
+                    Some(Value::Str(PyString::new("__dict__"))),
+                    Some(obj.clone()),
                 ));
             }
             // Data descriptor with __delete__ (S-03-11) — gh #468: the

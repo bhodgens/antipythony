@@ -13071,14 +13071,17 @@ fn call_value_inner_impl(
                                         }
                                         if let Some(t) = &t {
                                             // slots-without-dict class:
-                                            // CPython's setattr rejection.
+                                            // CPython's setattr rejection
+                                            // (gh #469(b): carries the
+                                            // name/obj face).
                                             if !t.is_slot("__dict__") {
-                                                return Err(raise(
-                                                    "AttributeError",
+                                                return Err(crate::classes::raise_attr_full(
                                                     format!(
                                                         "'{}' object has no attribute '__dict__' and no __dict__ for setting new attributes",
                                                         t.name
                                                     ),
+                                                    Some(Value::Str(PyString::new("__dict__"))),
+                                                    Some(subject.clone()),
                                                 ));
                                             }
                                         }
