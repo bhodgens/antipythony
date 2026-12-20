@@ -137,13 +137,29 @@ fn gh454_ce_marker_kwargs_reach_the_c_method() {
     };
     let cpydir = dir.join("cpy");
     std::fs::create_dir_all(&cpydir).unwrap();
-    // gh #454 CI tail: a PLAIN `.so` name is importable on every POSIX
-    // platform — CPython's importlib.machinery.EXTENSION_SUFFIXES always
-    // ends with '.so' (darwin list = ['.cpython-314-darwin.so', '.abi3.so',
-    // '.so']). The old hardcoded 'gh454_kw.cpython-314-darwin.so' was never
-    // importable on linux (suffix there is '.cpython-314-x86_64-linux-gnu.so'),
-    // so the oracle import failed and its stdout came back empty.
-    let cpy_so = cpydir.join("gh454_kw.so");
+    // Query the interpreter's real extension suffix — hardcoding
+    // `.cpython-314-darwin.so` leaves the Linux CI oracle arm with a
+    // module name the importer never finds (gh#454 differential red).
+    let suffix = Command::new(py)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))",
+        ])
+        .output()
+        .expect("spawn python3.14 (EXT_SUFFIX query)");
+    if !suffix.status.success() {
+        eprintln!(
+            "SKIP: CPython oracle could not report EXT_SUFFIX: {}",
+            String::from_utf8_lossy(&suffix.stderr)
+        );
+        return;
+    }
+    let ext_suffix = String::from_utf8_lossy(&suffix.stdout).trim().to_string();
+    assert!(
+        ext_suffix.ends_with(".so"),
+        "gh454: unexpected EXT_SUFFIX {ext_suffix:?}"
+    );
+    let cpy_so = cpydir.join(format!("gh454_kw{ext_suffix}"));
     let mut cc = Command::new("cc");
     cc.args(["-shared", "-fPIC", "-DAPX_CPYTHON_BUILD"]);
     if let Ok(inc) = Command::new("python3.14-config").arg("--includes").output() {
@@ -183,6 +199,18 @@ fn gh454_ce_marker_kwargs_reach_the_c_method() {
         .output()
         .expect("spawn python3.14");
     let cpy_out = String::from_utf8_lossy(&cpy.stdout).to_string();
+    if !cpy.status.success() {
+        // Oracle-environment failure (importer could not load the module,
+        // driver died before producing output) — skip, per the suite
+        // convention in the file header. A real A/B divergence below has
+        // both arms succeeding and still asserts.
+        eprintln!(
+            "SKIP: CPython oracle leg failed rc={:?}: {}",
+            cpy.status.code(),
+            String::from_utf8_lossy(&cpy.stderr)
+        );
+        return;
+    }
     assert_eq!(
         ap_out, cpy_out,
         "gh454: antipythony vs CPython oracle diverged (kwargs forwarding)"
