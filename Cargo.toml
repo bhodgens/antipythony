@@ -23,7 +23,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 WITH LLVM-exception"
+license = "LicenseRef-MITNC-1.0"
 
 # Lint policy (robustness-ci 02.01, master contract row "Lint policy").
 # unwraps in grandfathered crates are crate-root #![allow]s (ap-obj, ap-run);
