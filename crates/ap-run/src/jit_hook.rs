@@ -3555,10 +3555,14 @@ pub fn jit_call_body(
         // SAFETY: fast_ptr is a live finalized fast-path entry from the TierUpDriver
         // snapshot for this JitEntry, and ctx is exclusively borrowed for the call —
         // call_fast's documented contract, satisfied here.
-        Some(fast_ptr) => match unsafe { tierup::call_fast(fast_ptr, &je.jit, &mut ctx) } {
-            Ok(()) => ap_codegen_native::clif::CallOutcome::Completed,
-            Err(e) => ap_codegen_native::clif::CallOutcome::Parked(e),
-        },
+        //
+        // gh #432: the OUTCOME-faithful variant. The Ok-collapsing
+        // wrapper turned the twin continuation's Raised outcome (ret
+        // carries the raised exception instance) into Completed, and the
+        // Completed arm below returned the INSTANCE as f()'s value — a
+        // try/finally whose finally completes normally leaked
+        // `IndexError(...)` as the return once the tier-1 install landed.
+        Some(fast_ptr) => unsafe { tierup::call_fast_outcome(fast_ptr, &je.jit, &mut ctx) },
         // SAFETY: call_status is unsafe by contract (compiled code writes ctx slots);
         // ctx is a local exclusively borrowed for the call and the capture point was
         // set before the call arm, cleared after (see below).

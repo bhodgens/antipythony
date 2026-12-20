@@ -3194,16 +3194,47 @@ pub extern "C" fn raise_with_context(ctx: &mut ExecCtx, v: u32) -> HelperStatus 
             .ok()
             .and_then(|g| (*g).and_then(|f| f()))
     });
-    let chained = RAISE_CTX_FN
-        .read()
-        .unwrap()
-        .map(|f| f(&raw, in_flight))
-        .unwrap_or_else(|| {
-            // Unwired host (unit tests): restore the pending record so the
-            // baseline boundary contract is unchanged.
-            ctx.pending_exc = pending;
-            raw.clone()
-        });
+    // gh #432 (the UNWOUND-FINALLY residual): `raw` can be None on a
+    // legitimate edge — a try/finally whose finally body does NOT raise
+    // ends in `raise_to_enclosing(exc_slot)`, and the dispatch's StageExc
+    // staged None for a HELPER-parked record (a PyException has no Value
+    // form in this crate). That terminator is CPython's implicit
+    // `RERAISE`: the in-flight exception continues outward. With the
+    // pending record already taken above, a None raw must NOT fall
+    // through as the raised value (ret=None + empty pending = the
+    // boundary's fail-closed Malformed SystemError — the exact
+    // uncaught-SystemError this issue names). The converted in-flight
+    // instance IS the exception that leaves the body; chaining None
+    // context onto itself is meaningless, so hand the converted record
+    // straight through. No pending + no staged + raw None = a cfg bug
+    // (Raise with an unset slot): keep the old behavior (the boundary
+    // reports Malformed) — fail-closed, never a silent continue.
+    let chained = if matches!(raw, Value::None) {
+        match in_flight {
+            Some(v) => v,
+            None => RAISE_CTX_FN
+                .read()
+                .unwrap()
+                .map(|f| f(&raw, in_flight.clone()))
+                .unwrap_or_else(|| {
+                    // Unwired host (unit tests): restore the pending record
+                    // so the baseline boundary contract is unchanged.
+                    ctx.pending_exc = pending;
+                    raw.clone()
+                }),
+        }
+    } else {
+        RAISE_CTX_FN
+            .read()
+            .unwrap()
+            .map(|f| f(&raw, in_flight))
+            .unwrap_or_else(|| {
+                // Unwired host (unit tests): restore the pending record so
+                // the baseline boundary contract is unchanged.
+                ctx.pending_exc = pending;
+                raw.clone()
+            })
+    };
     // gh #432: with the converter wired the explicit raise replaced the
     // pending record (taken above); the staged-slot trace clears with the
     // raise too (nothing is in flight after the raise leaves the body).
