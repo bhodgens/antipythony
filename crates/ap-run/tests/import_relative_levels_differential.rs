@@ -49,6 +49,23 @@ fn stage_levels_fixture() -> std::path::PathBuf {
         "VALUE = 'pk.a.b.leaf'\n",
     )
     .expect("pk/a/b/leaf");
+    // Statement-form relative imports (gh #447 acceptance names `from ..`
+    // / `from .` explicitly): depth-3 module exercising level 1-3 parents
+    // plus a beyond-top-level level-4 row, compared byte-exact too.
+    std::fs::write(
+        pk.join("a").join("b").join("stmt3.py"),
+        concat!(
+            "from .. import b as b_mod\n",
+            "from . import leaf as l1\n",
+            "from ... import pk as pk_mod\n",
+            "print('stmt', b_mod.__name__, l1.VALUE, pk_mod.__name__)\n",
+            "try:\n",
+            "    from .... import beyond\n",
+            "except ImportError as e:\n",
+            "    print('beyond ->', type(e).__name__ + ': ' + str(e))\n",
+        ),
+    )
+    .expect("pk/a/b/stmt3");
     root
 }
 
@@ -83,6 +100,11 @@ fn import_module_relative_levels_matrix() {
     let root = stage_levels_fixture();
     let probe = root.join("probe.py");
     std::fs::write(&probe, PROBE).expect("write probe");
+    // gh #447 statement-form cells: `import pk.a.b.stmt3` runs `from .` /
+    // `from ..` / `from ...` inside the depth-3 module plus a level-4
+    // beyond-top-level row — captured as a second differential cell.
+    let stmt_probe = root.join("stmt_probe.py");
+    std::fs::write(&stmt_probe, "import pk.a.b.stmt3\n").expect("write stmt probe");
 
     let expected = common::diagnostic_env::clean_command(py)
         .arg(&probe)
@@ -92,6 +114,16 @@ fn import_module_relative_levels_matrix() {
     let actual = common::fenced_output(
         common::diagnostic_env::clean_command(ap_run_eval())
             .arg(&probe)
+            .env("ANTIPTYHONY_PATH", &root),
+    );
+    let stmt_expected = common::diagnostic_env::clean_command(py)
+        .arg(&stmt_probe)
+        .env("PYTHONPATH", &root)
+        .output()
+        .expect("spawn python3.14 (stmt)");
+    let stmt_actual = common::fenced_output(
+        common::diagnostic_env::clean_command(ap_run_eval())
+            .arg(&stmt_probe)
             .env("ANTIPTYHONY_PATH", &root),
     );
 
@@ -104,5 +136,17 @@ fn import_module_relative_levels_matrix() {
         String::from_utf8_lossy(&actual.stderr)
     );
     assert_eq!(exp_out, act_out, "levels-matrix stdout mismatch");
+    let stmt_exp_out = String::from_utf8_lossy(&stmt_expected.stdout).to_string();
+    let stmt_act_out = String::from_utf8_lossy(&stmt_actual.stdout).to_string();
+    assert_eq!(
+        stmt_expected.status.code(),
+        stmt_actual.status.code(),
+        "stmt-form exit code mismatch:\n-- expected stdout --\n{stmt_exp_out}\n-- actual stdout --\n{stmt_act_out}\n-- actual stderr --\n{}",
+        String::from_utf8_lossy(&stmt_actual.stderr)
+    );
+    assert_eq!(
+        stmt_exp_out, stmt_act_out,
+        "stmt-form (from ./.. /...) stdout mismatch"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
