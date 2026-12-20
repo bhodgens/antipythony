@@ -4670,21 +4670,26 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
             // Pattern.match/search/fullmatch take pos/endpos as keywords too;
             // splice them into the positional slots re_op reads (string,
             // pos, endpos), filling holes with None sentinels the slot
-            // getters treat as absent. sub/split keep their own kwarg paths.
+            // getters treat as absent. gh #541 (re_fuzz strict, linux CI run
+            // 50650856148): Pattern.sub/subn/split ALSO take count/maxsplit
+            // as keywords and the old "they have their own kwarg paths"
+            // comment was false - the count keyword was silently DROPPED, so
+            // p.subn(repl, s, count=1) replaced every match. Splice them
+            // too (sub/subn: count at slot 2; split: maxsplit at slot 1).
             let mut rest: Vec<Value> = args[1..].to_vec();
-            if matches!(short, "match" | "fullmatch" | "search") {
-                for (k, v) in kwargs {
-                    let slot = match k.as_str() {
-                        "pos" => 1usize,
-                        "endpos" => 2usize,
-                        _ => continue,
-                    };
-                    while rest.len() <= slot {
-                        rest.push(Value::None);
-                    }
-                    if matches!(rest[slot], Value::None) {
-                        rest[slot] = v.clone();
-                    }
+            for (k, v) in kwargs {
+                let slot = match (short, k.as_str()) {
+                    ("match" | "fullmatch" | "search", "pos") => 1usize,
+                    ("match" | "fullmatch" | "search", "endpos") => 2usize,
+                    ("sub" | "subn", "count") => 2usize,
+                    ("split", "maxsplit") => 1usize,
+                    _ => continue,
+                };
+                while rest.len() <= slot {
+                    rest.push(Value::None);
+                }
+                if matches!(rest[slot], Value::None) {
+                    rest[slot] = v.clone();
                 }
             }
             re_op(&pat, short, &rest, pat.compiled.flags)
