@@ -9354,6 +9354,24 @@ pub fn call_builtin(
     if name == "__dict__new__" {
         return Ok(Value::Dict(PyDict::new()));
     }
+    if name == "<property>.__set_name__" {
+        // gh #534: CPython 3.13+ property.__set_name__(owner, name) stores
+        // prop.__name__ = name (readable via property.__name__). The
+        // typing.NamedTupleMeta.__new__ hook calls it for every namespace
+        // entry; returning None without this stored name would leave
+        // property.__name__ missing (CPython exposes it).
+        if let Some(Value::Obj(p)) = args.first() {
+            if p.kind == ap_obj::ObjKind::Descriptor {
+                if let Some(nm) = args.get(2) {
+                    let _ = p.attrs.lock().unwrap_or_else(|q| q.into_inner()).set(
+                        Value::Str(ap_obj::value::PyString::new("__name__")),
+                        nm.clone(),
+                    );
+                }
+            }
+        }
+        return Ok(Value::None);
+    }
     // T1 (scrapy fix pass): traceback.py 3.13+ calls code.co_positions()
     // while walking tracebacks; our synthetic code objects answer with a
     // position-less generator ((None, None, None, None) per instruction) so
