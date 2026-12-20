@@ -205,6 +205,37 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
                     glo = getattr(obj, "__globals__", None)
                 except Exception:
                     glo = None
+                # stdlib-sweep (class VALUE/FORWARDREF face): a CLASS's
+                # recorded rows are source strings and a class has no
+                # __globals__ — resolve against its module globals (with a
+                # builtins+class-dict fallback for unregistered __main__
+                # faces). CPython answers evaluated objects for VALUE and
+                # resolvable names for FORWARDREF (dataclasses f.type rows).
+                _fmt_eff_own = format if format is not None else annotation_format
+                _is_class = isinstance(obj, type)
+                if (
+                    _is_class
+                    and glo is None
+                    and (
+                        _fmt_eff_own == Format.VALUE
+                        or _fmt_eff_own == Format.FORWARDREF
+                    )
+                ):
+                    try:
+                        import sys as _sys_modc
+                        mod = _sys_modc.modules.get(
+                            vars(obj).get("__module__", ""), None
+                        )
+                        glo = getattr(mod, "__dict__", None)
+                    except Exception:
+                        glo = None
+                    if glo is None:
+                        try:
+                            import builtins as _builtins
+                            glo = dict(_builtins.__dict__)
+                            glo.update(vars(obj))
+                        except Exception:
+                            glo = None
                 if glo is not None:
                     out = {}
                     changed = False
@@ -232,8 +263,13 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
                         out[k] = nv
                     if changed:
                         return out
-            return own
-        if isinstance(obj, type):
+            # stdlib-sweep (PEP 649 function face): an EMPTY recorded dict
+            # with a live __annotate__ callable is the make_dataclass shape —
+            # fall through to the function __annotate__ arm below instead of
+            # answering {} here.
+            if own or not callable(getattr(obj, "__annotate__", None)):
+                return own
+        elif isinstance(obj, type):
             # s025 (PEP 649/749): a class may carry its annotations in
             # __annotate__ (make_dataclass sets cls.__annotate__) with no
             # __annotations__ dict at all — consult the callable before
@@ -259,11 +295,102 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
                     if _ga:
                         _sys_ga.stderr.write("[GA] annotate_fn ok %r\n" % (type(res).__name__,))
                     if isinstance(res, dict):
+                        # stdlib-sweep (VALUE face): CPython answers the
+                        # EVALUATED annotation objects for Format.VALUE; the
+                        # runtime records source strings ('int'). Resolve
+                        # single-name strings through the class's module
+                        # globals so field.type faces match (dataclasses
+                        # f.type rows, TypedDict/NamedTuple consumers).
+                        # FORWARDREF rides the same eval: CPython resolves
+                        # resolvable names at class creation (3.14 _process_class
+                        # reads FORWARDREF and stores the class objects on
+                        # f.type); unresolvable strings KEEP the string, which
+                        # is CPython's genuine-forward-ref posture.
+                        _cls_fmt_eff = format if format is not None else annotation_format
+                        if _cls_fmt_eff == Format.VALUE or _cls_fmt_eff == Format.FORWARDREF:
+                            glo = None
+                            try:
+                                import sys as _sys_modg
+                                mod = _sys_modg.modules.get(
+                                    vars(obj).get("__module__", ""), None
+                                )
+                                glo = getattr(mod, "__dict__", None)
+                            except Exception:
+                                glo = None
+                            if glo is None:
+                                # stdlib-sweep: __main__ (and importer-executed
+                                # faces) may not sit in sys.modules — fall back
+                                # to the class namespace + builtins so plain
+                                # name annotations ('int', 'str') still resolve.
+                                try:
+                                    import builtins as _builtins
+                                    glo = dict(_builtins.__dict__)
+                                    glo.update(vars(obj))
+                                except Exception:
+                                    glo = None
+                            if glo is not None:
+                                out = {}
+                                changed = False
+                                for k, v in res.items():
+                                    nv = v
+                                    if isinstance(v, str):
+                                        try:
+                                            nv = eval(v, dict(glo))
+                                            changed = True
+                                        except Exception:
+                                            pass
+                                    out[k] = nv
+                                if changed:
+                                    return out
                         return res
                 except Exception as _e:
                     if _ga:
                         _sys_ga.stderr.write("[GA] annotate_fn ERR %s %r\n" % (type(_e).__name__, str(_e)[:120]))
             return {}
+    # stdlib-sweep (PEP 649 function face): a FUNCTION may carry
+    # __annotate__ (dataclasses' generated methods attach one) with no
+    # __annotations__ dict at all. CPython's annotationlib consults the
+    # callable for functions too — without this arm every dataclass-generated
+    # __init__ introspects as un-annotated (inspect.signature loses ': int').
+    if not isinstance(obj, (type, dict)) and d is not None:
+        fn_annotate = None
+        try:
+            fn_annotate = getattr(obj, "__annotate__", None)
+        except Exception:
+            fn_annotate = None
+        if callable(fn_annotate):
+            try:
+                fn_res = fn_annotate(format if format is not None else annotation_format)
+                if isinstance(fn_res, dict):
+                    # stdlib-sweep (VALUE face): resolve recorded source-string
+                    # annotations through the function's defining globals so
+                    # inspect.signature renders 'a: int' not (a: 'int') —
+                    # same posture as the class arm above and the s020
+                    # module face below.
+                    _fmt_eff = format if format is not None else annotation_format
+                    if _fmt_eff == Format.VALUE:
+                        glo = None
+                        try:
+                            glo = getattr(obj, "__globals__", None)
+                        except Exception:
+                            glo = None
+                        if glo is not None:
+                            out = {}
+                            changed = False
+                            for k, v in fn_res.items():
+                                nv = v
+                                if isinstance(v, str):
+                                    try:
+                                        nv = eval(v, dict(glo))
+                                        changed = True
+                                    except Exception:
+                                        pass
+                                out[k] = nv
+                            if changed:
+                                return out
+                    return fn_res
+            except Exception:
+                pass
     anns = getattr(obj, "__annotations__", None)
     if anns is None:
         return {}
