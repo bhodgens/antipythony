@@ -714,6 +714,11 @@ struct Parser {
     // For lookbehind validation: group indices visible outside the current
     // lookbehind (CPython forbids refs into the same lookbehind).
     lookbehind_depth: usize,
+    /// gh #548: CPython validates lookbehind width in the COMPILER (after the
+    /// whole pattern parsed), so a later PARSE error (e.g. "multiple repeat"
+    /// from `a**`) wins over an earlier invalid-width lookbehind. Deferred
+    /// here and raised post-parse to match that precedence.
+    lookbehind_width_err: bool,
     // Wave-4 (RF-6, COMPILE_MISSED fuzz family): stack of currently-open
     // group indices. A backref to an open group is a compile error in
     // CPython ('cannot refer to an open group at position N'); the parser
@@ -1101,7 +1106,8 @@ impl Parser {
                     }
                     let (lo, hi) = width_of(&body);
                     if lo != hi {
-                        return Err(bad_pattern("look-behind requires fixed-width pattern"));
+                        // deferred: raised after the full parse succeeds
+                        self.lookbehind_width_err = true;
                     }
                     Ok(Node::Look {
                         ahead: false,
@@ -1731,6 +1737,7 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         pat_is_str: is_str,
         pending_backrefs: Vec::new(),
         saw_inline_ignorecase: false,
+        lookbehind_width_err: false,
     };
     // fix_flags (str patterns: UNICODE implied, LOCALE/ASCII+UNICODE errors)
     if flags & F_LOCALE != 0 {
@@ -1757,6 +1764,11 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
                 gpos,
             ));
         }
+    }
+    // gh #548: lookbehind width is a COMPILER-time check in CPython (no
+    // position; a later parse error would have aborted before this point).
+    if p.lookbehind_width_err {
+        return Err(bad_pattern("look-behind requires fixed-width pattern"));
     }
     // Expand ^/$ anchors according to MULTILINE (they were parsed with the
     // flag in scope, so nothing further).
