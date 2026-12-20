@@ -1797,6 +1797,12 @@ pub(crate) struct MatchResult {
     /// Per-group (start, end); index 0 = whole match. Groups that did not
     /// participate are (usize::MAX, usize::MAX).
     pub spans: Vec<(usize, usize)>,
+    /// gh #545: CPython match.lastindex = the group that CLOSED last (the
+    /// matcher stamps each group's end write with an increasing counter),
+    /// not the highest-numbered group that participated. Nested groups tie on
+    /// end position; the INNER one closes first, so `((?P<a>1))` reports
+    /// lastindex 1 and lastgroup None (re_fuzz strict, CI run 50668794737).
+    pub lastindex: Option<usize>,
 }
 
 pub(crate) struct Matcher<'a> {
@@ -2336,12 +2342,26 @@ fn items_rest(items: &[Node], from: usize) -> *const Node {
 #[derive(Clone)]
 pub(crate) struct Groups {
     pub spans: Vec<(usize, usize)>, // index 1..=ngroups
+    /// Close-order stamps (gh #545): seq[gi] = the write counter value when
+    /// group gi's end was last set; 0 = never set.
+    pub seq: Vec<u64>,
+    pub ctr: u64,
+}
+
+/// Snapshot/restore payload (spans + close order move together so backtrack
+/// restores cannot desynchronise lastindex).
+pub(crate) struct GroupsSnap {
+    spans: Vec<(usize, usize)>,
+    seq: Vec<u64>,
+    ctr: u64,
 }
 
 impl Groups {
     fn new(n: usize) -> Self {
         Groups {
             spans: vec![(usize::MAX, usize::MAX); n + 1],
+            seq: vec![0u64; n + 1],
+            ctr: 0,
         }
     }
     fn get(&self, gi: usize) -> (usize, usize) {
@@ -2350,14 +2370,38 @@ impl Groups {
     fn set(&mut self, gi: usize, v: (usize, usize)) {
         if gi < self.spans.len() {
             self.spans[gi] = v;
+            if gi >= 1 {
+                self.ctr += 1;
+                self.seq[gi] = self.ctr;
+            }
         }
     }
-    fn snapshot(&self) -> Vec<(usize, usize)> {
-        self.spans.clone()
+
+    /// Index of the group whose end was written most recently (CPython
+    /// match.lastindex), or None when no group participated.
+    fn lastindex(&self) -> Option<usize> {
+        let mut best: Option<(u64, usize)> = None;
+        for gi in 1..self.seq.len() {
+            let q = self.seq[gi];
+            if q > 0 && best.map(|(bq, _)| q > bq).unwrap_or(true) {
+                best = Some((q, gi));
+            }
+        }
+        best.map(|(_, gi)| gi)
     }
-    fn restore(&mut self, snap: &[(usize, usize)]) {
+    fn snapshot(&self) -> GroupsSnap {
+        GroupsSnap {
+            spans: self.spans.clone(),
+            seq: self.seq.clone(),
+            ctr: self.ctr,
+        }
+    }
+    fn restore(&mut self, snap: &GroupsSnap) {
         self.spans.clear();
-        self.spans.extend_from_slice(snap);
+        self.spans.extend_from_slice(&snap.spans);
+        self.seq.clear();
+        self.seq.extend_from_slice(&snap.seq);
+        self.ctr = snap.ctr;
     }
 }
 
@@ -2433,12 +2477,14 @@ impl<'a> Matcher<'a> {
                 })?;
                 if r.is_some() {
                     if let Some(endpos) = result_end {
-                        let mut spans = groups.snapshot();
-                        spans[0] = (start, endpos);
+                        let mut snap = groups.snapshot();
+                        snap.spans[0] = (start, endpos);
+                        let lastindex = groups.lastindex();
                         return Ok(Some(MatchResult {
                             start,
                             end: endpos,
-                            spans,
+                            spans: snap.spans,
+                            lastindex,
                         }));
                     }
                 }

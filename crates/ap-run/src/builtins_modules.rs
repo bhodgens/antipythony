@@ -34066,28 +34066,16 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     "pos" => crate::sre::match_of(obj).map(|mb| i(mb.pos as i64)),
                     "endpos" => crate::sre::match_of(obj).map(|mb| i(mb.endpos as i64)),
                     "lastindex" => crate::sre::match_of(obj).map(|mb| {
-                        let mut last: i64 = 0;
-                        let mut any = false;
-                        for gi in 1..=mb.pattern.compiled.groups {
-                            if mb.result.spans[gi].0 != usize::MAX {
-                                last = gi as i64;
-                                any = true;
-                            }
-                        }
-                        if any {
-                            i(last)
-                        } else {
-                            Value::None
+                        // gh #545: the group that CLOSED last (CPython
+                        // state->lastindex), not the highest-numbered match.
+                        match mb.result.lastindex {
+                            Some(gi) => i(gi as i64),
+                            None => Value::None,
                         }
                     }),
                     "lastgroup" => crate::sre::match_of(obj).map(|mb| {
-                        let mut last: Option<usize> = None;
-                        for gi in 1..=mb.pattern.compiled.groups {
-                            if mb.result.spans[gi].0 != usize::MAX {
-                                last = Some(gi);
-                            }
-                        }
-                        match last.and_then(|gi| {
+                        // gh #545: name of the group that closed last.
+                        match mb.result.lastindex.and_then(|gi| {
                             mb.pattern.compiled.indexgroup.get(gi).cloned().flatten()
                         }) {
                             Some(n) => s(n),
