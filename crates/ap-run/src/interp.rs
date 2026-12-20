@@ -1251,6 +1251,22 @@ fn exec_module(
     module: &Module,
     scopes: &ScopeInfoModule,
 ) -> Result<(), ExceptionValue> {
+    // CPython seeds the main module's __name__ BEFORE the body runs (it is a
+    // plain module dict entry). The old runtime only planted it lazily on the
+    // first import (importer's __main__ sys.modules arm), so a body that
+    // reads __name__ before any import — or a def whose __module__ face
+    // mirrors globals — diverged. Seed here, matching load_into_target's
+    // dunder posture for every other module.
+    if interp
+        .globals
+        .get(&Value::Str(PyString::new("__name__")))
+        .is_none()
+    {
+        let _ = interp.globals.set(
+            Value::Str(PyString::new("__name__")),
+            Value::Str(PyString::new("__main__")),
+        );
+    }
     // Leak the scope table for the run's lifetime (process-shaped program).
     let scopes: &'static ScopeInfoModule = Box::leak(Box::new(scopes.clone()));
     let reg = Arc::new(FnRegistry::build(
@@ -1309,114 +1325,50 @@ fn exec_module(
                 stmts.push(s.clone());
             }
             ap_ir::Item::FnDef(f) => {
-                // T1 (scrapy fix pass): decorated module-level defs must run
-                // at SOURCE POSITION (their decorator expressions read
-                // module globals bound by earlier imports/statements), so
-                // they defer as Stmt::LocalDef; plain defs keep the eager
-                // by_path binding below.
-                if !f.decorators.is_empty() {
-                    stmts.push(Stmt::LocalDef(Box::new(f.clone())));
-                    continue;
-                }
+                // gh #520: ALL module-level defs defer to SOURCE POSITION —
+                // CPython binds a module def when its `def` statement executes,
+                // so a call textually before the def line must see the name
+                // unbound (NameError). The old eager `store_global` here made
+                // every def visible before the body ran (the zoneinfo-lane
+                // symptom; the decorated-def arm already deferred for the
+                // same reason — T1 scrapy). The by_path id the LocalDef arm
+                // resolves (make_function below, via reg) is unaffected:
+                // registration stays compile-time, only the NAME BINDING
+                // defers. The eager annotations/annotate/docstring stamping
+                // is dropped here — Stmt::LocalDef's arm performs the same
+                // stamping at def-statement time (W110/02.08f/s013 parity).
+                // T1-d: pre-create the fn's CELL storage + the defining-frame
+                // pin BEFORE the body runs (same contract the importer's
+                // module_stmts has carried since the ast.py star-import fix):
+                // nested defs wire their free vars from defining.my_cells at
+                // call time, and default-arg expressions resolve against THIS
+                // module's globals through the pinned frame — module frames
+                // never run call_function's cell setup.
                 let id = reg.by_path_lookup(&f.name).unwrap_or(0);
-                let func = builtins::make_function(id, &f.name);
-                // W110 (T2): park annotation source strings on the function
-                // (functools.singledispatch register(func) reads
-                // __annotations__ for the dispatch key). Same shape as the
-                // stmt-level def path below.
-                if let Value::Obj(fo) = &func {
-                    let mut ann_pairs: Vec<(Value, Value)> = Vec::new();
-                    for p in &f.params {
-                        if let Some(ann) = &p.ann {
-                            ann_pairs.push((
-                                Value::Str(PyString::new(p.name.clone())),
-                                Value::Str(PyString::new(annotation_source_text(&ann.expr))),
-                            ));
-                        }
-                    }
-                    // 02.08f (s026): ALWAYS create __annotations__ (even with
-                    // only a return ann — CPython carries the 'return' key).
-                    let d = PyDict::new();
-                    for (k, v) in ann_pairs {
-                        let _ = d.set(k, v);
-                    }
-                    if let Some(ann) = &f.return_ann {
-                        let _ = d.set(
-                            Value::Str(PyString::new("return")),
-                            Value::Str(PyString::new(annotation_source_text(&ann.expr))),
-                        );
-                    }
-                    let _ = fo
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .set(Value::Str(PyString::new("__annotations__")), Value::Dict(d));
-                    // W110 (PEP 649): functions carry __annotate__ (CPython
-                    // 3.14). functools.singledispatch register(func) reads
-                    // it before __annotations__. 02.08f: the marker is bound
-                    // to the function (slice_parts[0] = recv) at creation so
-                    // __ap_fn_annotate__'s dispatch can find the owner — the
-                    // unbound marker read an EMPTY slice_parts and answered {}
-                    // for every function (get_type_hints lost all hints).
-                    let annot_marker =
-                        ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_fn_annotate__");
+                interp
+                    .defining_frames
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id, frame.clone());
+                if let Some(scope) = reg.scope_of_in(frame.scope_table.get(), &f.name) {
+                    // cells keyed by (module frame ID, name) — nested-def
+                    // wiring consults this when the defining frame is a
+                    // MODULE frame. M2-adj: monotone frame_id (never
+                    // recycled, unlike Arc addresses). 02.09a P3: storage
+                    // in the RuntimeState table.
+                    let key = frame.frame_id;
+                    frame.has_frame_cells.set(true);
                     {
-                        let mut parts = annot_marker
-                            .slice_parts
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        parts.push(func.clone());
-                    }
-                    // gh #348 deep band: CPython's __annotate__ is a real
-                    // Python function — kind face `function` (not
-                    // builtin_function_or_method), name/qualname
-                    // __annotate__, __module__ = the owner's module, repr
-                    // <function __annotate__ at 0x...>. The attr arms read
-                    // these rows (annotate_marker.rs); __module__ mirrors
-                    // Wave-75's owner stamp.
-                    {
-                        let mut am = annot_marker.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                        let _ = am.set(
-                            Value::Str(PyString::new("__qualname__")),
-                            Value::Str(PyString::new("__annotate__")),
-                        );
-                        let owner_mod = match fo
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&Value::Str(PyString::new("__module__")))
-                        {
-                            Some(v) => v.clone(),
-                            None => Value::Str(PyString::new("__main__")),
-                        };
-                        let _ = am.set(Value::Str(PyString::new("__module__")), owner_mod);
-                    }
-                    let _ = fo.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                        Value::Str(PyString::new("__annotate__")),
-                        Value::Obj(annot_marker),
-                    );
-                    // s013: park the DOCSTRING (first body stmt is a bare
-                    // string constant; Stmt::Line markers interleave — scan
-                    // past them). functools.wraps copies it.
-                    let doc = f.body.blocks.iter().find_map(|st| match st {
-                        ap_ir::Stmt::ExprStmt(e) => match e {
-                            ap_ir::Expr::LitStr(s) => Some(s.clone()),
-                            _ => None,
-                        },
-                        _ => None,
-                    });
-                    if let Some(doc) = doc {
-                        let _ = fo.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                            Value::Str(PyString::new("__doc__")),
-                            Value::Str(PyString::new(doc)),
-                        );
+                        use crate::runtime_state as rs;
+                        rs::with_active_mut(rs::MODULE_FRAME_CELLS_T_acc(), |m| {
+                            for cname in &scope.cells {
+                                m.entry((key, cname.clone()))
+                                    .or_insert_with(|| crate::cell_slot::CellSlotHandle::new(None));
+                            }
+                        });
                     }
                 }
-                // Module bindings live in the GLOBALS dict (BUG-A fix): the
-                // module frame keeps `locals` empty and every nested frame
-                // resolves globals through frame.globals — store_local would
-                // park the function where no other frame can see it.
-                frame.store_global(&f.name, func);
+                stmts.push(Stmt::LocalDef(Box::new(f.clone())));
             }
             ap_ir::Item::ClassDef(c) => {
                 stmts.push(Stmt::LocalClass(Box::new(c.clone())));
@@ -2749,6 +2701,12 @@ fn exec_stmt(
                 // frame.qualname (seeded by exec_class_def; gh #265 / gc018:
                 // the nested-class __del__ unraisable report reads THIS
                 // qualname from the FnEntry).
+                // gh #521: the root must be the METHOD's own dotted chain
+                // when the class frame was opened BY a method (C.m's body):
+                // frame.qualname there is the METHOD qualname (C.m — seeded
+                // from the FnEntry at call_function), so a def inside a
+                // method mints C.m.<locals>.f, never C.<locals>.m.<locals>.f
+                // (that <locals>-between-classes shape is scope_path-only).
                 let root = if frame.qualname.is_empty() {
                     sp.to_string()
                 } else {
@@ -2763,8 +2721,23 @@ fn exec_stmt(
                 // gh #469(c): the qualname joins with <locals> (oracle:
                 // def k inside j -> "j.<locals>.k"); the scope_path tail
                 // already embeds the marker for the lowerer's table.
+                // gh #521: the qual root must be frame.qualname (the
+                // CPython chain — "C.m" for a method frame), NOT the
+                // scope_path (which embeds <locals> between class
+                // components for scope_of matching). CPython puts
+                // <locals> ONLY after FUNCTION scopes, so a def inside
+                // a method mints C.m.<locals>.deep, never
+                // C.<locals>.m.<locals>.deep.
+                let qual_root = if frame.qualname.is_empty()
+                    || frame.qualname == "<module>"
+                    || frame.qualname.starts_with('<')
+                {
+                    sp.to_string()
+                } else {
+                    frame.qualname.clone()
+                };
                 (
-                    format!("{}.<locals>.{}", sp, f.name),
+                    format!("{}.<locals>.{}", qual_root, f.name),
                     format!("{}.<locals>.{}", sp, f.name),
                 )
             };
@@ -5747,6 +5720,34 @@ pub(crate) fn eval_expr(
             let captures = sig.params.iter().any(|p| p.default.is_some())
                 || lam_scope_info.is_some_and(|s| !s.frees.is_empty() || !s.nonlocals.is_empty());
             let mk_lambda_entry = || {
+                // gh #521: the lambda's qualname joins the ENCLOSING frame's
+                // CPython chain with <locals> — a lambda in a function lam is
+                // lam.<locals>.<lambda>; in a method it is C.m.<locals>.
+                // <lambda> (the method's own qualname, not the class-frame
+                // scope_path which embeds <locals> between components for
+                // scope_of matching). Module/comprehension roots keep the
+                // bare <lambda> (class-body lambdas join the class chain:
+                // D.g -> D.<lambda> — CPython type_new's concat shape).
+                let lambda_qual = if frame.class_ns.is_some() {
+                    let root = if frame.qualname.is_empty() || frame.qualname == "<module>" {
+                        String::new()
+                    } else {
+                        frame.qualname.clone()
+                    };
+                    if root.is_empty() {
+                        "<lambda>".to_string()
+                    } else {
+                        format!("{}.<lambda>", root)
+                    }
+                } else if frame.is_module
+                    || frame.qualname.is_empty()
+                    || frame.qualname == "<module>"
+                    || frame.qualname.starts_with('<')
+                {
+                    "<lambda>".to_string()
+                } else {
+                    format!("{}.<locals>.<lambda>", frame.qualname)
+                };
                 FnEntry::with_scope(
                     FnDef {
                         name: "<lambda>".to_string(),
@@ -5760,7 +5761,7 @@ pub(crate) fn eval_expr(
                         def_line: 1,
                     },
                     lambda_scope.clone(),
-                    "<lambda>".to_string(),
+                    lambda_qual,
                     frame.globals.clone(),
                     lam_scope_info,
                     frame.scope_table.get(),
@@ -24355,11 +24356,33 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             {
                 return Ok(Some(v));
             }
+            // gh #520 deferral follow-on: CPython answers fn.__module__ from
+            // fn.__globals__["__name__"] LIVE (PyFunction_GetModule reads
+            // m_module, seeded at def time from the defining globals). The
+            // old hardcoded "builtins" leaked through whenever the def-time
+            // seed ordering differed — a module-level def executed BEFORE
+            // any import answered 'builtins' while the same def after one
+            // import answered '__main__'. Mirror the globals LIVE.
             if name == "__module__" {
+                if let Some(entry) = o.fn_id.and_then(|id| interp.fn_entry(id)) {
+                    if let Some(nm) = entry.globals.get(&Value::Str(PyString::new("__name__"))) {
+                        return Ok(Some(nm));
+                    }
+                }
                 return Ok(Some(Value::Str(PyString::new("builtins"))));
             }
-            if name == "__name__" || name == "__qualname__" {
+            if name == "__name__" {
                 return Ok(Some(Value::Str(PyString::new(o.name.clone()))));
+            }
+            // gh #521: the qualname DEFAULT comes from the FnEntry's mint-time
+            // qual (lam.<locals>.<lambda>) — o.name is the bare "<lambda>".
+            if name == "__qualname__" {
+                let entry_qual = o
+                    .fn_id
+                    .and_then(|id| interp.fn_entry(id))
+                    .map(|e| e.qualname)
+                    .unwrap_or_else(|| o.name.clone());
+                return Ok(Some(Value::Str(PyString::new(entry_qual))));
             }
             // T1 (inspect.signature chain): __defaults__/__kwdefaults__ on
             // marker fns — empty tuple / None (no bound defaults).
@@ -25437,7 +25460,20 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             match name {
                 "__doc__" | "__module__" => return Ok(Some(Value::None)),
-                "__qualname__" => return Ok(Some(Value::Str(PyString::new(o.name.clone())))),
+                // gh #521: the qualname DEFAULT comes from the FnEntry's
+                // mint-time qual (lam.<locals>.<lambda> etc), not the bare
+                // o.name ("<lambda>"). Nested defs already stamp the attr at
+                // def time; lambdas mint per-evaluation, so the entry read
+                // is the live face (an explicit attrs write still wins —
+                // checked above).
+                "__qualname__" => {
+                    let entry_qual = o
+                        .fn_id
+                        .and_then(|id| interp.fn_entry(id))
+                        .map(|e| e.qualname)
+                        .unwrap_or_else(|| o.name.clone());
+                    return Ok(Some(Value::Str(PyString::new(entry_qual))));
+                }
                 // T1 (scrapy fix pass): ABCMeta.register accessed on a marker
                 // fn - inert callable returning None.
                 "register" => {
