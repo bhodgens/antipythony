@@ -521,6 +521,7 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
         _ => None,
     };
     let mut file_kw: Option<Value> = None;
+    let mut flush_kw = false;
     for (k, v) in kwargs {
         match k.as_str() {
             "sep" => {
@@ -540,7 +541,11 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
                 }
             }
             "file" => file_kw = Some(v.clone()),
-            "flush" => {}
+            // gh #519: flush=True must actually push the stream buffer —
+            // the old no-op left driver probes blind on a wedge (buffered
+            // loss read as 'hang before case 1'). Truthiness follows
+            // CPython's argument convention (any truthy value flushes).
+            "flush" => flush_kw = v.is_truthy(),
             other => {
                 return Err(raise(
                     "TypeError",
@@ -551,7 +556,7 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
     }
     if let Some(v) = file_kw {
         // explicit file= wins over the redirect probe
-        return print_to_file(interp, &v, args, &sep, &end);
+        return print_to_file(interp, &v, args, &sep, &end, flush_kw);
     }
     // B2/F1 step 11: build WTF-8 bytes (a str arg may carry a lone
     // surrogate). The CONSOLE is utf-8/strict in CPython, so a surrogate is a
@@ -613,6 +618,14 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
         let handle = Value::Str(PyString::from_wtf8(out));
         let r = call_method_pub(&stream, "write", std::slice::from_ref(&handle));
         if r.is_ok() {
+            if flush_kw {
+                // gh #519: flush=True on a redirected stream calls its
+                // flush() (CPython print flushes the FILE argument); a
+                // failure surfaces CPython's ValueError-on-closed face.
+                if let Err(e) = call_method_pub(&stream, "flush", &[]) {
+                    return Err(e);
+                }
+            }
             return Ok(Value::None);
         }
         if let Value::Str(x) = &handle {
@@ -625,6 +638,13 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
     // granularity), so the console sink takes the validated bytes in one
     // append.
     interp.write_out_bytes(&out);
+    if flush_kw {
+        // gh #519: push the G6 console buffer to fd 1 NOW — the whole
+        // point of the kwarg (subprocess-pipe readers must see the line
+        // before exit; a wedged process must not take buffered progress
+        // to the grave).
+        interp.flush_out_bytes_pub();
+    }
     Ok(Value::None)
 }
 
@@ -695,6 +715,7 @@ fn print_to_file(
     args: &[Value],
     sep: &[u8],
     end: &[u8],
+    flush: bool,
 ) -> BResult {
     let is_stdout = matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace
         && o.name == "stdout");
@@ -774,7 +795,20 @@ fn print_to_file(
     }
     let r = call_method_pub(v, "write", &[Value::Str(PyString::from_wtf8(out))]);
     match r {
-        Ok(_) => Ok(Value::None),
+        Ok(_) => {
+            if flush {
+                // gh #519: flush=True flushes the FILE argument (CPython
+                // print flushes file after the write); failure propagates.
+                if let Err(e) = call_method_pub(v, "flush", &[]) {
+                    return Err(e);
+                }
+            }
+            Ok(Value::None)
+        }
+        // gh #519 face band: a REAL write error (closed-stream ValueError,
+        // full-disk OSError...) propagates with its own class; only a
+        // MISSING write() method degrades to CPython's print() TypeError.
+        Err(Flow::Raise(e)) if e.class != "AttributeError" => Err(Flow::Raise(e)),
         Err(_) => Err(raise(
             "TypeError",
             "print() file must be None or have a write() method",
