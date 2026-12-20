@@ -113,6 +113,11 @@ thread_local! {
     /// guarantees the code-ptr key never aliases (the registry holds the
     /// def Arc for the process); tables die with the thread.
     static BC_IC: RefCell<HashMap<usize, std::rc::Rc<IcTable>>> = RefCell::new(HashMap::new());
+    /// gh #441 (band, b4): the bytecode tier stamps the frame-exit tb entry
+    /// INSIDE run_frame (before the shared call_function exit runs), so the
+    /// exit's own insert would double-count this frame. Set after the in-loop
+    /// insert; the call_function bc arm clears it unconditionally.
+    static BC_EXIT_TB_STAMPED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// IC hit/fill counters (APX_TIER_STATS=1 -> bc_stats_line). Relaxed.
@@ -611,10 +616,17 @@ fn exc_enter(interp: &Arc<Interpreter>, frame: &Arc<Frame>, exc: ExceptionValue,
             _ => None,
         })
         .unwrap_or_else(|| interp.script_path.clone());
-    let already = exc
-        .tb
-        .first()
-        .is_some_and(|(q, l, f)| q == &frame.qualname && *l == line && f == &file);
+    // gh #441 (band, b6-rec): the dedupe must not collapse a NEW frame
+    // instance's catch stamp with an inner frame's stamp — same (qual,
+    // line, file), DIFFERENT frame instance (the rec ladder: the inner f's
+    // stamp is f@5; the outer f's stamp is ALSO f@5 — the oracle walks
+    // BOTH). An EV marked by a bare re-raise (raise_line == 0) arriving at
+    // a NEW catch is a NEW frame visit — always stamp.
+    let already = exc.raise_line != 0
+        && exc
+            .tb
+            .first()
+            .is_some_and(|(q, l, f)| q == &frame.qualname && *l == line && f == &file);
     if !already {
         // exc is already parked/current — mutate the parked copy too.
         let mut exc2 = exc;
@@ -642,7 +654,7 @@ fn exc_enter(interp: &Arc<Interpreter>, frame: &Arc<Frame>, exc: ExceptionValue,
 /// semantics the walker's exec_try uses), pop the type expr, push the
 /// instance (or None filler) on match. Err(raise) = the type-expr
 /// evaluation raised (catch-time TypeError etc.).
-fn check_except(interp: &Arc<Interpreter>, ty: &Value) -> Result<Value, Flow> {
+fn check_except(interp: &Arc<Interpreter>, frame: &Frame, ty: &Value) -> Result<Value, Flow> {
     let parked = BC_PARKED_EXC.with(|c| c.borrow().as_ref().map(|(e, _, _)| e.clone()));
     let Some(exc) = parked else {
         return Err(raise_flow(
@@ -652,6 +664,53 @@ fn check_except(interp: &Arc<Interpreter>, ty: &Value) -> Result<Value, Flow> {
     };
     let matches = crate::interp::exc_matches_pub(interp, ty, &exc)?;
     if matches {
+        // gh #441 (band, b6-rec): the bc-tier catch stamp — mirror the tree
+        // exec_try catch arm: prepend THIS frame's catch entry to the parked
+        // EV's tb (unless deduped by an identical head), so a bare re-raise
+        // inside the handler carries the frame-instance stamp (the oracle
+        // walks [f@5(outer), f@5(inner), f@3] on the rec ladder).
+        {
+            let already = exc.tb.first().is_some_and(|(q, _, _)| q == &frame.qualname);
+            if !already {
+                // park slot mutation happens below via the same TLS cell;
+                // stamp a local copy then re-park.
+                let mut stamped = exc.clone();
+                stamped.tb.insert(
+                    0,
+                    (
+                        frame.qualname.clone(),
+                        frame.last_line.get().max(1),
+                        frame
+                            .globals
+                            .get(&Value::Str(PyString::new("__file__")))
+                            .and_then(|fv| match fv {
+                                Value::Str(s) => Some(s.as_str().to_string()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| interp.script_path.clone()),
+                    ),
+                );
+                stamped.instance = exc.instance.clone();
+                BC_PARKED_EXC.with(|c| {
+                    if let Some(slot) = &mut *c.borrow_mut() {
+                        slot.0 = stamped.clone();
+                    }
+                });
+                let cur = interp
+                    .current_exception
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let Some(cur) = cur {
+                    let mut cur = (*cur).clone();
+                    cur.tb = stamped.tb.clone();
+                    *interp
+                        .current_exception
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(cur));
+                }
+            }
+        }
         let bound = exception_instance_value(&exc);
         // gh #466: the handler binds THIS instance — point the parked EV
         // (and the current latch) at it so a bare `raise` in the handler
@@ -774,6 +833,13 @@ fn raise_op(
             }
         };
         e.raise_line = frame.last_line.get();
+        // gh #441 (band, b6): the same dedupe marker the tree Raise arm
+        // sets (head entry already = this frame from the catch stamp —
+        // the QUAL match only; the line differs by design: CPython keeps
+        // the catch-time entry for a hop re-raise).
+        if e.tb.first().is_some_and(|(q, _, _)| q == &frame.qualname) {
+            e.raise_line = 0;
+        }
         return Ok(Flow::Raise(e));
     };
     let mut e = crate::interp::raise_from_value_pub(&v)?;
@@ -1206,6 +1272,14 @@ fn fast_truthy(v: &Value) -> Option<bool> {
 /// Outcome of the frame: its return value, or (line-at-failure, flow).
 type FrameOutcome = Result<Value, (u32, Flow)>;
 
+/// gh #441 (band, b4): take-and-clear the bc frame-exit stamp (the shared
+/// call_function exit consults it to skip its own insert for a frame the bc
+/// loop already stamped). Unset for tree-tier frames — the shared insert
+/// behaves exactly as before.
+pub fn bc_exit_tb_stamped_take() -> bool {
+    BC_EXIT_TB_STAMPED.with(|s| s.replace(false))
+}
+
 fn run_frame(
     interp: &Arc<Interpreter>,
     entry: &FnEntry,
@@ -1266,6 +1340,12 @@ fn run_frame(
 
     let mut stack: Vec<Value> = Vec::with_capacity(8);
     let mut pc: usize = 0;
+    // gh #441 (band, b9): the frame's unwind-site line — the first
+    // instruction line where an exception ARRIVED at this frame's handler
+    // chain (the `b()` call site). An inner HANDLED catch syncs last_line
+    // to the handled-body tail; a later propagate-out must still stamp the
+    // unwind site (the tree tier's exec_try unwind-line restore mirror).
+    let mut unwind_site_line: u32 = 0;
     // fp-superinstructions profile: one env read per FRAME (cheap; the
     // stats path is diagnostic-only). When off, the per-dispatch `if bp_on`
     // below is a single predicted branch — no atomics, locks or allocation.
@@ -1312,7 +1392,7 @@ fn run_frame(
     // BODIES live inside the dispatch loop below (hygiene: `break 'dispatch`
     // resolves against the label in scope at the macro definition site).
 
-    let outcome: FrameOutcome = 'dispatch: loop {
+    let mut outcome: FrameOutcome = 'dispatch: loop {
         // Macros defined INSIDE the labeled loop: `break 'dispatch` in a
         // macro body only resolves against labels in scope where the macro
         // was DEFINED (hygiene), so these must sit after the loop label.
@@ -1334,6 +1414,9 @@ fn run_frame(
                         if let Flow::Raise(ref exc) = f {
                             if let Some(entry) = code.excs.find_handler(pc as u32) {
                                 sync_frame_line(frame, cur_line);
+                                if unwind_site_line == 0 {
+                                    unwind_site_line = cur_line;
+                                }
                                 stack.truncate(entry.stack_depth as usize);
                                 exc_enter(interp, frame, exc.clone(), tb_base);
                                 pc = entry.handler as usize;
@@ -1358,6 +1441,9 @@ fn run_frame(
                         // gh #451 (F1): sync before the catch-seam insert
                         // (hop! same fix) — stale last_line = def line.
                         sync_frame_line(frame, cur_line);
+                        if unwind_site_line == 0 {
+                            unwind_site_line = cur_line;
+                        }
                         stack.truncate(entry.stack_depth as usize);
                         exc_enter(interp, frame, exc.clone(), tb_base);
                         pc = entry.handler as usize;
@@ -3060,6 +3146,9 @@ fn run_frame(
                 let f = raise_op(interp, frame, mode, exc_val, cause_val)?;
                 if let Flow::Raise(ref exc) = f {
                     if let Some(entry) = code.excs.find_handler(pc as u32) {
+                        if unwind_site_line == 0 {
+                            unwind_site_line = cur_line;
+                        }
                         stack.truncate(entry.stack_depth as usize);
                         exc_enter(interp, frame, exc.clone(), tb_base);
                         pc = entry.handler as usize;
@@ -3073,7 +3162,7 @@ fn run_frame(
                 // instance push (fall through) | no match -> target arc.
                 sync_frame_line(frame, cur_line);
                 let ty = pop!();
-                let bound = hop!(check_except(interp, &ty));
+                let bound = hop!(check_except(interp, frame, &ty));
                 if matches!(bound, Value::None) {
                     pc = target as usize;
                 } else {
@@ -3118,6 +3207,9 @@ fn run_frame(
                 };
                 sync_frame_line(frame, cur_line);
                 if let Some(entry) = code.excs.find_handler(pc as u32) {
+                    if unwind_site_line == 0 {
+                        unwind_site_line = cur_line;
+                    }
                     stack.truncate(entry.stack_depth as usize);
                     exc_enter(interp, frame, exc, tb_base);
                     pc = entry.handler as usize;
@@ -3143,6 +3235,88 @@ fn run_frame(
     // header comment — the per-instruction store was removed; observers
     // reading BC_LINE between frames see the last executed line).
     BC_LINE.with(|l| l.set(cur_line));
+    // gh #441 (band, b4): bc-tier frame-exit tb stamp. The tree tier stamps
+    // at the SHARED call_function exit; the bc tier used to stamp nothing,
+    // so bc frames vanished from the final traceback entirely (the
+    // interpreter-wide deque carried only <module>). Stamp HERE where
+    // cur_line is exact; the bc flag tells the shared exit to skip its own
+    // insert for THIS frame (no double-count).
+    if let Err((line_at_fail, Flow::Raise(ref mut exc))) = &mut outcome {
+        BC_EXIT_TB_STAMPED.with(|s| s.set(true));
+        // gh #441 (band, b9-bc): the propagate-out frame entry line:
+        //  - a hop re-raise (raise_line==0): the RE-RAISE instruction line
+        //  - an exception that ARRIVED at this frame's handler chain AND
+        //    left with a DIFFERENT exception raised in the handler body
+        //    (the RuntimeError-in-except shape): the raise site (last_line)
+        //  - a pure propagate-out of the arrived exception (no new raise):
+        //    the UNWIND-SITE line (the call that raised into this frame)
+        //  - a raise born in THIS frame: the raise site (last_line)
+        let is_hop = exc.raise_line == 0;
+        let line = if is_hop {
+            (*line_at_fail).max(1) as usize
+        } else if unwind_site_line > 0
+            && exc.tb.first().is_some_and(|(q, _, _)| q == &entry.qualname)
+        {
+            // the arrived exception carried this frame's catch stamp: the
+            // propagating EV IS that exception (pure unwind) -> unwind site
+            unwind_site_line.max(1) as usize
+        } else {
+            frame.last_line.get().max(1)
+        };
+        let file = crate::interp::fn_entry_file(interp, entry);
+        // gh #441 (band, b6): a bare re-raise pass (raise_line==0) whose tb
+        // head is ALREADY this frame's entry — the catch-time stamp — must
+        // not re-stamp: the EV keeps its frozen chain AND the deque skips
+        // the push (the render reads the deque; a second entry would
+        // duplicate this frame at the re-raise line).
+        let b6_skip =
+            exc.raise_line == 0 && exc.tb.first().is_some_and(|(q, _, _)| q == &entry.qualname);
+        if b6_skip {
+            sync_frame_line(frame, *line_at_fail);
+            sync_slots_into_frame(frame, entry, code, &locals);
+            let (_l, f) = outcome.err().expect("checked Err above");
+            return Err(f);
+        }
+        let already = exc
+            .tb
+            .first()
+            .is_some_and(|(q, l, f)| q == &entry.qualname && *l == line && f == &file);
+        if !already {
+            exc.tb
+                .insert(0, (entry.qualname.clone(), line, file.clone()));
+        }
+        interp
+            .tb_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push_front((entry.qualname.clone(), line, file));
+        sync_frame_line(frame, *line_at_fail);
+        sync_slots_into_frame(frame, entry, code, &locals);
+        let (_l, f) = outcome.err().expect("checked Err above");
+        // gh #441 (band, b6): the bc frame-exit tb insert (the FIRST block
+        // above) already stamped THIS frame's entry into the carried EV.
+        // A bare re-raise pass marked raise_line=0 (the catch-stamp dedupe)
+        // — skip the DEQUE push (the render reads the deque; a second entry
+        // would duplicate the frame at the re-raise line).
+        let b6_bc_dedupe = is_hop;
+        if b6_bc_dedupe {
+            return Err(f);
+        }
+        // gh #441 (band, b4): a park left outstanding at exit — the
+        // matching tb_frames entries die with it (exec_try's unwind
+        // truncation discipline). This try's park includes the park
+        // NESTED in the raising sub-frames (BC_PARKED_EXC is thread-
+        // local; run_frame drained the whole slot at frame exit, so the
+        // Snapshot we hold is the OUTERMOST park of this frame's own
+        // try — draining to it keeps exactly what exec_try would keep).
+        {
+            let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
+            let pushed = d.len().saturating_sub(tb_base.min(d.len()));
+            d.drain(0..pushed);
+        }
+        return Err(f);
+    }
+    BC_EXIT_TB_STAMPED.with(|s| s.set(false));
     // fp-exceptions: a park left outstanding at frame exit (the exception
     // propagated OUT of a bytecode handler chain) — the matching tb_frames
     // entries die with it (exec_try's unwind truncation discipline).
