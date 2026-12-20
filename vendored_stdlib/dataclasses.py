@@ -1239,7 +1239,7 @@ def _process_class(cls, init, repr, eq, order, unsafe_hash, frozen,
     # signature.
     func_builder.add_fns_to_class(cls)
 
-    if not getattr(cls, '__doc__'):
+    if not getattr(cls, '__doc__', None):
         # Create a class doc-string.
         try:
             # In some cases fetching a signature is not possible.
