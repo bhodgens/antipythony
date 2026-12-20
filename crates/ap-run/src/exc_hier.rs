@@ -714,6 +714,10 @@ mod tests {
 
     /// The shared errno table must be byte-identical to the pre-extraction
     /// darwin mapping (gh #41) for every mapped class and plain OSError.
+    /// darwin-only: the numeric literals ARE the macOS errno.h values, and
+    /// linux CI (run 50627683989) rightly failed on 107 (ENOTCONN there,
+    /// not ENOTCAPABLE). The linux twin below pins that platform.
+    #[cfg(target_os = "macos")]
     #[test]
     fn errno_subclass_table_darwin() {
         let cases = [
@@ -746,6 +750,48 @@ mod tests {
                 os_error_subclass_for_errno(errno),
                 want,
                 "errno {errno} mapping"
+            );
+        }
+    }
+
+    /// The linux twin of the pin above: every literal is this platform's
+    /// errno.h value (EAGAIN=11, EALREADY=114, EINPROGRESS=115, ECONNABORTED
+    /// =103, ECONNRESET=104, ESHUTDOWN=108, ETIMEDOUT=110, ECONNREFUSED=111,
+    /// ENOTCONN=107 which is NOT a PermissionError here; ENOTCAPABLE does
+    /// not exist). This is the exact fail-set CI run 50619180687 caught.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn errno_subclass_table_linux() {
+        let cases = [
+            (1, Some("PermissionError")),          // EPERM
+            (13, Some("PermissionError")),         // EACCES
+            (2, Some("FileNotFoundError")),        // ENOENT
+            (3, Some("ProcessLookupError")),       // ESRCH
+            (4, Some("InterruptedError")),         // EINTR
+            (10, Some("ChildProcessError")),       // ECHILD
+            (17, Some("FileExistsError")),         // EEXIST
+            (20, Some("NotADirectoryError")),      // ENOTDIR
+            (21, Some("IsADirectoryError")),       // EISDIR
+            (32, Some("BrokenPipeError")),         // EPIPE
+            (108, Some("BrokenPipeError")),        // ESHUTDOWN
+            (11, Some("BlockingIOError")),         // EAGAIN (== EWOULDBLOCK)
+            (114, Some("BlockingIOError")),        // EALREADY
+            (115, Some("BlockingIOError")),        // EINPROGRESS
+            (103, Some("ConnectionAbortedError")), // ECONNABORTED
+            (104, Some("ConnectionResetError")),   // ECONNRESET
+            (110, Some("TimeoutError")),           // ETIMEDOUT
+            (111, Some("ConnectionRefusedError")), // ECONNREFUSED
+            (9, None),                             // EBADF stays plain OSError
+            (107, None),                           // ENOTCONN - NOT PermissionError
+            (0, None),
+            (-1, None),
+            (1 << 32 | 1, None), // out-of-range: NOT truncated to EPERM
+        ];
+        for (errno, want) in cases {
+            assert_eq!(
+                os_error_subclass_for_errno(errno),
+                want,
+                "errno {errno} linux mapping"
             );
         }
     }
