@@ -109,7 +109,15 @@ jobs:
       - name: Python 3.14 reference interpreter (differential Rust tests)
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          # Pinned to the oracle contract patch (3.14.7) - same policy the
+          # fast-lints job above records. `"3.14"` resolves to whatever GA
+          # patch is newest: CI run 50597554503 pulled 3.14.11, whose
+          # message text change (locale/%f: "must be real number, not str"
+          # vs 3.14.7's "float argument required, not str") reded
+          # gh226_locale_differential::locale_str_and_format_string on
+          # benign upstream churn. Every pin in this repo is probed against
+          # 3.14.7; the oracle must move only when the pins move.
+          python-version: "3.14.7"
       - name: Export reference path
         # Belt-and-braces for the master.md "reference python discovery"
         # contract; 00.02's helper reads this env var first.
