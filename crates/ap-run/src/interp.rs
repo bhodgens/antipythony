@@ -1449,6 +1449,11 @@ fn exec_module(
             let line = line_track.get();
             let file = interp.script_path.clone();
             let mut exc = exc;
+            // gh #441 (band, b4): a bc-tier callee stamped ITS OWN frame-exit
+            // entry (EXIT_TB_STAMPED) — the module <module> entry must still
+            // prepend (tree parity), so no skip here. The per-frame skip lives
+            // in call_function's exit only (a bc callee's frame must not
+            // double-count; the module frame is always tree-walked).
             exc.tb
                 .insert(0, ("<module>".to_string(), line, file.clone()));
             interp
@@ -2016,6 +2021,9 @@ fn exec_stmt(
             }
         }
         Stmt::For(target, iter, body, orelse) => {
+            // gh #441 (band, b7): the loop header line — an unwind out of the
+            // body restores the frame cell here (the oracle's frame entry).
+            let for_line = frame.last_line.get();
             let iterable = eval_expr(interp, frame, iter, reg)?;
             // W110-5: `async for` over an async generator. CPython lowers
             // this to `await it.__anext__()` per step; the frontend shares
@@ -2144,9 +2152,16 @@ fn exec_stmt(
             // IterState::Seq snapshot, the WHOLE container clone) for process
             // life. Drop the entry on both non-exhaustion exits below.
             let r = loop {
-                let next = match pull_iter_cached(interp, id, &mut it_handle)? {
-                    Some(v) => v,
-                    None => break Ok(()),
+                let next = match pull_iter_cached(interp, id, &mut it_handle) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => break Ok(()),
+                    Err(f) => {
+                        // gh #441 (band, b7): the pull itself raised (the
+                        // generator's body died) — this frame's entry rides
+                        // the `for` header line, never a stale body line.
+                        frame.last_line.set(for_line);
+                        break Err(f);
+                    }
                 };
                 // gh #358 PA-lite: loop back-edge trip point — one bump per
                 // pulled element on the ENCLOSING code object (0-key module
@@ -2161,7 +2176,13 @@ fn exec_stmt(
                         broke = true;
                         break Ok(());
                     }
-                    LoopOut::Escape(f) => break Err(f),
+                    LoopOut::Escape(f) => {
+                        // gh #441 (band, b7): unwind restores the `for`
+                        // header line (the pull_iter error path mirrors
+                        // this at the Err arm below).
+                        frame.last_line.set(for_line);
+                        break Err(f);
+                    }
                 }
             };
             // Prune on ANY early exit (break or unwind) — FRESH registrations
@@ -2184,7 +2205,15 @@ fn exec_stmt(
             }
             match r {
                 Ok(()) => {}
-                Err(f) => return Ok(StmtOut::Unwind(f)),
+                Err(f) => {
+                    // gh #441 (band, b7): an exception propagating OUT of a
+                    // for-loop body shows the `for` STATEMENT line for this
+                    // frame (the oracle: `for x in gen():`), never the last
+                    // body line (`pass`). The body's statements advance the
+                    // frame cell; restore it to the loop header on unwind.
+                    frame.last_line.set(for_line);
+                    return Ok(StmtOut::Unwind(f));
+                }
             }
             // Execute orelse ONLY if loop completed normally (not via break)
             if !broke {
@@ -2302,7 +2331,22 @@ fn exec_stmt(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
                     match &*inflight {
-                        Some(prev) => (**prev).clone(),
+                        Some(prev) => {
+                            // gh #441 (band, b3): a BARE re-raise carries the
+                            // in-flight exception's SNAPSHOT (the tb as it
+                            // stood when CPython stamped it — the
+                            // current_exception EV in this plumbing), not
+                            // the live unwind tail the raising EV accumulated
+                            // since. The barefin probe: finally-raise
+                            // replacing d()'s ValueError, then a bare raise
+                            // re-raising the replacement — the oracle shows
+                            // TWO frames (the re-raise site + <module>),
+                            // NOT the raise_site entry of the ORIGINAL
+                            // exception this frame's unwind stamped.
+                            let mut e = (**prev).clone();
+                            e.tb = prev.tb.clone();
+                            e
+                        }
                         None => {
                             // CPython 3.14.7 text (no hyphen) — matches the
                             // JIT helper and the wasm backend.
@@ -2448,6 +2492,33 @@ fn exec_stmt(
             // both mis-attributed nested raises and double-counted
             // the module frame.
             e.raise_line = frame.last_line.get();
+            // gh #441 (band, b6): a bare re-raise whose tb head is THIS
+            // frame (same qual/line = the first unwind already stamped us)
+            // must not let the frame-exit hook stamp a SECOND entry —
+            // CPython's tb is one object; the re-raise unwind extends the
+            // tail, never duplicates the head. Mark it for the exit hook.
+            // gh #441 (band, b6): a bare re-raise whose tb head is THIS
+            // frame's entry (the catch stamp) means the exception was
+            // caught AND re-raised in the same frame — CPython's re-raise
+            // unwind APPENDS the re-raise site to the tb (rec ladder: two
+            // f@5 entries — one per recursion level; the tb_walk probe
+            // walks [f@5, f@5, f@3] for f(2)). Prepend the frame's entry at
+            // the RE-RAISE line and mark the exit hook to skip its own
+            // (duplicate) stamp.
+            if exc_expr.is_none() {
+                let head_is_this_frame =
+                    e.tb.first().is_some_and(|(q2, _, _)| q2 == &frame.qualname);
+                if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
+                    let head = e.tb.first().cloned();
+                    eprintln!(
+                        "[APTB6] bare-rr head={head:?} frame={} hit={head_is_this_frame}",
+                        frame.qualname
+                    );
+                }
+                if head_is_this_frame {
+                    e.raise_line = 0; // b6 marker: exit hook skips its stamp
+                }
+            }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
                 eprintln!(
                     "[APTB4] raise {} set raise_line={} (last_line={}) frame={} ctx={:?}",
@@ -3133,6 +3204,14 @@ fn exec_try(
             // (tb_snapshot was taken BEFORE the body: it marks where this
             // exception's unwound frames begin.)
             let _body_tb_start = tb_snapshot;
+            // gh #441 (band, b8): a try/finally whose body raised, with the
+            // finally raise REPLACING it: the REPLACED exception's section
+            // renders <qual>@body-unwind-line — capture the body's unwind
+            // line NOW (last_line still points at it) and stamp the context
+            // section on the exec_try return path below (the line cell moves
+            // on when the finally body runs).
+            let replaced_exc = exc.clone();
+            let replaced_line = frame.last_line.get();
             // gh #441 (probe_j): CPython stamps a propagating frame's tb
             // entry at the UNWIND site (the statement whose callee raised),
             // but the frame's last_line cell keeps advancing while the
@@ -3177,6 +3256,13 @@ fn exec_try(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(exc.clone()));
             let out = exec_try_unwind(interp, frame, t, exc, reg, tb_snapshot);
+            // gh #441 (band, b6): the unwound-out exception re-raised from a
+            // handler inside this SAME frame — its second frame-exit pass
+            // already ran with the b6 dedupe (raise_line==0) or was a NEW
+            // exception; either way the deque now carries the unwind's
+            // re-stamped entries. Restore the unwind site line ONLY for the
+            // same exception (unchanged), and let the module/arm renderers
+            // read the deque as-is. No extra mutation here.
             *interp
                 .current_exception
                 .lock()
@@ -3186,6 +3272,44 @@ fn exec_try(
                     frame.last_line.set(unwind_line);
                 }
             }
+            // gh #441 (band, b8): a finally-raise REPLACED the body
+            // exception. The replaced exception's CONTEXT section must
+            // carry its raise-site frames — oracle (fr2 probe: f@5
+            // calls d; d@2 raises; finally@7 raises v2):
+            //   section 0: f line 5 + d line 2
+            //   section 1: <module> line 8 + f line 7
+            // The context EV's tb carries the unwound frames below the
+            // catching frame only when frame exits stamped them; the
+            // CATCHING frame's entry (f@5) is missing (no frame boundary
+            // crossed into a handler). Stamp it from the unwind capture.
+            let mut out = out;
+            if let Ok(StmtOut::Unwind(Flow::Raise(ref mut new_exc))) = out {
+                if !same_exc(new_exc) {
+                    if let Some(ctx_mut) = new_exc.context.as_mut() {
+                        if replaced_line > 0
+                            && !ctx_mut
+                                .tb
+                                .iter()
+                                .any(|(q, l, _)| q == &frame.qualname && *l == replaced_line)
+                        {
+                            ctx_mut.tb.insert(
+                                0,
+                                (
+                                    frame.qualname.clone(),
+                                    replaced_line,
+                                    interp.script_path.clone(),
+                                ),
+                            );
+                        }
+                    }
+                    // gh #441 (band, b8-bc): REVERTED — the head rewrite
+                    // over-stamped every caught-chain render. The bc
+                    // finally-raise line mismatch is the b9 unwind-site
+                    // discipline, not a head rewrite here.
+                    let _ = frame;
+                }
+            }
+            let _ = replaced_exc;
             return out;
         }
         Err(other) => {
@@ -3862,10 +3986,28 @@ fn raise_from_value(v: &Value) -> Result<ExceptionValue, Flow> {
                 // frames (f2_printexc tree leg). Identity: same carried
                 // instance object, or both instance-less with the same
                 // class+raise_line (the is_same guard the Raise arms use).
+                let mut prev_tb_cleared = false;
+                // gh #441 (band, b3): same-instance identity (for the empty-
+                // snapshot same-frame re-raise dedupe below).
+                let same_instance = inflight.as_ref().is_some_and(|prev| {
+                    matches!(
+                        (&prev.instance, v),
+                        (Some(Value::Obj(x)), Value::Obj(y)) if std::sync::Arc::ptr_eq(x, y)
+                    )
+                });
                 let same_exception = inflight.as_ref().is_some_and(|prev| {
                     let prev = &**prev;
                     if let (Some(Value::Obj(x)), Value::Obj(y)) = (&prev.instance, v) {
-                        return std::sync::Arc::ptr_eq(x, y);
+                        // gh #441 (band, b3): identity re-raise (`raise e`
+                        // where e IS the in-flight carried instance) — the
+                        // instance's recorded chain is authoritative even
+                        // when EMPTY (a bare re-raise mid-unwind: the
+                        // snapshot was taken before any frame stamp, i.e.
+                        // CPython's same-frame re-raise dedupe). Without
+                        // the empty-accept, the live-tail fallback re-added
+                        // the raise_site entry the frame-exit hook had
+                        // already stamped (the duplicated lvl1 frame).
+                        return true;
                     }
                     // No carried instance on the in-flight EV (class
                     // raise): the re-raised instance must carry its OWN
@@ -3898,21 +4040,123 @@ fn raise_from_value(v: &Value) -> Result<ExceptionValue, Flow> {
                                 prev.tb.len()
                             );
                         }
-                        if prev.tb.len() > ev.tb.len() {
+                        // gh #441 (band, b3): the re-raised instance's OWN
+                        // recorded __ap_tb__ is the CATCH-TIME snapshot the
+                        // oracle keeps (nested_catch_reraise / finally_reraise
+                        // probes: the re-raised tb lists the arrival entries —
+                        // catching-frame try line + raisee raise line — not the
+                        // live unwind tail this EV accumulated since). A
+                        // non-empty snapshot wins; the pluggy relay (instance
+                        // captured across frames, snapshot == arrival chain)
+                        // renders the same chain the live tail held at its
+                        // capture point, so the W112 relay behavior is
+                        // unchanged. The LIVE-tail fallback below only serves
+                        // re-raises whose instance never got a catch-time
+                        // snapshot (bare re-raise of an instance-less EV).
+                        let snap_nonempty = {
+                            match (&prev.instance, v) {
+                                (Some(Value::Obj(x)), Value::Obj(y)) => {
+                                    !std::sync::Arc::ptr_eq(x, y)
+                                        || y.attrs
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .get(&Value::Str(PyString::new("__ap_tb__")))
+                                            .is_some_and(|tv| match tv {
+                                                Value::List(l) => !l.items().is_empty(),
+                                                _ => false,
+                                            })
+                                }
+                                _ => true,
+                            }
+                        };
+                        let snap = if let Value::Obj(o) = v {
+                            o.attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("__ap_tb__")))
+                                .and_then(|tv| match tv {
+                                    Value::List(l) => {
+                                        let mut tb = Vec::<(String, usize, String)>::with_capacity(
+                                            l.items().len(),
+                                        );
+                                        let mut ok = true;
+                                        for it in l.items().iter() {
+                                            if let Value::Tuple(t) = it {
+                                                if t.0.len() >= 2 {
+                                                    let q = match &t.0[0] {
+                                                        Value::Str(s) => s.as_str().to_string(),
+                                                        _ => {
+                                                            ok = false;
+                                                            break;
+                                                        }
+                                                    };
+                                                    let lv = match t.0[1]
+                                                        .as_int()
+                                                        .and_then(|i| i.to_i64())
+                                                    {
+                                                        Some(i) => i.max(1) as usize,
+                                                        None => {
+                                                            ok = false;
+                                                            break;
+                                                        }
+                                                    };
+                                                    let f = match t.0.get(2) {
+                                                        Some(Value::Str(s)) => {
+                                                            s.as_str().to_string()
+                                                        }
+                                                        _ => String::new(),
+                                                    };
+                                                    tb.push((q, lv, f));
+                                                }
+                                            }
+                                        }
+                                        if ok && !tb.is_empty() {
+                                            Some(tb)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                })
+                        } else {
+                            None
+                        };
+                        if snap_nonempty {
+                            if let Some(tb) = snap {
+                                ev.tb = tb;
+                                // The snapshot IS the final chain for this
+                                // render: empty the live in-flight tail so
+                                // the len() comparison below cannot win.
+                                prev_tb_cleared = true;
+                            }
+                        } else {
+                            // gh #441 (band, b3): EMPTY snapshot + identity
+                            // re-raise = CPython's same-frame re-raise
+                            // dedupe (the lv2 tb-walk pin: N=2, single
+                            // lvl1 entry). The live tail accumulated the
+                            // raise_site entry via the unwind — CPython
+                            // never shows it for a bare `raise` in the
+                            // SAME frame as the raise site; drop the
+                            // live tail instead of merging it.
+                            if same_instance {
+                                ev.tb.clear();
+                            } else if prev.tb.len() > ev.tb.len() {
+                                ev.tb = prev.tb.clone();
+                            }
+                        }
+                        if !prev_tb_cleared && !same_instance && prev.tb.len() > ev.tb.len() {
                             ev.tb = prev.tb.clone();
                         }
                     }
                 }
             }
             ev.instance = Some(v.clone());
-            // W112: when the captured EV has no tb, derive entries from
-            // the instance's LIVE __traceback__ chain (tb_next walk:
-            // tb_lineno + f_code.co_filename are Python-visible on our
-            // synthetic tb objects). CPython keeps the full chain on the
-            // instance across re-raises; losing it here made pluggy's
-            // teardown `raise exception` surface pluggy-only frames that
-            // repr_excinfo's filter hides entirely → IndexError at
-            // _code/code.py [-1] (y144 repro, T2 shim blocker).
+            // gh #441 (band, b6): the derivation now runs ONLY when the
+            // snapshot routes left NOTHING — a bare `raise` inside a handler
+            // used to append the synthetic chain's entries to the carried tb
+            // (duplicate relay frame in every bare-reraise render). Empty-tb
+            // arrival = pluggy's filtered-empty relay, the exact case the
+            // W112 fix served; non-empty tbs stay AS-CAUGHT (CPython pins).
             if ev.tb.is_empty() {
                 if let Value::Obj(io) = v {
                     let mut cur = io
@@ -4008,6 +4252,14 @@ fn raise_from_value(v: &Value) -> Result<ExceptionValue, Flow> {
                     }
                 }
             }
+            // gh #441 (band, b6): STOP. This derivation used to run
+            // unconditionally — for a bare `raise` inside a handler it
+            // rebuilt the chain from the synthetic chain and PUSHED its
+            // entries onto ev.tb (the duplicate relay frame in every
+            // bare-reraise render). The snapshot routes above cover every
+            // shape this served: the same_exception merge (live tail /
+            // snapshot) and exception_value_of_instance's __ap_tb__
+            // carry-back.
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::IdxDebug) {
                 eprintln!(
                     "[W112-RR] re-raised instance class={} tb_len={}",
@@ -4165,35 +4417,81 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
     // `traceback[-1]` raises the IndexError that pluggy surfaces
     // instead of the original error (y144 repro, T2 shim blocker).
     if let Value::Obj(_) = v {
-        if let Some(Value::List(lst)) = o
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(PyString::new("__ap_tb__")))
-        {
-            let mut tb: Vec<(String, usize, String)> = Vec::new();
-            for it in lst.items().iter() {
-                if let Value::Tuple(t) = it {
-                    if t.0.len() >= 2 {
-                        let q = match &t.0[0] {
-                            Value::Str(s) => s.as_str().to_string(),
-                            _ => continue,
-                        };
-                        let l = match t.0[1].as_int().and_then(|i| i.to_i64()) {
-                            Some(i64v) => (i64v.max(1)) as usize,
-                            None => continue,
-                        };
-                        let f = match t.0.get(2) {
-                            Some(Value::Str(s)) => s.as_str().to_string(),
-                            _ => String::new(),
-                        };
-                        tb.push((q, l, f));
+        let snap_tb: Option<Vec<(String, usize, String)>> = {
+            let stored = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_tb__")))
+                .map(|x| x.clone());
+            stored.and_then(|stored| match stored {
+                Value::List(lst) => {
+                    let mut tb: Vec<(String, usize, String)> = Vec::new();
+                    for it in lst.items().iter() {
+                        if let Value::Tuple(t) = it {
+                            if t.0.len() >= 2 {
+                                let q = match &t.0[0] {
+                                    Value::Str(s) => s.as_str().to_string(),
+                                    _ => continue,
+                                };
+                                let l = match t.0[1].as_int().and_then(|i| i.to_i64()) {
+                                    Some(i64v) => (i64v.max(1)) as usize,
+                                    None => continue,
+                                };
+                                let f = match t.0.get(2) {
+                                    Some(Value::Str(s)) => s.as_str().to_string(),
+                                    _ => String::new(),
+                                };
+                                tb.push((q, l, f));
+                            }
+                        }
+                    }
+                    if tb.is_empty() {
+                        None
+                    } else {
+                        Some(tb)
                     }
                 }
+                _ => None,
+            })
+        };
+        // gh #441 (band, b3): a PRESENT __ap_tb__ — fresh or caught-snapshot —
+        // is the authoritative chain for THIS instance (raise_from_value's
+        // merge arm cannot overwrite it: the fresh-materialization of a
+        // caught instance would otherwise lose the raise_site entry).
+        // gh #441 (band, b6-rec): the bare re-raise's unwind PREPENDS the
+        // re-raise frame entry to the LIVE in-flight EV's tb (the oracle tb
+        // for the rec ladder walks [f@5, f@5, f@3] — one entry per FRAME
+        // INSTANCE; the snapshot here is the CATCH-time chain the previous
+        // level's re-raise already extended). Merge: the in-flight head
+        // entries that are NOT in the snapshot (the current frame's
+        // re-raise stamp) join ON TOP of the snapshot.
+        if let Some(tb) = snap_tb {
+            let inflight_tb = current_interp_for_bindings()
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .map(|a| (*a).clone())
+                .map(|a| a.tb)
+                .unwrap_or_default();
+            // The in-flight chain is a SUPERSET of the snapshot once the
+            // re-raise stamp joined (its head entries sit above the
+            // snapshot's head). Merge: take the in-flight entries that the
+            // snapshot does NOT already start with, then the snapshot.
+            let mut merged = inflight_tb;
+            let snap_head = tb.first().cloned();
+            while merged.first().is_some_and(|h| Some(h.clone()) != snap_head) {
+                merged.remove(0);
             }
-            if !tb.is_empty() {
+            // If the in-flight is EMPTY or unrelated, fall back to snapshot.
+            if merged.len() >= tb.len() {
+                ev.tb = merged;
+            } else {
                 ev.tb = tb;
             }
+            ev.instance = Some(v.clone());
+            return Ok(ev);
         }
     }
     // User __str__ override: pickle the rendering into args so py_str
@@ -16326,8 +16624,28 @@ pub(crate) fn call_function(
             // (entry.globals), not the driver script — library frames used
             // to render every File as the driver's path.
             let file = crate::interp::fn_entry_file(interp, &entry);
-            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
-                eprintln!("[FEXIT2] fn={} line={} file={}", entry.qualname, line, file);
+            // gh #441 (band, b6): the bare re-raise pass marked raise_line=0
+            // when its tb head is ALREADY this frame's entry — the dedupe
+            // stamp; skip the frame-exit insert for this pass (the tb chain
+            // keeps exactly one entry per frame visit).
+            let b6_dedupe = exc.raise_line == 0;
+            let bc_self_stamped = crate::bytecode_interp::bc_exit_tb_stamped_take();
+            if bc_self_stamped {
+                return Err(Flow::Raise(exc));
+            }
+            // gh #441 (band, b6): a same-frame bare re-raise (the tb head is
+            // ALREADY this frame's entry) must not stamp a SECOND entry here:
+            // the re-raise unwind re-enters THIS frame's exit with the SAME
+            // catch stamp at the head — CPython's one-tb-object semantics
+            // keep the arrival chain exactly. The interpreter-wide deque
+            // still gets the entry (the top-level render reads it).
+            if b6_dedupe {
+                interp
+                    .tb_frames
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_front((entry.qualname.clone(), line.max(1), file));
+                return Err(Flow::Raise(exc));
             }
             // T2: per-exception traceback - the exception carries its own
             // entries so a CAUGHT exception keeps a correct tb (the global
@@ -16356,6 +16674,12 @@ pub(crate) fn call_function(
             if is_bare_stopiteration {
                 return Err(Flow::Raise(exc));
             }
+            // gh #441 (band, b6): the b6-dedupe return above already skipped
+            // this insert for a same-frame bare re-raise; this insert stamps
+            // every OTHER frame exit. For the re-raised-from-handler case the
+            // deque entry ALSO gets stamped (both sources agree — the render
+            // reads the deque, so the external table entry is the load-
+            // bearing one; the frozen exc.tb served the tb_walk probes).
             exc.tb
                 .insert(0, (entry.qualname.clone(), line.max(1), file.clone()));
             // A5 (memperf audit): VecDeque push_front — the old Vec
@@ -29407,6 +29731,19 @@ fn exec_try_unwind(
     tb_snapshot: usize,
 ) -> Result<StmtOut, Flow> {
     let _body_tb_start = tb_snapshot;
+    // gh #441 (band, b6): SNAPSHOT the exception's tb at CATCH entry (the
+    // unwound frames: raisee + catching frame, outermost-first). Every
+    // handler-body bare re-raise serves THIS frozen chain — the live
+    // unwind tail the propagating EV accumulates through the handler
+    // body must never ride the re-raise (CPython: one tb object per
+    // exception; its content is fixed at the moment the handler caught
+    // it). The unwinding arcs stamp only the interpreter-wide deque
+    // (which the handled path drains); the carried exc keeps its tb.
+    let exc_tb_at_catch = exc.tb.clone();
+    // gh #441 (band, b6-rec): the STAMPED clone (set by the handler arm
+    // after the catch stamps land) — the Some(Err) arm carries it onto the
+    // propagating bare-re-raise EV.
+    let mut stamped_exc: Option<ExceptionValue> = None;
     // (tb_snapshot was taken BEFORE the body: it marks where this
     // exception's unwound frames begin.)
     let _body_tb_start = tb_snapshot;
@@ -29470,10 +29807,18 @@ fn exec_try_unwind(
                         _ => None,
                     })
                     .unwrap_or_else(|| interp.script_path.clone());
-                let already = exc
-                    .tb
-                    .first()
-                    .is_some_and(|(q, l, f)| q == &frame.qualname && *l == line && f == &file);
+                // gh #441 (band, b6-rec): the dedupe must not collapse a NEW
+                // frame-instance's catch stamp with an inner frame's stamp —
+                // same (qual, line, file), DIFFERENT frame instance (the rec
+                // ladder: the inner f's catch stamp is f@5; the outer f's
+                // catch stamp is ALSO f@5 — the oracle walks BOTH). An EV
+                // marked by a bare re-raise (raise_line == 0) arriving at a
+                // NEW catch is a NEW frame visit — always stamp.
+                let already = exc.raise_line != 0
+                    && exc
+                        .tb
+                        .first()
+                        .is_some_and(|(q, l, f)| q == &frame.qualname && *l == line && f == &file);
                 // gh #441 (2): the global deque push must honor the SAME
                 // dedupe as exc.tb. The `already` guard used to cover only
                 // exc.tb; the unconditional push_front re-added the
@@ -29489,6 +29834,37 @@ fn exec_try_unwind(
                         .unwrap_or_else(|p| p.into_inner())
                         .push_front((frame.qualname.clone(), line, file));
                 }
+                // gh #441 (band, b3): CPython stamps the in-flight tb at
+                // CATCH time — e.__traceback__ is frozen for the handler's
+                // whole body (the tb_walk probes show the arrival entries:
+                // the try line for the catching frame, the RAISE line for
+                // the raisee). This EV keeps live-accumulating in this
+                // Rust plumbing (frame-exit inserts ride the unwind); a
+                // handler `raise e` / `raise` re-raise would otherwise
+                // carry entries the oracle never shows. The snapshot rides
+                // __ap_tb__ on the BOUND instance; raise_from_value's
+                // re-raise merge prefers it over the live in-flight tail
+                // (gh #451 F2 identity gate sees the non-empty __ap_tb__
+                // and keeps the snapshot).
+                if let Some(inst) = &exc.instance {
+                    if let Value::Obj(io) = inst {
+                        let entries: Vec<Value> = exc
+                            .tb
+                            .iter()
+                            .map(|(q, l, f)| {
+                                Value::Tuple(ap_obj::int::Gc::new(ap_obj::value::Tuple(vec![
+                                    Value::Str(PyString::new(q.as_str())),
+                                    Value::Int(ap_obj::Int::from_i64(*l as i64)),
+                                    Value::Str(PyString::new(f.as_str())),
+                                ])))
+                            })
+                            .collect();
+                        let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                            Value::Str(PyString::new("__ap_tb__")),
+                            Value::List(PyList::from_vec(entries)),
+                        );
+                    }
+                }
             }
             if let Some(name) = &h.name {
                 let exc_obj = exception_instance(&exc);
@@ -29500,6 +29876,12 @@ fn exec_try_unwind(
                 // carried instance) re-raised without any link to the
                 // bound object.
                 exc.instance = Some(exc_obj.clone());
+                // gh #441 (band, b6-rec): keep the STAMPED clone visible to
+                // the Some(Err)/None arms below — the bare re-raise's
+                // propagating EV must carry THIS frame's catch stamp (the
+                // oracle walks [f@5(outer), f@5(inner), f@3] on the rec
+                // ladder — one stamp per FRAME INSTANCE).
+                stamped_exc = Some(exc.clone());
                 // CPython scope rule (aadc0ae3, restored): at MODULE
                 // scope the except-as name is a GLOBAL binding; the
                 // post-handler unbind must not leave a dead locals
@@ -29527,25 +29909,68 @@ fn exec_try_unwind(
                     frame.store_local(name, exc_obj);
                 }
             }
+            // gh #441 (band, b6-rec): keep the STAMPED clone visible to the
+            // Some(Err)/None arms below — the bare re-raise's propagating EV
+            // must carry THIS frame's catch stamp (the oracle walks
+            // [f@5(outer), f@5(inner), f@3] on the rec ladder — one stamp
+            // per FRAME INSTANCE). Fires for named AND unnamed handlers.
+            stamped_exc = Some(exc.clone());
             let prev = interp
                 .current_exception
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            *interp
-                .current_exception
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(exc.clone()));
+            // gh #441 (band, b6): the handler-body in-flight EV gets the
+            // FROZEN catch-time tb — a bare re-raise inside the handler
+            // re-throws THIS EV, so its tb must show the arrival chain
+            // (raisee + catching frame), never the unwind tail the second
+            // pass accumulates (CPython: one tb object, fixed at catch).
+            // The frozen chain is complete exactly when the exception
+            // crossed a frame boundary (>= 2 entries: catching frame +
+            // raisee); a same-frame catch (1 entry: the raise line only,
+            // e.g. `try: zzz except: raise`) keeps the LIVE EV — its tail
+            // IS the arrival chain (the frame-exit hook will re-stamp the
+            // same entry, deduped by the tb head check).
+            let mut exc_inflight = exc.clone();
+            exc_inflight.tb = exc_tb_at_catch.clone();
+            if exc_inflight.tb.len() >= 2 {
+                *interp
+                    .current_exception
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(exc_inflight));
+            } else {
+                *interp
+                    .current_exception
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(exc.clone()));
+            }
             // Frames pushed by the HANDLER BODY belong to any new
             // exception raised there; the ORIGINAL exception's frames
             // ([tb_snapshot..body_tb_start)) do not (CPython shows
             // them only in the chained "During handling" report).
-            let _body_tb_start = interp
-                .tb_frames
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .len();
+            // gh #441 (band, b6): the CATCH-time deque base — the
+            // interpreter-wide deque must NEVER exceed the pre-unwind
+            // depth through a handler body: the handler's unwind
+            // RE-INSERTS this frame's entries on the same exception's
+            // second pass (the bare re-raise), which CPython dedupes
+            // (same tb object, same frame stamped once). Truncate back
+            // to the snapshot after the body; the handled path drains
+            // the same window and the raise paths keep the base chain.
+            let body_tb_start = tb_snapshot;
             handled = Some(exec_block(interp, frame, &h.body, reg));
+            {
+                let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
+                while d.len() > body_tb_start {
+                    d.pop_front();
+                }
+            }
+            // gh #441 (band, b6-rec): the bare re-raise's tb carries the
+            // frozen CATCH chain — no re-raise stamp is added by the unwind
+            // (CPython's one-tb-object semantics: rr5 renders
+            // [relay@5, inner@2] — exactly the arrival chain; the rec
+            // ladder's outer level gets its extra f@5 from the OUTER
+            // frame's CATCH stamp, not from a re-raise stamp).
+            let _re_raised = matches!(&handled, Some(Err(Flow::Raise(re))) if re.raise_line == 0);
             *interp
                 .current_exception
                 .lock()
@@ -29597,6 +30022,13 @@ fn exec_try_unwind(
             // only the handler-body frames; drop the original
             // exception's frames ([tb_snapshot..body_tb_start)).
             //
+            // gh #441 (band, b6): the handler-body unwind may have re-stamped
+            // this frame's entries (a bare re-raise re-entered the catch path
+            // with a tb whose HEAD was already this frame's entry — dedupe
+            // suppressed the re-stamp there, but the EXC TB still carries
+            // them; the render reads the deque). The b6 truncation above
+            // restored the deque to `snapshot`; keep it exact.
+            //
             // W110 FIX: a Flow::Return/Break/Continue out of the
             // handler lands here too. The catch-record insert (the
             // catching-frame entry) happened BEFORE body_tb_start,
@@ -29643,7 +30075,29 @@ fn exec_try_unwind(
                 Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_))) => {
                     Ok(StmtOut::Unwind(win))
                 }
-                _ => Ok(StmtOut::Unwind(f)),
+                _ => {
+                    // gh #441 (band, b6-rec): a bare RE-RAISE out of the
+                    // handler (`f` IS the re-raised in-flight EV,
+                    // raise_line==0). The catch arm stamped the CLONE
+                    // (`exc`) — this frame-instance's catch stamp — but `f`
+                    // (the propagating EV) is the in-flight clone WITHOUT
+                    // that stamp. Carry the stamped chain onto `f`: the
+                    // oracle walks [f@5(outer), f@5(inner), f@3] — one
+                    // stamp per FRAME INSTANCE (the inner stamp is already
+                    // in the frozen chain from the inner level's identical
+                    // path).
+                    let mut f = f;
+                    if let Flow::Raise(ref mut re) = f {
+                        if re.raise_line == 0 {
+                            if let Some(st) = &stamped_exc {
+                                if st.tb.len() > re.tb.len() {
+                                    re.tb = st.tb.clone();
+                                }
+                            }
+                        }
+                    }
+                    Ok(StmtOut::Unwind(f))
+                }
             }
         }
         None => {
@@ -29654,9 +30108,50 @@ fn exec_try_unwind(
             // propagated the ValueError.
             match exec_block(interp, frame, &t.finalbody, reg) {
                 Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_))) => {
+                    // gh #441 (band, b5): a finally-raise REPLACES the
+                    // in-flight exception (gh #139 override). The REPLACED
+                    // exception's tb frames must SURVIVE here — they render
+                    // in the new exception's chained __context__ section
+                    // ("During handling of the above exception..."; the
+                    // finally_reraise probe). The catch-entry push below
+                    // is NOT a leak: CPython's context link keeps the full
+                    // replaced chain. (The handled path drains these —
+                    // there the exception DIES with the handler.)
                     Ok(StmtOut::Unwind(win))
                 }
-                _ => Ok(StmtOut::Unwind(Flow::Raise(exc))),
+                _ => {
+                    // gh #441 (band, b6): the re-raised exception carries its
+                    // CATCH-TIME tb — PLUS the re-raise frame entry the bare
+                    // re-raise unwind joined (the b6-rec rr_entry above; the
+                    // oracle walk [f@5, f@5, f@3] shows one entry per FRAME
+                    // INSTANCE). The frozen chain + the re-raise stamp.
+                    // SAME-frame shape (rr5: head == this frame): no extra
+                    // stamp — the frozen chain IS the arrival chain.
+                    let mut exc = exc;
+                    exc.tb = exc_tb_at_catch;
+                    let same_frame_head =
+                        exc.tb.first().is_some_and(|(q, _, _)| q == &frame.qualname);
+                    if !same_frame_head
+                        && matches!(&handled, Some(Err(Flow::Raise(re))) if re.raise_line == 0)
+                    {
+                        exc.tb.insert(
+                            0,
+                            (
+                                frame.qualname.clone(),
+                                frame.last_line.get().max(1),
+                                frame
+                                    .globals
+                                    .get(&Value::Str(PyString::new("__file__")))
+                                    .and_then(|fv| match fv {
+                                        Value::Str(s) => Some(s.as_str().to_string()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| interp.script_path.clone()),
+                            ),
+                        );
+                    }
+                    Ok(StmtOut::Unwind(Flow::Raise(exc)))
+                }
             }
         }
     }
