@@ -442,10 +442,12 @@ fn recursion_lowered_limit_in_thread_task() {
 /// Default-limit task case (unchanged): limit 1000 < hard_cap under both
 /// builds — the OR predicate fires at 1000 exactly like CPython; the fix
 /// must NOT lower the effective default ceiling (that would trip the
-/// debug hard_cap shape differently). AP_GEN_STACK_MB=256 so the task
-/// fiber's native stack (debug frames ~256 KiB, native_frame_cap) holds
-/// the full 1000-deep chain — the pin is the SEMANTIC limit, not fiber
-/// capacity (release: 50 KiB/frame, fits with room to spare).
+/// debug hard_cap shape differently). AP_GEN_STACK_MB=512: the 256 MiB
+/// guess in the original comment under-counted (CI run 50632386789 and
+/// local repro: debug 256 MB SIGBUSes the fiber — exit 138, empty stdout;
+/// debug 512 MB prints True/done). The probe pins the SEMANTIC limit
+/// (1000-deep RecursionError with calls in 900..1200), so the fiber size
+/// is budget, not behavior: 512 MB for both tiers, both builds.
 #[test]
 fn recursion_default_limit_in_thread_task() {
     common::interpreter_gate();
@@ -477,7 +479,7 @@ fn recursion_default_limit_in_thread_task() {
         .expect("spawn python3.14");
     for tier in ["0", "bytecode"] {
         let (ap_out, _ap_err, ap_exit) =
-            common::run_aprun_eval_with_env(src, &[("APX_TIER", tier), ("AP_GEN_STACK_MB", "256")]);
+            common::run_aprun_eval_with_env(src, &[("APX_TIER", tier), ("AP_GEN_STACK_MB", "512")]);
         assert_eq!(
             String::from_utf8_lossy(&ap_out),
             String::from_utf8_lossy(&expected.stdout),
