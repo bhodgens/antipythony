@@ -1941,16 +1941,16 @@ impl<'a> Matcher<'a> {
             Node::Group { index, body } => match index {
                 None => self.m(body, pos, groups, k),
                 Some(gi) => {
-                    let saved = groups.get(*gi);
+                    let saved = groups.checkpoint(*gi);
                     let start = pos;
                     let ok = self.m(body, pos, groups, &mut |m, end, g| {
-                        let prev = g.get(*gi);
+                        let prev = g.checkpoint(*gi);
                         g.set(*gi, (start, end));
                         // continue AFTER this group with the group set
                         match k(m, end, g) {
                             Ok(Some(x)) => Ok(Some(x)),
                             Ok(None) => {
-                                g.set(*gi, prev);
+                                g.rollback(*gi, prev);
                                 Ok(None)
                             }
                             Err(e) => Err(e),
@@ -1959,7 +1959,7 @@ impl<'a> Matcher<'a> {
                     match ok {
                         Ok(Some(_)) => ok,
                         Ok(None) => {
-                            groups.set(*gi, saved);
+                            groups.rollback(*gi, saved);
                             Ok(None)
                         }
                         Err(e) => Err(e),
@@ -2380,6 +2380,27 @@ impl Groups {
                 self.ctr += 1;
                 self.seq[gi] = self.ctr;
             }
+        }
+    }
+
+    /// Capture a group's (span, close stamp) for a NON-stamping rollback.
+    /// gh #547: restoring a failed group attempt through set() re-stamped the
+    /// close counter, so an alternation branch that matched (a) and then
+    /// failed left a phantom lastindex=1 even though the group's span was
+    /// rolled back to non-participating (re_fuzz: `(a)\1|a|\w` lastindex
+    /// ref None vs our 1).
+    fn checkpoint(&self, gi: usize) -> ((usize, usize), u64) {
+        (
+            *self.spans.get(gi).unwrap_or(&(usize::MAX, usize::MAX)),
+            self.seq.get(gi).copied().unwrap_or(0),
+        )
+    }
+
+    /// Write back a checkpoint without disturbing the close-order counter.
+    fn rollback(&mut self, gi: usize, snap: ((usize, usize), u64)) {
+        if gi < self.spans.len() {
+            self.spans[gi] = snap.0;
+            self.seq[gi] = snap.1;
         }
     }
 
