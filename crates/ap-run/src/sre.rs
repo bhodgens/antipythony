@@ -837,8 +837,20 @@ impl Parser {
                     return Err(self.err(msg, 1));
                 }
                 '{' => {
-                    // A lone { that isn't a valid quantifier is a literal.
-                    items.push(lit('{' as u32, &self.flags));
+                    // gh #549: a brace group that IS a valid quantifier must
+                    // go through parse_quantifier here (CPython raises
+                    // "nothing to repeat" for `{2}` and "multiple repeat" for
+                    // `a{2}{3}`; only an INVALID brace form is a literal,
+                    // and parse_quantifier restores pos for those).
+                    // the '{' was consumed by the token bump; rewind so
+                    // parse_quantifier sees it at self.peek().
+                    self.pos -= 1;
+                    let before = self.pos;
+                    self.parse_quantifier(&mut items)?;
+                    if self.pos == before {
+                        self.pos += 1; // literal '{' (invalid quantifier form)
+                        items.push(lit('{' as u32, &self.flags));
+                    }
                 }
                 _ => items.push(lit(c, &self.flags)),
             }
@@ -882,6 +894,9 @@ impl Parser {
     }
 
     fn parse_quantifier(&mut self, items: &mut Vec<Node>) -> Result<(), crate::Flow> {
+        // gh #549: brace-quantifier errors report the '{' INDEX (CPython:
+        // \b{2} -> 2, a{2}{3} -> 4, {2} -> 0); usize::MAX = non-brace form.
+        let mut brace_pos = usize::MAX;
         let (mut min, mut max) = match self.peek().map(pc) {
             Some('*') => {
                 self.pos += 1;
@@ -898,6 +913,7 @@ impl Parser {
             Some('{') => {
                 // {m}, {m,}, {m,n}; invalid forms are literals.
                 let save = self.pos;
+                brace_pos = save;
                 self.pos += 1;
                 let mut lo = String::new();
                 while let Some(d) = self.peek() {
@@ -971,15 +987,20 @@ impl Parser {
         }
         // item = last item (unpacking non-capturing groups like CPython is
         // unnecessary — the matcher recurses through groups fine).
+        let brace_pos = if brace_pos == usize::MAX {
+            self.pos.saturating_sub(1)
+        } else {
+            brace_pos
+        };
         let last = items
             .pop()
-            .ok_or_else(|| self.err("nothing to repeat", 1))?;
+            .ok_or_else(|| re_error("nothing to repeat", &self.pat, brace_pos))?;
         if matches!(last, Node::At(_)) {
-            return Err(self.err("nothing to repeat", 1));
+            return Err(re_error("nothing to repeat", &self.pat, brace_pos));
         }
         if matches!(last, Node::Repeat { .. }) {
             // CPython: a** / a*+ / a*? all raise "multiple repeat".
-            return Err(self.err("multiple repeat", 1));
+            return Err(re_error("multiple repeat", &self.pat, brace_pos));
         }
         items.push(Node::Repeat {
             min,
