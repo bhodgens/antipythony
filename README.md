@@ -32,7 +32,7 @@ Design choices that define the project:
   imports GREEN; the S2 buffer-protocol tier and the T5 structural C-API
   delta remain.
 
-License: Apache-2.0 WITH LLVM-exception. See `LICENSE`,
+License: MITNC-1.0 (MIT + NO CLAUDE). Upstream MIT/Apache-2.0/PSF-2.0 notices are preserved; see `LICENSE`,
 `THIRD_PARTY_NOTICES`, and `docs/attribution.md`.
 
 ## Prior art and borrowed design
