@@ -2046,24 +2046,39 @@ impl<'a> Matcher<'a> {
             } => {
                 if !ahead {
                     let w = width_of(body).0;
-                    let w = w.min(pos);
-                    let start = pos - w;
-                    let saved = groups.snapshot();
-                    let matched = self.m(body, start, groups, &mut |_m, _e, _g| Ok(Some(_e)))?;
-                    if *negative {
-                        if matched.is_some() {
-                            groups.restore(&saved);
+                    if pos < w {
+                        // gh #536 (re_fuzz linux CI): fewer characters behind
+                        // than the lookbehind width - CPython treats "nothing
+                        // behind" as typed: the positive form FAILS, the
+                        // negative form SUCCEEDS. The old clamp (w.min(pos))
+                        // re-based the window to 0 and matched the body
+                        // against the FOLLOWING text, so (?<!a) on "a" wrongly
+                        // failed and (?<=a) on "a" wrongly succeeded at 0.
+                        if *negative {
+                            k(self, pos, groups)
+                        } else {
                             Ok(None)
+                        }
+                    } else {
+                        let start = pos - w;
+                        let saved = groups.snapshot();
+                        let matched =
+                            self.m(body, start, groups, &mut |_m, _e, _g| Ok(Some(_e)))?;
+                        if *negative {
+                            if matched.is_some() {
+                                groups.restore(&saved);
+                                Ok(None)
+                            } else {
+                                groups.restore(&saved);
+                                k(self, pos, groups)
+                            }
+                        } else if matched.is_some() {
+                            // CPython keeps captures from a positive lookaround.
+                            k(self, pos, groups)
                         } else {
                             groups.restore(&saved);
-                            k(self, pos, groups)
+                            Ok(None)
                         }
-                    } else if matched.is_some() {
-                        // CPython keeps captures from a positive lookaround.
-                        k(self, pos, groups)
-                    } else {
-                        groups.restore(&saved);
-                        Ok(None)
                     }
                 } else {
                     let saved = groups.snapshot();
