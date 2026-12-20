@@ -338,3 +338,4 @@ deny.toml                cargo-deny allow-list config
 - `docs/compat-contract.md` - what is compatible, what diverges, and why.
 - `docs/path-to-targets.md` - the T1-T5 ecosystem target dependency analysis.
 - `docs/benefits-vs-cpython.md` - measured benefits over CPython 3.14.
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
