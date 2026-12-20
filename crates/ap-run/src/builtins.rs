@@ -11339,6 +11339,121 @@ pub fn call_builtin(
             *m.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![inst];
             Ok(Value::Obj(m))
         }
+        name if name.starts_with("__ap_descr_") => {
+            // gh #446: the descriptor-protocol markers minted by attr_get's
+            // classmethod/staticmethod/property arm (interp.rs
+            // "__ap_descr_{get,set,delete}__") had NO call arm — every
+            // direct call died NameError. CPython runs these through
+            // tp_descr_get/set; typing.NamedTupleMeta's set_name walk on
+            // httpx's ParseResult (a NamedTuple with @property members)
+            // fetches property.__set_name__ and the descriptor faces route
+            // through these markers. The property rides args[0] (the mint
+            // parked it in slice_parts AND passes it as receiver); the call
+            // shape is marker(prop, inst[, val]).
+            let face = name
+                .trim_start_matches("__ap_descr_")
+                .trim_end_matches('_')
+                .to_string();
+            let recv_prop = match args.first() {
+                Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Descriptor => true,
+                _ => false,
+            };
+            let prop = if recv_prop {
+                args.first().cloned().unwrap_or(Value::None)
+            } else {
+                // Bound shape: the property is slice_parts[0]; the
+                // instance is args[0]. (No such marker is minted today —
+                // the mint always parks the property; the guard keeps the
+                // arm honest if a bound mint appears later.)
+                return Err(raise(
+                    "TypeError",
+                    format!("descriptor '{}' requires a property receiver", face),
+                ));
+            };
+            let Value::Obj(po) = &prop else {
+                return Err(raise(
+                    "TypeError",
+                    format!("descriptor '{}' requires a property receiver", face),
+                ));
+            };
+            let fget = po
+                .self_value
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .unwrap_or(Value::None);
+            let fset = po
+                .func
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .unwrap_or(Value::None);
+            let fdel = po
+                .dunders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("fdel")))
+                .map(|v| v.clone())
+                .unwrap_or(Value::None);
+            let interp2 = crate::builtins_modules::current_interp()
+                .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
+            let interp2 = std::sync::Arc::new(interp2);
+            match face.as_str() {
+                "get" => {
+                    let inst = args.get(1).cloned().unwrap_or(Value::None);
+                    if matches!(inst, Value::None) {
+                        // p.__get__(None, owner) -> the property itself
+                        // (S-03-21 class-read face).
+                        return Ok(prop.clone());
+                    }
+                    match &fget {
+                        Value::None => Ok(Value::None),
+                        f => {
+                            let _no_hook = crate::interp::getattribute_no_hook_suspend();
+                            crate::interp::call_value_pub(
+                                &interp2,
+                                f,
+                                std::slice::from_ref(&inst),
+                                &[],
+                            )
+                        }
+                    }
+                }
+                "set" => {
+                    let inst = args.get(1).cloned().unwrap_or(Value::None);
+                    let val = args.get(2).cloned().unwrap_or(Value::None);
+                    match &fset {
+                        Value::None => {
+                            let e: crate::EvalResult =
+                                Err(raise("AttributeError", "can't set attribute".to_string()));
+                            e
+                        }
+                        f => crate::interp::call_value_pub(&interp2, f, &[inst, val], &[])
+                            .map(|_| Value::None),
+                    }
+                }
+                "delete" => {
+                    let inst = args.get(1).cloned().unwrap_or(Value::None);
+                    match &fdel {
+                        Value::None => {
+                            let e: crate::EvalResult = Err(raise(
+                                "AttributeError",
+                                "can't delete attribute".to_string(),
+                            ));
+                            e
+                        }
+                        f => crate::interp::call_value_pub(
+                            &interp2,
+                            f,
+                            std::slice::from_ref(&inst),
+                            &[],
+                        )
+                        .map(|_| Value::None),
+                    }
+                }
+                _ => Err(raise("NameError", format!("name '{name}' is not defined"))),
+            }
+        }
         _ => Err(raise("NameError", format!("name '{name}' is not defined"))),
     }
 }
