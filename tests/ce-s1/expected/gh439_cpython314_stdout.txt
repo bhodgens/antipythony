@@ -1,0 +1,22 @@
+A b'Hello'
+B b'HELlo'
+C b'HELlo'
+D a bytes-like object is required, not 'int'
+E memoryview assignment: lvalue and rvalue have different structures
+F cannot modify read-only memory
+G cannot delete memory
+H cannot delete memory
+I memoryview: invalid type for format 'B'
+J memoryview: invalid value for format 'B'
+K memoryview: invalid type for format 'B'
+L index out of bounds on dimension 1
+M memoryview assignment: lvalue and rvalue have different structures
+N b'xyLlo'
+O b'JyLlo' b'JyLlo' 74
+P b'JyLlo' b'JALlo'
+Q i 4 12 3 [1, 2, 3] False
+R [9, 2, 3] [9, 2, 3]
+S [2, 3] 2 8
+T memoryview: invalid type for format 'i'
+U b'Abcdef'
+V b'xy' True
