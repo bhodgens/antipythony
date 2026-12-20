@@ -12851,7 +12851,11 @@ fn call_value_inner_impl(
                                         // c018 (CPython slots semantics): an
                                         // instance whose class has NO instance
                                         // dict has NO __dict__ — even through
-                                        // object.__getattribute__.
+                                        // object.__getattribute__. gh #469:
+                                        // NamedTuple instances (the generated
+                                        // __slots__ == ()) answer the same
+                                        // no-dict AttributeError with the
+                                        // .name/.obj face (oracle nt-dict row).
                                         if so.kind == ap_obj::ObjKind::UserInstance {
                                             let interp3 = crate::builtins_modules::current_interp()
                                                 .unwrap_or_else(interp_rc);
@@ -12859,15 +12863,35 @@ fn call_value_inner_impl(
                                                 crate::classes::class_of_value(&interp3, &subject)
                                             {
                                                 if !t.has_instance_dict() {
-                                                    return Err(raise(
-                                                        "AttributeError",
+                                                    return Err(crate::classes::raise_attr_full(
                                                         format!(
                                                             "'{}' object has no attribute '__dict__'",
                                                             t.name
                                                         ),
+                                                        Some(Value::Str(PyString::new(
+                                                            "__dict__",
+                                                        ))),
+                                                        Some(subject.clone()),
                                                     ));
                                                 }
                                             }
+                                        }
+                                        if so.kind == ap_obj::ObjKind::NamedTuple {
+                                            let tname = so
+                                                .type_ref
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_ref()
+                                                .and_then(|w| w.upgrade())
+                                                .map(|t| t.name.clone())
+                                                .unwrap_or_else(|| so.name.clone());
+                                            return Err(crate::classes::raise_attr_full(
+                                                format!(
+                                                    "'{tname}' object has no attribute '__dict__'"
+                                                ),
+                                                Some(Value::Str(PyString::new("__dict__"))),
+                                                Some(subject.clone()),
+                                            ));
                                         }
                                         let d: Gc<ap_obj::dict::PyDict> = if so.kind
                                             == ap_obj::ObjKind::Module
@@ -27172,7 +27196,44 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // platform.uname_result.processor requires it). Back it with
                 // the payload attrs (field values live there; extra writes
                 // like the cached_property cache persist identically).
+                // gh #469 CORRECTION: CPython 3.14's GENERATED namedtuple
+                // classes declare __slots__ = () — a plain NT instance has
+                // NO __dict__ (probe: `NT(1,2).__dict__` -> AttributeError
+                // "'NT' object has no attribute '__dict__'" with .name/.obj).
+                // The gh #228 cached_property face lives on the VENDORED
+                // subclass shape (class-stmt subclasses gain the usual
+                // type() dict; platform.uname_result is one), which answers
+                // through the UserInstance instance-dict arm, NOT here.
+                // Plain NamedTuple-kind instances now REJECT with the
+                // name/obj face.
                 if name == "__dict__" {
+                    let is_plain_nt = o
+                        .type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .map(|t| {
+                            t.dict
+                                .get(&Value::Str(PyString::new("__ap_nt_no_dict__")))
+                                .is_some()
+                        })
+                        .unwrap_or(false);
+                    if is_plain_nt {
+                        let tname = o
+                            .type_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .and_then(|w| w.upgrade())
+                            .map(|t| t.name.clone())
+                            .unwrap_or_else(|| o.name.clone());
+                        return Err(crate::classes::raise_attr_full(
+                            format!("'{tname}' object has no attribute '__dict__'"),
+                            Some(Value::Str(PyString::new("__dict__"))),
+                            Some(obj.clone()),
+                        ));
+                    }
                     return Ok(Some(Value::Dict(
                         o.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                     )));

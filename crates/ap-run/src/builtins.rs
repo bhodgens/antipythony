@@ -8898,7 +8898,7 @@ pub fn builtin_vars(interp: &Interpreter, args: &[Value]) -> BResult {
         }
         Some(_) => Err(raise(
             "TypeError",
-            "vars() argument must have __dict__ attribute (02.03 surface)",
+            "vars() argument must have __dict__ attribute",
         )),
     }
 }
