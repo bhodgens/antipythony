@@ -4972,6 +4972,26 @@ pub fn attr_get_opt(
                     if let Some(w) = slot_wrapper_marker(&o.name, name) {
                         return Ok(Some(w));
                     }
+                    // gh #446: property's type face must answer the descriptor
+                    // dunders CALLABLY — typing.NamedTupleMeta runs
+                    // `type(val).__set_name__(val, cls, key)` over every
+                    // namespace member (httpx's ParseResult carries @property
+                    // members), and the old face marker (a bare
+                    // wrapper_descriptor with no identity) was not callable ->
+                    // TypeError "'object' object is not callable" killed the
+                    // class body. The marker name carries WHICH dunder it is
+                    // ("property.__set_name__") so the call arm can serve the
+                    // face; descr_kind stays "wrapper_descriptor" so type()
+                    // keeps reporting CPython's face.
+                    if o.name == "property" && name == "__set_name__" {
+                        let w = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::Descriptor,
+                            "property.__set_name__",
+                        );
+                        *w.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some("wrapper_descriptor".to_string());
+                        return Ok(Some(Value::Obj(w)));
+                    }
                     // gh #501 remainder: the frame/traceback/code TYPE faces
                     // carry CPython's getset/member/method_descriptor members
                     // (types.TracebackType.tb_next, types.FrameType.f_back/

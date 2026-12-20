@@ -15086,6 +15086,14 @@ fn call_value_inner_impl(
                     }
                     crate::classes::instantiate(interp, f, &t, args, kwargs)
                 }
+                // gh #446: the property.__set_name__ face marker (minted by
+                // the classes.rs property type-face arm) IS callable —
+                // typing.NamedTupleMeta invokes it per @property member when
+                // building httpx's ParseResult. CPython's
+                // property.__set_name__(owner, name) records the doc name (a
+                // face our engine doesn't model); the contract NamedTupleMeta
+                // needs is only "must not raise". Answer None.
+                ap_obj::ObjKind::Descriptor if o.name == "property.__set_name__" => Ok(Value::None),
                 ap_obj::ObjKind::UserInstance => {
                     // gh #324: a ref-subclass instance (KeyedRef/WeakMethod/
                     // user KR) IS a callable weak reference when the
