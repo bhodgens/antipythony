@@ -51,7 +51,25 @@ fn normalize(b: &[u8]) -> String {
         out.push(s[i..].chars().next().unwrap());
         i += s[i..].chars().next().unwrap().len_utf8();
     }
-    out
+    // gh #228 CI tail: platform.libc_ver() reports the GLIBC symbol-version
+    // ceiling of EACH interpreter's own executable (a build artifact of the
+    // binary, not a semantic difference): setup-python 3.14.7's binary
+    // imports up to GLIBC_2.43 while the engine binary's ceiling is 2.39 on
+    // the same host (CI run 50605672582). Mask the version token only.
+    let mut masked = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(p) = rest.find("'glibc', '") {
+        masked.push_str(&rest[..p + "'glibc', '".len()]);
+        rest = &rest[p + "'glibc', '".len()..];
+        let n = rest.len().saturating_sub(
+            rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+                .len(),
+        );
+        masked.push_str("<VER>");
+        rest = &rest[n..];
+    }
+    masked.push_str(rest);
+    masked
 }
 
 /// Run `src` under both interpreters; assert identical (normalized) stdout.
