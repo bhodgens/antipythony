@@ -244,6 +244,39 @@ pub unsafe fn call_fast(
     }
 }
 
+/// gh #432: the outcome-faithful variant of [`call_fast`] — the tier-1
+/// wrapper must NOT collapse the twin continuation's Raised outcome (a
+/// status-2 hand-off ran the twin's h_raise terminator: ret carries the
+/// raised exception INSTANCE, pending empty) into a plain `Ok(())`. The
+/// host boundary (jit_call_body) discriminates Completed vs Raised off
+/// this outcome and converts ret through the exception-instance surface;
+/// the collapse turned a finally-completing unwind into a NORMAL RETURN
+/// of the IndexError instance (`out += f(k)` → `int += IndexError`).
+///
+/// # Safety
+///
+/// Same contract as [`call_fast`].
+pub unsafe fn call_fast_outcome(
+    fast_ptr: *const u8,
+    twin: &crate::clif::JitFunc,
+    ctx: &mut crate::runtime::ExecCtx,
+) -> crate::clif::CallOutcome {
+    use crate::clif::CallOutcome;
+    let f: extern "C" fn(*mut crate::runtime::ExecCtx) -> i32 = std::mem::transmute(fast_ptr);
+    let status = f(ctx as *mut crate::runtime::ExecCtx);
+    match status {
+        0 => CallOutcome::Completed,
+        2 => match ctx.pending_exc.take() {
+            Some(e) => CallOutcome::Parked(e),
+            None => twin.call_status(ctx),
+        },
+        _ => match ctx.pending_exc.take() {
+            Some(e) => CallOutcome::Parked(e),
+            None => CallOutcome::Malformed,
+        },
+    }
+}
+
 // ===========================================================================
 // Compile request
 // ===========================================================================
