@@ -29,6 +29,10 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
+    # 2026-12-20: the workspace relicensed to MIT No Attribution (54363321/
+    # 31fd826a). LicenseRef-MITNC-1.0 is the non-SPDX label cargo-deny
+    # reports for it; our own crates are the only carriers.
+    "LicenseRef-MITNC-1.0",
     "Unicode-DFS-2016",
     "CDLA-Permissive-2.0",
     # bzip2 crate (0.6, libbz2-rs backend) ships the bzip2 and libbzip2
