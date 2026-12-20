@@ -208,6 +208,10 @@ pub struct ExceptionValue {
     /// report uses it for the raise-site frame: by report time the
     /// finalizer's frame has already popped, so the frame cells no longer
     /// carry the raise site.
+    /// gh #441 (band, b6): raise_line == 0 on a bare RE-RAISE is the
+    /// same-frame dedupe marker — the tb head is already this frame's
+    /// entry (the first unwind stamped it); the frame-exit hook skips its
+    /// insert for that pass. Never persisted to render paths.
     pub raise_line: usize,
     /// T2: per-exception traceback entries (qualname, lineno, filename),
     /// outermost first, appended at each frame exit the exception passes
