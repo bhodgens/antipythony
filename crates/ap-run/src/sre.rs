@@ -2769,6 +2769,14 @@ fn match_repr(mb: &MatchBox) -> String {
             i += w;
             cp += 1;
         }
+        // gh #543 (re_fuzz linux CI run 50656911355): a ZERO-WIDTH match at
+        // the scan's stop point (start == end == cp) never hits the in-loop
+        // setter (the loop exits at cp == target_end), so byte_start stayed 0
+        // and the repr sliced from the subject head: (?i:(?=a)) on
+        // "x -ba--.ß" printed match='x -b' where CPython prints match=''.
+        if cp == target_start {
+            byte_start = i;
+        }
         byte_end = i.min(bytes.len());
         if byte_start > byte_end {
             byte_start = byte_end;
