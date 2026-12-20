@@ -354,13 +354,20 @@ os.mkdir("/tmp")
 fn gh41_errno_mapping_table() {
     common::interpreter_gate();
     // OSError(N) applies the __new__ mapping WITHOUT a syscall, so both
-    // sides exercise pure table lookup; numbers are identical on darwin.
+    // sides exercise pure table lookup. The name list includes darwin-only
+    // constants (ENOTCAPABLE) - gate each name on presence so the row is a
+    // real differential on every host: absence itself must agree (CI run
+    // 50614858587: linux has no ENOTCAPABLE on EITHER side, but the raw
+    // getattr died on ours first).
     assert_differential(
         r#"import errno
 for name in ("EPERM", "ENOENT", "ESRCH", "EINTR", "ECHILD", "EACCES",
              "EEXIST", "ENOTDIR", "EISDIR", "EPIPE", "EAGAIN",
              "EINPROGRESS", "EALREADY", "ECONNABORTED", "ECONNRESET",
              "ESHUTDOWN", "ETIMEDOUT", "ECONNREFUSED", "ENOTCAPABLE"):
+    if not hasattr(errno, name):
+        print(name, "ABSENT")
+        continue
     v = getattr(errno, name)
     print(name, type(OSError(v, "dummy")).__name__)
 "#,
