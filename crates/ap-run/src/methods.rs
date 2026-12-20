@@ -1643,11 +1643,11 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                 .ok_or_else(|| raise("BufferError", "memoryview: setitem failed (v0)"))?;
                 return r.map(|_| ());
             }
-            let _ = (key, v);
-            Err(raise(
-                "BufferError",
-                "memoryview: invalid assignments on casted/1-d views (v0)",
-            ))
+            // gh #439: writable 1-D views take the CPython assignment
+            // face (item int / equal-span bytes-like slice; write-through
+            // to a live bytearray exporter) — the same face the
+            // call_memoryview_method path serves.
+            crate::buffers::mv_setitem_1d_pub(&st, obj, &key, Some(&v)).map(|_| ())
         }
         // A-4 item 1: bytearray item assignment (ba[0] = 65) and slice
         // replacement (ba[1:2] = b"x", equal-length only at v0).

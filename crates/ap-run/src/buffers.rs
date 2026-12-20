@@ -147,6 +147,25 @@ pub fn mv_state(v: &Value) -> Result<MvState, Flow> {
                 _ => return Err(raise("SystemError", "memoryview without buffer")),
             };
             let g = |k: &str| a.get(&s(k));
+            // gh #439: a bytearray-backed view reads THROUGH the live
+            // bytearray (CPython's buffer view semantics): ba[0] = 'J'
+            // after memoryview(ba) is visible to tobytes()/mv[i]/bytes().
+            // The <buffer> clone stays as the fallback face for views
+            // over non-live exporters (spec-slot snapshots, re-exports).
+            let data = match a.get(&s("<obj>")) {
+                Some(Value::Obj(bo)) if bo.kind == ObjKind::Opaque && bo.name == "bytearray" => {
+                    bytearray_data_pub(bo.as_ref()).unwrap_or(data)
+                }
+                // gh #439: array-backed views read through the live
+                // array buffer the same way (av.tolist() after a[i] = v).
+                Some(Value::Obj(bo)) if bo.kind == ObjKind::Opaque && bo.name == "array.array" => {
+                    crate::array::arr_state(&Value::Obj(bo.clone()))
+                        .ok()
+                        .map(|st| st.data)
+                        .unwrap_or(data)
+                }
+                _ => data,
+            };
             let start = g("<start>")
                 .and_then(|v| v.as_int())
                 .and_then(|v| v.to_i64())
@@ -350,7 +369,11 @@ pub fn memoryview_ctor(args: &[Value]) -> BResult {
             // <len> = element count (CPython len(view)), <nbytes> explicit
             // byte span via the sl-460 N-D face (shape (nelem,), strides
             // (itemsize,)); view_bytes multiplies len*itemsize internally.
-            let mv = make_memoryview_obj(data, 0, nelem as i64, true, Some(arg.clone()), &fmt, isz);
+            // gh #439: array.array is a WRITABLE exporter (CPython
+            // memoryview(array('i',[...])).readonly == False; mv[i] = v
+            // writes the array element) — the RO flag was the v0 posture.
+            let mv =
+                make_memoryview_obj(data, 0, nelem as i64, false, Some(arg.clone()), &fmt, isz);
             attach_nd_face(&mv, 1, &[nelem as i64], &[isz], nelem as i64 * isz, false);
             return Ok(mv);
         }
@@ -643,10 +666,19 @@ pub fn call_memoryview_method(
                     }
                     return Ok(Value::None);
                 }
-                Err(raise(
-                    "BufferError",
-                    "memoryview: invalid assignments on casted/1-d views (v0)",
-                ))
+                // gh #439 (bf_getbuffer band): writable 1-D CONTIGUOUS
+                // views take CPython's item/slice assignment face (the
+                // memoryview/bytearray interplay): mv[i] = 0..255 writes
+                // one byte; mv[a:b] = bytes-like replaces an EQUAL span
+                // (a bytearray-backed view is written THROUGH — live
+                // visibility; a snapshot view (spec-slot export) writes
+                // its own buffer). Probed CPython 3.14.7 texts pinned.
+                if fname == "__setitem__" {
+                    let rhs = rest.get(1).cloned();
+                    let k1 = required(rest, "subscript")?;
+                    return mv_setitem_1d(&st, &recv, &k1, rhs.as_ref());
+                }
+                Err(raise("TypeError", "cannot delete memory"))
             }
             "__eq__" => {
                 let other = rest.first().cloned().unwrap_or(Value::None);
@@ -1161,10 +1193,14 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
             }
         }
         Value::Obj(_) if is_slice(key) => {
-            // Slicing a cast (non-B) view: CPython requires the format be
-            // castable — byte-face slicing only (recorded v0 rule, same as
-            // the contiguous-slice restriction).
-            if st.itemsize != 1 {
+            // gh #439: slicing is ELEMENT-unit for any CONTIGUOUS 1-D
+            // view (strides == itemsize — bytes views included); the old
+            // byte-faced-only restriction was the v0 posture (CPython
+            // memoryview(array('i',[1,2,3]))[1:] == <mv len 2>). A
+            // non-contiguous view keeps the v0 reject.
+            let contiguous =
+                st.ndim <= 1 || (st.strides.len() == 1 && st.strides[0] == st.itemsize);
+            if !contiguous {
                 return Err(raise(
                     "ValueError",
                     "memoryview: slices must be contiguous and byte-faced (v0)",
@@ -1216,7 +1252,7 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
             let nlen = (hi - lo).max(0);
             Ok(make_memoryview_obj(
                 st.data.clone(),
-                st.start + lo,
+                st.start + lo * st.itemsize,
                 nlen,
                 st.readonly,
                 st.obj.clone().or(Some(recv.clone())),
@@ -1232,6 +1268,245 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
             ),
         )),
     }
+}
+
+/// gh #439 (bf_getbuffer band): writable 1-D item/slice assignment —
+/// the memoryview/bytearray interplay the issue repro exercises.
+/// CPython semantics (probed 3.14.7):
+///   * mv[i] = int 0..255        -> one byte written ("memoryview:
+///     invalid value for format 'B'" ValueError out of range; IndexError
+///     "index out of bounds on dimension N" out of bounds);
+///   * mv[i] = non-int           -> TypeError "memoryview: invalid type
+///     for format 'B'";
+///   * mv[a:b] = bytes-like      -> equal-span replace ("a bytes-like
+///     object is required, not 'int'" for a non-buffer rhs; "memoryview
+///     assignment: lvalue and rvalue have different structures" for a
+///     span mismatch or a non-1 step; "cannot delete memory" for del);
+///   * write-through: a bytearray-backed view mutates the LIVE bytearray
+///     (bytearray_mutate); snapshot views (spec-slot exports) write their
+///     own buffer.
+/// 1-D only: N-D multi-index writes are sl-460's face (handled above).
+fn mv_setitem_1d(st: &MvState, recv: &Value, key: &Value, rhs: Option<&Value>) -> BResult {
+    if st.readonly {
+        return Err(raise("TypeError", "cannot modify read-only memory"));
+    }
+    let bytes_of = |v: &Value| -> Option<Vec<u8>> { view_bytes_of_other(v) };
+    // Item form: mv[i] = int.
+    if let Value::Int(n) = key {
+        let idx = n.to_i64().unwrap_or(0);
+        let norm = if idx < 0 { st.len + idx } else { idx };
+        if !(0..st.len).contains(&norm) {
+            return Err(raise(
+                "IndexError",
+                format!("index out of bounds on dimension {}", st.ndim.max(1)),
+            ));
+        }
+        let isz = st.itemsize.max(1) as usize;
+        // The VALUE is the rhs (an int); the non-int rhs is CPython's
+        // "memoryview: invalid type for format 'B'" TypeError.
+        let Some(rv) = rhs else {
+            return Err(raise("TypeError", "cannot delete memory"));
+        };
+        let v = match rv {
+            Value::Int(m) => match m.to_i64() {
+                Some(v) => v,
+                None => {
+                    return Err(raise(
+                        "ValueError",
+                        format!("memoryview: invalid value for format '{}'", st.format),
+                    ))
+                }
+            },
+            _ => {
+                return Err(raise(
+                    "TypeError",
+                    format!("memoryview: invalid type for format '{}'", st.format),
+                ))
+            }
+        };
+        let out: Vec<u8> = if isz == 1 {
+            if !(0..=255).contains(&v) {
+                return Err(raise(
+                    "ValueError",
+                    format!("memoryview: invalid value for format '{}'", st.format),
+                ));
+            }
+            vec![v as u8]
+        } else {
+            // Multi-byte element: int.to_bytes(itemsize, little) range
+            // check (CPython struct semantics); negatives two's-complement.
+            let bits = isz * 8;
+            let lo = -(1i64 << (bits - 1));
+            let hi = (1i64 << (bits - 1)) - 1;
+            if isz > 8 || v < lo || v > hi {
+                return Err(raise(
+                    "ValueError",
+                    format!("memoryview: invalid value for format '{}'", st.format),
+                ));
+            }
+            let mut out = vec![0u8; isz];
+            out[..8.min(isz)].copy_from_slice(&v.to_le_bytes()[..8.min(isz)]);
+            out
+        };
+        // An array-backed view writes the ELEMENT (live visibility via
+        // array.rs's own setitem face — repr/coercion ride along).
+        if let Some(Value::Obj(ao)) = &st.obj {
+            if ao.kind == ObjKind::Opaque && ao.name == "array.array" {
+                if st.itemsize == 1 {
+                    return mv_write_span(st, recv, norm, &out);
+                }
+                let av = Value::Obj(ao.clone());
+                let ast = crate::array::arr_state(&av)?;
+                return crate::array::arr_setitem(&av, &ast, key, rhs.unwrap_or(&Value::None))
+                    .map(|_| Value::None);
+            }
+        }
+        return mv_write_span(st, recv, norm * st.itemsize, &out);
+    }
+    // Slice form: mv[a:b] = bytes-like (contiguous, step 1).
+    let Some(rhs) = rhs else {
+        return Err(raise("TypeError", "cannot delete memory"));
+    };
+    if is_slice(key) {
+        // Non-bytes rhs (an int of any size reaches the slice form):
+        // CPython's exact TypeError.
+        let Some(data) = bytes_of(rhs) else {
+            return Err(raise(
+                "TypeError",
+                format!("a bytes-like object is required, not '{}'", rhs.type_name()),
+            ));
+        };
+        let parts = match key {
+            Value::Obj(o) => o
+                .slice_parts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => Vec::new(),
+        };
+        let get_i =
+            |x: &Value, dflt: i64| -> i64 { x.as_int().and_then(|v| v.to_i64()).unwrap_or(dflt) };
+        let lo_raw = parts
+            .first()
+            .map(|v| match v {
+                Value::None => 0,
+                x => get_i(x, 0),
+            })
+            .unwrap_or(0);
+        let hi_raw = parts
+            .get(1)
+            .map(|v| match v {
+                Value::None => st.len,
+                x => get_i(x, st.len),
+            })
+            .unwrap_or(st.len);
+        let step = parts
+            .get(2)
+            .map(|v| match v {
+                Value::None => 1,
+                x => get_i(x, 1),
+            })
+            .unwrap_or(1);
+        let norm = |x: i64| if x < 0 { st.len + x } else { x };
+        let lo = norm(lo_raw).clamp(0, st.len);
+        let hi = norm(hi_raw).clamp(0, st.len);
+        let span = (hi - lo).max(0);
+        if step != 1 || data.len() as i64 != span {
+            return Err(raise(
+                "ValueError",
+                "memoryview assignment: lvalue and rvalue have different structures",
+            ));
+        }
+        return mv_write_span(st, recv, lo * st.itemsize, &data);
+    }
+    Err(raise(
+        "TypeError",
+        format!(
+            "memoryview indices must be integers, not {}",
+            key.type_name()
+        ),
+    ))
+}
+
+/// The subscript_set-facing wrapper (methods.rs memoryview arm).
+pub fn mv_setitem_1d_pub(st: &MvState, recv: &Value, key: &Value, rhs: Option<&Value>) -> BResult {
+    mv_setitem_1d(st, recv, key, rhs)
+}
+
+/// The byte window a bytes-like Value exports (bytes / bytearray /
+/// memoryview / array.array; None for anything else).
+fn view_bytes_of_other(v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::Bytes(b) => Some(b.as_ref().clone()),
+        Value::Obj(o) if o.kind == ObjKind::Opaque && o.name == "bytearray" => {
+            let d = bytearray_data_pub(o)?;
+            Some(d.as_ref().clone())
+        }
+        Value::Obj(o) if o.kind == ObjKind::Opaque && o.name == "memoryview" => {
+            let st = mv_state(v).ok()?;
+            if st.released {
+                return None;
+            }
+            Some(view_bytes(&st))
+        }
+        Value::Obj(o) if o.kind == ObjKind::Opaque && o.name == "array.array" => {
+            let arr_st = crate::array::arr_state(v).ok()?;
+            Some(arr_st.data.as_ref().clone())
+        }
+        _ => None,
+    }
+}
+
+/// Write `data` at byte offset `byte_off` of the view's window: a
+/// bytearray-backed exporter is written THROUGH (live visibility, repr
+/// refresh rides); anything else writes the view's own (snapshot) buffer.
+fn mv_write_span(st: &MvState, recv: &Value, byte_off: i64, data: &[u8]) -> BResult {
+    // Live bytearray back-pointer: <obj> is the exporting bytearray.
+    if let Some(Value::Obj(ob)) = &st.obj {
+        if ob.kind == ObjKind::Opaque && ob.name == "bytearray" {
+            let ba = Value::Obj(ob.clone());
+            crate::builtins_modules::bytearray_mutate(&ba, |buf| {
+                let s = byte_off.clamp(0, buf.len() as i64) as usize;
+                let e = (byte_off + data.len() as i64).clamp(0, buf.len() as i64) as usize;
+                if e - s != data.len() {
+                    return Err(raise(
+                        "ValueError",
+                        "memoryview assignment: lvalue and rvalue have different structures",
+                    ));
+                }
+                buf[s..e].copy_from_slice(data);
+                Ok(())
+            })?;
+            // gh #439: the view's own snapshot (<buffer>) must reflect
+            // the write too — tobytes()/mv[i] read the view face, and
+            // CPython's view IS the live window.
+            return mv_write_snapshot(st, recv, byte_off, data);
+        }
+    }
+    // Snapshot buffer: clone-modify-write-back into the view's <buffer>.
+    mv_write_snapshot(st, recv, byte_off, data)
+}
+
+/// Write into the view's OWN <buffer> snapshot (the tobytes/mv[i] face).
+fn mv_write_snapshot(st: &MvState, recv: &Value, byte_off: i64, data: &[u8]) -> BResult {
+    let mut buf = (*st.data).clone();
+    let b0 = byte_off.clamp(0, buf.len() as i64) as usize;
+    let e0 = (byte_off + data.len() as i64).clamp(0, buf.len() as i64) as usize;
+    if e0 - b0 != data.len() {
+        return Err(raise(
+            "IndexError",
+            format!("index out of bounds on dimension {}", st.ndim.max(1)),
+        ));
+    }
+    buf[b0..e0].copy_from_slice(data);
+    if let Value::Obj(ob) = recv {
+        let _ = ob
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s("<buffer>"), Value::Bytes(Gc::new(buf)));
+    }
+    Ok(Value::None)
 }
 
 fn is_slice(v: &Value) -> bool {
