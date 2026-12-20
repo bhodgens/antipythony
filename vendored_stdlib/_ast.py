@@ -11,9 +11,12 @@ isinstance, _fields, and ast.walk behave like upstream.
 
 class AST:
     _fields = ()
-    # CPython: position attributes every AST node reports (fix_missing_locations
-    # probes `'lineno' in node._attributes`; s023).
-    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
+    # gh #504: position attributes are per-FAMILY in CPython (probed 3.14.7:
+    # stmt/expr/excepthandler/arg/keyword/alias/type_param carry the four;
+    # mod/Expression/type_ignore/match_case/comprehension/withitem answer
+    # ()). The old base-class blanket made dump(include_attributes=True)
+    # append Module-level attrs the oracle never prints.
+    _attributes = ()
     # W114: list-typed fields per the CPython ASDL grammar (Parser/Python.asdl,
     # `field*` = zero-or-more = Python list). ast.dump omits empty-list fields
     # when annotate_fields is off; the bridge leaves them as [] (no None class
@@ -103,14 +106,48 @@ class AST:
         for name in getattr(type(self), "_optional_fields", ()):
             if not hasattr(self, name):
                 setattr(self, name, None)
+        # gh #504: CPython's ctor defaults LIST-typed (ASDL `field*`) fields
+        # to [] even when required (probed 3.14.7: ast.Assign() reads
+        # .targets == [] while .value stays missing); scalar required fields
+        # stay missing (AttributeError at use).
+        _ftypes = getattr(type(self), "_field_types", {})
+        for name in getattr(type(self), "_fields", ()):
+            if name in kwargs or hasattr(self, name):
+                continue
+            if _ftypes.get(name) is list or getattr(
+                _ftypes.get(name), "__origin__", None
+            ) is list:
+                setattr(self, name, [])
+        # gh #504: CPython's _ast.c auto-defaults a missing expr_context
+        # field to Load() at construction (probed 3.14.7: ast.Name(id='x')
+        # reads .ctx == Load(), DeprecationWarning notwithstanding; same
+        # for List/Tuple elts' ctx and Attribute.value's ctx). Without
+        # this, every constructor-built Name/List/Tuple/Attribute Node
+        # walks (iter_fields/dump/unparse/NodeTransformer) diverged from
+        # the oracle by the missing ('ctx', Load()) row.
+        if isinstance(self, expr) and not hasattr(self, "ctx"):
+            for name in getattr(type(self), "_fields", ()):
+                if name == "ctx":
+                    self.ctx = Load()
+                    break
 
     def __repr__(self):
+        # gh #504: CPython's node repr RAISES AttributeError when a required
+        # (non-optional) field is missing (probed 3.14.7: repr(ast.Name())
+        # -> "'Name' object has no attribute 'id'"). The old skip-missing
+        # loop rendered partial reprs (Name(ctx=Load())) where the oracle
+        # raises. Optional fields keep the skip (CPython renders
+        # Constant(value=1) without kind=None).
         parts = []
+        optional = set(getattr(type(self), "_optional_fields", ()))
         for name in type(self)._fields:
             try:
-                parts.append("%s=%r" % (name, getattr(self, name)))
+                value = getattr(self, name)
             except AttributeError:
-                pass
+                if name not in optional:
+                    raise
+                continue
+            parts.append("%s=%r" % (name, value))
         return "%s(%s)" % (type(self).__name__, ", ".join(parts))
 
 
@@ -140,7 +177,7 @@ class FunctionType(mod):
 
 
 class stmt(AST):
-    pass
+    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
 
 
 class FunctionDef(stmt):
@@ -303,7 +340,7 @@ class Continue(stmt):
 
 
 class expr(AST):
-    pass
+    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
 
 
 class BoolOp(expr):
@@ -575,7 +612,7 @@ class NotIn(cmpop):
 
 
 class excepthandler(AST):
-    pass
+    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
 
 
 class ExceptHandler(excepthandler):
@@ -601,6 +638,7 @@ class arguments(AST):
 
 
 class arg(AST):
+    _attributes = _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
     # W114: optional (ASDL `?`) fields; None values are
     # omitted by ast.dump without field-name annotation.
     _optional_fields = ("annotation", "type_comment", )
@@ -608,6 +646,7 @@ class arg(AST):
 
 
 class keyword(AST):
+    _attributes = _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
     # W114: optional (ASDL `?`) fields; None values are
     # omitted by ast.dump without field-name annotation.
     _optional_fields = ("arg", )
@@ -615,6 +654,7 @@ class keyword(AST):
 
 
 class alias(AST):
+    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
     # W114: optional (ASDL `?`) fields; None values are
     # omitted by ast.dump without field-name annotation.
     _optional_fields = ("asname", )
@@ -678,6 +718,7 @@ class MatchOr(pattern):
 
 
 class TypeVar(AST):
+    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
     # W114: optional (ASDL `?`) fields; None values are
     # omitted by ast.dump without field-name annotation.
     _optional_fields = ("bound", "default_value", )
@@ -685,6 +726,7 @@ class TypeVar(AST):
 
 
 class ParamSpec(AST):
+    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
     # W114: optional (ASDL `?`) fields; None values are
     # omitted by ast.dump without field-name annotation.
     _optional_fields = ("default_value", )
@@ -692,6 +734,7 @@ class ParamSpec(AST):
 
 
 class TypeVarTuple(AST):
+    _attributes = ("lineno", "col_offset", "end_lineno", "end_col_offset")
     # W114: optional (ASDL `?`) fields; None values are
     # omitted by ast.dump without field-name annotation.
     _optional_fields = ("default_value", )

@@ -11172,7 +11172,18 @@ pub fn call_builtin(
                         ),
                     ));
                 }
-                return Err(raise("SyntaxError", e.message.to_string()));
+                // gh #504: CPython 3.14 hard syntax errors word as
+                // `invalid syntax (filename, line N)` (probed both faces:
+                // `def f(:` and bare walrus in eval mode). The ruff-backed
+                // diagnostics carry their own wording families ("Expected a
+                // parameter...", "Expected a statement"); every one of them
+                // is a HARD error class CPython reports with the same
+                // invalid-syntax text, so normalize at this boundary — the
+                // position rows (caret column) stay ruff's.
+                return Err(raise(
+                    "SyntaxError",
+                    format!("invalid syntax ({}, line {})", filename, e.line),
+                ));
             }
             if flags & 0x400 != 0 {
                 // s023: mode='eval' wraps in an Expression node (CPython

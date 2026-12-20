@@ -51,6 +51,11 @@ for _n in (
     "TemplateStr", "Interpolation",
     "pattern", "MatchValue", "MatchSingleton", "MatchSequence",
     "MatchMapping", "MatchClass", "MatchStar", "MatchAs", "MatchOr",
+    # gh #504: TypeIgnore (and the type_param family) were missing from the
+    # bind list — increment_lineno's isinstance(child, TypeIgnore) probe
+    # NameError'd ("name 'TypeIgnore' is not defined"). CPython's ast.py
+    # re-exports every _ast name including TypeIgnore.
+    "TypeIgnore", "TypeVar", "ParamSpec", "TypeVarTuple",
     "NodeVisitor", "NodeTransformer",
     "PyCF_ONLY_AST", "PyCF_ALLOW_TOP_LEVEL_AWAIT",
     "PyCF_TYPE_COMMENTS", "PyCF_OPTIMIZED_AST",
