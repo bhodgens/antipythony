@@ -21797,6 +21797,18 @@ fn class_protocol_builtin(
         }
         "hash" if is_user_instance => Some(
             match crate::classes::special_lookup(interp, subject.unwrap(), "__hash__") {
+                // gh #569 (hash wording): a class whose __hash__ is None
+                // (explicit `__hash__ = None`, or the type.__new__ seed when
+                // __eq__ is defined without __hash__) is UNHASHABLE —
+                // CPython raises "TypeError: unhashable type: 'X'" instead
+                // of identity-hashing or "'NoneType' object is not callable".
+                Some((Value::None, _)) => Err(raise(
+                    "TypeError",
+                    format!(
+                        "unhashable type: '{}'",
+                        crate::classes::display_type_name(subject.unwrap())
+                    ),
+                )),
                 Some((f, owner)) if owner.name == "object" || owner.name == "Enum" => {
                     // W111: inherited hash (object/Enum.__hash__) on an
                     // int-derived instance (IntEnum members) hashes by the

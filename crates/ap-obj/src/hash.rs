@@ -184,6 +184,47 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                 if std::env::var_os("APX_HASHDBG").is_some() {
                     eprintln!("[HASHDBG] py_hash user-instance {}", o.name);
                 }
+                // gh #569 (hash wording): a class whose __hash__ is None
+                // (explicit `__hash__ = None`, or the type.__new__ seed when
+                // __eq__ is defined without __hash__) is UNHASHABLE —
+                // set.add/dict-key go straight through py_hash (no interp
+                // class-protocol hop), so the None face must be honored
+                // HERE or unhashable instances identity-hashed.
+                {
+                    let cr = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let tr = o
+                        .type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade());
+                    let hash_none = cr
+                        .as_ref()
+                        .map(|t| {
+                            matches!(
+                                t.dict
+                                    .get(&crate::Value::Str(crate::PyString::new("__hash__"))),
+                                Some(crate::Value::None)
+                            )
+                        })
+                        .or_else(|| {
+                            tr.map(|t| {
+                                matches!(
+                                    t.dict
+                                        .get(&crate::Value::Str(crate::PyString::new("__hash__"))),
+                                    Some(crate::Value::None)
+                                )
+                            })
+                        })
+                        .unwrap_or(false);
+                    if hash_none {
+                        return Err(PyException::unhashable(&o.name));
+                    }
+                }
                 // Issue #172: clone the attrs dict HANDLE under the attrs
                 // guard, release it, THEN probe. The generic `.get()` can
                 // guard-release-replay its probe, whose values_eq payload
