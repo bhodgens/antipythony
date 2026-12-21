@@ -22,6 +22,13 @@ use std::time::{Duration, Instant};
 
 const LOCK_PATH: &str = "aprun_gate_global.lock";
 
+/// Suite-wide serialization gate: five tests flock ONE shared lock file and
+/// race gate_free()->flock windows; libtest's default parallel pins hit the
+/// TOCTOU on linux CI ("gate was free but flock failed" — the sibling test
+/// took the lock between the check and the flock). macOS timing masked it.
+/// One gate test at a time; the child re-exec path (--exact) is unaffected.
+static SERIAL_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn lock_path() -> std::path::PathBuf {
     std::env::temp_dir().join(LOCK_PATH)
 }
@@ -131,6 +138,7 @@ fn gate_child_hold_then_die() {
 
 #[test]
 fn gate_holder_record_follows_the_lock() {
+    let _serial = SERIAL_GATE.lock().unwrap_or_else(|e| e.into_inner());
     // Skip when a live external suite holds the gate (never contend).
     if !gate_free() {
         eprintln!("SKIP: interpreter gate currently held by a live suite");
@@ -215,6 +223,7 @@ fn gate_holder_record_follows_the_lock() {
 
 #[test]
 fn gate_live_holder_is_never_falsely_stale() {
+    let _serial = SERIAL_GATE.lock().unwrap_or_else(|e| e.into_inner());
     // Acceptance item 2 (no false takeover): a LIVE holder must present a
     // matching start time — the property that keeps the waiter waiting
     // (for a CPU-busy proptest holder) instead of stealing the lock.
