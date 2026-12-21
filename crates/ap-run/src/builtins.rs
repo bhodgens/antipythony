@@ -12324,5 +12324,19 @@ fn builtin_type_new(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     if let Some(m) = class_of_value(&interp, &args[0]) {
         *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) = Some(m);
     }
+    // gh #569 (enum functional API): CPython's type.__new__ dispatches
+    // __set_name__ on every descriptor in the namespace as the FINAL step
+    // of class creation. The class-statement path (exec_class_def) and the
+    // dynamic_type route both call run_set_name_hooks, but THIS route — a
+    // user metaclass __new__'s super().__new__, i.e. exactly what vendored
+    // enum.py's EnumType.__new__ reaches — never did, so _proto_member
+    // instances stayed proto (members never converted, _member_map_ empty,
+    // functional Enum('Color', ...) produced an unusable class).
+    {
+        let interp_rc = crate::builtins_modules::current_interp()
+            .ok_or_else(|| raise("SystemError", "no interpreter for type.__new__"))?;
+        let class_v = ap_obj::classes::make_class_value(t.clone());
+        crate::classes::run_set_name_hooks_pub(&interp_rc, &class_v, &t)?;
+    }
     Ok(ap_obj::classes::make_class_value(t))
 }

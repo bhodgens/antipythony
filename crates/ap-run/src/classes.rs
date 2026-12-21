@@ -3437,6 +3437,25 @@ fn run_set_name_hooks(
     cls: &Value,
     t: &Arc<TypeRef>,
 ) -> Result<(), Flow> {
+    run_set_name_hooks_impl(interp, cls, t)
+}
+
+/// Public seam for builtin_type_new (gh #569): a user metaclass __new__'s
+/// super().__new__ lands in builtins.rs, which has no other path to the
+/// class-statement hook dispatch.
+pub fn run_set_name_hooks_pub(
+    interp: &Arc<Interpreter>,
+    cls: &Value,
+    t: &Arc<TypeRef>,
+) -> Result<(), Flow> {
+    run_set_name_hooks_impl(interp, cls, t)
+}
+
+fn run_set_name_hooks_impl(
+    interp: &Arc<Interpreter>,
+    cls: &Value,
+    t: &Arc<TypeRef>,
+) -> Result<(), Flow> {
     for (k, v) in t.dict.items() {
         let name = match &k {
             Value::Str(s) => s.as_str().to_string(),
