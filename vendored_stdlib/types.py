@@ -170,6 +170,15 @@ def new_class(name, bases=(), kwds=None, exec_body=None):
         exec_body(ns)
     if resolved_bases is not bases:
         ns['__orig_bases__'] = bases
+    # gh #569 deviation: CPython's type.__new__ seeds __module__ from the
+    # CALLER frame's globals __name__ — the types.new_class frame itself,
+    # so dynamically created classes report '__module__ == "types"'. Our
+    # runtime's dynamic type() route seeds from the def-site/defining
+    # globals instead (the gh #501 frame-provenance seam doesn't exist).
+    # This vendored new_class IS the CPython caller frame — its def-site
+    # module is literally "types" — so seed that face directly.
+    if '__module__' not in ns:
+        ns['__module__'] = 'types'
     return meta(name, resolved_bases, ns, **kwds)
 
 def resolve_bases(bases):
