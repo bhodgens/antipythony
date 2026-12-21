@@ -1283,15 +1283,55 @@ impl Parser {
                 'x' => F_VERBOSE,
                 'a' => F_ASCII,
                 '-' => {
-                    // negation part
+                    // negation part. gh #573: turning flags OFF cannot be a
+                    // GLOBAL group in CPython - it forces the scoped form, so
+                    // ')' (or EOF) after at least one deleted flag is
+                    // "missing :", not "missing flag"; with zero deleted
+                    // flags it stays "missing flag".
+                    let mut del_count = 0usize;
                     loop {
-                        let d = self.bump().ok_or_else(|| self.err("missing flag", 0))?;
+                        let d = match self.bump() {
+                            Some(d) => d,
+                            None => {
+                                return Err(if del_count > 0 {
+                                    self.err("missing :", 0)
+                                } else {
+                                    self.err("missing flag", 0)
+                                })
+                            }
+                        };
+                        if pc(d) == ')' {
+                            return Err(if del_count > 0 {
+                                self.err("missing :", 1)
+                            } else {
+                                self.err("missing flag", 1)
+                            });
+                        }
                         match pc(d) {
-                            ':' => break,
-                            'i' => del |= F_IGNORECASE,
-                            'm' => del |= F_MULTILINE,
-                            's' => del |= F_DOTALL,
-                            'x' => del |= F_VERBOSE,
+                            ':' => {
+                                // gh #573: '(?i-:y)' - the ':' after a bare '-'
+                                // is "missing flag", not a valid empty del set.
+                                if del_count == 0 {
+                                    return Err(self.err("missing flag", 1));
+                                }
+                                break;
+                            }
+                            'i' => {
+                                del |= F_IGNORECASE;
+                                del_count += 1;
+                            }
+                            'm' => {
+                                del |= F_MULTILINE;
+                                del_count += 1;
+                            }
+                            's' => {
+                                del |= F_DOTALL;
+                                del_count += 1;
+                            }
+                            'x' => {
+                                del |= F_VERBOSE;
+                                del_count += 1;
+                            }
                             'a' | 'u' | 'L' => {
                                 // gh #546: CPython raises at the DELIMITER
                                 // (the ')' or ':' that ends the flag group),
