@@ -215,6 +215,30 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                 if let Some(crate::Value::Str(s)) = str_payload {
                     return Ok(s.py_hash());
                 }
+                // gh #537: bytearray-DERIVED instances are UNHASHABLE
+                // (CPython: bytearray.__hash__ is None, inherited through
+                // the MRO — hash(BA(b'a')) raises "unhashable type: 'BA'"
+                // with the subclass name). Sits BEFORE the bytes-payload
+                // arm (the payload probe alone would hash it).
+                if attrs.get(&crate::Value::Str(crate::PyString::new("__ap_bytes__"))).is_some() {
+                    let ba_derived = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| t.mro.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|m| m.name == "bytearray"))
+                        .unwrap_or(false);
+                    if ba_derived {
+                        let tname = o
+                            .class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_else(|| "bytearray".to_string());
+                        return Err(PyException::unhashable(&tname));
+                    }
+                }
                 // gh #249: bytes-derived instances hash as their bytes
                 // payload (CPython: bytes.__hash__ of the C layout) —
                 // B(b'k') is a dict key equal to b'k'.

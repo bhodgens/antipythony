@@ -2578,10 +2578,48 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                 // W110 (T2): int subclasses (enum.IntEnum(int, Enum)) need
                 // the builtin-ctor fallback — MyInt(1) builds from args.
                 "tuple" | "list" | "dict" | "set" | "str" | "property" | "int"
+                    // gh #537: the bytes-family stratum joins the
+                    // builtin-ctor fallback (BA(b'abc') etc).
+                    | "bytes" | "bytearray" | "float"
             ) {
                 let _ = t.dict.set(
                     Value::Str(PyString::new("__ap_builtin_base__")),
                     Value::Str(PyString::new(o.name.clone())),
+                );
+            }
+            // gh #537: the synthesized bytearray base seeds the MUTABLE
+            // surface as bound markers ("bytearray.append" etc — receiver
+            // rides args[0] in call_bytearray_method) so subclass instances
+            // carry append/extend/__setitem__ (CPython: the base's C
+            // methods resolve through the MRO).
+            if o.name == "bytearray" {
+                for m in [
+                    "append",
+                    "extend",
+                    "insert",
+                    "pop",
+                    "remove",
+                    "clear",
+                    "reverse",
+                    "copy",
+                    "count",
+                    "index",
+                    "find",
+                    "__setitem__",
+                    "__delitem__",
+                ] {
+                    let _ = t.dict.set(
+                        Value::Str(PyString::new(m)),
+                        crate::builtins_modules::marker(&format!("bytearray.{m}")),
+                    );
+                }
+                // gh #537: super().__init__(v) inside a subclass's user
+                // __init__ must reach the virtual INIT marker (the store
+                // face — see the __object_virtual_ call arm in builtins.rs)
+                // so the buffer arrives AFTER the empty __new__ alloc.
+                let _ = t.dict.set(
+                    Value::Str(PyString::new("__init__")),
+                    object_virtual_marker_cached("__object_virtual___init____"),
                 );
             }
             // gh #497 (T4 final wall): `class WorkerThread(threading.Thread)`
@@ -5451,7 +5489,13 @@ fn instance_attr(
                             // bind to the instance so call_threading_bound
                             // receives the receiver (the unwrap routes to the
                             // parked native Opaque state).
-                            || mo.name.starts_with("__ap_threading__."))
+                            || mo.name.starts_with("__ap_threading__.")
+                                // gh #537: the seeded bytearray-subclass
+                                // surface markers ("bytearray.append|extend|
+                                // ...") bind to the instance — the engine
+                                // receives the receiver at args[0] (the same
+                                // convention as the deque/array markers).
+                                || mo.name.starts_with("bytearray."))
                     // __ap_threading__.ThreadInit stays RAW: its args
                     // carry self positionally from the super() scan (the
                     // seeded base-dict __init__ is reached through
@@ -8212,7 +8256,12 @@ pub fn instantiate(
     };
     let init_lookup = t
         .lookup_with_owner("__init__")
-        .filter(|(v, _)| !matches!(v, Value::None));
+        .filter(|(v, _)| !matches!(v, Value::None))
+        // gh #537: the synthesized bytearray base seeds the virtual INIT
+        // marker (the super().__init__(v) store face) — that is NOT a user
+        // override; treat it as absent so the no-override fast path (which
+        // parks the ctor payload at __new__ time) still engages.
+        .filter(|(v, _)| !matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::BuiltinFn && vo.name == "__object_virtual___init____"));
     let init_f = init_lookup.as_ref().map(|(v, _)| v.clone());
     // T2: a python __init__ on a native-stream subclass (CaptureIO
     // (io.TextIOWrapper)) supplies the buffer via super().__init__(buf)
@@ -8677,9 +8726,17 @@ pub fn instantiate(
             || !kwargs.is_empty()
             // gh #249: B() with NO args still builds the empty bytes
             // payload (CPython: bytes() == b'').
+            // gh #537: same zero-arg ctor face for the whole bytes-family
+            // stratum — S() == '' (str payload), BA() == bytearray(b''),
+            // I() == 0 (int payload) — CPython's tp_new zero-arg defaults.
             || (args.is_empty()
                 && kwargs.is_empty()
-                && t.mro.lock().unwrap().iter().any(|m| m.name == "bytes")))
+                && t.mro.lock().unwrap().iter().any(|m| {
+                    matches!(
+                        m.name.as_str(),
+                        "bytes" | "bytearray" | "str" | "int" | "float"
+                    )
+                })))
     {
         let builtin: Option<String> = t
             .dict
@@ -8703,6 +8760,7 @@ pub fn instantiate(
                     "int",
                     "float",
                     "bytes",
+                    "bytearray",
                     "frozenset",
                 ];
                 t.mro.lock().unwrap().iter().find_map(|m| {
@@ -8736,7 +8794,22 @@ pub fn instantiate(
             let payload = match args_eff.as_slice() {
                 // gh #249: bytes() with NO args is the empty buffer
                 // (CPython: B() == b'').
-                [] if builtin == "bytes" => Some(Value::Bytes(Gc::new(Vec::new()))),
+                // gh #537: the zero-arg defaults for the rest of the family
+                // (S() == '', BA() == bytearray(b''), I() == 0, F() == 0.0).
+                [] if builtin == "bytes" && kwargs.is_empty() => {
+                    Some(Value::Bytes(Gc::new(Vec::new())))
+                }
+                // gh #537: BA() with NO args still builds the empty buffer
+                // as a REAL instance of BA (the base-Opaque fallthrough
+                // would return a plain bytearray, losing type(BA()) == BA).
+                [] if builtin == "bytearray" && kwargs.is_empty() => {
+                    Some(Value::Bytes(Gc::new(Vec::new())))
+                }
+                [] if builtin == "str" && kwargs.is_empty() => Some(Value::Str(PyString::new(""))),
+                [] if builtin == "int" && kwargs.is_empty() => {
+                    Some(Value::Int(ap_obj::Int::from_i64(0)))
+                }
+                [] if builtin == "float" && kwargs.is_empty() => Some(Value::Float(0.0)),
                 [one] => Some(one.clone()),
                 [a, b, c, d, e] if !kwargs.iter().any(|_| true) => {
                     Some(Value::Tuple(Gc::new(Tuple(vec![
@@ -8805,6 +8878,19 @@ pub fn instantiate(
                         std::slice::from_ref(&p),
                         &[],
                     )?),
+                    // gh #537: bytearray subclasses construct like CPython
+                    // bytearray(...) — BA() empty, BA(3) zero-fill,
+                    // BA([1,2]) ints, BA('abc', 'utf-8') decode, BA(None)
+                    // TypeError. The base ctor's error cases PROPAGATE (the
+                    // wording is the BASE ctor's — CPython names the
+                    // builtins type in subclass ctor errors too), and the
+                    // built value parks as the bytes-model payload below.
+                    "bytearray" => Some(crate::builtins::call_builtin(
+                        interp,
+                        "bytearray",
+                        std::slice::from_ref(&p),
+                        &[],
+                    )?),
                     // property(fget): the fget rides the descriptor.
                     "property" => {
                         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "property");
@@ -8813,6 +8899,15 @@ pub fn instantiate(
                         *o.self_value.lock().unwrap_or_else(|p| p.into_inner()) = Some(p.clone());
                         Some(Value::Obj(o))
                     }
+                    // gh #537: float subclasses construct from the value arg
+                    // like CPython float(x) (F(2.5) == 2.5, F() == 0.0).
+                    "float" => crate::builtins::call_builtin(
+                        interp,
+                        "float",
+                        std::slice::from_ref(&p),
+                        &[],
+                    )
+                    .ok(),
                     _ => None,
                 };
                 if let Some(v) = built {
@@ -8886,6 +8981,44 @@ pub fn instantiate(
                             .unwrap_or_else(|p| p.into_inner())
                             .set(Value::Str(PyString::new("__ap_bytes__")), v.clone());
                     }
+                    // gh #537: bytearray-derived instances park the buffer
+                    // under __ap_bytes__ as the RAW bytes (the bytes-model
+                    // payload the len/eq/iter/repr faces read — CPython: the
+                    // instance IS a bytearray, whose buffer view is plain
+                    // bytes). The class face rides __ap_class_name__ so the
+                    // repr spells bytearray(b'..') (the __ap_bytes__ repr arm
+                    // alone would render the bare b'..' bytes spelling).
+                    if builtin == "bytearray" {
+                        let data: Option<Value> = match &v {
+                            Value::Obj(bo)
+                                if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "bytearray" =>
+                            {
+                                bo.attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("<data>")))
+                                    .map(|d| d.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(Value::Bytes(d)) = data {
+                            let mut repr = t.name.clone();
+                            repr.push('(');
+                            repr.push_str(&ap_obj::str_repr::bytes_repr(&d));
+                            repr.push(')');
+                            {
+                                let mut rt = io.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                if rt.is_none() {
+                                    *rt = Some(repr);
+                                }
+                            }
+                            let _ = io
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .set(Value::Str(PyString::new("__ap_bytes__")), Value::Bytes(d));
+                        }
+                    }
                     let _ = io
                         .attrs
                         .lock()
@@ -8893,6 +9026,74 @@ pub fn instantiate(
                         .set(Value::Str(PyString::new("__ap_tuple_payload__")), v);
                     return Ok(Value::Obj(io));
                 }
+            }
+            // gh #537: multi-arg shapes (BA('abc', 'utf-8'), I('ff', 16),
+            // S(b'ab', 'utf-8')) don't fit the single-payload molds above —
+            // fall through to the BASE builtin ctor with the FULL args and
+            // kwargs so the accepted-arity behavior is oracle-exact. The
+            // ctor's own errors PROPAGATE with the base's wording (CPython
+            // names the builtins type in subclass ctor errors: BA(5, 6) ->
+            // "bytearray() argument 'encoding' must be str, not int").
+            if matches!(
+                builtin.as_str(),
+                "bytes" | "bytearray" | "int" | "str" | "float"
+            ) {
+                let mut cargs: Vec<Value> = args.to_vec();
+                if let [a, rest @ ..] = cargs.as_slice() {
+                    // int(cls, value): drop a leading class-valued arg (the
+                    // W110 shape) so int(C, 'ff', 16) builds from ('ff', 16).
+                    if rest.len() == 2
+                        && matches!(a, Value::Obj(ao) if ao.kind == ap_obj::ObjKind::UserClass)
+                        && builtin == "int"
+                    {
+                        cargs = rest.to_vec();
+                    }
+                }
+                let base = crate::builtins::call_builtin(interp, &builtin, &cargs, kwargs)?;
+                // gh #537: bytearray subclasses must get a REAL instance of
+                // the SUBCLASS (type(BA('abc','utf-8')) == BA) — wrap the
+                // base-shaped value into the UserInstance + payload model
+                // (buffer under __ap_bytes__, repr spelled with the
+                // subclass name), the same shape the single-arg molds
+                // produce above.
+                if builtin == "bytearray" {
+                    if let Value::Obj(bo) = &base {
+                        if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "bytearray" {
+                            let data = bo
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("<data>")))
+                                .map(|d| d.clone());
+                            if let Some(Value::Bytes(d)) = data {
+                                let io = ap_obj::PyObject::new(
+                                    ap_obj::ObjKind::UserInstance,
+                                    t.name.clone(),
+                                );
+                                *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(std::sync::Arc::downgrade(t));
+                                *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(t.clone());
+                                let mut repr = t.name.clone();
+                                repr.push('(');
+                                repr.push_str(&ap_obj::str_repr::bytes_repr(&d));
+                                repr.push(')');
+                                *io.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(repr);
+                                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    Value::Str(PyString::new("__ap_bytes__")),
+                                    Value::Bytes(d),
+                                );
+                                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    Value::Str(PyString::new("__ap_tuple_payload__")),
+                                    base.clone(),
+                                );
+                                return Ok(Value::Obj(io));
+                            }
+                        }
+                    }
+                }
+                return Ok(base);
             }
             return Err(raise(
                 "TypeError",
@@ -8956,8 +9157,17 @@ pub fn instantiate(
         // B2/F1 str shim parks __ap_str__; park __ap_bytes__ here when the
         // super().__new__ re-entry left the payload unparked.
         if let Value::Obj(io) = &obj {
+            // gh #537: the bytearray twin of the bytes shim — the mro check
+            // accepts either base and bytearray-derived instances get the
+            // subclass-spelled repr_text too.
+            let bytes_family = t
+                .mro
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "bytes" || m.name == "bytearray");
             if io.kind == ap_obj::ObjKind::UserInstance
-                && t.mro.lock().unwrap().iter().any(|m| m.name == "bytes")
+                && bytes_family
                 && io
                     .attrs
                     .lock()
@@ -8973,6 +9183,16 @@ pub fn instantiate(
                     _ => None,
                 };
                 if let Some(data) = data {
+                    let is_ba = t.mro.lock().unwrap().iter().any(|m| m.name == "bytearray");
+                    if is_ba {
+                        if let Value::Bytes(d) = &data {
+                            let mut repr = t.name.clone();
+                            repr.push('(');
+                            repr.push_str(&ap_obj::str_repr::bytes_repr(d));
+                            repr.push(')');
+                            *io.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(repr);
+                        }
+                    }
                     let _ = io
                         .attrs
                         .lock()
@@ -8995,6 +9215,119 @@ pub fn instantiate(
                 // extra pop here removed the ENCLOSING frame's context
                 // (EnumType.__new__'s super() died after a nested
                 // EnumDict(...) instantiation).
+                let r = qualify_newinit_error(r, "__init__", &t.name)?;
+                check_init_return(&r, inf)?;
+            }
+        }
+        return Ok(obj);
+    }
+    // gh #537: a bytes/bytearray/int/str SUBCLASS WITH a user __init__
+    // override (no user __new__) still gets the BASE __new__'s allocation +
+    // payload (CPython: BA2(b'zz') stores the buffer then runs BA2.__init__
+    // on it). Build the base-shaped instance first (the same ctor faces the
+    // no-override fast path above routes through), then run the user
+    // __init__ on it below (init_f falls through to the shared arm).
+    if new_f.is_none()
+        && init_f.is_some()
+        && t.mro.lock().unwrap().iter().any(|m| {
+            matches!(
+                m.name.as_str(),
+                "bytes" | "bytearray" | "int" | "str" | "float"
+            )
+        })
+    {
+        let base_name = if t.mro.lock().unwrap().iter().any(|m| m.name == "bytearray") {
+            "bytearray"
+        } else if t.mro.lock().unwrap().iter().any(|m| m.name == "bytes") {
+            "bytes"
+        } else if t.mro.lock().unwrap().iter().any(|m| m.name == "int") {
+            "int"
+        } else if t.mro.lock().unwrap().iter().any(|m| m.name == "float") {
+            "float"
+        } else {
+            "str"
+        };
+        // gh #537: build the base-shaped value WITH the ctor args (the
+        // buffer parks on the instance even when the user __init__ is a
+        // no-op — the common vendored pattern `BA2(b'zz')` with an
+        // __init__ that only stashes attrs stays usable). int keeps its
+        // args too (the numeric payload rides __new__).
+        let base_built = crate::builtins::call_builtin(interp, base_name, args, &[])?;
+        // Wrap the base-shaped value into a UserInstance of THE SUBCLASS
+        // (type(BAI(b'zz')) == BAI) carrying the base payload, then run the
+        // user __init__ on it (CPython: BA2.__init__ receives the allocated
+        // instance; super().__init__(v) re-enters the base init face).
+        let obj = {
+            let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
+            *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                Some(std::sync::Arc::downgrade(t));
+            *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+            match &base_built {
+                Value::Int(n) => {
+                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__ap_int__")),
+                        Value::Int(n.clone()),
+                    );
+                }
+                // gh #537: bytearray(b'zz') builds the Opaque bytearray —
+                // extract its <data> buffer for the __ap_bytes__ payload
+                // (the bytes-model face the repr/len/eq arms read).
+                Value::Obj(bo) if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "bytearray" => {
+                    let data = bo
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<data>")))
+                        .map(|d| d.clone());
+                    if let Some(Value::Bytes(d)) = data {
+                        let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                            Value::Str(PyString::new("__ap_bytes__")),
+                            Value::Bytes(d.clone()),
+                        );
+                        let mut repr = t.name.clone();
+                        repr.push('(');
+                        repr.push_str(&ap_obj::str_repr::bytes_repr(&d));
+                        repr.push(')');
+                        *io.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(repr);
+                    }
+                }
+                Value::Bytes(d) => {
+                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__ap_bytes__")),
+                        Value::Bytes(d.clone()),
+                    );
+                    if base_name == "bytearray" {
+                        let mut repr = t.name.clone();
+                        repr.push('(');
+                        repr.push_str(&ap_obj::str_repr::bytes_repr(d));
+                        repr.push(')');
+                        *io.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(repr);
+                    }
+                }
+                Value::Str(s) => {
+                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__ap_str__")),
+                        Value::Str(s.clone()),
+                    );
+                }
+                _ => {}
+            }
+            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                Value::Str(PyString::new("__ap_tuple_payload__")),
+                base_built.clone(),
+            );
+            Value::Obj(io)
+        };
+        if let Some(inf) = &init_f {
+            if is_user_function(inf) {
+                let mut a = vec![obj.clone()];
+                a.extend_from_slice(args);
+                let init_start = init_lookup
+                    .as_ref()
+                    .map(|(_, o)| o.clone())
+                    .unwrap_or_else(|| t.clone());
+                interp.set_pending_super(((init_start, obj.clone(), false)));
+                let r = call_value(interp, &module_frame(interp), inf, &a, kwargs);
                 let r = qualify_newinit_error(r, "__init__", &t.name)?;
                 check_init_return(&r, inf)?;
             }

@@ -10585,6 +10585,9 @@ where
 }
 
 /// Read the buffer of a bytearray object (Err for non-bytearrays).
+/// gh #537: a bytes-family SUBCLASS instance (UserInstance carrying the
+/// __ap_bytes__ payload) reads through the payload — the mutable surface
+/// markers dispatch with the derived instance as receiver.
 pub fn bytearray_state(v: &Value) -> Result<Vec<u8>, Flow> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
@@ -10596,6 +10599,20 @@ pub fn bytearray_state(v: &Value) -> Result<Vec<u8>, Flow> {
             {
                 Some(Value::Bytes(b)) => Ok(b.as_ref().clone()),
                 _ => Err(raise("SystemError", "bytearray without buffer")),
+            }
+        }
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                Some(Value::Bytes(b)) => Ok(b.as_ref().clone()),
+                _ => Err(raise(
+                    "TypeError",
+                    format!("expected bytearray, not {}", v.type_name()),
+                )),
             }
         }
         other => Err(raise(
@@ -10616,6 +10633,61 @@ pub fn bytearray_mutate<F>(v: &Value, f: F) -> Result<(), Flow>
 where
     F: FnOnce(&mut Vec<u8>) -> Result<(), Flow>,
 {
+    // gh #537: subclass instances mutate through their __ap_bytes__
+    // payload (read, apply f, write back — the repr_text refresh rides the
+    // Opaque path only; the instance face re-renders from the payload).
+    if let Value::Obj(io) = v {
+        if io.kind == ap_obj::ObjKind::UserInstance {
+            let buf = io
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+                .and_then(|b| match b {
+                    Value::Bytes(b) => Some(b.clone()),
+                    _ => None,
+                });
+            let Some(mut b) = buf else {
+                return Err(raise(
+                    "TypeError",
+                    format!("expected bytearray, not {}", v.type_name()),
+                ));
+            };
+            match std::sync::Arc::get_mut(&mut b) {
+                Some(data) => f(data)?,
+                None => {
+                    let mut data = b.as_ref().clone();
+                    f(&mut data)?;
+                    b = Gc::new(data);
+                }
+            }
+            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                Value::Str(PyString::new("__ap_bytes__")),
+                Value::Bytes(b.clone()),
+            );
+            // Refresh the subclass-spelled repr from the mutated buffer —
+            // clone the parked text out FIRST (the guard must drop before
+            // the re-lock below; a Mutex is non-reentrant → self-deadlock).
+            let name = io
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|txt| txt.split('(').next().unwrap_or("bytearray").to_string());
+            if let Some(name) = name {
+                let mut repr = name;
+                repr.push('(');
+                repr.push_str(&ap_obj::str_repr::bytes_repr(&b));
+                repr.push(')');
+                *io.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(repr);
+            }
+            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                Value::Str(PyString::new("__ap_tuple_payload__")),
+                Value::Bytes(b),
+            );
+            return Ok(());
+        }
+    }
     let o = match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => o,
         other => {
@@ -10725,11 +10797,26 @@ fn call_bytearray_method(
             other => other,
         }));
     }
-    let recv = match args.first() {
-        Some(v) => v.clone(),
-        None => return None,
-    };
-    let rest = &args[1.min(args.len())..];
+    // gh #537: the receiver may arrive UNSHIFTED (a subclass instance's
+    // bound-marker read dispatched the raw fn with (arg...) only) — locate
+    // the bytearray-shaped receiver among the leading args: the first
+    // Opaque-bytearray OR UserInstance carrying __ap_bytes__ wins; anything
+    // before it rides as leading call args.
+    let recv_idx = args
+        .iter()
+        .position(|a| match a {
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => true,
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+                .is_some(),
+            _ => false,
+        })
+        .unwrap_or(0);
+    let recv = args.get(recv_idx).cloned().unwrap_or(Value::None);
+    let rest = &args[recv_idx + 1.min(args.len())..];
     let r: BResult = (|| -> BResult {
         // Read-only arms need the snapshot; mutation arms use
         // bytearray_mutate (D1: no full-buffer round trip per op).
