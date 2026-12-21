@@ -271,6 +271,24 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
         }
     };
     if let Some(why) = fence_violation {
+        // Drain whatever the killed child produced so CI logs show HOW FAR
+        // it got (a fork-starved runner shows a truncated-but-progressing
+        // stream; a true deadlock shows an empty one).
+        let partial = child.wait_with_output().ok();
+        if let Some(out) = partial {
+            eprintln!(
+                "fence-kill partial stdout ({} bytes): {}",
+                out.stdout.len(),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            eprintln!(
+                "fence-kill partial stderr ({} bytes): {}",
+                out.stderr.len(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            eprintln!("fence-kill: no partial output collected");
+        }
         panic!("fenced_output killed by fence: {why}");
     }
     child.wait_with_output().expect("collect fenced output")
