@@ -56,6 +56,11 @@ fn assert_differential(src: &str, tag: &str) {
         Some(py) => py,
         None => return,
     };
+    // Tier A/B pins are subprocess-fenced per attempt; on 2-core CI runners
+    // the parallel gh454/gh460 cc+oracle arms (now genuinely exercising since
+    // the EXT_SUFFIX fix) can starve a tier leg past the 240s default fence.
+    // Give the whole suite 600s of fence headroom for the duration.
+    std::env::set_var("AP_PROBE_TIMEOUT_SECS", "600");
     let dir = std::env::temp_dir().join(format!("ap_gh497_{}_{}", std::process::id(), tag));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let tmp = dir.join("case.py");
