@@ -185,6 +185,19 @@ for entry in $LEGS; do
       ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>&1 ) ; echo $? > "$rc_file"
     fi
     rc="$(cat "$rc_file")"
+    # FENCE-TIMEOUT DIAGNOSTIC (permanent): rc=124 means the $TMO fence killed
+    # the leg and the log would otherwise say nothing about WHERE it wedged.
+    # Re-run just that leg under strace for a short window and print the tail:
+    # zero cost for passing legs, and any future linux-only hang explains
+    # itself in the CI log (longgc/methodmem 2026-12-20 motivated this).
+    if [ "$rc" -eq 124 ] && command -v strace >/dev/null 2>&1; then
+      st="$DIR/.strace-$leg.txt"
+      ( cd "$DIR" && strace -f -tt -o "$st" timeout 20 "$BIN" run "$drv" >/dev/null 2>&1 ) || true
+      echo "    ---- $leg: fence timeout; last syscalls before the kill ----"
+      tail -30 "$st" 2>/dev/null | sed 's/^/    /'
+      echo "    ---- futex/clone activity: $(grep -c "futex\|clone" "$st" 2>/dev/null || echo 0) lines ----"
+      rm -f "$st"
+    fi
     if [ "$rc" -ne 0 ]; then
       status="FAIL(rc=$rc)"
       diff -u "$pin" "$got_file" | head -20 | sed 's/^/    /'
