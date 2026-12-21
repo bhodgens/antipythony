@@ -160,7 +160,12 @@ jobs:
         # an explicit informational pass alongside it).
         env:
           AP_FUZZ_STRICT: "1"
+          # gh #575 (TEMPORARY, revert after triage): the strict lane collects
+          # EVERY divergence instead of failing on the first, so one run names
+          # the whole platform-split set.
+          APX_REFUZZ_DUMP_ALL: "1"
         run: cargo test --workspace
+
       - name: ce-s1 driver battery (gh #453)
         # The tests/ce-s1 C-API regression legs (g1_vectorcall..weakdict) were
         # MANUAL-ONLY — zero workflow references, which is how the g10_tp_new
@@ -186,9 +191,6 @@ jobs:
           # their pins at 9ec87c50 (battery 33/0/0 first-hand) - every row is now
           # blocking. Unset to restore non-blocking triage mode.
           CE_S1_ENFORCE_ALL: "1"
-          # gh #575 (TEMPORARY, revert after triage): list EVERY re_fuzz
-          # divergence in one run instead of one per run.
-          APX_REFUZZ_DUMP_ALL: "1"
         run: |
           TDIR=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
           bash scripts/ce-s1-battery.sh "$TDIR/debug/antipythony"
