@@ -565,6 +565,8 @@ fn render_exc_section(
                     } else {
                         None
                     },
+                    &exc.class,
+                    &exc.py_str().unwrap_or_default(),
                 );
                 if let Some(band) = band {
                     out.push_str("    ");

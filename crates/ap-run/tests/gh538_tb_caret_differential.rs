@@ -118,11 +118,94 @@ const PROBES: &[(&str, &str)] = &[
     // ---- suppression shapes (full-line return/assign call => NO band) ----
     ("suppress_return", "def g(a):\n    return a\ndef f():\n    return g()\nf()\n"),
     ("suppress_assign", "def g(a):\n    return a\nx = g()\n"),
-    // ---- deferred-shape disclosures (single frame, NO band in AP) --------
-    // KeyError from a subscript: oracle bands `~^^^^^^`; AP doesn't (the
-    // byte-exact comparison pins the DIVERGENCE so the follow-up lane's
-    // flip is visible in-suite).
+    // ---- lane 2: BinOp bands (operator-anchored two-token shapes) --------
+    ("bin_plain", "x = 1 + None\n"),
+    ("bin_strcat", "x = \"a\" + None\n"),
+    ("bin_mul", "x = None * 2\n"),
+    ("bin_pow", "x = 1 ** None\n"),
+    ("bin_floordiv", "x = 1 // None\n"),
+    ("bin_shift", "x = 1 << None\n"),
+    ("bin_zerodiv", "x = 1 / 0\n"),
+    ("bin_lt", "x = {} < None\n"),
+    ("bin_chain_left", "x = None < 1 < 2\n"),
+    ("bin_chain_right", "x = 5 < None < 2\n"),
+    ("bin_in_call", "print(1 + None)\n"),
+    ("bin_in_if", "if 1 + None:\n    pass\n"),
+    ("bin_paren_left", "x = (1 + 2) * None\n"),
+    ("bin_nospace", "x = 1+None\n"),
+    ("bin_unary", "x = -None\n"),
+    ("bin_semicolon", "x = 1 + None ; y = 2\n"),
+    ("bin_str_op", "x = '+' + None\n"),
+    ("bin_comment", "x = 1 + None  # c\n"),
+    ("bin_func_body", "def f():\n    return 1 + None\nf()\n"),
+    ("bin_eq_rhs", "x = 1 == None + None\n"),
+    ("bin_chain_fail_first", "x = 1 + None + 3\n"),
+    ("bin_chain_fail_second", "x = 1 + 2 + None\n"),
+    ("bin_mul_chain", "x = 1 * 2 * None\n"),
+    ("bin_tight_fail", "x = 1 + 2 * None\n"),
+    ("bin_pow_chain", "x = 2 ** 3 ** None\n"),
+    // ---- lane 2: Subscript bands -----------------------------------------
+    ("sub_key_str", "d = {}\nd['k']\n"),
+    ("sub_key_int", "d = {}\nd[7]\n"),
+    ("sub_key_none", "d = {}\nd[None]\n"),
+    ("sub_key_tuple", "d = {}\nd[(1, 2)]\n"),
+    ("sub_key_quote", "d = {}\nd[\"it's\"]\n"),
+    ("sub_key_chain", "d = {'a': {}}\nd['a']['b']\n"),
+    ("sub_idx", "lst = [1,2,3]\nlst[3]\n"),
+    ("sub_idx_assign", "lst = [1,2,3]\nx = lst[3] + 1\n"),
+    ("sub_idx_assign_stmt", "lst = [1,2,3]\nlst[3] = 4\n"),
+    ("sub_idx_str", "lst = [1,2,3]\nlst['a']\n"),
+    ("sub_idx_none", "lst = [1,2,3]\nlst[None]\n"),
+    ("sub_slice", "lst = [1,2,3]\nlst['a':None]\n"),
+    ("sub_key_spaces", "d = {}\nx = d['k'] [ 'deep' ]\n"),
+    ("sub_tuple_oob", "x = (1, 2)[3]\n"),
+    ("sub_in_call", "d = {}\nprint(d['k'])\n"),
+    // ---- lane 2: Attribute-callee bands -----------------------------------
+    ("attr_call", "obj = 5\nobj.nope()\n"),
+    ("attr_bare_stmt", "obj = 5\nobj.nope\n"),
+    ("attr_assign", "obj = 5\nx = obj.nope + 1\n"),
+    ("attr_in_call", "obj = 5\nprint(obj.nope)\n"),
+    ("attr_chain_fail1", "obj = 5\nobj.nope.attr2\n"),
+    ("attr_paren", "obj = 5\n(obj.nope)\n"),
+    ("attr_in_func", "obj = 5\ndef f():\n    return obj.nope\nf()\n"),
+    ("attr_semicolon", "obj = 5\nobj.nope; obj.nope\n"),
+    // ---- lane 2: for/with statement bands ---------------------------------
+    ("for_int", "for x in 5:\n    pass\n"),
+    ("for_none", "for x in None:\n    pass\n"),
+    ("for_float", "for x in 1.5:\n    pass\n"),
+    ("for_class", "class C: pass\nfor x in C:\n    pass\n"),
+    ("for_name", "n = 5\nfor x in n:\n    pass\n"),
+    ("for_paren", "for x in (5):\n    pass\n"),
+    ("with_int", "with 5:\n    pass\n"),
+    ("with_none", "with None:\n    pass\n"),
+    ("with_as", "with 5 as x:\n    pass\n"),
+    ("with_name", "n = 5\nwith n:\n    pass\n"),
+    // ---- lane 2: unpack bands ---------------------------------------------
+    ("un_few", "a, b, c = (1, 2)\n"),
+    ("un_few4", "a, b, c, d = [1,2]\n"),
+    ("un_few_str", "a, b, c = 'xy'\n"),
+    ("un_many_range", "a, b = range(5)\n"),
+    ("un_noniter", "a, b = 5\n"),
+    ("un_noniter_paren", "(a, b) = 5\n"),
+    ("un_noniter_list", "[a, b] = 5\n"),
+    ("un_noniter_star", "a, *b = 5\n"),
+    ("un_noniter_elem", "a, (b, c) = [1, 2]\n"),
+    ("un_noniter_elem2", "(a, (b, c)) = [1, 2]\n"),
+    ("un_few_paren", "(a, (b, c)) = [1]\n"),
+    // lane 2 promotion: the original lane-1 deferred KeyError probe is now
+    // banded byte-exactly (index-literal repr match on the leftmost
+    // candidate with prior chain base).
     ("subscript_deferred", "d = {}\nd['missing']['deep']\n"),
+    // lane-2 deferrals: text/anchor evidence AP can't derive from source:
+    // non-literal KeyError keys, unpack
+    // too-many `got N` clause (AP omits it — a MESSAGE face; only
+    // got-less too-many shapes pin), del-subscript IndexError
+    // message divergence (a MESSAGE face, not a caret face), multi-item
+    // with (a non-
+    // literal earlier item may succeed), SyntaxWarning-bearing shapes.
+    ("def_key_nonliteral", "d = {}\nx = 5\nd[x]\n"),
+    ("def_with_multi", "with 5, 6:\n    pass\n"),
+    ("def_sub_chain_first_ok", "lst = [[1,2,3]]\nlst[0][9]\n"),
 ];
 
 fn run_ref(py: &str, path: &std::path::Path) -> String {
@@ -168,12 +251,87 @@ const PINNED: &[&str] = &[
     "unbound_local",
     "suppress_return",
     "suppress_assign",
+    // lane 2
+    "bin_plain",
+    "bin_strcat",
+    "bin_mul",
+    "bin_pow",
+    "bin_floordiv",
+    "bin_shift",
+    "bin_zerodiv",
+    "bin_lt",
+    "bin_chain_left",
+    "bin_chain_right",
+    "bin_in_call",
+    "bin_in_if",
+    "bin_paren_left",
+    "bin_nospace",
+    "bin_unary",
+    "bin_semicolon",
+    "bin_str_op",
+    "bin_comment",
+    "bin_func_body",
+    "bin_eq_rhs",
+    "bin_chain_fail_first",
+    "bin_chain_fail_second",
+    "bin_mul_chain",
+    "bin_tight_fail",
+    "bin_pow_chain",
+    "sub_key_str",
+    "sub_key_int",
+    "sub_key_none",
+    "sub_key_tuple",
+    "sub_key_quote",
+    "sub_key_chain",
+    "sub_idx",
+    "sub_idx_assign",
+    "sub_idx_assign_stmt",
+    "sub_idx_str",
+    "sub_idx_none",
+    "sub_slice",
+    "sub_key_spaces",
+    "sub_tuple_oob",
+    "sub_in_call",
+    "attr_call",
+    "attr_bare_stmt",
+    "attr_assign",
+    "attr_in_call",
+    "attr_chain_fail1",
+    "attr_paren",
+    "attr_in_func",
+    "attr_semicolon",
+    "for_int",
+    "for_none",
+    "for_float",
+    "for_class",
+    "for_name",
+    "for_paren",
+    "with_int",
+    "with_none",
+    "with_as",
+    "with_name",
+    "un_few",
+    "un_few4",
+    "un_few_str",
+    "un_many_range",
+    "un_noniter",
+    "un_noniter_paren",
+    "un_noniter_list",
+    "un_noniter_star",
+    "un_noniter_elem",
+    "un_noniter_elem2",
+    "un_few_paren",
+    "subscript_deferred",
 ];
 
 /// Shapes where AP's band is intentionally absent this lane (the oracle's
 /// band is disclosed-deferred): the pin asserts the divergence stays
 /// exactly the missing caret line and nothing else.
-const DEFERRED_NO_BAND: &[&str] = &["subscript_deferred"];
+const DEFERRED_NO_BAND: &[&str] = &[
+    "def_key_nonliteral",
+    "def_with_multi",
+    "def_sub_chain_first_ok",
+];
 
 #[test]
 fn name_load_caret_bands_byte_exact() {
