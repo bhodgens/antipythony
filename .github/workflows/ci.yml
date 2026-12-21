@@ -186,6 +186,9 @@ jobs:
           # their pins at 9ec87c50 (battery 33/0/0 first-hand) - every row is now
           # blocking. Unset to restore non-blocking triage mode.
           CE_S1_ENFORCE_ALL: "1"
+          # gh #575 (TEMPORARY, revert after triage): list EVERY re_fuzz
+          # divergence in one run instead of one per run.
+          APX_REFUZZ_DUMP_ALL: "1"
         run: |
           TDIR=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
           bash scripts/ce-s1-battery.sh "$TDIR/debug/antipythony"

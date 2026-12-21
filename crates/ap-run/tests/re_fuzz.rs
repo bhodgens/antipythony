@@ -872,10 +872,24 @@ fn re_engine_matches_cpython() {
     if skip {
         return; // SKIP line already printed by the shared seam
     }
+    // gh #575: APX_REFUZZ_DUMP_ALL=1 turns the strict lane into a COLLECTOR -
+    // every divergence is listed (one per line, replayable) and the test fails
+    // once at the end with the count. One CI run then names the whole
+    // platform-split set instead of one face per run.
+    let dump_all = std::env::var_os("APX_REFUZZ_DUMP_ALL").is_some();
+    let found: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut runner = TestRunner::new(fuzz_config());
     let result = runner.run(&case_strategy(), |(pattern, subject, flags)| {
         match run_case(&pattern, &subject, flags) {
             Ok(()) => Ok(()),
+            Err(msg) if dump_all => {
+                found
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(format!("{pattern:?} | {subject:?} | {flags} | {msg}"));
+                Ok(())
+            }
             Err(msg) if strict() => {
                 // nightly lane: fail, letting proptest shrink to a minimal
                 // repro (the printed finding + seed line carry the detail)
@@ -890,6 +904,16 @@ fn re_engine_matches_cpython() {
         }
     });
     print_summary(recorder());
+    if dump_all {
+        let v = found.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if !v.is_empty() {
+            eprintln!("---- APX_REFUZZ_DUMP_ALL: {} divergences ----", v.len());
+            for row in &v {
+                eprintln!("{row}");
+            }
+            panic!("re_fuzz strict divergences dumped: {}", v.len());
+        }
+    }
     match result {
         Ok(()) => {}
         Err(TestError::Fail(reason, input)) => {
