@@ -4670,21 +4670,26 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
             // Pattern.match/search/fullmatch take pos/endpos as keywords too;
             // splice them into the positional slots re_op reads (string,
             // pos, endpos), filling holes with None sentinels the slot
-            // getters treat as absent. sub/split keep their own kwarg paths.
+            // getters treat as absent. gh #541 (re_fuzz strict, linux CI run
+            // 50650856148): Pattern.sub/subn/split ALSO take count/maxsplit
+            // as keywords and the old "they have their own kwarg paths"
+            // comment was false - the count keyword was silently DROPPED, so
+            // p.subn(repl, s, count=1) replaced every match. Splice them
+            // too (sub/subn: count at slot 2; split: maxsplit at slot 1).
             let mut rest: Vec<Value> = args[1..].to_vec();
-            if matches!(short, "match" | "fullmatch" | "search") {
-                for (k, v) in kwargs {
-                    let slot = match k.as_str() {
-                        "pos" => 1usize,
-                        "endpos" => 2usize,
-                        _ => continue,
-                    };
-                    while rest.len() <= slot {
-                        rest.push(Value::None);
-                    }
-                    if matches!(rest[slot], Value::None) {
-                        rest[slot] = v.clone();
-                    }
+            for (k, v) in kwargs {
+                let slot = match (short, k.as_str()) {
+                    ("match" | "fullmatch" | "search", "pos") => 1usize,
+                    ("match" | "fullmatch" | "search", "endpos") => 2usize,
+                    ("sub" | "subn", "count") => 2usize,
+                    ("split", "maxsplit") => 1usize,
+                    _ => continue,
+                };
+                while rest.len() <= slot {
+                    rest.push(Value::None);
+                }
+                if matches!(rest[slot], Value::None) {
+                    rest[slot] = v.clone();
                 }
             }
             re_op(&pat, short, &rest, pat.compiled.flags)
@@ -4911,11 +4916,13 @@ fn re_op_form(
                     is_bytes,
                 });
                 out.push(crate::sre::match_object(mb));
-                pos = if res.end == res.start {
-                    res.end + 1
-                } else {
-                    res.end
-                };
+                // gh #544 (CPython SRE must_advance): after an EMPTY match,
+                // hold the position and mark the matcher so the retry rejects
+                // zero-width results and takes a consuming alternative at the
+                // same spot (\d*? over "0" -> (0,0) then (0,1)); run()
+                // advances by itself once the position is exhausted.
+                m.must_advance = res.end == res.start;
+                pos = res.end;
             }
             Ok(list(out))
         }
@@ -34059,28 +34066,16 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     "pos" => crate::sre::match_of(obj).map(|mb| i(mb.pos as i64)),
                     "endpos" => crate::sre::match_of(obj).map(|mb| i(mb.endpos as i64)),
                     "lastindex" => crate::sre::match_of(obj).map(|mb| {
-                        let mut last: i64 = 0;
-                        let mut any = false;
-                        for gi in 1..=mb.pattern.compiled.groups {
-                            if mb.result.spans[gi].0 != usize::MAX {
-                                last = gi as i64;
-                                any = true;
-                            }
-                        }
-                        if any {
-                            i(last)
-                        } else {
-                            Value::None
+                        // gh #545: the group that CLOSED last (CPython
+                        // state->lastindex), not the highest-numbered match.
+                        match mb.result.lastindex {
+                            Some(gi) => i(gi as i64),
+                            None => Value::None,
                         }
                     }),
                     "lastgroup" => crate::sre::match_of(obj).map(|mb| {
-                        let mut last: Option<usize> = None;
-                        for gi in 1..=mb.pattern.compiled.groups {
-                            if mb.result.spans[gi].0 != usize::MAX {
-                                last = Some(gi);
-                            }
-                        }
-                        match last.and_then(|gi| {
+                        // gh #545: name of the group that closed last.
+                        match mb.result.lastindex.and_then(|gi| {
                             mb.pattern.compiled.indexgroup.get(gi).cloned().flatten()
                         }) {
                             Some(n) => s(n),

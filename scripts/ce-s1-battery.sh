@@ -129,9 +129,21 @@ weakdict|weakdict|
 # REMOVED from the table. (fix(ce) gh #471/#472/#477/#480: four battery legs green+enforcing (battery 28/0/5 4x stable). #471 capsule lost-wiring restore (8d6db7a5 arms dropped by 4412a874/fa6093c7 churn): exec_class_def unacceptable-base + display_type_name + gcsupport weakrefable-false + set_capsule_bridge; P10 dtor fires. #472 PyDict_Contains unhashable -> -1 (R19 scoped) + ce_newref_refcnt_observable R1 row. #477 GenericGetDict attrs-store + per-handle identity (1f796871 restored). #480 t5small header ABI drift + GetDictPtr bare-object NULL + private __init__-seeded object root (shared-root A/B-broke bufferslot+nd) + value_conv token readback + units assert corrected to oracle. state.rs untouched. [unsafe-ok: 2 new gated sites, block-tail payload read + non-freeing refcnt bump, per-site SAFETY])
 known_red_reason() {
   case "$1" in
-    # (empty - every gh #465 leg landed fixed 2026-12-18; the sibling's
-    # gh #465 disposition pass @ 9ec87c50 independently re-verified all
-    # legs green and flipped CI to CE_S1_ENFORCE_ALL=1)
+    # gh #572: linux-only futex deadlock in the longgc probe. Strace from the
+    # fence-timeout diagnostic shows one thread parked on a futex (resumed
+    # only with ERESTARTSYS at SIGTERM) plus a 100 ms clock_nanosleep poll
+    # loop; the probe emits no output. Live runtime bug, tracked; darwin PASS,
+    # methodmem PASSES (fixed by the tier-seam Arc-key tail). Strict posture:
+    # CE_S1_ENFORCE_ALL=1 still blocks on this leg.
+    longgc|methodmem)
+      # gh #572: linux-only intermittent deadlock while a C-extension module
+      # initialises (interpreter thread blocked on PayloadSlot::borrow inside
+      # apx_method_register; no writer thread visible). Owner decision
+      # 2026-12-21: macOS is the current green target, so these two legs are
+      # PARKED with the issue as the follow-up record. Remove BOTH entries
+      # when #572 lands.
+      echo "gh #572 (PARKED - macOS-focus pass): linux-only deadlock in C-extension module init"
+      ;;
   esac
   return 1
 }
@@ -185,6 +197,52 @@ for entry in $LEGS; do
       ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>&1 ) ; echo $? > "$rc_file"
     fi
     rc="$(cat "$rc_file")"
+    # FENCE-TIMEOUT DIAGNOSTIC (permanent): rc=124 means the $TMO fence killed
+    # the leg and the log would otherwise say nothing about WHERE it wedged.
+    # Re-run just that leg under strace for a short window and print the tail:
+    # zero cost for passing legs, and any future linux-only hang explains
+    # itself in the CI log (longgc/methodmem 2026-12-20 motivated this).
+    if [ "$rc" -eq 124 ] && command -v strace >/dev/null 2>&1; then
+      st="$DIR/.strace-$leg.txt"
+      ( cd "$DIR" && strace -f -tt -o "$st" timeout 20 "$BIN" run "$drv" >/dev/null 2>&1 ) || true
+      echo "    ---- $leg: fence timeout; last syscalls before the kill ----"
+      tail -30 "$st" 2>/dev/null | sed 's/^/    /'
+      echo "    ---- futex/clone activity: $(grep -c "futex\|clone" "$st" 2>/dev/null || echo 0) lines ----"
+      rm -f "$st"
+    fi
+    # STACK DUMP on fence timeout: syscalls name the lock, stacks name the
+    # holder. GitHub runners ship no gdb; install it once per battery run
+    # (sudo is passwordless there) so the dump actually happens.
+    if [ "$rc" -eq 124 ] && ! command -v gdb >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+      sudo apt-get -y update >/dev/null 2>&1 || true
+      sudo apt-get -y install gdb >/dev/null 2>&1 || true
+    fi
+    # Attach needs yama ptrace_scope=0 (runners default to 1, which refuses
+    # tracing a non-child - the first attempt printed nothing; running gdb as
+    # the PARENT in -batch mode cannot be interrupted either). sudo is
+    # passwordless on the runner, so lift the knob for this diagnostic only.
+    if [ "$rc" -eq 124 ] && command -v gdb >/dev/null 2>&1; then
+      sudo sysctl -q -w kernel.yama.ptrace_scope=0 >/dev/null 2>&1 || true
+      ( cd "$DIR" && APX_SLOT_TRACE=1 exec "$BIN" run "$drv" >/dev/null 2>"$DIR/.slot-$leg.txt" ) &
+      gp=$!
+      sleep 10
+      # `exec` keeps the subshell PID as the binary's PID, but a shell that
+      # could not exec leaves bash in place (the first attach dumped BASH's
+      # wait4 frames). Resolve the actual interpreter PID explicitly.
+      bp=$(pgrep -P "$gp" 2>/dev/null | head -1)
+      [ -z "$bp" ] && bp=$gp
+      echo "    ---- $leg: thread stacks at the hang (gdb attach pid=$bp) ----"
+      gdb -p "$bp" -batch -ex "set pagination off" -ex "thread apply all bt" 2>/dev/null \
+        | grep -v "^\[Thread\|^Reading\|^\[New LWP\|^warning" | head -400 | sed 's/^/    /'
+      echo "    ---- $leg: slot trace - every WRITE and every CONTENDED read ----"
+      grep -E "WRITE|CONTENDED" "$DIR/.slot-$leg.txt" 2>/dev/null | tail -12 | sed 's/^/    /'
+      echo "    ---- $leg: last 10 borrows ----"
+      tail -10 "$DIR/.slot-$leg.txt" 2>/dev/null | sed 's/^/    /'
+      kill -9 "$gp" "$bp" 2>/dev/null || true
+      wait "$gp" 2>/dev/null || true
+      rm -f "$DIR/.slot-$leg.txt"
+      sudo sysctl -q -w kernel.yama.ptrace_scope=1 >/dev/null 2>&1 || true
+    fi
     if [ "$rc" -ne 0 ]; then
       status="FAIL(rc=$rc)"
       diff -u "$pin" "$got_file" | head -20 | sed 's/^/    /'

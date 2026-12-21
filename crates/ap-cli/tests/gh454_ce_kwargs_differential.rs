@@ -137,7 +137,13 @@ fn gh454_ce_marker_kwargs_reach_the_c_method() {
     };
     let cpydir = dir.join("cpy");
     std::fs::create_dir_all(&cpydir).unwrap();
-    let cpy_so = cpydir.join("gh454_kw.cpython-314-darwin.so");
+    // gh #454 CI tail: a PLAIN `.so` name is importable on every POSIX
+    // platform — CPython's importlib.machinery.EXTENSION_SUFFIXES always
+    // ends with '.so' (darwin list = ['.cpython-314-darwin.so', '.abi3.so',
+    // '.so']). The old hardcoded 'gh454_kw.cpython-314-darwin.so' was never
+    // importable on linux (suffix there is '.cpython-314-x86_64-linux-gnu.so'),
+    // so the oracle import failed and its stdout came back empty.
+    let cpy_so = cpydir.join("gh454_kw.so");
     let mut cc = Command::new("cc");
     cc.args(["-shared", "-fPIC", "-DAPX_CPYTHON_BUILD"]);
     if let Ok(inc) = Command::new("python3.14-config").arg("--includes").output() {

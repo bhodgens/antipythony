@@ -100,12 +100,15 @@ fn build_both(dir: &Path) -> bool {
     std::fs::copy(dir.join("gh460_driver.py"), cpy_dir.join("gh460_driver.py")).unwrap();
     let cpy_so = cpy_dir.join("nd.so");
     let mut cmd = Command::new("cc");
-    cmd.arg("-shared")
-        .arg("-fPIC")
-        .arg("-undefined")
-        .arg("dynamic_lookup")
-        .arg("-DAPX_CPYTHON_BUILD")
-        .args(String::from_utf8_lossy(&inc.stdout).split_whitespace())
+    cmd.arg("-shared").arg("-fPIC").arg("-DAPX_CPYTHON_BUILD");
+    // -undefined dynamic_lookup is darwin-ld-only; linux's ld.bfd treats it
+    // as an input file ('cannot find dynamic_lookup') - CI run 50590766192
+    // died right there on the oracle arm. Same cfg gate as the gh418/t5
+    // suites.
+    if cfg!(target_os = "macos") {
+        cmd.arg("-undefined").arg("dynamic_lookup");
+    }
+    cmd.args(String::from_utf8_lossy(&inc.stdout).split_whitespace())
         .arg("-I")
         .arg(root.join("tests").join("ce-s1"))
         .arg(&src)

@@ -32,7 +32,7 @@ Design choices that define the project:
   imports GREEN; the S2 buffer-protocol tier and the T5 structural C-API
   delta remain.
 
-License: Apache-2.0 WITH LLVM-exception. See `LICENSE`,
+License: MITNC-1.0 (MIT + NO CLAUDE). Upstream MIT/Apache-2.0/PSF-2.0 notices are preserved; see `LICENSE`,
 `THIRD_PARTY_NOTICES`, and `docs/attribution.md`.
 
 ## Prior art and borrowed design
@@ -338,3 +338,4 @@ deny.toml                cargo-deny allow-list config
 - `docs/compat-contract.md` - what is compatible, what diverges, and why.
 - `docs/path-to-targets.md` - the T1-T5 ecosystem target dependency analysis.
 - `docs/benefits-vs-cpython.md` - measured benefits over CPython 3.14.
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)

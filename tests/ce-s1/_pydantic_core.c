@@ -85,7 +85,7 @@ static PyObject *fn_to_jsonable_python(PyObject *self, PyObject *args) {
 }
 
 static PyObject *pc_json_dumps(PyObject *value) {
-    PyObject *jm = PyImport_Import("json");
+    PyObject *jm = PyImport_Import(PyUnicode_FromString("json"));
     if (!jm) return 0;
     PyObject *dumps = PyObject_GetAttrString(jm, "dumps");
     Py_DECREF(jm);

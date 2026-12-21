@@ -292,6 +292,11 @@ print(m.group(1), m.group())
 #[test]
 fn lookbehind() {
     common::interpreter_gate();
+    // gh #536: the boundary case the re_fuzz strict lane caught on linux -
+    // with fewer characters behind than the lookbehind width, "nothing
+    // behind" is typed: the positive form fails, the negative succeeds.
+    // (The old engine re-based the window to 0 and matched the FOLLOWING
+    // text, inverting both polarities at position 0.)
     check(
         "lookbehind",
         r#"
@@ -300,6 +305,10 @@ print(re.findall(r'(?<=@)\w+', '@a @b c'))
 print(re.findall(r'(?<!x)a', 'xa aa ba'))
 print([m.span() for m in re.finditer(r'(?<=-)x', 'a-x b-x y')])
 print(re.match(r'(?<=a)b', 'ab').span())
+m = re.search(r'(?<!a)', 'a'); print(None if m is None else m.span())
+m = re.search(r'(?<=a)', 'a'); print(None if m is None else m.span())
+m = re.search(r'(?<!ab)', 'ab'); print(None if m is None else m.span())
+m = re.search(r'(?<=ab)', 'ab'); print(None if m is None else m.span())
 "#,
     );
 }

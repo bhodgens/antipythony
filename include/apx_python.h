@@ -753,7 +753,11 @@ PyObject *PyException_GetCause(PyObject *);
 PyObject *PyException_GetTraceback(PyObject *);
 void PyException_SetCause(PyObject *, PyObject *);
 int PyException_SetTraceback(PyObject *, PyObject *);
-PyObject *PyImport_Import(const char *name);
+/* gh #550: CPython's PyImport_Import takes a str OBJECT (PyObject *name);
+   the historic `const char *` spelling made gcc reject CPython-style
+   callers (pydantic_diff: PyImport_Import(PyUnicode_FromString(...))).
+   The runtime keeps the dual-shape accept for legacy sources. */
+PyObject *PyImport_Import(PyObject *name);
 Py_ssize_t PyInterpreterState_GetID(void);
 PyObject *PyIter_NextItem(PyObject *iter, int *has_next);
 PyObject *PyLong_AsUnsignedLongLong(PyObject *);
@@ -925,7 +929,13 @@ PyObject *PyStructSequence_NewType(apx_PyStructSequence_Desc *desc);
 int PyMemoryView_Check(PyObject *op);
 apx_Py_buffer *PyMemoryView_GET_BUFFER(PyObject *op);
 PyObject *PyWeakref_GetObject(PyObject *ref);
-apx_PyObject *apx_PyStructSequence_UnnamedField(void);
+/* gh #454/CI tail: the accessor RETURNS const char* (exports_buffer.rs
+   apx_PyStructSequence_UnnamedField -> *const c_char, the CPython
+   `const char * const` data-symbol value) - the old `apx_PyObject *`
+   declaration here was a header/impl type mismatch that GCC 14+ rejects
+   as an error (ubuntu-26 CI: nd.c PyUnicode_FromString(UnnamedField),
+   -Wincompatible-pointer-types = hard error; clang merely warns). */
+const char *apx_PyStructSequence_UnnamedField(void);
 #define PyStructSequence_UnnamedField (apx_PyStructSequence_UnnamedField())
 /* The BufferError exception token (PyExc_ accessor pattern; the Rust
    side is apx_exc!(apx_PyExc_BufferError, ...) in exports.rs — the

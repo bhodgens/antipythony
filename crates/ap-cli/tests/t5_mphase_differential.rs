@@ -136,7 +136,11 @@ fn build_variants(dir: &Path) -> bool {
     for v in VARIANTS {
         let c = dir.join(format!("{v}.c"));
         std::fs::write(&c, &shared).unwrap();
-        let so = dir.join(format!("{v}.cpython-314-darwin.so"));
+        // Plain `.so`: importable on every platform (EXTENSION_SUFFIXES
+        // always includes it) — the cc line below is darwin-shaped
+        // (-undefined dynamic_lookup), so on linux this variant still skips
+        // at the cc-failure guard, but the name no longer assumes darwin.
+        let so = dir.join(format!("{v}.so"));
         let st = Command::new("cc")
             .args(["-shared", "-fPIC", "-undefined", "dynamic_lookup", "-o"])
             .arg(&so)
