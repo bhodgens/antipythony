@@ -217,13 +217,18 @@ for entry in $LEGS; do
     # passwordless on the runner, so lift the knob for this diagnostic only.
     if [ "$rc" -eq 124 ] && command -v gdb >/dev/null 2>&1; then
       sudo sysctl -q -w kernel.yama.ptrace_scope=0 >/dev/null 2>&1 || true
-      ( cd "$DIR" && "$BIN" run "$drv" >/dev/null 2>/dev/null ) &
+      ( cd "$DIR" && exec "$BIN" run "$drv" >/dev/null 2>/dev/null ) &
       gp=$!
       sleep 10
-      echo "    ---- $leg: thread stacks at the hang (gdb attach) ----"
-      gdb -p "$gp" -batch -ex "set pagination off" -ex "thread apply all bt" 2>/dev/null \
+      # `exec` keeps the subshell PID as the binary's PID, but a shell that
+      # could not exec leaves bash in place (the first attach dumped BASH's
+      # wait4 frames). Resolve the actual interpreter PID explicitly.
+      bp=$(pgrep -P "$gp" 2>/dev/null | head -1)
+      [ -z "$bp" ] && bp=$gp
+      echo "    ---- $leg: thread stacks at the hang (gdb attach pid=$bp) ----"
+      gdb -p "$bp" -batch -ex "set pagination off" -ex "thread apply all bt" 2>/dev/null \
         | grep -v "^\[Thread\|^Reading\|^\[New LWP\|^warning" | head -90 | sed 's/^/    /'
-      kill -9 "$gp" 2>/dev/null || true
+      kill -9 "$gp" "$bp" 2>/dev/null || true
       wait "$gp" 2>/dev/null || true
       sudo sysctl -q -w kernel.yama.ptrace_scope=1 >/dev/null 2>&1 || true
     fi
