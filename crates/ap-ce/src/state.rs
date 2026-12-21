@@ -175,7 +175,11 @@ impl PayloadSlot {
         }
         let g = self.0.write().unwrap_or_else(|p| p.into_inner());
         if slot_trace() {
-            eprintln!("[SLOT] WRITE-acquired tid={:?} addr={:p}", std::thread::current().id(), self);
+            eprintln!(
+                "[SLOT] WRITE-acquired tid={:?} addr={:p}",
+                std::thread::current().id(),
+                self
+            );
         }
         PayloadWrite(g)
     }
