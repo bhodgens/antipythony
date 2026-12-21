@@ -227,7 +227,7 @@ for entry in $LEGS; do
       [ -z "$bp" ] && bp=$gp
       echo "    ---- $leg: thread stacks at the hang (gdb attach pid=$bp) ----"
       gdb -p "$bp" -batch -ex "set pagination off" -ex "thread apply all bt" 2>/dev/null \
-        | grep -v "^\[Thread\|^Reading\|^\[New LWP\|^warning" | head -90 | sed 's/^/    /'
+        | grep -v "^\[Thread\|^Reading\|^\[New LWP\|^warning" | head -400 | sed 's/^/    /'
       kill -9 "$gp" "$bp" 2>/dev/null || true
       wait "$gp" 2>/dev/null || true
       sudo sysctl -q -w kernel.yama.ptrace_scope=1 >/dev/null 2>&1 || true
