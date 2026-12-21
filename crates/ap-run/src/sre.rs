@@ -910,6 +910,9 @@ impl Parser {
         // gh #549: brace-quantifier errors report the '{' INDEX (CPython:
         // \b{2} -> 2, a{2}{3} -> 4, {2} -> 0); usize::MAX = non-brace form.
         let mut brace_pos = usize::MAX;
+        // gh #552: the quantifier character itself is the error anchor for
+        // nothing/multiple repeat (\b*? -> 2); the brace case overrides it.
+        let q_start = self.pos;
         let (mut min, mut max) = match self.peek().map(pc) {
             Some('*') => {
                 self.pos += 1;
@@ -1001,7 +1004,7 @@ impl Parser {
         // item = last item (unpacking non-capturing groups like CPython is
         // unnecessary — the matcher recurses through groups fine).
         let brace_pos = if brace_pos == usize::MAX {
-            self.pos.saturating_sub(1)
+            q_start
         } else {
             brace_pos
         };
