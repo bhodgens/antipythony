@@ -7341,6 +7341,61 @@ fn park_str_payload_for(
     let _ = a.set(Value::Str(PyString::new("__ap_str__")), Value::Str(s));
 }
 
+/// gh #537: bytearray twin of park_str_payload_for — a bytearray-derived
+/// class whose __new__ built the instance through super().__new__(cls, v)
+/// carries the buffer (CPython: bytearray.__new__ stores it). Parks
+/// __ap_bytes__ (raw bytes) + the subclass-spelled repr_text.
+fn park_bytes_payload_for(
+    t: &std::sync::Arc<crate::classes::TypeRef>,
+    obj: &Value,
+    data: Option<&Value>,
+) {
+    let is_ba = t.mro.lock().unwrap().iter().any(|m| m.name == "bytearray");
+    let is_bytes = t.mro.lock().unwrap().iter().any(|m| m.name == "bytes");
+    if !is_ba && !is_bytes {
+        return;
+    }
+    let Value::Obj(io) = obj else { return };
+    if io.kind != ap_obj::ObjKind::UserInstance {
+        return;
+    }
+    let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    if a.get(&Value::Str(PyString::new("__ap_bytes__"))).is_some() {
+        return;
+    }
+    let bytes: Option<Vec<u8>> = match data {
+        Some(Value::Bytes(b)) => Some(b.as_ref().clone()),
+        Some(Value::Str(s)) => Some(s.as_str().as_bytes().to_vec()),
+        Some(Value::Obj(bo)) if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "bytearray" => bo
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(PyString::new("<data>")))
+            .map(|d| match d {
+                Value::Bytes(b) => b.as_ref().clone(),
+                _ => Vec::new(),
+            }),
+        Some(Value::Int(n)) => {
+            let n64 = n.to_i64().unwrap_or(0).max(0) as usize;
+            Some(vec![0u8; n64])
+        }
+        _ => Some(Vec::new()),
+    };
+    if let Some(data) = bytes {
+        if is_ba {
+            let mut repr = t.name.clone();
+            repr.push('(');
+            repr.push_str(&ap_obj::str_repr::bytes_repr(&data));
+            repr.push(')');
+            *io.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(repr);
+        }
+        let _ = a.set(
+            Value::Str(PyString::new("__ap_bytes__")),
+            Value::Bytes(Gc::new(data)),
+        );
+    }
+}
+
 /// `a in b` — the host membership surface the JIT seam consumes (02.05c;
 /// same shape as the subscript_get seam). Pub per the inverted-seam rule.
 pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
@@ -12823,6 +12878,68 @@ fn call_value_inner_impl(
                         // (the old fall-through made every `__get__(x)`
                         // call return None and `bound("k", v)` blow up with
                         // 'NoneType' object is not callable).
+                        // gh #537: super().__init__(v) inside a bytes-family
+                        // subclass's user __init__ — the virtual INIT marker
+                        // is the base bytearray/bytes __init__ store face:
+                        // park the buffer on the receiver (the __new__ alloc
+                        // left it empty because the subclass init is
+                        // overridden). Locate the bytes-family instance in
+                        // args (bound form [self, v]; unbound [self, v] too)
+                        // and store the OTHER argument.
+                        if base.trim_start_matches('_') == "init" {
+                            let inst_idx = args.iter().position(|a| {
+                                matches!(a, Value::Obj(io) if io.kind == ap_obj::ObjKind::UserInstance)
+                                    && matches!(a, Value::Obj(io) if {
+                                        io.class_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .as_ref()
+                                            .map(|t| {
+                                                t.mro
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .iter()
+                                                    .any(|m| {
+                                                        m.name == "bytearray" || m.name == "bytes"
+                                                    })
+                                            })
+                                            .unwrap_or(false)
+                                    })
+                            });
+                            if let Some(inst_idx) = inst_idx {
+                                if let Value::Obj(io) = &args[inst_idx] {
+                                    let v = args
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(i, _)| *i != inst_idx)
+                                        .map(|(_, a)| a.clone());
+                                    if let Some(v) = v {
+                                        let data: Option<Vec<u8>> = match &v {
+                                            Value::Bytes(b) => Some(b.as_ref().clone()),
+                                            Value::Str(sv) => Some(sv.as_str().as_bytes().to_vec()),
+                                            Value::Int(n) => {
+                                                let n64 = n.to_i64().unwrap_or(0).max(0) as usize;
+                                                Some(vec![0u8; n64])
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(data) = data {
+                                            let _ = io
+                                                .attrs
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .set(
+                                                    Value::Str(PyString::new("__ap_bytes__")),
+                                                    Value::Bytes(Gc::new(data.clone())),
+                                                );
+                                        }
+                                        return Ok(Value::None);
+                                    }
+                                }
+                            }
+
+                            return Ok(Value::None);
+                        }
                         if base == "__get__" {
                             let mk_setattr = |recv: Value| {
                                 let m = ap_obj::PyObject::new(
@@ -13837,6 +13954,10 @@ fn call_value_inner_impl(
                         if let Some(t) = crate::classes::type_of(interp, &subject) {
                             let obj = crate::classes::alloc_instance(&t);
                             park_str_payload_for(&t, &obj, args.get(1));
+                            // gh #537: the bytearray/bytes twin — super
+                            //().__new__(cls, v) on a bytes-family subclass
+                            // parks the buffer the same way.
+                            park_bytes_payload_for(&t, &obj, args.get(1));
                             // gh #324 seam: a ref-SUBCLASS __new__ chain
                             // (vendored KeyedRef(ref) / user KR(ref)) ends
                             // here — object.__new__ resolved from the
@@ -21021,45 +21142,67 @@ fn class_protocol_builtin(
             // Exception instances: ClassName('arg', ...) (V043/e010).
             Some(repr_with_classes(interp, subject.unwrap()))
         }
-        "repr" if is_user_instance => Some(match user_repr(interp, subject.unwrap(), "__repr__") {
-            Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
-            Ok(None) => {
-                // 02.08 (s024 enum): int-derived wrappers park their numeric
-                // payload under __ap_int__ (W111) — CPython's int.__repr__
-                // renders the PAYLOAD ("1"), never the wrapper form.
-                let payload_repr = match subject.unwrap() {
-                    Value::Obj(io) => io
+        "repr" if is_user_instance => {
+            // gh #537: a bytes/bytearray-payload instance with parked
+            // repr_text renders THE PARKED SPELLING (the ctor faces park the
+            // subclass-spelled bytearray repr) — the __repr__ marker
+            // dispatch would render the bare bytes payload.
+            if let Some(Value::Obj(io)) = subject {
+                if io.kind == ap_obj::ObjKind::UserInstance {
+                    let has_payload = io
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("__ap_int__")))
-                        .and_then(|payload| ap_obj::ops::repr(&payload).ok())
-                        .map(|s| Ok(Value::Str(PyString::new(s)))),
-                    _ => None,
-                };
-                payload_repr
-                    .or_else(|| {
-                        // gh #249: bytes-derived wrappers render the bytes
-                        // payload (CPython: bytes.__repr__ of the layout).
-                        match subject.unwrap() {
-                            Value::Obj(io) => io
-                                .attrs
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get(&Value::Str(PyString::new("__ap_bytes__")))
-                                .and_then(|payload| ap_obj::ops::repr(&payload).ok())
-                                .map(|s| Ok(Value::Str(PyString::new(s)))),
-                            _ => None,
+                        .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        .is_some();
+                    if has_payload {
+                        if let Some(txt) = &*io.repr_text.lock().unwrap_or_else(|p| p.into_inner())
+                        {
+                            return Some(Ok(Value::Str(PyString::new(txt.clone()))));
                         }
-                    })
-                    .unwrap_or_else(|| {
-                        Ok(Value::Str(PyString::new(default_instance_repr(
-                            subject.unwrap(),
-                        ))))
-                    })
+                    }
+                }
             }
-            Err(f) => Err(f),
-        }),
+            Some(match user_repr(interp, subject.unwrap(), "__repr__") {
+                Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
+                Ok(None) => {
+                    // 02.08 (s024 enum): int-derived wrappers park their numeric
+                    // payload under __ap_int__ (W111) — CPython's int.__repr__
+                    // renders the PAYLOAD ("1"), never the wrapper form.
+                    let payload_repr = match subject.unwrap() {
+                        Value::Obj(io) => io
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("__ap_int__")))
+                            .and_then(|payload| ap_obj::ops::repr(&payload).ok())
+                            .map(|s| Ok(Value::Str(PyString::new(s)))),
+                        _ => None,
+                    };
+                    payload_repr
+                        .or_else(|| {
+                            // gh #249: bytes-derived wrappers render the bytes
+                            // payload (CPython: bytes.__repr__ of the layout).
+                            match subject.unwrap() {
+                                Value::Obj(io) => io
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                                    .and_then(|payload| ap_obj::ops::repr(&payload).ok())
+                                    .map(|s| Ok(Value::Str(PyString::new(s)))),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            Ok(Value::Str(PyString::new(default_instance_repr(
+                                subject.unwrap(),
+                            ))))
+                        })
+                }
+                Err(f) => Err(f),
+            })
+        }
         "repr" => {
             // Containers holding user instances render member __repr__s
             // (V066 repr([Both()]) -> [REPR]).
@@ -26572,6 +26715,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                         Some(cls),
                                     );
                                     return Ok(Some(m));
+                                }
+                                // gh #537: the seeded bytes-family base
+                                // __init__ (the virtual INIT marker) binds
+                                // to the subject — the raw marker call
+                                // would lose the receiver and the buffer
+                                // store would never land.
+                                if matches!(&entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name == "__object_virtual___init____")
+                                {
+                                    let bm = ap_obj::PyObject::with_self(
+                                        ap_obj::ObjKind::BoundMethod,
+                                        "__init__",
+                                        subject.clone(),
+                                    );
+                                    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(entry.clone());
+                                    return Ok(Some(Value::Obj(bm)));
                                 }
                                 return Ok(Some(entry.clone()));
                             }

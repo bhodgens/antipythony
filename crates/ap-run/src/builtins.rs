@@ -140,7 +140,23 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                             .get(&Value::Str(PyString::new("__ap_int__")))
                             .is_some()
                     );
-                if !owner_is_object || numeric_payload {
+                // gh #537: bytes/str-payload instances (BAI(b'zz')) — the
+                // virtual __str__ marker renders the default object form;
+                // the payload arms below answer CPython's base __str__
+                // (str.__str__ is the text, bytes/bytearray.__str__ is the
+                // repr spelling). Skip the marker dispatch for them.
+                let payload_instance = matches!(v, Value::Obj(io) if io.kind == ap_obj::ObjKind::UserInstance)
+                    && {
+                        let a = match &*v {
+                            Value::Obj(io) => {
+                                io.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                            }
+                            _ => unreachable!(),
+                        };
+                        a.get(&Value::Str(PyString::new("__ap_bytes__"))).is_some()
+                            || a.get(&Value::Str(PyString::new("__ap_str__"))).is_some()
+                    };
+                if (!owner_is_object || numeric_payload) && !payload_instance {
                     if let Value::Obj(fo) = &f {
                         // 02.08 (s024 enum): int/str-derived members inherit
                         // IntEnum/StrEnum.__str__ as an object-virtual MARKER
@@ -333,6 +349,35 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
             if let Some(p) = int_payload {
                 return ap_obj::ops::to_str(&p);
             }
+            // gh #537: str-model instances (a __ap_str__ payload) str() as
+            // the payload text — CPython str.__str__ is the text itself
+            // (print(S('xyz')) renders xyz).
+            if o.kind == ap_obj::ObjKind::UserInstance {
+                if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
+                    return Ok(p.as_str_opt().unwrap_or_default().to_string());
+                }
+            }
+            // gh #537: bytes/bytearray-model instances (a __ap_bytes__
+            // payload) str() as their repr — CPython bytes/bytearray __str__
+            // IS __repr__ (print(BA(b'abc')) renders bytearray(b'abc')).
+            // Sits before the user-__repr__ fallback: a payload instance has
+            // no user __repr__ and would render the default object form.
+            if o.kind == ap_obj::ObjKind::UserInstance {
+                let payload = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                    .map(|p| p.clone());
+                if let Some(Value::Bytes(b)) = payload {
+                    // bytearray-derived instances carry the bytearray
+                    // spelling in repr_text (parked at construction).
+                    if let Some(txt) = &*o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) {
+                        return Ok(txt.clone());
+                    }
+                    return Ok(ap_obj::str_repr::bytes_repr(b.as_ref()));
+                }
+            }
             if let Some(interp) = crate::builtins_modules::current_interp() {
                 let has_user_str = o.kind == ap_obj::ObjKind::UserInstance
                     && crate::classes::special_lookup(&interp, v, "__str__")
@@ -340,6 +385,12 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                             !matches!(
                                 owner.name.as_str(),
                                 "object" | "Exception" | "BaseException"
+                                    // gh #537: the synthesized bytes-family
+                                    // base carries NO user __str__ — its
+                                    // slot is the payload face the arms
+                                    // above answer (str(b) on BAI(b'zz')
+                                    // rendered the default object form).
+                                    | "bytes" | "bytearray" | "str" | "int" | "float"
                             )
                         })
                         .unwrap_or(false);
@@ -1075,18 +1126,35 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
     }
     // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
     // __ap_bytes__ payload) reprs as the bytes payload (CPython:
-    // bytes.__repr__ of the C layout).
+    // bytes.__repr__ of the C layout). gh #537: a bytearray-DERIVED
+    // instance carries the subclass-spelled repr_text (parked at
+    // construction) — CPython bytearray.__repr__ spells bytearray(b'..')
+    // through the SUBCLASS name.
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::UserInstance {
-            if let Some(Value::Bytes(b)) = o
+            let has_bytes_payload = o
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&Value::Str(PyString::new("__ap_bytes__")))
-            {
-                return Ok(Value::Str(PyString::new(ap_obj::str_repr::bytes_repr(
-                    b.as_ref(),
-                ))));
+                .is_some();
+            if has_bytes_payload {
+                // A parked repr_text on a payload instance is the ctor
+                // face's subclass-spelled rendering (gh #537 wrap arms) —
+                // it wins over the bare bytes spelling.
+                if let Some(txt) = &*o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) {
+                    return Ok(Value::Str(PyString::new(txt.clone())));
+                }
+                if let Some(Value::Bytes(b)) = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                {
+                    return Ok(Value::Str(PyString::new(ap_obj::str_repr::bytes_repr(
+                        b.as_ref(),
+                    ))));
+                }
             }
         }
     }
@@ -1215,6 +1283,30 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
 
 /// str(v) / str() == ''.
 pub fn builtin_str(args: &[Value]) -> BResult {
+    // gh #537: the decode form is UNSUPPORTED in CPython — str('a', 'utf-8')
+    // raises TypeError "decoding str is not supported"; a non-str encoding
+    // raises "str() argument 'encoding' must be str, not <type>"; >3 args is
+    // the arity error. Sits BEFORE the 1-arg fast path (which would
+    // otherwise swallow the encoding slot).
+    if args.len() > 3 {
+        return Err(raise(
+            "TypeError",
+            format!("str() takes at most 3 arguments ({} given)", args.len()),
+        ));
+    }
+    if args.len() >= 2 {
+        return match args.get(1) {
+            Some(Value::Str(_)) => Err(raise("TypeError", "decoding str is not supported")),
+            Some(other) => Err(raise(
+                "TypeError",
+                format!(
+                    "str() argument 'encoding' must be str, not {}",
+                    other.type_name()
+                ),
+            )),
+            None => unreachable!(),
+        };
+    }
     match args.first() {
         None => Ok(Value::Str(PyString::new(""))),
         // B2/F1 step 11: str(s) on a str is the SAME text — a lone
@@ -1512,6 +1604,15 @@ pub fn builtin_int(interp: &Interpreter, args: &[Value]) -> BResult {
             }
         }
         _ => {
+            // gh #537: >2 args is an arity error BEFORE the conversion
+            // probe (CPython: int(3, 4, 5) -> "int() takes at most 2
+            // arguments (3 given)").
+            if args.len() > 2 {
+                return Err(raise(
+                    "TypeError",
+                    format!("int() takes at most 2 arguments ({} given)", args.len()),
+                ));
+            }
             let v = &args[0];
             let base = args
                 .get(1)
@@ -9280,6 +9381,99 @@ pub fn call_builtin(
             let ni = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "NotImplemented");
             return Ok(Value::Obj(ni));
         }
+        // gh #537: super().__init__(v) inside a bytes-family subclass's
+        // user __init__ (BAI(b'zz')) — CPython bytearray/bytes.__init__
+        // STORES the buffer (the __new__ alloc left it empty because the
+        // subclass init is overridden). Park the payload on the receiver.
+        if base.trim_start_matches('_').trim_end_matches('_') == "init" {
+            // gh #537: the receiver may ride args[0] (bound call) or be
+            // absent from the positional vector entirely — locate the
+            // bytes-family instance wherever it sits and store the OTHER
+            // argument.
+            let inst_idx = args.iter().position(|a| {
+                matches!(a, Value::Obj(io) if io.kind == ap_obj::ObjKind::UserInstance) && {
+                    matches!(a, Value::Obj(io) if {
+                        io.class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(|t| {
+                                t.mro
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .iter()
+                                    .any(|m| m.name == "bytearray" || m.name == "bytes")
+                            })
+                            .unwrap_or(false)
+                    })
+                }
+            });
+            if let Some(inst_idx) = inst_idx {
+                if let Value::Obj(io) = &args[inst_idx] {
+                    if io.kind == ap_obj::ObjKind::UserInstance {
+                        let is_ba_family = io
+                            .class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(|t| {
+                                t.mro
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .iter()
+                                    .any(|m| m.name == "bytearray" || m.name == "bytes")
+                            })
+                            .unwrap_or(false);
+                        if is_ba_family {
+                            let v = args
+                            .iter()
+                            .enumerate()
+                            .find(|(i, a)| *i != inst_idx && !matches!(a, Value::Obj(ao) if std::sync::Arc::ptr_eq(ao, io)))
+                            .map(|(_, a)| a.clone());
+                            if let Some(v) = v {
+                                let data: Option<Vec<u8>> = match v {
+                                    Value::Bytes(b) => Some(b.as_ref().clone()),
+                                    Value::Str(sv) => Some(sv.as_str().as_bytes().to_vec()),
+                                    Value::Int(n) => {
+                                        let n64 = n.to_i64().unwrap_or(0).max(0) as usize;
+                                        Some(vec![0u8; n64])
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(data) = data {
+                                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                        Value::Str(PyString::new("__ap_bytes__")),
+                                        Value::Bytes(Gc::new(data.clone())),
+                                    );
+                                    let is_ba = io
+                                        .class_ref
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .as_ref()
+                                        .map(|t| {
+                                            t.mro
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .iter()
+                                                .any(|m| m.name == "bytearray")
+                                        })
+                                        .unwrap_or(false);
+                                    if is_ba {
+                                        let mut repr = io.name.clone();
+                                        repr.push('(');
+                                        repr.push_str(&ap_obj::str_repr::bytes_repr(&data));
+                                        repr.push(')');
+                                        *io.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                                            Some(repr);
+                                    }
+                                }
+                            }
+                            return Ok(Value::None);
+                        }
+                    }
+                }
+            }
+        }
     }
     // gh #344: _FuncPtr call-through. The marker (minted by cdll_attr on a
     // successful dlsym) parks the address + symbol; the PYTHON level sets
@@ -9895,7 +10089,23 @@ pub fn call_builtin(
                 let len = n64 as usize;
                 Ok(Value::Bytes(Gc::new(vec![0u8; len])))
             }
-            Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
+            // gh #537: bytes(b, enc) — the encoding slot on a bytes-first
+            // ctor is invalid (CPython: "bytes() argument 'encoding' must
+            // be str, not bytes").
+            Some(Value::Bytes(b)) if args.len() == 1 => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
+            Some(Value::Bytes(_)) => {
+                // gh #537: the encoding slot rides args[1] — non-str is the
+                // CPython-exact TypeError.
+                Err(raise(
+                    "TypeError",
+                    format!(
+                        "bytes() argument 'encoding' must be str, not {}",
+                        args.get(1)
+                            .map(|v| v.type_name().to_string())
+                            .unwrap_or_default()
+                    ),
+                ))
+            }
             // --- sl-460 (gh #460) --- bytes(memoryview) rides the buffer
             // protocol (CPython PyObject_Bytes -> memoryview tobytes), NOT
             // the iterable arm: an N-D slot view gathers via the strides.
@@ -10035,12 +10245,44 @@ pub fn call_builtin(
                 // gh #249: CPython bytes('abc') WITHOUT an encoding raises
                 // TypeError (string argument without an encoding) — the old
                 // default-utf8 arm silently encoded.
-                let codec = args.get(1).map(|v| match v {
-                    Value::Str(x) => x.as_str().to_string(),
-                    _ => "utf-8".to_string(),
-                });
-                let Some(codec) = codec else {
-                    return Err(raise("TypeError", "string argument without an encoding"));
+                // gh #537: the encoding/errors args must be STR (CPython:
+                // bytes('abc', 3) -> TypeError "bytes() argument 'encoding'
+                // must be str, not int"; a THIRD arg is the errors slot —
+                // bytes('abc', 'utf-8', 3) -> "bytes() argument 'errors'
+                // must be str, not int"). >3 args total is an arity error.
+                if args.len() > 3 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("bytes() takes at most 3 arguments ({} given)", args.len()),
+                    ));
+                }
+                let codec = match args.get(1) {
+                    None => {
+                        return Err(raise("TypeError", "string argument without an encoding"));
+                    }
+                    Some(Value::Str(x)) => x.as_str().to_string(),
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "bytes() argument 'encoding' must be str, not {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let errors = match args.get(2) {
+                    None => "strict".to_string(),
+                    Some(Value::Str(x)) => x.as_str().to_string(),
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "bytes() argument 'errors' must be str, not {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
                 };
                 if !codec.eq_ignore_ascii_case("utf-8")
                     && !codec.eq_ignore_ascii_case("utf8")
@@ -10172,11 +10414,75 @@ pub fn call_builtin(
             }
             match args.first() {
                 Some(Value::Int(n)) => {
+                    // gh #537: bytearray(5, 6) — the second arg is the
+                    // ENCODING slot in CPython (str required) — oracle-exact
+                    // wording (the base ctor's, not the subclass name).
+                    if let Some(other) = args.get(1) {
+                        match other {
+                            Value::Str(_) => {}
+                            _ => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "bytearray() argument 'encoding' must be str, not {}",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    if args.len() > 3 {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "bytearray() takes at most 3 arguments ({} given)",
+                                args.len()
+                            ),
+                        ));
+                    }
                     let len = n.to_i64().unwrap_or(0).max(0) as usize;
                     Ok(bytearray_value(vec![0u8; len]))
                 }
                 Some(Value::Bytes(b)) => Ok(bytearray_value(b.as_ref().clone())),
-                Some(Value::Str(sv)) => Ok(bytearray_value(sv.as_str().as_bytes().to_vec())),
+                Some(Value::Str(sv)) => {
+                    // gh #537: bytearray('abc', encoding) — the decode form;
+                    // encoding/errors must be STR (oracle wording).
+                    if let Some(other) = args.get(1) {
+                        if !matches!(other, Value::Str(_)) {
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "bytearray() argument 'encoding' must be str, not {}",
+                                    other.type_name()
+                                ),
+                            ));
+                        }
+                    }
+                    if args.len() > 3 {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "bytearray() takes at most 3 arguments ({} given)",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    let errors = match args.get(2) {
+                        None => "strict".to_string(),
+                        Some(Value::Str(x)) => x.as_str().to_string(),
+                        Some(other) => {
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "bytearray() argument 'errors' must be str, not {}",
+                                    other.type_name()
+                                ),
+                            ));
+                        }
+                    };
+                    let _ = errors;
+                    Ok(bytearray_value(sv.as_str().as_bytes().to_vec()))
+                }
                 // gh #483: bytearray(array) rides the BUFFER protocol (the
                 // raw C bytes, not the decoded-element iteration).
                 Some(Value::Obj(bo))
@@ -10189,6 +10495,45 @@ pub fn call_builtin(
                 // (int(f, base) report: int-fixture list ctor is a corpus
                 // family; ValueError text matches bytes too).
                 Some(other) => {
+                    // gh #537: a None (or other non-convertible) arg carries
+                    // CPython's convert wording — "cannot convert 'NoneType'
+                    // object to bytearray" (NOT the generic not-iterable).
+                    if !matches!(
+                        other,
+                        Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Bytes(_)
+                    ) && !matches!(other, Value::Set(_) | Value::Frozen(_) | Value::Dict(_))
+                        && !crate::builtins_modules::current_interp()
+                            .map(|ic| {
+                                crate::classes::special_lookup(&ic, other, "__iter__").is_some()
+                            })
+                            .unwrap_or(false)
+                        && !matches!(
+                            other,
+                            Value::Obj(bo) if bo.kind == ap_obj::ObjKind::Opaque && bo.name == "bytearray"
+                        )
+                        // gh #537: a bytes-like USER instance (a
+                        // __ap_bytes__ payload or a __bytes__ face) IS
+                        // convertible (CPython: BA2(BA(b'xy')) copies the
+                        // buffer).
+                        && !(matches!(other, Value::Obj(bo) if bo.kind == ap_obj::ObjKind::UserInstance)
+                            && (matches!(&other, Value::Obj(bo) if bo
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("__ap_bytes__")))
+                                .is_some())
+                                || crate::builtins_modules::current_interp()
+                                    .map(|ic| {
+                                        crate::classes::special_lookup(&ic, other, "__bytes__")
+                                            .is_some()
+                                    })
+                                    .unwrap_or(false)))
+                    {
+                        return Err(raise(
+                            "TypeError",
+                            format!("cannot convert '{}' object to bytearray", other.type_name()),
+                        ));
+                    }
                     // bytearray(iterable of ints) — same per-element
                     // validation contract as the bytes() ctor above.
                     let it = iterable_of(other)?;

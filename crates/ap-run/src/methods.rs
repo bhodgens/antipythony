@@ -1651,7 +1651,30 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
         }
         // A-4 item 1: bytearray item assignment (ba[0] = 65) and slice
         // replacement (ba[1:2] = b"x", equal-length only at v0).
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+        // gh #537: a bytes-family SUBCLASS instance (UserInstance carrying
+        // the __ap_bytes__ payload) rides the SAME write face —
+        // bytearray_state/bytearray_mutate read and write the payload.
+        Value::Obj(o)
+            if (o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray")
+                || (o.kind == ap_obj::ObjKind::UserInstance
+                    && o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        .is_some()
+                    && o.class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| {
+                            t.mro
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .any(|m| m.name == "bytearray")
+                        })
+                        .unwrap_or(false)) =>
+        {
             let k = subscript_key(key)?;
             // D1 (memperf audit 2026-11-06): in-place item/slice write —
             // validate first against the snapshot length, then mutate the
