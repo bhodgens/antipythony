@@ -129,9 +129,15 @@ weakdict|weakdict|
 # REMOVED from the table. (fix(ce) gh #471/#472/#477/#480: four battery legs green+enforcing (battery 28/0/5 4x stable). #471 capsule lost-wiring restore (8d6db7a5 arms dropped by 4412a874/fa6093c7 churn): exec_class_def unacceptable-base + display_type_name + gcsupport weakrefable-false + set_capsule_bridge; P10 dtor fires. #472 PyDict_Contains unhashable -> -1 (R19 scoped) + ce_newref_refcnt_observable R1 row. #477 GenericGetDict attrs-store + per-handle identity (1f796871 restored). #480 t5small header ABI drift + GetDictPtr bare-object NULL + private __init__-seeded object root (shared-root A/B-broke bufferslot+nd) + value_conv token readback + units assert corrected to oracle. state.rs untouched. [unsafe-ok: 2 new gated sites, block-tail payload read + non-freeing refcnt bump, per-site SAFETY])
 known_red_reason() {
   case "$1" in
-    # (empty - every gh #465 leg landed fixed 2026-12-18; the sibling's
-    # gh #465 disposition pass @ 9ec87c50 independently re-verified all
-    # legs green and flipped CI to CE_S1_ENFORCE_ALL=1)
+    # gh #572: linux-only futex deadlock in the longgc probe. Strace from the
+    # fence-timeout diagnostic shows one thread parked on a futex (resumed
+    # only with ERESTARTSYS at SIGTERM) plus a 100 ms clock_nanosleep poll
+    # loop; the probe emits no output. Live runtime bug, tracked; darwin PASS,
+    # methodmem PASSES (fixed by the tier-seam Arc-key tail). Strict posture:
+    # CE_S1_ENFORCE_ALL=1 still blocks on this leg.
+    longgc)
+      echo "gh #572: linux futex deadlock (futex park + 100ms poll loop); repro+fix in issue"
+      ;;
   esac
   return 1
 }
@@ -197,6 +203,17 @@ for entry in $LEGS; do
       tail -30 "$st" 2>/dev/null | sed 's/^/    /'
       echo "    ---- futex/clone activity: $(grep -c "futex\|clone" "$st" 2>/dev/null || echo 0) lines ----"
       rm -f "$st"
+    fi
+    # STACK DUMP on fence timeout: syscalls name the lock, stacks name the
+    # holder. Attach gdb to a live re-run after 10 s, dump every thread, kill.
+    if [ "$rc" -eq 124 ] && command -v gdb >/dev/null 2>&1; then
+      ( cd "$DIR" && "$BIN" run "$drv" >/dev/null 2>/dev/null ) &
+      gp=$!
+      sleep 10
+      echo "    ---- $leg: thread stacks at the hang (gdb attach) ----"
+      gdb -p "$gp" -batch -ex "set pagination off" -ex "thread apply all bt" 2>/dev/null | head -80 | sed 's/^/    /'
+      kill -9 "$gp" 2>/dev/null || true
+      wait "$gp" 2>/dev/null || true
     fi
     if [ "$rc" -ne 0 ]; then
       status="FAIL(rc=$rc)"
