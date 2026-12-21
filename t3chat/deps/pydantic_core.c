@@ -364,12 +364,12 @@ static PyMethodDef cs_factory_methods[] = {
    subclasses them as `class X(core_schema.Y, Protocol[_T])` and
    typing._ProtocolMeta rejects non-protocol bases (the S2.5 finding). */
 static PyObject *cs_protocol_type(const char *nm) {
-    PyObject *typing = PyImport_Import("typing");
+    PyObject *typing = PyImport_Import(PyUnicode_FromString("typing"));
     if (!typing) return 0;
     PyObject *proto = PyObject_GetAttrString(typing, "Protocol");
     Py_DECREF(typing);
     if (!proto) return 0;
-    PyObject *builtins = PyImport_Import("builtins");
+    PyObject *builtins = PyImport_Import(PyUnicode_FromString("builtins"));
     if (!builtins) { Py_DECREF(proto); return 0; }
     PyObject *tobj = PyObject_GetAttrString(builtins, "type");
     Py_DECREF(builtins);
@@ -473,7 +473,7 @@ static PyObject *fn_to_jsonable_python(PyObject *self, PyObject *args) {
 
 /* json.dumps through the runtime (PyImport_Import + PyObject_Call). */
 static PyObject *pc_json_dumps(PyObject *value) {
-    PyObject *jm = PyImport_Import("json");
+    PyObject *jm = PyImport_Import(PyUnicode_FromString("json"));
     if (!jm) return 0;
     PyObject *dumps = PyObject_GetAttrString(jm, "dumps");
     Py_DECREF(jm);
@@ -884,7 +884,7 @@ static PyObject *probe_surface(PyObject *mod, PyObject *args) {
     PyErr_Clear();
     PyObject *cause = PyException_GetCause(0);
     printf("CAUSE %d\n", cause == Py_None);
-    PyObject *jm = PyImport_Import("json");
+    PyObject *jm = PyImport_Import(PyUnicode_FromString("json"));
     printf("IMPORT %d\n", jm != 0);
     PyErr_Clear();
     printf("DONE\n");
