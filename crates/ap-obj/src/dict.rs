@@ -4424,6 +4424,28 @@ pub fn values_cmp(a: &Value, b: &Value) -> Result<std::cmp::Ordering, PyExceptio
                 values_cmp(a, &tup).map(|ord| ord.reverse())
             }
         }
+        // gh #569 follow-up: int-subclass instances (__ap_int__ payload,
+        // IntEnum/IntFlag members) ARE ints for CPython ordering — sorted()
+        // over member _value_ lists inside vendored enum.py (BufferFlags in
+        // inspect.py, any 2+ member IntFlag) raised "'<' not supported
+        // between instances of 'int' and 'int'". Unwrap to the payload and
+        // re-dispatch; falls through to type_err when no payload.
+        (Value::Obj(x), Value::Obj(y))
+            if x.kind == crate::object::ObjKind::UserInstance
+                && y.kind == crate::object::ObjKind::UserInstance =>
+        {
+            let unwrapped = |o: &crate::object::PyObject| -> Option<Value> {
+                let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(Value::Int(p)) = attrs.get_str("__ap_int__") {
+                    return Some(Value::Int(p.clone()));
+                }
+                None
+            };
+            match (unwrapped(x), unwrapped(y)) {
+                (Some(x2), Some(y2)) => values_cmp(&x2, &y2),
+                _ => Err(type_err()),
+            }
+        }
         _ => Err(type_err()),
     }
 }
