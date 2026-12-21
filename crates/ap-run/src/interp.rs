@@ -7020,14 +7020,29 @@ fn eval_compare_body(
                     }
                     // W111: enum members built via a CUSTOM __new__ (inspect
                     // _ParameterKind) write their own _value_ int attr;
-                    // CPython orders IntEnum members by value.
-                    if let Some(Value::Int(n)) = o
-                        .attrs
-                        .lock()
+                    // CPython orders IntEnum members by value — but ONLY
+                    // int-derived ones. gh #569: a PLAIN Enum member's
+                    // _value_ int must NOT order (oracle: Color.RED <
+                    // Color.BLUE raises "'<' not supported between instances
+                    // of 'Color' and 'Color'"; Enum defines no ordering
+                    // slots). Gate the _value_ fallback on the class being
+                    // int-derived (IntEnum/ReprEnum/Flag MRO contains int).
+                    let int_derived = o
+                        .class_ref
+                        .read()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("_value_")))
-                    {
-                        return Some(n.clone());
+                        .as_ref()
+                        .map(|t| t.mro.lock().unwrap().iter().any(|m| m.name == "int"))
+                        .unwrap_or(false);
+                    if int_derived {
+                        if let Some(Value::Int(n)) = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("_value_")))
+                        {
+                            return Some(n.clone());
+                        }
                     }
                 }
             }
