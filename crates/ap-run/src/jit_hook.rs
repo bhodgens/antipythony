@@ -161,7 +161,8 @@ static TIER_SEAM: std::sync::OnceLock<HashMap<usize, SeamTier>> = std::sync::Onc
 /// counter stayed 0 and the bytecode layer ran 93 execs - i.e. the executing
 /// entry pointed at a different Arc than the one keyed at install. Lookup
 /// falls back to the def NAME (install already refuses ambiguous names).
-static TIER_SEAM_BY_NAME: std::sync::OnceLock<HashMap<String, SeamTier>> = std::sync::OnceLock::new();
+static TIER_SEAM_BY_NAME: std::sync::OnceLock<HashMap<String, SeamTier>> =
+    std::sync::OnceLock::new();
 
 /// Resolved-name debug mirror: function name → (tier, fn_id), used only by
 /// the diagnostic line so each hot function's effective tier is observable
@@ -251,7 +252,7 @@ fn install_tier_seam(spec: &str, registry: &crate::interp::FnRegistry) -> Result
         .collect::<HashMap<String, SeamTier>>();
     let _ = TIER_SEAM.set(table);
     let _ = TIER_SEAM_NAMES.set(names);
-    
+
     let _ = TIER_SEAM_BY_NAME.set(by_name);
     Ok(())
 }
