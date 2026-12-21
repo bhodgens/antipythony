@@ -51,7 +51,17 @@ fn normalize(b: &[u8]) -> String {
         .replace("TEMPDIR", "<TMP>")
 }
 
+/// Suite-wide serialization gate: every pin spawns subprocesses that
+/// themselves run engine worker threads + asyncio loops. On 2-core CI
+/// runners, libtest's default parallel pins (p01..p06 concurrently) forked
+/// so many competing processes that the asyncio+thread pins (p03/p04)
+/// starved before writing a byte (linux CI: 0-byte stdout at the 600s
+/// fence; macOS unaffected). One fenced subprocess at a time removes the
+/// contention without weakening any assertion.
+static SERIAL_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn assert_differential(src: &str, tag: &str) {
+    let _serial = SERIAL_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let py = match common::reference_or_skip() {
         Some(py) => py,
         None => return,
