@@ -4270,8 +4270,8 @@ path = "types.py"
 upstream_path = "types.py"
 status = "deviated"
 upstream_sha256 = "8c54d3d5ffc1d1204237e6c69b25c27c7b05b483128f185eeed9ba7ef2229ac2"
-deviated_sha256 = "b9d64c1af4b231b2931efecdc9f89f8b51770f33cdbf53da448f8cc39c04e9ea"
-note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins'). gh #501 (0e435f3b): SimpleNamespace.__eq__ dict compare added (CPython compares instance dicts; class equality, identity difference still False). Re-declared at the merge: on-disk bytes b9d64c1a (main's merged face) — manifest follows the disk, provenance --check verifies."
+deviated_sha256 = "3d5e4ff1de61111a6feaf6a39b59b9b7b5447015530870d51ad424ab7fb92106"
+note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins'). gh #501 (0e435f3b): SimpleNamespace.__eq__ dict compare added (CPython compares instance dicts; class equality, identity difference still False). gh #569: new_class seeds ns['__module__'] = 'types' when absent — CPython's type.__new__ reads the CALLER frame's globals __name__ (the types.new_class frame itself); the runtime's dynamic type() route seeds from the def-site globals (the gh #501 frame-provenance seam doesn't exist), so the vendored caller face is pinned. Re-declared 2026-12-21 (gh #569 sweep): on-disk bytes 3d5e4ff1 — manifest follows the disk, provenance --check verifies."
 
 [[file]]
 path = "typing.py"
