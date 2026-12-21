@@ -217,7 +217,7 @@ for entry in $LEGS; do
     # passwordless on the runner, so lift the knob for this diagnostic only.
     if [ "$rc" -eq 124 ] && command -v gdb >/dev/null 2>&1; then
       sudo sysctl -q -w kernel.yama.ptrace_scope=0 >/dev/null 2>&1 || true
-      ( cd "$DIR" && exec "$BIN" run "$drv" >/dev/null 2>/dev/null ) &
+      ( cd "$DIR" && APX_SLOT_TRACE=1 exec "$BIN" run "$drv" >/dev/null 2>"$DIR/.slot-$leg.txt" ) &
       gp=$!
       sleep 10
       # `exec` keeps the subshell PID as the binary's PID, but a shell that
