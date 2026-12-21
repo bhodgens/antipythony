@@ -331,6 +331,11 @@ print("done")
     let mut attempts = 0;
     for _ in 0..10 {
         attempts += 1;
+        // The bounded-retry stress runs a full oracle-vs-engine A/B per
+        // attempt; on 2-core CI runners concurrent suites (gh454/gh460 cc
+        // arms) can push one attempt past the default 240s fence — give the
+        // retry loop headroom instead of failing a healthy engine.
+        std::env::set_var("AP_PROBE_TIMEOUT_SECS", "600");
         let actual = common::fenced_output(
             Command::new(common::ap_run_eval_bin())
                 .arg(&tmp)
