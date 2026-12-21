@@ -186,14 +186,14 @@ jobs:
         # Bin path resolves via `cargo metadata` target_directory — never a
         # hardcoded target-* name (the conformance-job lesson: the committed
         # .cargo/config.toml redirect value moves; runs 45812388868/49593967022).
-        env:
-          # gh #465 disposition (2026-12-19): all formerly expected-red legs pass
-          # their pins at 9ec87c50 (battery 33/0/0 first-hand) - every row is now
-          # blocking. Unset to restore non-blocking triage mode.
-          # gh #572 (owner decision 2026-12-21): longgc + methodmem are PARKED
-          # in the battery's known-red table for the macOS-focus pass (linux-only
-          # module-init deadlock), so enforce-all is OFF. Every leg NOT in the
-          # table still blocks; remove this note with the fix.
+        # gh #465 disposition (2026-12-19): all formerly expected-red legs passed
+        # their pins at 9ec87c50 (battery 33/0/0 first-hand) under
+        # CE_S1_ENFORCE_ALL=1. gh #572 (owner decision 2026-12-21): longgc +
+        # methodmem are PARKED in the battery's known-red table for the
+        # macOS-focus pass (linux-only module-init deadlock), so enforce-all is
+        # OFF (the env var is REMOVED, not set to 0 - the script treats any
+        # non-empty value as "enforce"). Every leg NOT in the table still
+        # blocks. Restore the env line with the #572 fix.
         run: |
           TDIR=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
           bash scripts/ce-s1-battery.sh "$TDIR/debug/antipythony"
