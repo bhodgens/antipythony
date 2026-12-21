@@ -161,6 +161,16 @@ impl PayloadSlot {
                 self
             );
         }
+        // gh #572: label the CONTENTION point itself - try_read first, so the
+        // trace shows which read blocked and against which slot, instead of
+        // only the reads that succeeded before it.
+        if slot_trace() && self.0.try_read().is_err() {
+            eprintln!(
+                "[SLOT] read-CONTENDED tid={:?} addr={:p}",
+                std::thread::current().id(),
+                self
+            );
+        }
         PayloadRead(self.0.read().unwrap_or_else(|p| p.into_inner()))
     }
 
