@@ -211,14 +211,23 @@ for entry in $LEGS; do
       sudo apt-get -y update >/dev/null 2>&1 || true
       sudo apt-get -y install gdb >/dev/null 2>&1 || true
     fi
+    # Runners set yama ptrace_scope=1: attaching to a NON-CHILD fails (the
+    # first attach attempt printed nothing). Run the leg UNDER gdb instead -
+    # gdb is the parent, so tracing is allowed - and SIGINT gdb after 10 s;
+    # gdb then executes the remaining -ex commands (thread apply all bt).
     if [ "$rc" -eq 124 ] && command -v gdb >/dev/null 2>&1; then
-      ( cd "$DIR" && "$BIN" run "$drv" >/dev/null 2>/dev/null ) &
+      gd="$DIR/.gdb-$leg.txt"
+      ( cd "$DIR" && gdb -batch -ex "set pagination off" -ex "handle SIGALRM nostop noprint pass" \
+          -ex run -ex "thread apply all bt" -ex quit --args "$BIN" run "$drv" >"$gd" 2>&1 ) &
       gp=$!
       sleep 10
-      echo "    ---- $leg: thread stacks at the hang (gdb attach) ----"
-      gdb -p "$gp" -batch -ex "set pagination off" -ex "thread apply all bt" 2>/dev/null | head -80 | sed 's/^/    /'
+      echo "    ---- $leg: thread stacks at the hang (gdb, inferior interrupted) ----"
+      kill -INT "$gp" 2>/dev/null || true
+      sleep 4
       kill -9 "$gp" 2>/dev/null || true
       wait "$gp" 2>/dev/null || true
+      grep -v "^\[Thread\|^Reading\|^\[New LWP\|^warning" "$gd" 2>/dev/null | head -80 | sed 's/^/    /'
+      rm -f "$gd"
     fi
     if [ "$rc" -ne 0 ]; then
       status="FAIL(rc=$rc)"
