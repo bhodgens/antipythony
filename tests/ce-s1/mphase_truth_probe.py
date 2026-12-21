@@ -11,7 +11,10 @@ VARIANTS = ["mphase", "mphase2x", "mphasece", "mphasebad", "mphasedup",
 CHILD = r'''
 import importlib.util, sys, os
 name = sys.argv[1]
-path = os.path.join(os.environ["MPHASE_SO"], name + ".cpython-314-darwin.so")
+# Plain `.so` (EXTENSION_SUFFIXES always includes it): probes the same file
+# on darwin and linux — the old hardcoded darwin triple was never
+# resolvable off-darwin (gh #454 CI tail).
+path = os.path.join(os.environ["MPHASE_SO"], name + ".so")
 spec = importlib.util.spec_from_file_location(name, path)
 mod = importlib.util.module_from_spec(spec)
 try:

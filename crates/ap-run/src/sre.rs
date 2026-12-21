@@ -395,6 +395,13 @@ fn set_of(item: SetItem) -> CharSet {
 
 /// (min, max) match width in characters (MAX = usize::MAX).
 fn width_of(n: &Node) -> (usize, usize) {
+    width_of_g(n, &[])
+}
+
+/// gh #551: width with GROUP-WIDTH CONTEXT so a backreference contributes the
+/// width of its target (CPython tracks groupwidths during parsing); the plain
+/// width_of above has no context and treats refs as variable.
+fn width_of_g(n: &Node, gw: &[Option<(usize, usize)>]) -> (usize, usize) {
     const INF: usize = usize::MAX;
     match n {
         Node::Empty => (0, 0),
@@ -406,21 +413,21 @@ fn width_of(n: &Node) -> (usize, usize) {
         | Node::AnyCharAll => (1, 1),
         Node::In(_) | Node::InIgnore(_) => (1, 1),
         Node::Seq(items) => items.iter().fold((0usize, 0usize), |(lo, hi), it| {
-            let (l, h) = width_of(it);
+            let (l, h) = width_of_g(it, gw);
             (lo + l, hi.saturating_add(h))
         }),
         Node::Alt(branches) => {
             let mut lo = INF;
             let mut hi = 0;
             for b in branches {
-                let (l, h) = width_of(b);
+                let (l, h) = width_of_g(b, gw);
                 lo = lo.min(l);
                 hi = hi.max(h);
             }
             (if lo == INF { 0 } else { lo }, hi)
         }
         Node::Repeat { min, max, body, .. } => {
-            let (l, h) = width_of(body);
+            let (l, h) = width_of_g(body, gw);
             (
                 l.saturating_mul(*min as usize),
                 if h == 0 {
@@ -432,13 +439,15 @@ fn width_of(n: &Node) -> (usize, usize) {
                 },
             )
         }
-        Node::Group { body, .. } => width_of(body),
-        Node::AtomicGroup(body) => width_of(body),
-        Node::Backref(_) | Node::BackrefIgnore(_) => (0, INF),
+        Node::Group { body, .. } => width_of_g(body, gw),
+        Node::AtomicGroup(body) => width_of_g(body, gw),
+        Node::Backref(idx) | Node::BackrefIgnore(idx) => {
+            gw.get(*idx).and_then(|w| *w).unwrap_or((0, INF))
+        }
         Node::Cond { yes, no, .. } => {
-            let (mut lo, mut hi) = width_of(yes);
+            let (mut lo, mut hi) = width_of_g(yes, gw);
             if let Some(n2) = no {
-                let (l, h) = width_of(n2);
+                let (l, h) = width_of_g(n2, gw);
                 lo = lo.min(l);
                 hi = hi.max(h);
             } else {
@@ -714,6 +723,24 @@ struct Parser {
     // For lookbehind validation: group indices visible outside the current
     // lookbehind (CPython forbids refs into the same lookbehind).
     lookbehind_depth: usize,
+    /// gh #548: CPython validates lookbehind width in the COMPILER (after the
+    /// whole pattern parsed), so a later PARSE error (e.g. "multiple repeat"
+    /// from `a**`) wins over an earlier invalid-width lookbehind. Deferred
+    /// here and raised post-parse to match that precedence.
+    lookbehind_width_err: bool,
+    /// Group-count watermark at each lookbehind entry: a ref is only illegal
+    /// when its target group was DEFINED INSIDE that lookbehind (CPython
+    /// lookbehindgroups), not merely referenced inside one.
+    lookbehind_group_mark: Vec<usize>,
+    /// gh #553: first-char position of the most recently parsed group NAME -
+    /// the CPython error anchor for redefinitions (NOT the last textual
+    /// occurrence, which rfind_sub used).
+    last_group_name_pos: usize,
+    /// gh #567: end offset of the leading run of GLOBAL inline-flag groups.
+    /// CPython accepts (?i)(?m)a - each flag group must start exactly where
+    /// the previous one ended - and rejects any flag group after real
+    /// content or an alternation bar. usize::MAX = prefix closed.
+    flags_prefix_end: usize,
     // Wave-4 (RF-6, COMPILE_MISSED fuzz family): stack of currently-open
     // group indices. A backref to an open group is a compile error in
     // CPython ('cannot refer to an open group at position N'); the parser
@@ -768,6 +795,7 @@ impl Parser {
     fn parse_alternation(&mut self) -> Result<Node, crate::Flow> {
         let mut branches = vec![self.parse_sequence()?];
         while self.eat(0x7c) {
+            self.flags_prefix_end = usize::MAX;
             branches.push(self.parse_sequence()?);
         }
         if branches.len() == 1 {
@@ -790,6 +818,11 @@ impl Parser {
                 _ => {}
             }
             let c = self.bump().unwrap();
+            // gh #567: every token except '(' (whose parse_group re-opens
+            // the flag prefix for (?i-style groups) closes the prefix.
+            if pc(c) != '(' {
+                self.flags_prefix_end = usize::MAX;
+            }
             match pc(c) {
                 '^' => {
                     items.push(Node::At(if self.flags & F_MULTILINE != 0 {
@@ -832,8 +865,20 @@ impl Parser {
                     return Err(self.err(msg, 1));
                 }
                 '{' => {
-                    // A lone { that isn't a valid quantifier is a literal.
-                    items.push(lit('{' as u32, &self.flags));
+                    // gh #549: a brace group that IS a valid quantifier must
+                    // go through parse_quantifier here (CPython raises
+                    // "nothing to repeat" for `{2}` and "multiple repeat" for
+                    // `a{2}{3}`; only an INVALID brace form is a literal,
+                    // and parse_quantifier restores pos for those).
+                    // the '{' was consumed by the token bump; rewind so
+                    // parse_quantifier sees it at self.peek().
+                    self.pos -= 1;
+                    let before = self.pos;
+                    self.parse_quantifier(&mut items)?;
+                    if self.pos == before {
+                        self.pos += 1; // literal '{' (invalid quantifier form)
+                        items.push(lit('{' as u32, &self.flags));
+                    }
                 }
                 _ => items.push(lit(c, &self.flags)),
             }
@@ -877,6 +922,12 @@ impl Parser {
     }
 
     fn parse_quantifier(&mut self, items: &mut Vec<Node>) -> Result<(), crate::Flow> {
+        // gh #549: brace-quantifier errors report the '{' INDEX (CPython:
+        // \b{2} -> 2, a{2}{3} -> 4, {2} -> 0); usize::MAX = non-brace form.
+        let mut brace_pos = usize::MAX;
+        // gh #552: the quantifier character itself is the error anchor for
+        // nothing/multiple repeat (\b*? -> 2); the brace case overrides it.
+        let q_start = self.pos;
         let (mut min, mut max) = match self.peek().map(pc) {
             Some('*') => {
                 self.pos += 1;
@@ -893,6 +944,7 @@ impl Parser {
             Some('{') => {
                 // {m}, {m,}, {m,n}; invalid forms are literals.
                 let save = self.pos;
+                brace_pos = save;
                 self.pos += 1;
                 let mut lo = String::new();
                 while let Some(d) = self.peek() {
@@ -966,15 +1018,20 @@ impl Parser {
         }
         // item = last item (unpacking non-capturing groups like CPython is
         // unnecessary — the matcher recurses through groups fine).
+        let brace_pos = if brace_pos == usize::MAX {
+            q_start
+        } else {
+            brace_pos
+        };
         let last = items
             .pop()
-            .ok_or_else(|| self.err("nothing to repeat", 1))?;
+            .ok_or_else(|| re_error("nothing to repeat", &self.pat, brace_pos))?;
         if matches!(last, Node::At(_)) {
-            return Err(self.err("nothing to repeat", 1));
+            return Err(re_error("nothing to repeat", &self.pat, brace_pos));
         }
         if matches!(last, Node::Repeat { .. }) {
             // CPython: a** / a*+ / a*? all raise "multiple repeat".
-            return Err(self.err("multiple repeat", 1));
+            return Err(re_error("multiple repeat", &self.pat, brace_pos));
         }
         items.push(Node::Repeat {
             min,
@@ -1092,16 +1149,19 @@ impl Parser {
                         return Err(self.err(&format!("unknown extension ?<{}", cp_display(c2)), 3));
                     }
                     self.lookbehind_depth += 1;
+                    self.lookbehind_group_mark.push(self.ngroups);
                     let body = self.parse_alternation()?;
+                    self.lookbehind_group_mark.pop();
                     self.lookbehind_depth -= 1;
                     if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
                     }
-                    let (lo, hi) = width_of(&body);
+                    let (lo, hi) = width_of_g(&body, &self.group_widths);
                     if lo != hi {
-                        return Err(bad_pattern("look-behind requires fixed-width pattern"));
+                        // deferred: raised after the full parse succeeds
+                        self.lookbehind_width_err = true;
                     }
                     Ok(Node::Look {
                         ahead: false,
@@ -1223,19 +1283,65 @@ impl Parser {
                 'x' => F_VERBOSE,
                 'a' => F_ASCII,
                 '-' => {
-                    // negation part
+                    // negation part. gh #573: turning flags OFF cannot be a
+                    // GLOBAL group in CPython - it forces the scoped form, so
+                    // ')' (or EOF) after at least one deleted flag is
+                    // "missing :", not "missing flag"; with zero deleted
+                    // flags it stays "missing flag".
+                    let mut del_count = 0usize;
                     loop {
-                        let d = self.bump().ok_or_else(|| self.err("missing flag", 0))?;
+                        let d = match self.bump() {
+                            Some(d) => d,
+                            None => {
+                                return Err(if del_count > 0 {
+                                    self.err("missing :", 0)
+                                } else {
+                                    self.err("missing flag", 0)
+                                })
+                            }
+                        };
+                        if pc(d) == ')' {
+                            return Err(if del_count > 0 {
+                                self.err("missing :", 1)
+                            } else {
+                                self.err("missing flag", 1)
+                            });
+                        }
                         match pc(d) {
-                            ':' => break,
-                            'i' => del |= F_IGNORECASE,
-                            'm' => del |= F_MULTILINE,
-                            's' => del |= F_DOTALL,
-                            'x' => del |= F_VERBOSE,
+                            ':' => {
+                                // gh #573: '(?i-:y)' - the ':' after a bare '-'
+                                // is "missing flag", not a valid empty del set.
+                                if del_count == 0 {
+                                    return Err(self.err("missing flag", 1));
+                                }
+                                break;
+                            }
+                            'i' => {
+                                del |= F_IGNORECASE;
+                                del_count += 1;
+                            }
+                            'm' => {
+                                del |= F_MULTILINE;
+                                del_count += 1;
+                            }
+                            's' => {
+                                del |= F_DOTALL;
+                                del_count += 1;
+                            }
+                            'x' => {
+                                del |= F_VERBOSE;
+                                del_count += 1;
+                            }
                             'a' | 'u' | 'L' => {
+                                // gh #546: CPython raises at the DELIMITER
+                                // (the ')' or ':' that ends the flag group),
+                                // i.e. the parse position AFTER the flag
+                                // char - offset 0, not 1 (re_fuzz
+                                // COMPILE_TEXT: "(?i)(?ai-a)" ref position
+                                // 10 vs our 9; "(?-a:x)" ref 4 vs our 3).
                                 return Err(self.err(
                                     "bad inline flags: cannot turn off flags 'a', 'u' and 'L'",
-                                    1,
+                                    0,
                                 ));
                             }
                             _ => {
@@ -1296,15 +1402,16 @@ impl Parser {
             }
         }
         if global {
-            // Global flags: must appear at the very start (CPython: "global
-            // flags not at the start of the expression"). start == 0 means
-            // the (? appeared at position 0.
-            if start != 0 {
+            // Global flags: only in the LEADING run of flag groups (CPython:
+            // "global flags not at the start of the expression"). Any item,
+            // group or '|' before them closes the prefix.
+            if start != self.flags_prefix_end {
                 return Err(self.err(
                     "global flags not at the start of the expression",
                     self.pos - start,
                 ));
             }
+            self.flags_prefix_end = self.pos;
             self.flags = (self.flags | add) & !del;
             // Re-parse the rest with the new flags.
             let body = self.parse_alternation()?;
@@ -1325,7 +1432,14 @@ impl Parser {
             return Err(self.err("missing ), unterminated subpattern", self.pos - start));
         }
         self.flags = saved;
-        Ok(body)
+        // gh #574: the scoped group must stay a GROUP node. Returning the body
+        // bare made (?i:\b)* look like a quantified bare anchor -> "nothing
+        // to repeat"; CPython accepts it (the anchor sits inside a group).
+        // Same shape as (?:...), which already wraps.
+        Ok(Node::Group {
+            index: None,
+            body: Box::new(body),
+        })
     }
 
     fn apply_verbose(&self, n: Node) -> Result<Node, crate::Flow> {
@@ -1335,6 +1449,9 @@ impl Parser {
     }
 
     fn read_group_name(&mut self, term: u32) -> Result<String, crate::Flow> {
+        // the caller has consumed the opening '<'; self.pos is the first
+        // char of the name (the CPython error anchor for redefinitions).
+        self.last_group_name_pos = self.pos;
         self.read_name(term, true)
     }
 
@@ -1406,7 +1523,7 @@ impl Parser {
                         n, idx, old
                     ),
                     &self.pat,
-                    rfind_sub(&self.pat, n.as_bytes()).unwrap_or(0),
+                    self.last_group_name_pos,
                 ));
             }
             self.groupindex.insert(n, idx);
@@ -1418,7 +1535,7 @@ impl Parser {
     }
 
     fn close_group(&mut self, idx: usize, body: &Node) {
-        let w = width_of(body);
+        let w = width_of_g(body, &self.group_widths);
         self.group_widths[idx] = Some(w);
         // Pop this group (and any inner stragglers from error paths).
         while let Some(top) = self.open_groups.last() {
@@ -1431,8 +1548,19 @@ impl Parser {
     }
 
     fn validate_lookbehind_ref(&self, idx: usize) -> Result<(), crate::Flow> {
-        if self.lookbehind_depth > 0 {
-            return Err(self.err("cannot refer to an open group", 0));
+        if let Some(&mark) = self.lookbehind_group_mark.last() {
+            if idx <= mark {
+                return Ok(()); // target defined OUTSIDE this lookbehind
+            }
+            // gh #551: a reference (backref OR conditional) into a group that
+            // lives in the SAME lookbehind is CPython's "cannot refer to
+            // group defined in the same lookbehind subpattern" - not the
+            // generic open-group message (re_fuzz COMPILE_TEXT: the
+            // `(?<=(a)?b(?(1)c|d)+)` shape).
+            return Err(self.err(
+                "cannot refer to group defined in the same lookbehind subpattern",
+                0,
+            ));
         }
         // Forward refs are checked at end of parse (grouprefpos semantics).
         let _ = idx;
@@ -1536,6 +1664,11 @@ impl Parser {
                     // position is the backslash.
                     if self.open_groups.contains(&n) {
                         return Err(self.err("cannot refer to an open group", digits.len() + 1));
+                    }
+                    // gh #551: numeric refs honour the same lookbehind rule
+                    // as named refs / conditionals.
+                    if self.lookbehind_depth > 0 {
+                        self.validate_lookbehind_ref(n)?;
                     }
                     self.pending_backrefs.push((n, self.pos - digits.len()));
                     Ok(if self.flags & F_IGNORECASE != 0 {
@@ -1725,6 +1858,10 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         pat_is_str: is_str,
         pending_backrefs: Vec::new(),
         saw_inline_ignorecase: false,
+        lookbehind_width_err: false,
+        lookbehind_group_mark: Vec::new(),
+        last_group_name_pos: 0,
+        flags_prefix_end: 0,
     };
     // fix_flags (str patterns: UNICODE implied, LOCALE/ASCII+UNICODE errors)
     if flags & F_LOCALE != 0 {
@@ -1751,6 +1888,11 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
                 gpos,
             ));
         }
+    }
+    // gh #548: lookbehind width is a COMPILER-time check in CPython (no
+    // position; a later parse error would have aborted before this point).
+    if p.lookbehind_width_err {
+        return Err(bad_pattern("look-behind requires fixed-width pattern"));
     }
     // Expand ^/$ anchors according to MULTILINE (they were parsed with the
     // flag in scope, so nothing further).
@@ -1797,6 +1939,12 @@ pub(crate) struct MatchResult {
     /// Per-group (start, end); index 0 = whole match. Groups that did not
     /// participate are (usize::MAX, usize::MAX).
     pub spans: Vec<(usize, usize)>,
+    /// gh #545: CPython match.lastindex = the group that CLOSED last (the
+    /// matcher stamps each group's end write with an increasing counter),
+    /// not the highest-numbered group that participated. Nested groups tie on
+    /// end position; the INNER one closes first, so `((?P<a>1))` reports
+    /// lastindex 1 and lastgroup None (re_fuzz strict, CI run 50668794737).
+    pub lastindex: Option<usize>,
 }
 
 pub(crate) struct Matcher<'a> {
@@ -1804,6 +1952,14 @@ pub(crate) struct Matcher<'a> {
     pub text: &'a [u32],
     flags: u32,
     steps: Cell<u64>,
+    /// CPython SRE `must_advance`: set by a scan loop right after it emitted
+    /// an EMPTY match at a position. The next run() at that same position
+    /// rejects zero-width results (re-run the engine from the same spot and
+    /// let it backtrack to a consuming alternative, e.g. \d*? -> \d), and
+    /// only advances the start once every attempt at that position is
+    /// exhausted. Without this, `\d*?` over "0" yields ['', ''] matching
+    /// [(0,0),(1,1)] where CPython yields ['', '0', ''] / [(0,0),(0,1),(1,1)].
+    pub must_advance: bool,
 }
 
 use std::cell::Cell;
@@ -1921,16 +2077,16 @@ impl<'a> Matcher<'a> {
             Node::Group { index, body } => match index {
                 None => self.m(body, pos, groups, k),
                 Some(gi) => {
-                    let saved = groups.get(*gi);
+                    let saved = groups.checkpoint(*gi);
                     let start = pos;
                     let ok = self.m(body, pos, groups, &mut |m, end, g| {
-                        let prev = g.get(*gi);
+                        let prev = g.checkpoint(*gi);
                         g.set(*gi, (start, end));
                         // continue AFTER this group with the group set
                         match k(m, end, g) {
                             Ok(Some(x)) => Ok(Some(x)),
                             Ok(None) => {
-                                g.set(*gi, prev);
+                                g.rollback(*gi, prev);
                                 Ok(None)
                             }
                             Err(e) => Err(e),
@@ -1939,7 +2095,7 @@ impl<'a> Matcher<'a> {
                     match ok {
                         Ok(Some(_)) => ok,
                         Ok(None) => {
-                            groups.set(*gi, saved);
+                            groups.rollback(*gi, saved);
                             Ok(None)
                         }
                         Err(e) => Err(e),
@@ -2046,24 +2202,39 @@ impl<'a> Matcher<'a> {
             } => {
                 if !ahead {
                     let w = width_of(body).0;
-                    let w = w.min(pos);
-                    let start = pos - w;
-                    let saved = groups.snapshot();
-                    let matched = self.m(body, start, groups, &mut |_m, _e, _g| Ok(Some(_e)))?;
-                    if *negative {
-                        if matched.is_some() {
-                            groups.restore(&saved);
+                    if pos < w {
+                        // gh #536 (re_fuzz linux CI): fewer characters behind
+                        // than the lookbehind width - CPython treats "nothing
+                        // behind" as typed: the positive form FAILS, the
+                        // negative form SUCCEEDS. The old clamp (w.min(pos))
+                        // re-based the window to 0 and matched the body
+                        // against the FOLLOWING text, so (?<!a) on "a" wrongly
+                        // failed and (?<=a) on "a" wrongly succeeded at 0.
+                        if *negative {
+                            k(self, pos, groups)
+                        } else {
                             Ok(None)
+                        }
+                    } else {
+                        let start = pos - w;
+                        let saved = groups.snapshot();
+                        let matched =
+                            self.m(body, start, groups, &mut |_m, _e, _g| Ok(Some(_e)))?;
+                        if *negative {
+                            if matched.is_some() {
+                                groups.restore(&saved);
+                                Ok(None)
+                            } else {
+                                groups.restore(&saved);
+                                k(self, pos, groups)
+                            }
+                        } else if matched.is_some() {
+                            // CPython keeps captures from a positive lookaround.
+                            k(self, pos, groups)
                         } else {
                             groups.restore(&saved);
-                            k(self, pos, groups)
+                            Ok(None)
                         }
-                    } else if matched.is_some() {
-                        // CPython keeps captures from a positive lookaround.
-                        k(self, pos, groups)
-                    } else {
-                        groups.restore(&saved);
-                        Ok(None)
                     }
                 } else {
                     let saved = groups.snapshot();
@@ -2313,12 +2484,26 @@ fn items_rest(items: &[Node], from: usize) -> *const Node {
 #[derive(Clone)]
 pub(crate) struct Groups {
     pub spans: Vec<(usize, usize)>, // index 1..=ngroups
+    /// Close-order stamps (gh #545): seq[gi] = the write counter value when
+    /// group gi's end was last set; 0 = never set.
+    pub seq: Vec<u64>,
+    pub ctr: u64,
+}
+
+/// Snapshot/restore payload (spans + close order move together so backtrack
+/// restores cannot desynchronise lastindex).
+pub(crate) struct GroupsSnap {
+    spans: Vec<(usize, usize)>,
+    seq: Vec<u64>,
+    ctr: u64,
 }
 
 impl Groups {
     fn new(n: usize) -> Self {
         Groups {
             spans: vec![(usize::MAX, usize::MAX); n + 1],
+            seq: vec![0u64; n + 1],
+            ctr: 0,
         }
     }
     fn get(&self, gi: usize) -> (usize, usize) {
@@ -2327,14 +2512,59 @@ impl Groups {
     fn set(&mut self, gi: usize, v: (usize, usize)) {
         if gi < self.spans.len() {
             self.spans[gi] = v;
+            if gi >= 1 {
+                self.ctr += 1;
+                self.seq[gi] = self.ctr;
+            }
         }
     }
-    fn snapshot(&self) -> Vec<(usize, usize)> {
-        self.spans.clone()
+
+    /// Capture a group's (span, close stamp) for a NON-stamping rollback.
+    /// gh #547: restoring a failed group attempt through set() re-stamped the
+    /// close counter, so an alternation branch that matched (a) and then
+    /// failed left a phantom lastindex=1 even though the group's span was
+    /// rolled back to non-participating (re_fuzz: `(a)\1|a|\w` lastindex
+    /// ref None vs our 1).
+    fn checkpoint(&self, gi: usize) -> ((usize, usize), u64) {
+        (
+            *self.spans.get(gi).unwrap_or(&(usize::MAX, usize::MAX)),
+            self.seq.get(gi).copied().unwrap_or(0),
+        )
     }
-    fn restore(&mut self, snap: &[(usize, usize)]) {
+
+    /// Write back a checkpoint without disturbing the close-order counter.
+    fn rollback(&mut self, gi: usize, snap: ((usize, usize), u64)) {
+        if gi < self.spans.len() {
+            self.spans[gi] = snap.0;
+            self.seq[gi] = snap.1;
+        }
+    }
+
+    /// Index of the group whose end was written most recently (CPython
+    /// match.lastindex), or None when no group participated.
+    fn lastindex(&self) -> Option<usize> {
+        let mut best: Option<(u64, usize)> = None;
+        for gi in 1..self.seq.len() {
+            let q = self.seq[gi];
+            if q > 0 && best.map(|(bq, _)| q > bq).unwrap_or(true) {
+                best = Some((q, gi));
+            }
+        }
+        best.map(|(_, gi)| gi)
+    }
+    fn snapshot(&self) -> GroupsSnap {
+        GroupsSnap {
+            spans: self.spans.clone(),
+            seq: self.seq.clone(),
+            ctr: self.ctr,
+        }
+    }
+    fn restore(&mut self, snap: &GroupsSnap) {
         self.spans.clear();
-        self.spans.extend_from_slice(snap);
+        self.spans.extend_from_slice(&snap.spans);
+        self.seq.clear();
+        self.seq.extend_from_slice(&snap.seq);
+        self.ctr = snap.ctr;
     }
 }
 
@@ -2365,6 +2595,13 @@ impl<'a> Matcher<'a> {
         prefilter: Option<&[u32]>,
     ) -> Result<Option<MatchResult>, crate::Flow> {
         let mut start = from;
+        // must_advance pins the RE-RUN to the position where the previous
+        // empty match landed: zero-width results there are rejected (forcing
+        // a consuming alternative), but once the search moves on, empty
+        // matches are allowed again (CPython clears must_advance when the
+        // scan advances; keeping it would reject every later empty match -
+        // the re_fuzz "0\na\n" case stopped after (1,1)).
+        let mv_pin = if self.must_advance { Some(from) } else { None };
         loop {
             // gh #431: skip start positions whose first char cannot begin a
             // match (compile-time first-set prefilter; None = try all).
@@ -2390,18 +2627,27 @@ impl<'a> Matcher<'a> {
             let mut groups = Groups::new(ngroups);
             let mut result_end: Option<usize> = None;
             {
-                let r = self.m(root, start, &mut groups, &mut |_m, e, _g| {
+                // must_advance (CPython SRE_MATCH): reject a zero-width accept
+                // AT THE CONTINUATION, so the matcher backtracks into a
+                // consuming alternative at this same start (\d*? -> \d)
+                // instead of the search skipping the position outright.
+                let r = self.m(root, start, &mut groups, &mut |_m2, e, _g| {
+                    if mv_pin == Some(start) && e == start {
+                        return Ok(None);
+                    }
                     result_end = Some(e);
                     Ok(Some(e))
                 })?;
                 if r.is_some() {
                     if let Some(endpos) = result_end {
-                        let mut spans = groups.snapshot();
-                        spans[0] = (start, endpos);
+                        let mut snap = groups.snapshot();
+                        snap.spans[0] = (start, endpos);
+                        let lastindex = groups.lastindex();
                         return Ok(Some(MatchResult {
                             start,
                             end: endpos,
-                            spans,
+                            spans: snap.spans,
+                            lastindex,
                         }));
                     }
                 }
@@ -2754,6 +3000,14 @@ fn match_repr(mb: &MatchBox) -> String {
             i += w;
             cp += 1;
         }
+        // gh #543 (re_fuzz linux CI run 50656911355): a ZERO-WIDTH match at
+        // the scan's stop point (start == end == cp) never hits the in-loop
+        // setter (the loop exits at cp == target_end), so byte_start stayed 0
+        // and the repr sliced from the subject head: (?i:(?=a)) on
+        // "x -ba--.ß" printed match='x -b' where CPython prints match=''.
+        if cp == target_start {
+            byte_start = i;
+        }
         byte_end = i.min(bytes.len());
         if byte_start > byte_end {
             byte_start = byte_end;
@@ -2798,6 +3052,7 @@ pub(crate) fn pat_exec(
         text: &chars[..end],
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let anchored = method == "match" || method == "fullmatch";
     let start = pos.min(end);
@@ -2826,6 +3081,7 @@ pub(crate) fn pat_exec(
                 text: &chars[..end],
                 flags: c.flags,
                 steps: Cell::new(0),
+                must_advance: false,
             };
             match m2.run(&wrapped, start, end, true, c.groups, None)? {
                 Some(res2) => res = res2,
@@ -3134,6 +3390,7 @@ pub(crate) fn pat_sub(
         text: &chars,
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let mut out: Vec<u8> = Vec::new();
     let mut last = 0usize;
@@ -3190,15 +3447,17 @@ pub(crate) fn pat_sub(
             out.extend_from_slice(&expand_repl(&mb, repl_parts.as_ref().unwrap())?);
         }
         n += 1;
-        // Advance past the match; empty matches advance one char but still
-        // emit the char that was skipped (CPython empty-match semantics).
+        // CPython empty-match semantics (SRE_STATE must_advance): after an
+        // EMPTY match, re-run at the same spot with zero-width results
+        // rejected, so a consuming alternative at that position is taken
+        // next (\d*? over "0" -> '' then '0'); the start only advances once
+        // that position is exhausted.
         if res.end == res.start {
-            if res.end < chars.len() {
-                ap_obj::wtf8::push_cp(&mut out, chars[res.end]);
-            }
-            last = res.end + 1;
-            pos = res.end + 1;
+            m.must_advance = true;
+            last = res.end;
+            pos = res.end;
         } else {
+            m.must_advance = false;
             last = res.end;
             pos = res.end;
         }
@@ -3224,6 +3483,7 @@ pub(crate) fn pat_split(
         text: &chars,
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let mut out: Vec<Value> = Vec::new();
     let mut last = 0usize;
@@ -3256,16 +3516,13 @@ pub(crate) fn pat_split(
             }
         }
         n += 1;
-        if res.end == res.start {
-            // Empty match (CPython _sre split semantics): the field is
-            // [last:start], last stays at start, and the scan advances one
-            // char — so the char lands in the NEXT field.
-            last = res.start;
-            pos = res.end + 1;
-        } else {
-            last = res.end;
-            pos = res.end;
-        }
+        // CPython _sre pattern_split: last = state.start = state.ptr with
+        // must_advance set when the match was empty (sre.c split_impl); the
+        // position does NOT jump by one - the next search re-attempts this
+        // position with zero-width rejected and moves on by itself.
+        last = res.end; // CPython: last = state.start = state.ptr (match END)
+        pos = res.end;
+        m.must_advance = res.end == res.start;
     }
     if last <= chars.len() {
         out.push(vs_cps(&chars[last.min(chars.len())..]));
@@ -3282,6 +3539,7 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &[u8]) -> Result<Vec<Value>, crate:
         text: &chars,
         flags: c.flags,
         steps: Cell::new(0),
+        must_advance: false,
     };
     let mut out: Vec<Value> = Vec::new();
     let mut pos = 0usize;
@@ -3331,9 +3589,14 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &[u8]) -> Result<Vec<Value>, crate:
             out.push(vtuple(tup));
         }
         if res.end == res.start {
-            pos = res.end + 1;
+            // CPython must_advance: keep the position, reject zero-width on
+            // the retry so a consuming alternative at the same spot lands
+            // next; run() advances the start when the spot is exhausted.
+            pos = res.end;
+            m.must_advance = true;
         } else {
             pos = res.end;
+            m.must_advance = false;
         }
     }
     Ok(out)
@@ -3358,6 +3621,7 @@ pub(crate) fn engine_for<'a>(pat: &PatRc, chars: &'a [u32]) -> Matcher<'a> {
         text: chars,
         flags: pat.compiled.flags,
         steps: Cell::new(0),
+        must_advance: false,
     }
 }
 

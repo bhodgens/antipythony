@@ -154,6 +154,16 @@ impl SeamTier {
 /// table) and immutable after `init_tier`; `None` = no overrides installed.
 static TIER_SEAM: std::sync::OnceLock<HashMap<usize, SeamTier>> = std::sync::OnceLock::new();
 
+/// gh #569: NAME-keyed mirror of the same table. The pointer key assumes the
+/// def Arc resolved at install time is the one the call path reaches; on
+/// linux the three-way seam tests showed the install resolving correctly
+/// ("[TIER-SEAM] installed 3 per-function overrides") while EVERY seam
+/// counter stayed 0 and the bytecode layer ran 93 execs - i.e. the executing
+/// entry pointed at a different Arc than the one keyed at install. Lookup
+/// falls back to the def NAME (install already refuses ambiguous names).
+static TIER_SEAM_BY_NAME: std::sync::OnceLock<HashMap<String, SeamTier>> =
+    std::sync::OnceLock::new();
+
 /// Resolved-name debug mirror: function name → (tier, fn_id), used only by
 /// the diagnostic line so each hot function's effective tier is observable
 /// without guessing from counters.
@@ -236,8 +246,14 @@ fn install_tier_seam(spec: &str, registry: &crate::interp::FnRegistry) -> Result
         ));
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
+    let by_name = names
+        .iter()
+        .map(|(n, t, _)| (n.clone(), *t))
+        .collect::<HashMap<String, SeamTier>>();
     let _ = TIER_SEAM.set(table);
     let _ = TIER_SEAM_NAMES.set(names);
+
+    let _ = TIER_SEAM_BY_NAME.set(by_name);
     Ok(())
 }
 
@@ -249,8 +265,16 @@ pub fn tier_seam_active() -> bool {
 /// Resolve the effective tier for one function. `None` = follow the
 /// run-wide mode (TIER_MODE), which is the default for every existing gate.
 pub fn tier_override(entry: &crate::frame::FnEntry) -> Option<SeamTier> {
-    let table = TIER_SEAM.get()?;
-    table.get(&(Arc::as_ptr(&entry.def) as usize)).copied()
+    let ptr_hit = TIER_SEAM
+        .get()
+        .and_then(|table| table.get(&(Arc::as_ptr(&entry.def) as usize)).copied());
+    if ptr_hit.is_some() {
+        return ptr_hit;
+    }
+    // gh #569 fallback: same-name def reached through a different Arc.
+    TIER_SEAM_BY_NAME
+        .get()
+        .and_then(|m| m.get(entry.def.name.as_str()).copied())
 }
 
 /// Count one overridden call by its effective tier.

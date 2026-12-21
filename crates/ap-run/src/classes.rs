@@ -4841,6 +4841,21 @@ pub fn attr_get_opt(
                     //          CPython dir() lists none beyond dunders, but
                     //          the class face EXISTS; markers below mint the
                     //          Descriptor kind so type() routes keep working)
+                    // gh #534: property.__set_name__ is a REAL callable in
+                    // CPython 3.13+ (method_descriptor that records
+                    // prop.__name__); typing.NamedTupleMeta.__new__ does
+                    // `set_name = type(val).__set_name__; set_name(val,
+                    // nm_tpl, key)` for every namespace entry — handing it
+                    // the uncallable Descriptor marker below died with
+                    // "'object' object is not callable" on any NamedTuple
+                    // carrying a @property. Answer with the dispatcher
+                    // marker (builtins::call_builtin arm records __name__).
+                    if o.name == "property" && name == "__set_name__" {
+                        return Ok(Some(Value::Obj(ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            "<property>.__set_name__",
+                        ))));
+                    }
                     if let Some(kind) = descriptor_face_marker(&o.name, name) {
                         let w = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, kind);
                         *w.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) =

@@ -178,7 +178,7 @@ static PyObject *p_add_functions(PyObject *self, PyObject *args) {
     mod = nameo ? PyImport_Import(nameo) : 0;
     Py_XDECREF(nameo);
 #else
-    mod = PyImport_Import("alias38");
+    mod = PyImport_Import(PyUnicode_FromString("alias38"));
 #endif
     if (!mod) {
         return 0;
