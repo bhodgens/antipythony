@@ -28,6 +28,33 @@ P08 x1.07 all PASS, P09 dict x0.22 (0/12), P10 json x1.0 (2/4).
 The sections below keep the 2026-11-30 narrative; every number in them is
 superseded by the JSON + chart regenerated with this run.
 
+## Measurement stability (three gated runs, 2026-12-21)
+
+The harness takes ONE measurement per row. On this shared box that makes
+absolute GB/s and near-parity verdicts unstable. Three back-to-back runs
+of the SAME release binary, load-gated (loadavg checked < 8 before start):
+
+| run | verdicts |
+|---|---|
+| committed (`eda57670`) | 39 PASS / 25 FAIL |
+| run 2 | 39 PASS / 25 FAIL |
+| run 3 | 38 PASS / 26 FAIL |
+
+Base64 absolute throughput spread across the three runs: **26-44%**
+(`base64.b64encode` 1 MiB: 15.18 / 10.30 / 17.95 GB/s; `b64decode` 1 MiB:
+8.68 / 6.05 / 10.31). Run 3 is FASTER than the committed run, so the
+earlier "10-15% base64 regression" was noise, not a code change.
+
+Rows that flipped verdict BETWEEN runs (all within ~10% of 1.0x):
+`hashlib.md5` 48KiB + 1MiB, `hashlib.sha256` 48KiB, `str.split` 48KiB,
+`list.sort_1M` 1MiB. Treat those five as "at parity, noise-flipped".
+
+Stable across ALL three runs: dict family 0/12 (0.10-0.22x vs CPython),
+all 8 base64 rows target-gated (PASS vs CPython by 9-20x, FAIL vs the
+NEON PR #162443 target), zlib/hexlify/bytes-int/sort families PASS, and
+~17 non-base64 fails (12 dict + 2 hashlib + 2 json.loads + 1 str.join).
+Read verdicts as families, not single-run truth.
+
 ## Method
 
 - **Harness:** `tests/bench/primitive/run_bench.py` + one probe file per
