@@ -228,8 +228,11 @@ for entry in $LEGS; do
       echo "    ---- $leg: thread stacks at the hang (gdb attach pid=$bp) ----"
       gdb -p "$bp" -batch -ex "set pagination off" -ex "thread apply all bt" 2>/dev/null \
         | grep -v "^\[Thread\|^Reading\|^\[New LWP\|^warning" | head -400 | sed 's/^/    /'
+      echo "    ---- $leg: last 25 PayloadSlot borrows (tid/op/addr) ----"
+      tail -25 "$DIR/.slot-$leg.txt" 2>/dev/null | sed 's/^/    /'
       kill -9 "$gp" "$bp" 2>/dev/null || true
       wait "$gp" 2>/dev/null || true
+      rm -f "$DIR/.slot-$leg.txt"
       sudo sysctl -q -w kernel.yama.ptrace_scope=1 >/dev/null 2>&1 || true
     fi
     if [ "$rc" -ne 0 ]; then

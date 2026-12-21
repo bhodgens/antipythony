@@ -138,6 +138,14 @@ impl std::fmt::Debug for CePayload {
 ///     (`d[k] = d` is legal C).
 pub struct PayloadSlot(RwLock<Option<CePayload>>);
 
+/// gh #572: slot trace (APX_SLOT_TRACE=1) - logs every read/write borrow with
+/// thread id + address so a hang can be attributed to a held or re-entered
+/// guard. Diagnostic only.
+fn slot_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("APX_SLOT_TRACE").is_some())
+}
+
 impl PayloadSlot {
     /// `const` so the exported singleton statics can carry their payload.
     pub const fn new(payload: Option<CePayload>) -> Self {
@@ -146,12 +154,30 @@ impl PayloadSlot {
 
     /// Shared access (the old `RefCell::borrow`).
     pub fn borrow(&self) -> PayloadRead<'_> {
+        if slot_trace() {
+            eprintln!(
+                "[SLOT] read  tid={:?} addr={:p}",
+                std::thread::current().id(),
+                self
+            );
+        }
         PayloadRead(self.0.read().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Exclusive access (the old `RefCell::borrow_mut`).
     pub fn borrow_mut(&self) -> PayloadWrite<'_> {
-        PayloadWrite(self.0.write().unwrap_or_else(|p| p.into_inner()))
+        if slot_trace() {
+            eprintln!(
+                "[SLOT] WRITE tid={:?} addr={:p}",
+                std::thread::current().id(),
+                self
+            );
+        }
+        let g = self.0.write().unwrap_or_else(|p| p.into_inner());
+        if slot_trace() {
+            eprintln!("[SLOT] WRITE-acquired tid={:?} addr={:p}", std::thread::current().id(), self);
+        }
+        PayloadWrite(g)
     }
 }
 
