@@ -395,6 +395,13 @@ fn set_of(item: SetItem) -> CharSet {
 
 /// (min, max) match width in characters (MAX = usize::MAX).
 fn width_of(n: &Node) -> (usize, usize) {
+    width_of_g(n, &[])
+}
+
+/// gh #551: width with GROUP-WIDTH CONTEXT so a backreference contributes the
+/// width of its target (CPython tracks groupwidths during parsing); the plain
+/// width_of above has no context and treats refs as variable.
+fn width_of_g(n: &Node, gw: &[Option<(usize, usize)>]) -> (usize, usize) {
     const INF: usize = usize::MAX;
     match n {
         Node::Empty => (0, 0),
@@ -406,21 +413,21 @@ fn width_of(n: &Node) -> (usize, usize) {
         | Node::AnyCharAll => (1, 1),
         Node::In(_) | Node::InIgnore(_) => (1, 1),
         Node::Seq(items) => items.iter().fold((0usize, 0usize), |(lo, hi), it| {
-            let (l, h) = width_of(it);
+            let (l, h) = width_of_g(it, gw);
             (lo + l, hi.saturating_add(h))
         }),
         Node::Alt(branches) => {
             let mut lo = INF;
             let mut hi = 0;
             for b in branches {
-                let (l, h) = width_of(b);
+                let (l, h) = width_of_g(b, gw);
                 lo = lo.min(l);
                 hi = hi.max(h);
             }
             (if lo == INF { 0 } else { lo }, hi)
         }
         Node::Repeat { min, max, body, .. } => {
-            let (l, h) = width_of(body);
+            let (l, h) = width_of_g(body, gw);
             (
                 l.saturating_mul(*min as usize),
                 if h == 0 {
@@ -432,13 +439,16 @@ fn width_of(n: &Node) -> (usize, usize) {
                 },
             )
         }
-        Node::Group { body, .. } => width_of(body),
-        Node::AtomicGroup(body) => width_of(body),
-        Node::Backref(_) | Node::BackrefIgnore(_) => (0, INF),
+        Node::Group { body, .. } => width_of_g(body, gw),
+        Node::AtomicGroup(body) => width_of_g(body, gw),
+        Node::Backref(idx) | Node::BackrefIgnore(idx) => gw
+            .get(*idx)
+            .and_then(|w| *w)
+            .unwrap_or((0, INF)),
         Node::Cond { yes, no, .. } => {
-            let (mut lo, mut hi) = width_of(yes);
+            let (mut lo, mut hi) = width_of_g(yes, gw);
             if let Some(n2) = no {
-                let (l, h) = width_of(n2);
+                let (l, h) = width_of_g(n2, gw);
                 lo = lo.min(l);
                 hi = hi.max(h);
             } else {
@@ -719,6 +729,10 @@ struct Parser {
     /// from `a**`) wins over an earlier invalid-width lookbehind. Deferred
     /// here and raised post-parse to match that precedence.
     lookbehind_width_err: bool,
+    /// Group-count watermark at each lookbehind entry: a ref is only illegal
+    /// when its target group was DEFINED INSIDE that lookbehind (CPython
+    /// lookbehindgroups), not merely referenced inside one.
+    lookbehind_group_mark: Vec<usize>,
     // Wave-4 (RF-6, COMPILE_MISSED fuzz family): stack of currently-open
     // group indices. A backref to an open group is a compile error in
     // CPython ('cannot refer to an open group at position N'); the parser
@@ -1118,14 +1132,16 @@ impl Parser {
                         return Err(self.err(&format!("unknown extension ?<{}", cp_display(c2)), 3));
                     }
                     self.lookbehind_depth += 1;
+                    self.lookbehind_group_mark.push(self.ngroups);
                     let body = self.parse_alternation()?;
+                    self.lookbehind_group_mark.pop();
                     self.lookbehind_depth -= 1;
                     if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
                     }
-                    let (lo, hi) = width_of(&body);
+                    let (lo, hi) = width_of_g(&body, &self.group_widths);
                     if lo != hi {
                         // deferred: raised after the full parse succeeds
                         self.lookbehind_width_err = true;
@@ -1451,7 +1467,7 @@ impl Parser {
     }
 
     fn close_group(&mut self, idx: usize, body: &Node) {
-        let w = width_of(body);
+        let w = width_of_g(body, &self.group_widths);
         self.group_widths[idx] = Some(w);
         // Pop this group (and any inner stragglers from error paths).
         while let Some(top) = self.open_groups.last() {
@@ -1464,8 +1480,19 @@ impl Parser {
     }
 
     fn validate_lookbehind_ref(&self, idx: usize) -> Result<(), crate::Flow> {
-        if self.lookbehind_depth > 0 {
-            return Err(self.err("cannot refer to an open group", 0));
+        if let Some(&mark) = self.lookbehind_group_mark.last() {
+            if idx <= mark {
+                return Ok(()); // target defined OUTSIDE this lookbehind
+            }
+            // gh #551: a reference (backref OR conditional) into a group that
+            // lives in the SAME lookbehind is CPython's "cannot refer to
+            // group defined in the same lookbehind subpattern" - not the
+            // generic open-group message (re_fuzz COMPILE_TEXT: the
+            // `(?<=(a)?b(?(1)c|d)+)` shape).
+            return Err(self.err(
+                "cannot refer to group defined in the same lookbehind subpattern",
+                0,
+            ));
         }
         // Forward refs are checked at end of parse (grouprefpos semantics).
         let _ = idx;
@@ -1569,6 +1596,11 @@ impl Parser {
                     // position is the backslash.
                     if self.open_groups.contains(&n) {
                         return Err(self.err("cannot refer to an open group", digits.len() + 1));
+                    }
+                    // gh #551: numeric refs honour the same lookbehind rule
+                    // as named refs / conditionals.
+                    if self.lookbehind_depth > 0 {
+                        self.validate_lookbehind_ref(n)?;
                     }
                     self.pending_backrefs.push((n, self.pos - digits.len()));
                     Ok(if self.flags & F_IGNORECASE != 0 {
@@ -1759,6 +1791,7 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         pending_backrefs: Vec::new(),
         saw_inline_ignorecase: false,
         lookbehind_width_err: false,
+        lookbehind_group_mark: Vec::new(),
     };
     // fix_flags (str patterns: UNICODE implied, LOCALE/ASCII+UNICODE errors)
     if flags & F_LOCALE != 0 {
