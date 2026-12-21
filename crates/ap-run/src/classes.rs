@@ -7422,6 +7422,45 @@ pub fn attr_set_protocol(
                     return descr_set(interp, e, obj, v, &t.qualname, name);
                 }
             }
+            // gh #498 face 3: a Thread-SUBCLASS instance carries the public
+            // `daemon` face as a plain instance-dict attr (thread_init's
+            // mirror). CPython's Thread.daemon is a getset whose __set__
+            // validates BEFORE accepting: once the thread has started,
+            // `t.daemon = ...` raises RuntimeError('cannot set daemon
+            // status of active thread'). The plain attrs write here
+            // skipped that gate. Intercept on the instance setattr path
+            // for Thread-derived instances (same wording as the native
+            // Opaque setter, threading_call native_thread_attr_set).
+            if name == "daemon"
+                && t.mro
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .any(|m| m.name == "Thread")
+            {
+                // The instance's native state parks under __ap_thread_obj__
+                // (thread_init). A thread that never initialized (Plain(Thread))
+                // has no started entry — accept the write like the ctor default.
+                let started = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_thread_obj__")))
+                    .and_then(|tv| match tv {
+                        Value::Obj(to) => {
+                            let addr = Arc::as_ptr(&to).addr();
+                            Some(crate::threading::entry_for_pub(addr).is_some())
+                        }
+                        _ => Some(false),
+                    })
+                    .unwrap_or(false);
+                if started {
+                    return Err(raise(
+                        "RuntimeError",
+                        "cannot set daemon status of active thread",
+                    ));
+                }
+            }
             // Non-descriptor (or non-data descriptor) value: the instance
             // dict answers it when the class carries one…
             if t.has_instance_dict() {
