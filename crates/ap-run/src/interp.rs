@@ -11417,7 +11417,27 @@ fn call_value_inner_impl(
                             .first()
                             .cloned()
                             .unwrap_or(Value::None);
-                        if let Some(t) = crate::classes::type_of(interp, &class_v) {
+                        // gh #569: CPython's _make validates the length
+                        // BEFORE constructing — TypeError 'Expected N
+                        // arguments, got M' on a short/long iterable.
+                        let t = crate::classes::type_of(interp, &class_v);
+                        if let Some(t) = &t {
+                            let nf = t
+                                .dict
+                                .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")))
+                                .and_then(|v| match v {
+                                    Value::List(l) => Some(l.items().len()),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            if items.len() != nf {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!("Expected {nf} arguments, got {}", items.len()),
+                                ));
+                            }
+                        }
+                        if let Some(t) = t {
                             return crate::classes::instantiate(interp, &class_v, &t, &items, &[]);
                         }
                         return Ok(Value::None);
@@ -11476,9 +11496,22 @@ fn call_value_inner_impl(
                             match fields.iter().position(|f| f == k) {
                                 Some(i) => values[i] = v.clone(),
                                 None => {
+                                    // gh #569: CPython 3.14's _replace raises
+                                    // TypeError (not ValueError) with the
+                                    // LIST repr of the unexpected names
+                                    // (single-quote elements).
+                                    let _ = v;
+                                    let unexp: Vec<String> = kwargs
+                                        .iter()
+                                        .filter(|(k2, _)| !fields.iter().any(|f| f == k2))
+                                        .map(|(k2, _)| format!("'{k2}'"))
+                                        .collect();
                                     return Err(raise(
-                                        "ValueError",
-                                        format!("Got unexpected field names: {k:?}"),
+                                        "TypeError",
+                                        format!(
+                                            "Got unexpected field names: [{}]",
+                                            unexp.join(", ")
+                                        ),
                                     ));
                                 }
                             }

@@ -7334,6 +7334,9 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
     }
     // gh #457: the collections.deque class reprs module-qualified in
     // CPython (<class 'collections.deque'>) while __name__ stays bare.
+    // gh #569: the TYPE's __module__ row is 'collections' (the C _collections
+    // deque is re-exported through the collections module face; oracle:
+    // collections.deque.__module__ == 'collections').
     if name == "deque" {
         if let Value::Obj(to) = &t {
             if to
@@ -7344,6 +7347,17 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             {
                 *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some("<class 'collections.deque'>".to_string());
+            }
+            if let Some(tc) = to
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                let _ = tc.dict.set(
+                    Value::Str(PyString::new("__module__")),
+                    Value::Str(PyString::new("collections")),
+                );
             }
         }
     }

@@ -10326,37 +10326,173 @@ fn collections_namedtuple(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
-    let typename = match args.first() {
-        Some(Value::Str(x)) => x.as_str().to_string(),
-        _ => return None,
+    // gh #569 namedtuple faces: rename= fallback, defaults= kwarg,
+    // validation arity, and the error dialects — probed against the 3.14.7
+    // oracle (see the gh569_dictthread pins). CPython's validation order:
+    // rename pass FIRST, then the identifier/keyword/dup walk, then the
+    // defaults arity check (TypeError 'Got more default values than field
+    // names').
+    // CPython 3.14 keyword.kwlist — the _iskeyword gate in the vendored
+    // namedtuple body (soft keywords 'match'/'case'/'type' are VALID
+    // identifiers for namedtuple).
+    const PY_IS_KEYWORDS: &[&str] = &[
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield",
+    ];
+    // CPython str.isidentifier: (alpha or '_') followed by (alnum or '_')
+    // per Unicode — the ASCII + common-Unicode approximation the corpus's
+    // field names exercise (digits never lead an identifier).
+    fn py_str_isidentifier(s: &str) -> bool {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(c) if c == '_' || c.is_alphabetic() => {}
+            _ => return false,
+        }
+        chars.all(|c| c == '_' || c.is_alphanumeric())
+    }
+    let typename_v = match args.first() {
+        Some(v) => v.clone(),
+        None => {
+            return Some(Err(raise(
+                "TypeError",
+                "namedtuple() missing 2 required positional arguments: 'typename' and 'field_names'",
+            )));
+        }
     };
-    let fields: Vec<String> = match args.get(1) {
-        Some(Value::Str(s)) => s
+    let fields_v = match args.get(1) {
+        Some(v) => v.clone(),
+        None => {
+            return Some(Err(raise(
+                "TypeError",
+                "namedtuple() missing 1 required positional argument: 'field_names'",
+            )));
+        }
+    };
+    // Rename fallback: invalid names (non-identifier, keyword, leading _,
+    // duplicate) become f'_{index}'.
+    let rename = match kw(kwargs, "rename") {
+        Some(v) => v.is_truthy(),
+        None => false,
+    };
+    let defaults_v = kw(kwargs, "defaults");
+    let module_kw = kw(kwargs, "module").and_then(|v| match v {
+        Value::Str(sv) => Some(sv.as_str().to_string()),
+        _ => None,
+    });
+    let typename = match &typename_v {
+        Value::Str(x) => x.as_str().to_string(),
+        // gh #569 oracle row: a non-str typename reaches the identifier
+        // check via str() (CPython: str(typename); '1bad' int -> '1' +
+        // 'bad'... actually str(1bad) is impossible — the oracle's
+        // namedtuple(1, 'x') dies "Type names and field names must be
+        // valid identifiers: '1'"). Render via py_str_of.
+        other => crate::builtins::py_str_of(other).unwrap_or_else(|_| String::new()),
+    };
+    let str_of = |v: &Value| -> String {
+        match v {
+            Value::Str(x) => x.as_str().to_string(),
+            other => crate::builtins::py_str_of(other).unwrap_or_else(|_| String::new()),
+        }
+    };
+    let mut field_names: Vec<String> = match &fields_v {
+        Value::Str(sv) => sv
             .as_str()
             .replace(',', " ")
             .split_whitespace()
             .map(|x| x.to_string())
             .collect(),
-        Some(Value::List(l)) => l
-            .items()
-            .iter()
-            .filter_map(|v| match v {
-                Value::Str(x) => Some(x.as_str().to_string()),
-                _ => None,
-            })
-            .collect(),
-        Some(Value::Tuple(t)) => {
-            t.0.iter()
-                .filter_map(|v| match v {
-                    Value::Str(x) => Some(x.as_str().to_string()),
-                    _ => None,
-                })
-                .collect()
+        Value::List(l) => l.items().iter().map(str_of).collect(),
+        Value::Tuple(t) => t.0.iter().map(str_of).collect(),
+        // gh #569 oracle row: non-iterable field_names — CPython 3.14 walks
+        // the object (TypeError not iterable) unless it is a str.
+        other => {
+            return Some(Err(raise(
+                "TypeError",
+                format!("'{}' object is not iterable", other.type_name()),
+            )))
         }
-        _ => return None,
+    };
+    if rename {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (index, name) in field_names.iter_mut().enumerate() {
+            let invalid = !py_str_isidentifier(name)
+                || PY_IS_KEYWORDS.contains(&name.as_str())
+                || name.starts_with('_')
+                || !seen.insert(name.clone());
+            if invalid {
+                *name = format!("_{index}");
+            }
+        }
+    }
+    let check = |name: &str| -> Option<Flow> {
+        if !py_str_isidentifier(name) {
+            return Some(raise(
+                "ValueError",
+                format!("Type names and field names must be valid identifiers: '{name}'"),
+            ));
+        }
+        if PY_IS_KEYWORDS.contains(&name) {
+            return Some(raise(
+                "ValueError",
+                format!("Type names and field names cannot be a keyword: '{name}'"),
+            ));
+        }
+        None
+    };
+    if let Some(f) = check(&typename) {
+        return Some(Err(f));
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for name in &field_names {
+        if !rename && name.starts_with('_') {
+            return Some(Err(raise(
+                "ValueError",
+                format!("Field names cannot start with an underscore: '{name}'"),
+            )));
+        }
+        if let Some(f) = check(name) {
+            return Some(Err(f));
+        }
+        if !seen.insert(name.clone()) {
+            return Some(Err(raise(
+                "ValueError",
+                format!("Encountered duplicate field name: '{name}'"),
+            )));
+        }
+    }
+    // defaults= — the rightmost fields carry the defaults (CPython zips the
+    // LAST len(defaults) fields with the values). A non-iterable raises
+    // TypeError "'int' object is not iterable"; more values than fields
+    // raises TypeError 'Got more default values than field names'.
+    let defaults: Option<Vec<Value>> = match defaults_v {
+        Some(v) if !matches!(v, Value::None) => {
+            let dv: Vec<Value> = match v {
+                Value::List(l) => l.items().to_vec(),
+                Value::Tuple(t) => t.0.clone(),
+                // gh #569 oracle row: defaults='ab' IS iterable (a tuple of
+                // chars) — only non-iterables die with the TypeError.
+                Value::Str(sv) => sv.as_str().chars().map(|c| s(c.to_string())).collect(),
+                other => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!("'{}' object is not iterable", other.type_name()),
+                    )))
+                }
+            };
+            if dv.len() > field_names.len() {
+                return Some(Err(raise(
+                    "TypeError",
+                    "Got more default values than field names",
+                )));
+            }
+            Some(dv)
+        }
+        _ => None,
     };
     let ns = PyDict::new();
-    let fields_list: Vec<Value> = fields.iter().map(|f| s(f.clone())).collect();
+    let fields_list: Vec<Value> = field_names.iter().map(|f| s(f.clone())).collect();
     let _ = ns.set(s("_fields"), list(fields_list));
     // 02.03b-fix: field properties must resolve at CLASS level too
     // (dis.py: _Instruction.opname.__doc__ = ...). Each field gets a
@@ -10373,7 +10509,7 @@ fn collections_namedtuple(
     // the #468 MRO-first descr order (entry lookup unchanged), the
     // proptype 31/0 member/property precedence seam is untouched
     // (that pins only property|member kinds).
-    for (fi, f) in fields.iter().enumerate() {
+    for (fi, f) in field_names.iter().enumerate() {
         let getter = PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_namedtuple_getter__");
         *getter.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![s(f.clone())];
         let prop = PyObject::new(ap_obj::ObjKind::Descriptor, "_tuplegetter");
@@ -10386,18 +10522,39 @@ fn collections_namedtuple(
         );
         let _ = ns.set(s(f.clone()), Value::Obj(prop));
     }
-    // __init__: positional + kw into per-field attrs.
-    {
-        let params: Vec<String> = std::iter::once("self".to_string())
-            .chain(fields.iter().cloned())
-            .collect();
-        let body = PyDict::new();
-        // Field-to-param assignment is emitted as a tiny builtin handler:
-        // named "…__init__" with the field list parked on the class.
-        let _ = body;
-        let _ = params;
+    // gh #569: the generated class body rows the oracle dir() shows —
+    // __doc__ ('NT(x, y)'), __slots__, __match_args__, _field_defaults,
+    // __module__ (module= kwarg or the calling frame's '__main__'), and the
+    // tuple-base count/index method rows ride the tuple MRO.
+    let arg_list = field_names.join(", ");
+    let _ = ns.set(s("__doc__"), s(format!("{}({arg_list})", typename)));
+    let _ = ns.set(s("__slots__"), list(vec![]));
+    let _ = ns.set(
+        s("__match_args__"),
+        Value::Tuple(Gc::new(Tuple(
+            field_names.iter().map(|f| s(f.clone())).collect(),
+        ))),
+    );
+    let field_defaults: Vec<(String, Value)> = match &defaults {
+        Some(dv) => {
+            let skip = field_names.len() - dv.len();
+            field_names[skip..]
+                .iter()
+                .cloned()
+                .zip(dv.iter().cloned())
+                .collect()
+        }
+        None => vec![],
+    };
+    let fd_dict = PyDict::new();
+    for (fname, dval) in &field_defaults {
+        let _ = fd_dict.set(Value::Str(PyString::new(fname.clone())), dval.clone());
     }
-    let _ = kwargs;
+    let _ = ns.set(s("_field_defaults"), Value::Dict(fd_dict));
+    let module_name = module_kw.unwrap_or_else(|| "__main__".to_string());
+    let _ = ns.set(s("__module__"), s(module_name.clone()));
+    let arg_list = field_names.join(", ");
+    let _ = arg_list;
     // The class body: __init__ handled natively by the namedtuple instance
     // shim (alloc as NamedTuple kind with slot names); property reads go
     // through the NamedTuple attr path already in interp.
@@ -10426,8 +10583,15 @@ fn collections_namedtuple(
         {
             let _ = t.dict.set(
                 s("__ap_namedtuple_fields__"),
-                list(fields.iter().map(|f| s(f.clone())).collect()),
+                list(field_names.iter().map(|f| s(f.clone())).collect()),
             );
+            // gh #569: the defaults ride the class for the instantiation
+            // shim's missing-slot fill (rightmost fields first).
+            if let Some(dv) = &defaults {
+                let _ = t
+                    .dict
+                    .set(s("__ap_namedtuple_defaults__"), list(dv.clone()));
+            }
             // gh #469(a): CPython's generated namedtuple class body carries
             // __slots__ = () — instances have NO dict (field writes die in
             // the tuplegetter, unknown-name writes with the no-__dict__
@@ -10453,7 +10617,7 @@ fn collections_namedtuple(
             let _ = t.dict.set(
                 s("_fields"),
                 Value::Tuple(Gc::new(Tuple(
-                    fields.iter().map(|f| s(f.clone())).collect(),
+                    field_names.iter().map(|f| s(f.clone())).collect(),
                 ))),
             );
             let am = PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_namedtuple_asdict__");
@@ -11142,7 +11306,46 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                     Some(v) => snapshot(v)?,
                     None => vec![],
                 };
-                let maxlen = kw(kwargs, "maxlen").map(as_int_i64).transpose()?;
+                // gh #569 ctor face: maxlen rides BOTH the kwarg AND the
+                // 2-positional form (CPython deque(iterable, maxlen) — the
+                // second positional IS the maxlen slot). A negative bound is
+                // ValueError('maxlen must be non-negative'); a float is the
+                // C arity-coercion TypeError.
+                let maxlen_v = match (kw(kwargs, "maxlen"), args.get(1)) {
+                    (Some(v), _) => Some(v.clone()),
+                    (None, Some(v)) if !matches!(v, Value::None) => Some(v.clone()),
+                    (None, _) => None,
+                };
+                if kw(kwargs, "maxlen").is_some() && args.get(1).is_some() {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "deque() takes at most 2 arguments ({} given)",
+                            args.len() + kwargs.len()
+                        ),
+                    ));
+                }
+                let maxlen = match maxlen_v {
+                    Some(v) => match v {
+                        Value::None => None,
+                        // gh #569 ctor face: CPython's maxlen coercion uses
+                        // PyNumber_Index -> "an integer is required" (the
+                        // deque's own dialect, not the generic ssize_t text).
+                        other => {
+                            let n = match &other {
+                                Value::Int(_) | Value::Bool(_) => as_int_i64(&other)?,
+                                _ => {
+                                    return Err(raise("TypeError", "an integer is required"));
+                                }
+                            };
+                            if n < 0 {
+                                return Err(raise("ValueError", "maxlen must be non-negative"));
+                            }
+                            Some(n)
+                        }
+                    },
+                    None => None,
+                };
                 Ok(make_deque(items, maxlen))
             }
             "deque.append" => {
@@ -11212,6 +11415,124 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 deque_trim_maxlen(&l, maxlen, true);
                 Ok(Value::None)
             }
+            // gh #569 deque face: extendleft(iterable) — prepends each item
+            // to the LEFT (the first iterated item ends up rightmost:
+            // d.extendleft([10,20,30]) -> [30, 20, 10, ...]), then the
+            // maxlen trim drops from the RIGHT (oldest-left end). Arity
+            // dialect is CPython's METH_FASTCALL "takes exactly one".
+            "deque.extendleft" => {
+                if !kwargs.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "deque.extendleft() takes no keyword arguments",
+                    ));
+                }
+                if args.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "deque.extendleft() takes exactly one argument ({} given)",
+                            args.len() - 1
+                        ),
+                    ));
+                }
+                let recv = &args[0];
+                let v = &args[1];
+                let l = deque_items_list(recv)
+                    .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                let maxlen = deque_maxlen_of(recv);
+                for item in snapshot(v)? {
+                    l.insert_at(0, item);
+                }
+                deque_trim_maxlen(&l, maxlen, false);
+                Ok(Value::None)
+            }
+            // gh #569 deque face: insert(i, x) — CPython _deque_insert clamps
+            // an out-of-range index to either end (i<0 -> 0, i>len -> len),
+            // coerces bool/int indices via PyNumber_AsSsize_t, rejects
+            // kwargs, and raises IndexError('deque already at its maximum
+            // size') when a FULL maxlen deque would overflow.
+            "deque.insert" => {
+                if args.len() != 3 || !kwargs.is_empty() {
+                    if !kwargs.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            "deque.insert() takes no keyword arguments",
+                        ));
+                    }
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "insert expected 2 arguments, got {}",
+                            args.len() + kwargs.len() - 1
+                        ),
+                    ));
+                }
+                let recv = &args[0];
+                let idx_v = &args[1];
+                let v = &args[2];
+                let idx = as_int_i64(idx_v)?;
+                let l = deque_items_list(recv)
+                    .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                let maxlen = deque_maxlen_of(recv);
+                let len = l.len() as i64;
+                if let Some(ml) = maxlen {
+                    if len >= ml {
+                        return Err(raise("IndexError", "deque already at its maximum size"));
+                    }
+                }
+                let pos = if idx < 0 {
+                    (len + idx).max(0)
+                } else {
+                    idx.min(len)
+                };
+                l.insert_at(pos.max(0) as usize, v.clone());
+                Ok(Value::None)
+            }
+            // gh #569 deque face: copy() — a fresh deque with the SAME items
+            // AND the same maxlen bound (CPython: type stays deque, maxlen
+            // carried over, independent storage). Arity CPython: only the
+            // TypeError dialect differs from a generic no-arg call (3.14 says
+            // "takes no keyword arguments" for a kwarg; a stray positional
+            // lands in the generic dispatcher's arity check).
+            "deque.copy" => {
+                if !kwargs.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "deque.copy() takes no keyword arguments",
+                    ));
+                }
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("deque.copy() takes no arguments ({} given)", args.len() - 1),
+                    ));
+                }
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let (items, maxlen) = deque_state(recv)?;
+                Ok(make_deque(items, maxlen))
+            }
+            // gh #569 deque face: reverse() — in-place item reversal
+            // (CPython _deque_reverse; no return value).
+            "deque.reverse" => {
+                if args.len() > 1 || !kwargs.is_empty() {
+                    return Err(raise("TypeError", "deque.reverse() takes no arguments"));
+                }
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let l = deque_items_list(recv)
+                    .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                let mut items: Vec<Value> = l.items().to_vec();
+                items.reverse();
+                l.clear();
+                for it in items {
+                    l.append(it);
+                }
+                Ok(Value::None)
+            }
             "deque.rotate" => {
                 let recv = args
                     .first()
@@ -11235,7 +11556,17 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 }
                 Ok(Value::None)
             }
+            // gh #569 deque face: index(x[, start[, stop]]) — the CPython
+            // slice-bounded search (start/stop interpreted like list.index,
+            // negative start/stop resolved against len), and the miss
+            // ValueError keeps CPython's literal wording.
             "deque.index" => {
+                if args.len() > 4 || !kwargs.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "deque.index() takes no keyword arguments",
+                    ));
+                }
                 let recv = args
                     .first()
                     .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
@@ -11243,14 +11574,45 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                     .get(1)
                     .ok_or_else(|| raise("TypeError", "index expected at least 1 argument"))?;
                 let (items, _) = deque_state(recv)?;
-                for (idx, x) in items.iter().enumerate() {
-                    if py_eq(x, target) {
-                        return Ok(i(idx as i64));
+                let len = items.len() as i64;
+                let norm = |v: &Value| -> Result<i64, Flow> {
+                    let n = as_int_i64(v)?;
+                    Ok(if n < 0 { (len + n).max(0) } else { n.min(len) })
+                };
+                let start = match args.get(2) {
+                    Some(v) => norm(v)?,
+                    None => 0,
+                };
+                let stop = match args.get(3) {
+                    Some(v) => norm(v)?,
+                    None => len,
+                };
+                let mut hit = None;
+                for idx in start..stop {
+                    if idx >= 0
+                        && (idx as usize) < items.len()
+                        && py_eq(&items[idx as usize], target)
+                    {
+                        hit = Some(idx);
+                        break;
                     }
                 }
-                Err(raise("ValueError", format!("{target:?} is not in deque")))
+                match hit {
+                    Some(idx) => Ok(i(idx)),
+                    None => Err(raise("ValueError", "deque.index(x): x not in deque")),
+                }
             }
             "deque.clear" => {
+                // gh #569: CPython's no-arg METH_NOARGS arity dialect.
+                if args.len() > 1 || !kwargs.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "deque.clear() takes no arguments ({} given)",
+                            args.len() + kwargs.len() - 1
+                        ),
+                    ));
+                }
                 let recv = args
                     .first()
                     .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
@@ -11288,12 +11650,20 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 }
             }
             "deque.count" => {
+                // gh #569: CPython's METH_FASTCALL arity dialect (exactly one).
+                if args.len() != 2 || !kwargs.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "deque.count() takes exactly one argument ({} given)",
+                            args.len() + kwargs.len() - 1
+                        ),
+                    ));
+                }
                 let recv = args
                     .first()
                     .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
-                let target = args
-                    .get(1)
-                    .ok_or_else(|| raise("TypeError", "count() requires exactly one argument"))?;
+                let target = &args[1];
                 let (items, _) = deque_state(recv)?;
                 let n = items.iter().filter(|x| py_eq(x, target)).count();
                 Ok(i(n as i64))
@@ -33712,8 +34082,9 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         };
                     }
                     let mname = match name {
-                        "append" | "appendleft" | "pop" | "popleft" | "extend" | "clear"
-                        | "rotate" | "index" | "__iter__"
+                        "append" | "appendleft" | "pop" | "popleft" | "extend" | "extendleft"
+                        | "clear" | "rotate" | "index" | "insert" | "copy" | "reverse"
+                        | "__iter__"
                         // gh #497 (T4): anyio's WorkerThread.stop does
                         // idle_workers.remove(self) — deque.remove was
                         // missing from the surface AND the dispatch.

@@ -6159,6 +6159,9 @@ fn class_attr_get(
                 "UserDict",
                 "UserList",
                 "UserString",
+                // gh #569: CPython's deque lives in the _collections C module
+                // re-exported through collections — type(deque).__module__ is
+                // 'collections' (oracle 3.14.7), unlike the dict/str family.
                 "deque",
                 // gh #524: the frame-family C types are BUILTINS
                 // (type(tb).__module__ == "builtins", oracle 3.14.7).
@@ -6170,6 +6173,13 @@ fn class_attr_get(
                 .get(&Value::Str(PyString::new("__module__")))
                 .is_none()
             {
+                // gh #569: deque's home module is 'collections' (the C
+                // _collections deque re-exported through the collections
+                // face; oracle: collections.deque.__module__ == 'collections')
+                // — it must WIN over the builtins table entry above.
+                if t.name == "deque" {
+                    return Ok(Value::Str(PyString::new("collections")));
+                }
                 if BUILTIN_TYPE_NAMES.iter().any(|n| *n == t.name) {
                     return Ok(Value::Str(PyString::new("builtins")));
                 }
@@ -8306,6 +8316,28 @@ pub fn instantiate(
                 .collect(),
             _ => vec![],
         };
+        // gh #569: the class's __ap_namedtuple_defaults__ list fills the
+        // RIGHTMOST missing fields (CPython __new__.__defaults__ zips the
+        // last len(defaults) fields with the values).
+        let defaults: Vec<Value> = t
+            .dict
+            .get(&Value::Str(PyString::new("__ap_namedtuple_defaults__")))
+            .and_then(|v| match v {
+                Value::List(l) => Some(l.items().to_vec()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let default_of = |i: usize| -> Option<Value> {
+            if defaults.is_empty() {
+                return None;
+            }
+            let skip = fields.len() - defaults.len();
+            if i >= skip {
+                defaults.get(i - skip).cloned()
+            } else {
+                None
+            }
+        };
         // s014: CPython namedtuple instances carry the NamedTuple payload
         // kind (methods.rs subscript, builtin_len <values>, tuple-eq, repr).
         // alloc_instance makes UserInstance — construct directly with the
@@ -8317,19 +8349,107 @@ pub fn instantiate(
         };
         if let Value::Obj(io) = &obj {
             let kwmap: Vec<(String, Value)> = kwargs.to_vec();
-            let mut values: Vec<Value> = Vec::with_capacity(fields.len());
+            // gh #569 instantiation faces (oracle wording + CPython binding
+            // ORDER): positional overflow FIRST, then the KW walk (unknown
+            // keyword / multiple-values in kwarg order — an unknown kw beats
+            // a missing field), then the missing-args report. With-defaults
+            // classes use the takes-from-M-to-N form.
+            if args.len() > fields.len() {
+                if defaults.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "{}.__new__() takes {} positional arguments but {} were given",
+                            t.name,
+                            fields.len() + 1,
+                            args.len() + 1
+                        ),
+                    ));
+                }
+                return Err(raise(
+                    "TypeError",
+                    format!(
+                        "{}.__new__() takes from {} to {} positional arguments but {} were given",
+                        t.name,
+                        fields.len() - defaults.len() + 1,
+                        fields.len() + 1,
+                        args.len() + 1
+                    ),
+                ));
+            }
+            let mut values: Vec<Option<Value>> = vec![None; fields.len()];
+            for (i, v) in args.iter().enumerate().take(fields.len()) {
+                values[i] = Some(v.clone());
+            }
+            for (k, v) in &kwmap {
+                match fields.iter().position(|f| f == k) {
+                    Some(i) => {
+                        if values[i].is_some() {
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "{}.__new__() got multiple values for argument '{}'",
+                                    t.name, k
+                                ),
+                            ));
+                        }
+                        values[i] = Some(v.clone());
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "{}.__new__() got an unexpected keyword argument '{}'",
+                                t.name, k
+                            ),
+                        ));
+                    }
+                }
+            }
+            let mut missing: Vec<&String> = Vec::new();
             for (i, f) in fields.iter().enumerate() {
-                let v = args
-                    .get(i)
-                    .cloned()
-                    .or_else(|| kwmap.iter().find(|(k, _)| k == f).map(|(_, v)| v.clone()))
-                    .unwrap_or(Value::None);
-                values.push(v.clone());
+                if values[i].is_none() {
+                    match default_of(i) {
+                        Some(d) => values[i] = Some(d),
+                        None => missing.push(f),
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                return Err(raise(
+                    "TypeError",
+                    match missing.len() {
+                        1 => format!(
+                            "{}.__new__() missing 1 required positional argument: '{}'",
+                            t.name, missing[0]
+                        ),
+                        2 => format!(
+                            "{}.__new__() missing 2 required positional arguments: '{}' and '{}'",
+                            t.name, missing[0], missing[1]
+                        ),
+                        _ => {
+                            let (last, head) = missing.split_last().unwrap();
+                            format!(
+                                "{}.__new__() missing {} required positional arguments: {} and '{}'",
+                                t.name,
+                                missing.len(),
+                                head.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(", "),
+                                last
+                            )
+                        }
+                    },
+                ));
+            }
+            let values: Vec<Value> = values
+                .into_iter()
+                .map(|v| v.unwrap_or(Value::None))
+                .collect();
+            for (v, f) in values.iter().zip(fields.iter()) {
                 let _ = io
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .set(Value::Str(PyString::new(f.clone())), v);
+                    .set(Value::Str(PyString::new(f.clone())), v.clone());
             }
             // s014: CPython namedtuples are tuples — methods.rs subscript,
             // len(), iter() and tuple-eq all read the parked <values> list.
