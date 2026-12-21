@@ -135,8 +135,14 @@ known_red_reason() {
     # loop; the probe emits no output. Live runtime bug, tracked; darwin PASS,
     # methodmem PASSES (fixed by the tier-seam Arc-key tail). Strict posture:
     # CE_S1_ENFORCE_ALL=1 still blocks on this leg.
-    longgc)
-      echo "gh #572: linux futex deadlock (futex park + 100ms poll loop); repro+fix in issue"
+    longgc|methodmem)
+      # gh #572: linux-only intermittent deadlock while a C-extension module
+      # initialises (interpreter thread blocked on PayloadSlot::borrow inside
+      # apx_method_register; no writer thread visible). Owner decision
+      # 2026-12-21: macOS is the current green target, so these two legs are
+      # PARKED with the issue as the follow-up record. Remove BOTH entries
+      # when #572 lands.
+      echo "gh #572 (PARKED - macOS-focus pass): linux-only deadlock in C-extension module init"
       ;;
   esac
   return 1
