@@ -2010,7 +2010,7 @@ fn _module_type_token() {
 /// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
-pub unsafe extern "C" fn PyImport_Import(name: *const c_char) -> PyObjPtr {
+pub unsafe extern "C" fn PyImport_Import(name: PyObjPtr) -> PyObjPtr {
     let Some(t) = mv() else {
         err_set(
             "SystemError",
@@ -2044,7 +2044,9 @@ pub unsafe extern "C" fn PyImport_Import(name: *const c_char) -> PyObjPtr {
                 err_set("SystemError", "PyImport_Import: unmapped handle");
                 return std::ptr::null_mut();
             }
-            None => std::ffi::CStr::from_ptr(name)
+            // legacy C-string caller (pre-gh #550 sources): the header type
+            // is PyObject* now, but the ABI still accepts a raw char* here.
+            None => std::ffi::CStr::from_ptr(name as *const std::ffi::c_char)
                 .to_string_lossy()
                 .into_owned(),
         }

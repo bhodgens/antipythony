@@ -753,7 +753,11 @@ PyObject *PyException_GetCause(PyObject *);
 PyObject *PyException_GetTraceback(PyObject *);
 void PyException_SetCause(PyObject *, PyObject *);
 int PyException_SetTraceback(PyObject *, PyObject *);
-PyObject *PyImport_Import(const char *name);
+/* gh #550: CPython's PyImport_Import takes a str OBJECT (PyObject *name);
+   the historic `const char *` spelling made gcc reject CPython-style
+   callers (pydantic_diff: PyImport_Import(PyUnicode_FromString(...))).
+   The runtime keeps the dual-shape accept for legacy sources. */
+PyObject *PyImport_Import(PyObject *name);
 Py_ssize_t PyInterpreterState_GetID(void);
 PyObject *PyIter_NextItem(PyObject *iter, int *has_next);
 PyObject *PyLong_AsUnsignedLongLong(PyObject *);
