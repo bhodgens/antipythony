@@ -176,6 +176,21 @@ for entry in $LEGS; do
     # one run: capture per the pin's stream posture (see the pin-selection
     # block) + rc; rc!=0 (crash) always fails.
     got_file="$(mktemp)"; rc_file="$(mktemp)"
+    # DEBUG (scratch branch debug/ce-hang): strace the two linux-only hangs so
+    # the CI log shows the last syscalls before the fence fires.
+    case "$leg" in
+      longgc|methodmem)
+        if command -v strace >/dev/null 2>&1; then
+          ( cd "$DIR" && strace -f -tt -o "$DIR/.strace-$leg.txt" $TMO "$BIN" run "$drv" >"$got_file" 2>"$DIR/.battery-stderr.txt" ) ; echo $? > "$rc_file"
+          echo "---- strace tail for $leg ----"
+          tail -40 "$DIR/.strace-$leg.txt" 2>/dev/null | sed 's/^/    /'
+          # also list threads: show where each thread parked
+          grep -c "clone\|futex" "$DIR/.strace-$leg.txt" 2>/dev/null | sed 's/^/    futex+clone lines: /'
+        else
+          ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>"$DIR/.battery-stderr.txt" ) ; echo $? > "$rc_file"
+        fi
+        ;;
+      *)
     if [ "$stream" = stdout ]; then
       ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>"$DIR/.battery-stderr.txt" ) ; echo $? > "$rc_file"
     else
@@ -184,6 +199,8 @@ for entry in $LEGS; do
       # crashes; stderr-only drift fails the diff against the recorded pin.
       ( cd "$DIR" && $TMO "$BIN" run "$drv" >"$got_file" 2>&1 ) ; echo $? > "$rc_file"
     fi
+        ;;
+    esac
     rc="$(cat "$rc_file")"
     if [ "$rc" -ne 0 ]; then
       status="FAIL(rc=$rc)"
