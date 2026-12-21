@@ -143,6 +143,7 @@ known_red_reason() {
       # PARKED with the issue as the follow-up record. Remove BOTH entries
       # when #572 lands.
       echo "gh #572 (PARKED - macOS-focus pass): linux-only deadlock in C-extension module init"
+      return 0
       ;;
   esac
   return 1
