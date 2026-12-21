@@ -283,7 +283,7 @@ jobs:
       - name: Python 3.14 reference interpreter
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: "3.14.7"
       - name: Export reference path
         # Reads per master.md "reference python discovery" contract:
         # 00.02's Rust helper checks this env var FIRST; pytest suites
