@@ -865,9 +865,16 @@ impl<'s> Lowerer<'s> {
                 };
                 let body = self.lower_fn_body(&f.body)?;
                 self.close_scope();
+                // gh #508(a): a yield INSIDE a nested lambda belongs to the
+                // lambda (CPython makes `lambda: (yield 1)` itself a
+                // generator function), never to this def — walk::expr_yields
+                // does not scope-fence lambda bodies. Recompute the flag
+                // ignoring Yield/YieldFrom nested under a lambda body.
+                let scope_fenced_gen = ap_ir::walk::body_yields_scope_fenced(&body);
                 let mut fndef =
                     self.b
                         .fn_def(f.name.id.as_str(), params, return_ann, decorators, body);
+                fndef.is_generator = scope_fenced_gen;
                 // W110: the def keyword's 1-based line (CPython
                 // co_firstlineno). ruff's FunctionDef range starts at the
                 // DECORATOR when present; CPython's co_firstlineno is the
