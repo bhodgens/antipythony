@@ -33972,6 +33972,18 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     if crate::annotate_marker::is_annotate_marker(o) {
                         return Some(s("__annotate__"));
                     }
+                    // gh #569: the object-virtual slot markers answer the
+                    // SLOT name ('__init__'), not the marker token —
+                    // P.__init__.__name__ on a NamedTuple is '__init__'
+                    // (CPython wrapper_descriptor face).
+                    if full.starts_with("__object_virtual_") && full.ends_with("__") {
+                        if let Some(inner) = full
+                            .strip_prefix("__object_virtual_")
+                            .and_then(|r| r.strip_suffix("__"))
+                        {
+                            return Some(s(inner.to_string()));
+                        }
+                    }
                     // gh #316: C-function face markers answer the BARE name
                     // (the marker name is the 3-part __ap_cfn__.<mod>.<fn>).
                     if let Some(rest) = full.strip_prefix("__ap_cfn__.") {

@@ -2973,7 +2973,22 @@ fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
                 || o.name.starts_with("_typing.TypeVar")
                 || o.name.starts_with("__ap_typing_"))
             {
-                return Ok(Value::Bool(false));
+                // gh #569: the SUBJECT matching the TypeVar-like stub must
+                // NOT short-circuit False — the vendored typing machinery
+                // probes isinstance(x, TypeVar) in _is_typevar_like
+                // (Generic[...] arg validation). Fall through to
+                // type_matches, whose marker arm answers True.
+                let subject_is_marker = match v {
+                    Value::Obj(vx) if vx.kind == ap_obj::ObjKind::Opaque => {
+                        let n = &vx.name;
+                        n == &format!("_typing.{} instance", o.name)
+                            || n == &format!("typing.{}", o.name)
+                    }
+                    _ => false,
+                };
+                if !subject_is_marker {
+                    return Ok(Value::Bool(false));
+                }
             }
             // T1 (scrapy.utils.python get_func_args_dict): isinstance(func,
             // partial) — the ap functools.partial is the '<partial:...>'
@@ -3100,6 +3115,22 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         // gh #371: struct_time instances ARE instances of time.struct_time
         // (isinstance(gmtime(), time.struct_time) — the 9-field structseq).
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" && want == "struct_time" {
+            return true;
+        }
+        // gh #569: the _typing.TypeVar/ParamSpec/TypeVarTuple markers
+        // (Opaque "_typing.<Name> instance" mints) ARE instances of the
+        // stub classes — the vendored typing machinery probes
+        // isinstance(x, TypeVar) in _is_typevar_like (Generic[...] arg
+        // validation).
+        if o.kind == ap_obj::ObjKind::Opaque && want.matches("TypeVar").count() == 1 {
+            if o.name == format!("_typing.{want} instance") || o.name == format!("typing.{want}") {
+                return true;
+            }
+        }
+        if o.kind == ap_obj::ObjKind::Opaque
+            && matches!(want, "ParamSpec" | "TypeVarTuple")
+            && (o.name == format!("_typing.{want} instance") || o.name == format!("typing.{want}"))
+        {
             return true;
         }
         // gh #293 (io ABC band): native stream instances satisfy the io ABC

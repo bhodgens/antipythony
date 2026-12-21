@@ -1037,6 +1037,51 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 // origin + params (real alias semantics are a documented
                 // Plan-02 gap; scrapy's annotations only need the object to
                 // EXIST and be inert).
+                // gh #569: an EXPLICIT __class_getitem__ on the class (the
+                // vendored typing.py installs one on the _typing-stub
+                // Generic) must be CALLED — CPython routes C[...] through
+                // it, and typing.Generic's validates that the arguments are
+                // type variables (Generic[int] → TypeError). Call it when
+                // found; fall back to the placeholder otherwise.
+                {
+                    // gh #569: the assignment face writes the hook into the
+                    // class VALUE's attrs (instance-style), not always the
+                    // TypeRef dict — consult BOTH (t.lookup first, then the
+                    // value attr face).
+                    let cgi = match t.lookup("__class_getitem__") {
+                        Some(f) => Some(f),
+                        None => match crate::builtins_modules::current_interp() {
+                            Some(rc) => crate::interp::attr_get_public(
+                                &rc,
+                                &Value::Obj(o.clone()),
+                                "__class_getitem__",
+                            )
+                            .ok()
+                            .flatten(),
+                            None => None,
+                        },
+                    };
+                    if let Some(f) = cgi {
+                        // gh #569: the hook face differs by source — the
+                        // TypeRef-dict face is the RAW classmethod function
+                        // (call with (cls, key)); the value-attr face is
+                        // BOUND (cls implicit — call with (key,) only).
+                        // gh #569 follow-up: propagate the hook's result
+                        // INCLUDING errors (the vendored Generic validator
+                        // raises the TypeError CPython surfaces).
+                        let interp_rc = crate::builtins_modules::current_interp()
+                            .ok_or_else(|| raise("SystemError", "no interpreter"))?;
+                        let is_bound = matches!(&f, Value::Obj(fo)
+                            if fo.kind == ap_obj::ObjKind::BoundMethod
+                                || fo.kind == ap_obj::ObjKind::Function && fo.self_value.lock().unwrap_or_else(|p| p.into_inner()).is_some());
+                        let args_v: Vec<Value> = if is_bound {
+                            vec![key.clone()]
+                        } else {
+                            vec![obj.clone(), key.clone()]
+                        };
+                        return crate::interp::call_value_pub(&interp_rc, &f, &args_v, &[]);
+                    }
+                }
                 let _is_generic = t.lookup("__class_getitem__").is_some()
                     || t.mro.lock().unwrap().iter().any(|m| m.name == "Generic")
                     || o.name == "Generic";
@@ -1081,6 +1126,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                         Value::Tuple(tp) => tp.0.clone(),
                         one => vec![key.clone()],
                     };
+                    let params_ref = &params;
                     let mut at = g.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = at.set(Value::Str(ap_obj::PyString::new("__origin__")), obj.clone());
                     // 02.08f (s026): typing.get_origin probes
@@ -1099,7 +1145,39 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     );
                     let _ = at.set(
                         Value::Str(ap_obj::PyString::new("__args__")),
-                        Value::Tuple(Gc::new(ap_obj::value::Tuple(params))),
+                        Value::Tuple(Gc::new(ap_obj::value::Tuple(params.clone()))),
+                    );
+                    // gh #569 (PEP 585 face): the vendored typing machinery
+                    // (_collect_type_parameters, _generic_init_subclass's
+                    // gvars scan) reads alias.__parameters__ — the mint
+                    // dropped it, so Generic[T] aliases collected () and
+                    // class A2(Generic[T]).__parameters__ was () instead of
+                    // (~T,). Collect the TypeVar members of the args (same
+                    // shape mint_pep585_alias uses).
+                    let mut tvs: Vec<Value> = Vec::new();
+                    {
+                        let collect_tvs = |v: &Value, tvs: &mut Vec<Value>| {
+                            if let Value::Obj(vo) = v {
+                                if let Some(Value::Str(flag)) = vo
+                                    .slice_parts
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .first()
+                                    .cloned()
+                                {
+                                    if flag.as_str() == "__ap_typevar__" {
+                                        tvs.push(v.clone());
+                                    }
+                                }
+                            }
+                        };
+                        for av in params_ref {
+                            collect_tvs(av, &mut tvs);
+                        }
+                    }
+                    let _ = at.set(
+                        Value::Str(ap_obj::PyString::new("__parameters__")),
+                        Value::Tuple(Gc::new(ap_obj::value::Tuple(tvs))),
                     );
                     // 02.08 gap re-verify (issue #19): repr(C[int]) is
                     // `__main__.C[int]` — CPython _GenericAlias.__repr__ =

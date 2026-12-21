@@ -3783,6 +3783,21 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                         if to.kind == ap_obj::ObjKind::Type && to.name == xo.name {
                             return Ok(true);
                         }
+                        // gh #569: the vendored typing machinery
+                        // (_is_typevar_like) probes isinstance(x,
+                        // _typing.TypeVar/ParamSpec). Our TypeVar/ParamSpec/
+                        // TypeVarTuple are Opaque markers whose mint names
+                        // ride the "_typing.<Name> instance" face; the stub
+                        // classes are interned Types named TypeVar/ParamSpec/
+                        // TypeVarTuple. Map the marker to its stub class.
+                        if to.kind == ap_obj::ObjKind::Type
+                            && matches!(to.name.as_str(), "TypeVar" | "ParamSpec" | "TypeVarTuple")
+                            && (xo.name == format!("typing.{}", to.name)
+                                || xo.name.starts_with(&format!("_typing.{} ", to.name))
+                                || xo.name == format!("_typing.{} instance", to.name))
+                        {
+                            return Ok(true);
+                        }
                     }
                 }
             }
