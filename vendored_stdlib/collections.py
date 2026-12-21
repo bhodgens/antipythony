@@ -1625,6 +1625,11 @@ class defaultdict(dict):
     def __init__(self, default_factory=None, *args, **kwargs):
         if default_factory is not None and not callable(default_factory):
             raise TypeError('first argument must be callable or None')
+        # gh #498: CPython's underlying dict.__init__ takes AT MOST ONE
+        # positional initializer — a second raises
+        # TypeError('dict expected at most 1 argument, got 2').
+        if len(args) > 1:
+            raise TypeError('dict expected at most 1 argument, got %d' % len(args))
         # gh #498: the 2-positional dict-initializer form
         # (defaultdict(int, {'a': 1})). The dict-subclass stub's
         # dict.__init__ takes no positional initializer — iterate like the
