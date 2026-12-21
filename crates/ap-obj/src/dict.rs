@@ -3550,6 +3550,28 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                 _ => false,
             }
         }
+        // gh #539: memoryview == bytearray (buffer-content equality both
+        // directions; the (Bytes, Obj) arm above only catches the bytes
+        // literal side — a bytearray is its OWN Opaque, so the mv-vs-ba
+        // pair lands here. CPython compares buffer contents; the strided
+        // gather rides memoryview_bytes).
+        (Value::Obj(a), Value::Obj(b))
+            if (a.kind == crate::object::ObjKind::Opaque
+                && a.name == "memoryview"
+                && b.kind == crate::object::ObjKind::Opaque
+                && b.name == "bytearray")
+                || (a.kind == crate::object::ObjKind::Opaque
+                    && a.name == "bytearray"
+                    && b.kind == crate::object::ObjKind::Opaque
+                    && b.name == "memoryview") =>
+        {
+            let mv = if a.name == "memoryview" { a } else { b };
+            let ba = if a.name == "memoryview" { b } else { a };
+            match (memoryview_bytes(mv), bytearray_data(ba)) {
+                (Some(x), Some(y)) => *x == *y,
+                _ => false,
+            }
+        }
         (Value::List(x), Value::List(y)) => {
             // gh #492 lock-discipline: CPython list richcompare identity
             // short-circuits (v == w -> True) BEFORE elementwise recursion;
@@ -4173,6 +4195,48 @@ pub(crate) fn memoryview_bytes(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>
             .and_then(|v| v.as_int())
             .and_then(|v| v.to_i64())
             .unwrap_or(1);
+        // gh #539: a STRIDED view (sl-460 stride face carrying stride0 !=
+        // itemsize — a step != 1 slice) gathers ELEMENT-unit: the packed
+        // window slice below would answer the skipped bytes.
+        let strided = || -> Option<i64> {
+            let ndim = ab
+                .get_str("<ndim>")
+                .and_then(|v| v.as_int())
+                .and_then(|v| v.to_i64())
+                .unwrap_or(1);
+            if ndim != 1 {
+                return None;
+            }
+            match ab.get_str("<strides>") {
+                Some(Value::List(l)) => {
+                    let s0 = l
+                        .items()
+                        .first()
+                        .and_then(|v| v.as_int().and_then(|n| n.to_i64()))?;
+                    if s0 != isz {
+                        Some(s0)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }();
+        if let Some(stride0) = strided {
+            match ab.get_str("<buffer>") {
+                Some(Value::Bytes(b)) => {
+                    let mut win = Vec::with_capacity((len * isz).max(0) as usize);
+                    for k in 0..len.max(0) {
+                        let off = (start.max(0) + k * stride0) as usize;
+                        for j in 0..isz.max(0) as usize {
+                            win.push(*b.get(off + j)?);
+                        }
+                    }
+                    return Some(Gc::new(win));
+                }
+                _ => return None,
+            }
+        }
         match ab.get_str("<buffer>") {
             Some(Value::Bytes(b)) => {
                 let nbytes = (len * isz).max(0);
