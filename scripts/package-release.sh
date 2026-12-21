@@ -27,6 +27,9 @@ mkdir -p "$STAGE/$NAME/bin"
 # --- binaries ----------------------------------------------------------------
 for b in antipythony ap-run-eval; do
     [ -f "$BIN_DIR/$b" ] || { echo "package-release: missing $BIN_DIR/$b" >&2; exit 1; }
+    # Stabilize the ad-hoc signature (explicit identifier DR) so macOS
+    # users get ONE TCC removable-volume prompt instead of one per build.
+    "$(dirname "$0")/sign-macos.sh" "$BIN_DIR/$b" || true
     cp "$BIN_DIR/$b" "$STAGE/$NAME/bin/$b"
 done
 
