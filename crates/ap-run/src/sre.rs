@@ -732,6 +732,10 @@ struct Parser {
     /// when its target group was DEFINED INSIDE that lookbehind (CPython
     /// lookbehindgroups), not merely referenced inside one.
     lookbehind_group_mark: Vec<usize>,
+    /// gh #553: first-char position of the most recently parsed group NAME -
+    /// the CPython error anchor for redefinitions (NOT the last textual
+    /// occurrence, which rfind_sub used).
+    last_group_name_pos: usize,
     // Wave-4 (RF-6, COMPILE_MISSED fuzz family): stack of currently-open
     // group indices. A backref to an open group is a compile error in
     // CPython ('cannot refer to an open group at position N'); the parser
@@ -1386,6 +1390,9 @@ impl Parser {
     }
 
     fn read_group_name(&mut self, term: u32) -> Result<String, crate::Flow> {
+        // the caller has consumed the opening '<'; self.pos is the first
+        // char of the name (the CPython error anchor for redefinitions).
+        self.last_group_name_pos = self.pos;
         self.read_name(term, true)
     }
 
@@ -1457,7 +1464,7 @@ impl Parser {
                         n, idx, old
                     ),
                     &self.pat,
-                    rfind_sub(&self.pat, n.as_bytes()).unwrap_or(0),
+                    self.last_group_name_pos,
                 ));
             }
             self.groupindex.insert(n, idx);
@@ -1794,6 +1801,7 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         saw_inline_ignorecase: false,
         lookbehind_width_err: false,
         lookbehind_group_mark: Vec::new(),
+        last_group_name_pos: 0,
     };
     // fix_flags (str patterns: UNICODE implied, LOCALE/ASCII+UNICODE errors)
     if flags & F_LOCALE != 0 {
