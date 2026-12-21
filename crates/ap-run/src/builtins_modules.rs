@@ -30245,6 +30245,19 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         }
                     }
                 }
+                // gh #508(b): CPython path-opened streams carry the PATH in
+                // `f.name` (BufferedReader/Writer + TextIOWrapper). Vendored
+                // stdlib reads it (gettext._parse: `getattr(fp, 'name', '')`
+                // feeds `raise OSError(0, 'Bad magic number', filename)`) —
+                // without it every such OSError str lost the path
+                // ("[Errno 0] Bad magic number: ''"). fd_open streams keep
+                // their numeric name (CPython io.fd semantics).
+                if let Value::Obj(o) = &st {
+                    let mut attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    if attrs.get(&s("name")).is_none() {
+                        let _ = attrs.set(s("name"), s(path.clone()));
+                    }
+                }
                 Ok(st)
             }
             "text_encoding" => match args.first() {

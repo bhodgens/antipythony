@@ -3593,6 +3593,13 @@ pub fn build_tb_chain(script: &str, entries: &[(String, usize, String)]) -> Valu
                 Value::Str(PyString::new("co_name")),
                 Value::Str(PyString::new(qualname.as_str())),
             );
+            // gh #508(a): CPython 3.14 code objects answer co_qualname
+            // (sys.exc_info() frame-chain walkers read it); the tb entries
+            // already carry the qualname chain.
+            let _ = cattrs.set(
+                Value::Str(PyString::new("co_qualname")),
+                Value::Str(PyString::new(qualname.as_str())),
+            );
             let _ = cattrs.set(
                 Value::Str(PyString::new("co_firstlineno")),
                 Value::Int(ap_obj::Int::from_i64(line as i64)),
@@ -6224,6 +6231,10 @@ pub(crate) fn eval_expr(
                         def_line: 1,
                     },
                     lambda_scope.clone(),
+                    // gh #508(a): entry qualname = CPython display chain.
+                    // gh #521 lambda_qual (rebased onto main) supersedes the
+                    // original #508 inline mint here and additionally gets
+                    // class-body lambdas right (D.g -> D.<lambda>).
                     lambda_qual,
                     frame.globals.clone(),
                     lam_scope_info,
@@ -6260,7 +6271,32 @@ pub(crate) fn eval_expr(
                     }
                 }
             };
+            // gh #508(a): CPython's lambda `__qualname__` (and the generator
+            // repr minted from it) carries the enclosing scope's qualname
+            // chain (`outer.<locals>.<lambda>`, `C.m.<locals>.<lambda>`);
+            // module level stays the bare `<lambda>`. The function object's
+            // `__qualname__` read face consults the attrs dict FIRST
+            // (gh #469(c) seam), and start_generator mints the generator's
+            // repr name from `repr_qualname_pub()` (gh #426 seam).
+            let lambda_display_qual = {
+                let sp = frame
+                    .scope_path
+                    .strip_prefix('.')
+                    .unwrap_or(&frame.scope_path);
+                if sp.is_empty() || sp == "<module>" || frame.qualname == "<module>" {
+                    "<lambda>".to_string()
+                } else {
+                    format!("{}.<locals>.<lambda>", frame.qualname)
+                }
+            };
             let obj = ap_obj::PyObject::with_fn_id(ap_obj::ObjKind::Function, "<lambda>", id);
+            {
+                let mut attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = attrs.set(
+                    Value::Str(PyString::new("__qualname__")),
+                    Value::Str(PyString::new(lambda_display_qual)),
+                );
+            }
             // Closure capture: remember the defining frame for cell wiring
             // (keyed by fn id; the object's closure_slot points there).
             interp
@@ -6320,7 +6356,26 @@ pub(crate) fn eval_expr(
                         eager_iter,
                     },
                 );
-            let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Generator, "<genexpr>");
+            // gh #508(a): CPython's genexpr repr carries the DEFINING
+            // function's qualname chain (oracle:
+            // `<generator object outer.<locals>.<genexpr> at 0x...>`;
+            // module level stays the bare `<genexpr>` — the module frame's
+            // qualname is "<module>", which CPython does NOT prefix).
+            let genexpr_name = if frame.qualname.is_empty() || frame.qualname == "<module>" {
+                "<genexpr>".to_string()
+            } else {
+                format!("{}.{}.<genexpr>", frame.qualname, "<locals>")
+            };
+            let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Generator, &genexpr_name);
+            // gh #508(a): CPython answers `gen.__qualname__` on genexpr
+            // objects (gi_qualname); mirror the repr name in the attrs.
+            {
+                let mut attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = attrs.set(
+                    Value::Str(PyString::new("__qualname__")),
+                    Value::Str(PyString::new(genexpr_name)),
+                );
+            }
             *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(gen_id);
             Ok(Value::Obj(obj))
         }
@@ -15040,12 +15095,51 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
                         .and_then(|w| w.upgrade());
+                    // gh #508(a): a method-BOUND lambda-gen inherits the
+                    // method's DISPLAY qualname chain for its frame — the
+                    // BoundMethod mint drops the class prefix
+                    // (`C.m.<locals>.<lambda>`, oracle face). Method frames
+                    // are otherwise reached via entry.qualname = "C.m".
                     let func = o
                         .func
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None);
+                    if let Value::Obj(fo) = &func {
+                        let has_q = fo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("__qualname__")))
+                            .is_some();
+                        if fo.kind == ap_obj::ObjKind::Function && fo.name == "<lambda>" && !has_q {
+                            // gh #508(a): the BoundMethod mint stamps
+                            // <lambda_owner_qual> = "C.m" when a lambda rides
+                            // as a method attribute; the frame's display face
+                            // is `C.m.<locals>.<lambda>` (oracle face).
+                            let recv_qual = fo
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("<lambda_owner_qual>")))
+                                .and_then(|v| match v {
+                                    Value::Str(sv) => Some(sv.as_str().to_string()),
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            if !recv_qual.is_empty() {
+                                let mut attrs = fo.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = attrs.set(
+                                    Value::Str(PyString::new("__qualname__")),
+                                    Value::Str(PyString::new(format!(
+                                        "{}.<locals>.<lambda>",
+                                        recv_qual
+                                    ))),
+                                );
+                            }
+                        }
+                    }
                     let mut full: Vec<Value> = vec![o
                         .self_value
                         .lock()
@@ -16573,6 +16667,11 @@ pub(crate) fn call_function(
     let frame = Arc::new(Frame::new_function(
         entry.globals.clone(),
         &entry.scope_path,
+        // gh #508(a): the frame's qualname is the DISPLAY qualname chain
+        // (`outer.<locals>.<lambda>`) — CPython 3.14 co_qualname carries it
+        // (tb_frame.f_code.co_qualname walkers, lambda-gen repr mints). The
+        // TRACEBACK frame face (`in <lambda>`) renders the bare co_name via
+        // co_name_of at render time, so the chain never leaks into tb lines.
         &entry.qualname,
         scope_globals(interp, &entry),
         scope_nonlocals(interp, &entry),
@@ -17692,6 +17791,15 @@ fn start_generator(
         // generic `<{name} object at 0x...>` fallthrough in default_repr.
         &o.repr_qualname_pub(),
     );
+    // gh #508(a): the qualname the repr face reads must ALSO answer
+    // `gen.__qualname__` like CPython's gi_qualname-backed attribute.
+    {
+        let mut attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = attrs.set(
+            Value::Str(PyString::new("__qualname__")),
+            Value::Str(PyString::new(o.repr_qualname_pub())),
+        );
+    }
     *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(gen_id);
     Ok(Value::Obj(obj))
 }
@@ -27451,6 +27559,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                             Value::Str(PyString::new("co_name")),
                                             Value::Str(PyString::new(o.name.clone())),
                                         );
+                                        // gh #508(a): CPython co_qualname face.
+                                        let _ = cattrs.set(
+                                            Value::Str(PyString::new("co_qualname")),
+                                            Value::Str(PyString::new(o.name.clone())),
+                                        );
                                         let _ = cattrs.set(
                                             Value::Str(PyString::new("co_filename")),
                                             Value::Str(PyString::new(interp.script_path.as_str())),
@@ -27483,6 +27596,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     Value::Str(PyString::new("co_name")),
                                     Value::Str(PyString::new(o.name.clone())),
                                 );
+                                // gh #508(a): CPython co_qualname face.
+                                let _ = code.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    Value::Str(PyString::new("co_qualname")),
+                                    Value::Str(PyString::new(o.name.clone())),
+                                );
                                 let _ = code.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                                     Value::Str(PyString::new("co_filename")),
                                     Value::Str(PyString::new("<generator>")),
@@ -27509,6 +27627,9 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 Ok(Some(Value::Obj(code)))
                             }
+                            // gh #508(a): CPython answers gi_qualname-backed
+                            // `gen.__qualname__` on generator/genexpr objects.
+                            "__qualname__" => Ok(Some(Value::Str(PyString::new(o.name.clone())))),
                             _ => Ok(None),
                         }
                     }
@@ -27715,7 +27836,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 if o.name == "<traceback>" || o.name == "<frame>" || o.name == "<code>" {
                     let default_val = match name {
                         "tb_lasti" | "f_lasti" => Some(Value::Int(ap_obj::Int::from_i64(0))),
-                        "f_trace" | "f_builtins" | "co_positions" | "co_qualname" => None,
+                        "f_trace" | "f_builtins" | "co_positions" => None,
+                        // gh #508(a): co_qualname no longer defaults to None
+                        // here — CPython 3.14 code objects answer it
+                        // (frame chains report `outer.<locals>.<lambda>`);
+                        // the co_ fallback arm below answers the attrs slot.
                         "traceback" => None,
                         _ => None,
                     };
@@ -27738,8 +27863,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     if name.starts_with("__") {
                         return Ok(None);
                     }
-                    if name.starts_with("f_") || name.starts_with("co_") || name.starts_with("tb_")
-                    {
+                    // gh #508(a): a stored attr (co_qualname on the gi_frame
+                    // <code> mints) wins over the blind None default.
+                    if name.starts_with("co_") {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(v) = a.get(&Value::Str(PyString::new(name))) {
+                            return Ok(Some(v.clone()));
+                        }
+                        return Ok(Some(Value::None));
+                    }
+                    if name.starts_with("f_") || name.starts_with("tb_") {
                         return Ok(Some(Value::None));
                     }
                 }
@@ -27907,6 +28040,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     Some(cv.clone());
                                 *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(Arc::downgrade(&owner_t));
+                                // gh #508(a): a method-bound LAMBDA (function
+                                // object named "<lambda>") has no __qualname__
+                                // attr of its own here — its display face is
+                                // the OWNER method chain. Stamp the class and
+                                // method name so the BoundMethod call arm can
+                                // mint `C.m.<locals>.<lambda>` for the frame
+                                // (probe508: class-method lambda-gen repr).
+                                if m.name == "<lambda>" {
+                                    let _ = bm.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                        Value::Str(PyString::new("<lambda_owner_qual>")),
+                                        Value::Str(PyString::new(format!(
+                                            "{}.{}",
+                                            owner_t.name, name
+                                        ))),
+                                    );
+                                }
                                 return Ok(Some(Value::Obj(bm)));
                             }
                             // gh #228: descriptor payloads (property — the

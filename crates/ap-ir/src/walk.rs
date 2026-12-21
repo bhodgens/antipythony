@@ -18,6 +18,85 @@ pub fn body_yields(body: &FnBody) -> bool {
     body.blocks.iter().any(stmt_yields)
 }
 
+/// gh #508(a): scope-fenced variant — a yield nested inside a LAMBDA body
+/// belongs to the lambda (CPython: `lambda: (yield 1)` is itself a generator
+/// function), never to the enclosing def. The plain walk's
+/// `Expr::Lambda(_, body) => expr_yields(body)` arm leaks those yields into
+/// the enclosing def's is_generator flag, so a def that only MINTS a
+/// yield-lambda iterates as a generator of itself (its body never runs).
+pub fn body_yields_scope_fenced(body: &FnBody) -> bool {
+    body.blocks.iter().any(|s| stmt_yields_fenced(s))
+}
+
+fn stmt_yields_fenced(s: &Stmt) -> bool {
+    match s {
+        Stmt::LocalDef(_) | Stmt::LocalClass(_) => false,
+        other => stmt_yields_fenced_stmt(other),
+    }
+}
+
+fn stmt_yields_fenced_stmt(s: &Stmt) -> bool {
+    use Stmt::*;
+    match s {
+        Assign(_, v) => expr_yields_fenced(v),
+        AugAssign(_, _, v) => expr_yields_fenced(v),
+        AnnAssign(_, _, v) => v.as_ref().is_some_and(expr_yields_fenced),
+        Return(v) => v.as_ref().is_some_and(expr_yields_fenced),
+        ExprStmt(e) => expr_yields_fenced(e),
+        If(c, then, els) => {
+            expr_yields_fenced(c)
+                || then.iter().any(stmt_yields_fenced_stmt)
+                || els.iter().any(stmt_yields_fenced_stmt)
+        }
+        While(c, body, els) => {
+            expr_yields_fenced(c)
+                || body.iter().any(stmt_yields_fenced_stmt)
+                || els.iter().any(stmt_yields_fenced_stmt)
+        }
+        For(_, it, body, els) => {
+            expr_yields_fenced(it)
+                || body.iter().any(stmt_yields_fenced_stmt)
+                || els.iter().any(stmt_yields_fenced_stmt)
+        }
+        With(items, body) => {
+            items.iter().any(|i| expr_yields_fenced(&i.expr))
+                || body.iter().any(stmt_yields_fenced_stmt)
+        }
+        Try(t) => {
+            t.body.iter().any(stmt_yields_fenced_stmt)
+                || t.handlers
+                    .iter()
+                    .any(|h| h.body.iter().any(stmt_yields_fenced_stmt))
+                || t.orelse.iter().any(stmt_yields_fenced_stmt)
+                || t.finalbody.iter().any(stmt_yields_fenced_stmt)
+        }
+        Raise(e, cause) => {
+            e.as_ref().is_some_and(expr_yields_fenced)
+                || cause.as_ref().is_some_and(expr_yields_fenced)
+        }
+        Match(subj, cases) => {
+            expr_yields_fenced(subj)
+                || cases.iter().any(|c| {
+                    c.guard.as_ref().is_some_and(expr_yields_fenced)
+                        || c.body.iter().any(stmt_yields_fenced_stmt)
+                })
+        }
+        Assert(t, m) => expr_yields_fenced(t) || m.as_ref().is_some_and(expr_yields_fenced),
+        // Nested defs are scope-fenced BOTH ways: a yield inside them makes
+        // *that* function the generator, and a lambda yield does not reach
+        // this scope either.
+        LocalDef(_) | LocalClass(_) => false,
+        _ => stmt_yields(s),
+    }
+}
+
+fn expr_yields_fenced(e: &Expr) -> bool {
+    match e {
+        Expr::Lambda(_, body) => false,
+        other => expr_yields(other),
+    }
+}
+
 /// Scope-fenced yield check for a statement.
 pub fn stmt_yields(s: &Stmt) -> bool {
     match s {
