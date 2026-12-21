@@ -736,6 +736,11 @@ struct Parser {
     /// the CPython error anchor for redefinitions (NOT the last textual
     /// occurrence, which rfind_sub used).
     last_group_name_pos: usize,
+    /// gh #567: end offset of the leading run of GLOBAL inline-flag groups.
+    /// CPython accepts (?i)(?m)a - each flag group must start exactly where
+    /// the previous one ended - and rejects any flag group after real
+    /// content or an alternation bar. usize::MAX = prefix closed.
+    flags_prefix_end: usize,
     // Wave-4 (RF-6, COMPILE_MISSED fuzz family): stack of currently-open
     // group indices. A backref to an open group is a compile error in
     // CPython ('cannot refer to an open group at position N'); the parser
@@ -790,6 +795,7 @@ impl Parser {
     fn parse_alternation(&mut self) -> Result<Node, crate::Flow> {
         let mut branches = vec![self.parse_sequence()?];
         while self.eat(0x7c) {
+            self.flags_prefix_end = usize::MAX;
             branches.push(self.parse_sequence()?);
         }
         if branches.len() == 1 {
@@ -812,6 +818,11 @@ impl Parser {
                 _ => {}
             }
             let c = self.bump().unwrap();
+            // gh #567: every token except '(' (whose parse_group re-opens
+            // the flag prefix for (?i-style groups) closes the prefix.
+            if pc(c) != '(' {
+                self.flags_prefix_end = usize::MAX;
+            }
             match pc(c) {
                 '^' => {
                     items.push(Node::At(if self.flags & F_MULTILINE != 0 {
@@ -1351,15 +1362,16 @@ impl Parser {
             }
         }
         if global {
-            // Global flags: must appear at the very start (CPython: "global
-            // flags not at the start of the expression"). start == 0 means
-            // the (? appeared at position 0.
-            if start != 0 {
+            // Global flags: only in the LEADING run of flag groups (CPython:
+            // "global flags not at the start of the expression"). Any item,
+            // group or '|' before them closes the prefix.
+            if start != self.flags_prefix_end {
                 return Err(self.err(
                     "global flags not at the start of the expression",
                     self.pos - start,
                 ));
             }
+            self.flags_prefix_end = self.pos;
             self.flags = (self.flags | add) & !del;
             // Re-parse the rest with the new flags.
             let body = self.parse_alternation()?;
@@ -1802,6 +1814,7 @@ pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, cr
         lookbehind_width_err: false,
         lookbehind_group_mark: Vec::new(),
         last_group_name_pos: 0,
+        flags_prefix_end: 0,
     };
     // fix_flags (str patterns: UNICODE implied, LOCALE/ASCII+UNICODE errors)
     if flags & F_LOCALE != 0 {
