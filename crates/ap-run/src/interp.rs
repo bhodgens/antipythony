@@ -5813,28 +5813,58 @@ pub(crate) fn eval_expr(
                     }
                     Arg::KwStar(e) => {
                         let v = eval_expr(interp, frame, e, reg)?;
-                        match &v {
-                            Value::Dict(m) => {
-                                for (k, val) in m.items() {
-                                    let key = match &k {
-                                        Value::Str(s) => s.as_str().to_string(),
+                        // gh #498 face 2 (root): a dict-SUBCLASS instance
+                        // (OrderedDict/defaultdict/`class M(dict)`) rides
+                        // Value::Obj with a __ap_dict__ backing — CPython
+                        // accepts it after ** (a keys()+__getitem__ mapping
+                        // works too). dict_like_mapping covers the Obj arm
+                        // but needs the interpreter; keep the Dict fast
+                        // path first.
+                        let expand: Vec<(Value, Value)> = match &v {
+                            Value::Dict(m) => m.items(),
+                            _ if crate::builtins_modules::dict_like_mapping(&v) => {
+                                let interp2 = interp.clone();
+                                let keys_f =
+                                    match crate::builtins::attr_get_pub(&interp2, &v, "keys") {
+                                        Ok(Some(f)) => f,
                                         _ => {
                                             return Err(raise(
                                                 "TypeError",
-                                                "keywords must be strings",
+                                                format!(
+                                                    "argument after ** must be a mapping, not {}",
+                                                    v.type_name()
+                                                ),
                                             ));
                                         }
                                     };
-                                    if kwargs.iter().any(|(k2, _)| *k2 == key) {
-                                        return Err(raise(
-                                            "TypeError",
-                                            format!(
-                                                "got multiple values for keyword argument '{key}'"
-                                            ),
-                                        ));
-                                    }
-                                    kwargs.push((key, val));
+                                let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
+                                let it = crate::interp::iterable_of_public(&keys_v)?;
+                                let mut out = Vec::new();
+                                for k in crate::iter::collect_result(&it)? {
+                                    let getitem = match crate::builtins::attr_get_pub(
+                                        &interp2,
+                                        &v,
+                                        "__getitem__",
+                                    ) {
+                                        Ok(Some(f)) => f,
+                                        _ => {
+                                            return Err(raise(
+                                                "TypeError",
+                                                format!(
+                                                    "argument after ** must be a mapping, not {}",
+                                                    v.type_name()
+                                                ),
+                                            ));
+                                        }
+                                    };
+                                    let val = crate::interp::call_value_pub2(
+                                        &getitem,
+                                        std::slice::from_ref(&k),
+                                        &[],
+                                    )?;
+                                    out.push((k, val));
                                 }
+                                out
                             }
                             _ => {
                                 return Err(raise(
@@ -5845,6 +5875,21 @@ pub(crate) fn eval_expr(
                                     ),
                                 ));
                             }
+                        };
+                        for (k, val) in expand {
+                            let key = match &k {
+                                Value::Str(s) => s.as_str().to_string(),
+                                _ => {
+                                    return Err(raise("TypeError", "keywords must be strings"));
+                                }
+                            };
+                            if kwargs.iter().any(|(k2, _)| *k2 == key) {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!("got multiple values for keyword argument '{key}'"),
+                                ));
+                            }
+                            kwargs.push((key, val));
                         }
                     }
                 }
@@ -6126,11 +6171,48 @@ pub(crate) fn eval_expr(
             for item in items {
                 if let Expr::DictExpand(inner) = &item.key {
                     let v = eval_expr(interp, frame, inner, reg)?;
-                    match &v {
-                        Value::Dict(m) => {
-                            for (k, val) in m.items() {
-                                d.set(k, val).map_err(Flow::from_py)?;
+                    // gh #498 face 2 (root): the display `**` accept set
+                    // mirrors the call-kwargs arm — a dict-SUBCLASS
+                    // instance (Value::Obj + __ap_dict__ backing) or a
+                    // keys()+__getitem__ mapping expands, anything else
+                    // raises CPython's not-a-mapping wording.
+                    let entries: Vec<(Value, Value)> = match &v {
+                        Value::Dict(m) => m.items(),
+                        _ if crate::builtins_modules::dict_like_mapping(&v) => {
+                            let keys_f = match crate::builtins::attr_get_pub(interp, &v, "keys") {
+                                Ok(Some(f)) => f,
+                                _ => {
+                                    return Err(raise(
+                                        "TypeError",
+                                        format!("'{}' object is not a mapping", v.type_name()),
+                                    ));
+                                }
+                            };
+                            let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
+                            let it = crate::interp::iterable_of_public(&keys_v)?;
+                            let mut out = Vec::new();
+                            for k in crate::iter::collect_result(&it)? {
+                                let getitem = match crate::builtins::attr_get_pub(
+                                    interp,
+                                    &v,
+                                    "__getitem__",
+                                ) {
+                                    Ok(Some(f)) => f,
+                                    _ => {
+                                        return Err(raise(
+                                            "TypeError",
+                                            format!("'{}' object is not a mapping", v.type_name()),
+                                        ));
+                                    }
+                                };
+                                let val = crate::interp::call_value_pub2(
+                                    &getitem,
+                                    std::slice::from_ref(&k),
+                                    &[],
+                                )?;
+                                out.push((k, val));
                             }
+                            out
                         }
                         _ => {
                             return Err(raise(
@@ -6138,6 +6220,15 @@ pub(crate) fn eval_expr(
                                 format!("'{}' object is not a mapping", v.type_name()),
                             ));
                         }
+                    };
+                    for (k, val) in entries {
+                        if ap_obj::ops::hash(&k).is_err() {
+                            return Err(raise(
+                                "TypeError",
+                                format!("unhashable type: '{}'", k.type_name()),
+                            ));
+                        }
+                        d.set(k, val).map_err(Flow::from_py)?;
                     }
                 } else {
                     let k = eval_expr(interp, frame, &item.key, reg)?;
@@ -28685,11 +28776,24 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             );
                             return Ok(Some(Value::Obj(m)));
                         }
+                        // gh #498 face 2 sibling: the mint must carry the
+                        // DOTTED marker (func = marker("pydict.<name>")) —
+                        // the same shape native_attr's Value::Dict mint
+                        // (builtins_modules 32084 "pystr"|"pydict" arm)
+                        // produces. The bare-name func-less BoundMethod
+                        // took the v0 route, call_method_kw had no
+                        // "update"/"fromkeys" arm, and the user-method path
+                        // resolved func=None -> 'NoneType' object is not
+                        // callable on dict-SUBCLASS instances
+                        // (defaultdict.copy's self.__class__(factory,
+                        // **self) star-call through the vendored face).
                         let m = ap_obj::PyObject::with_self(
                             ap_obj::ObjKind::BoundMethod,
                             name,
                             Value::Dict(d),
                         );
+                        *m.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(crate::builtins_modules::marker(&format!("pydict.{name}")));
                         return Ok(Some(Value::Obj(m)));
                     }
                     // T1 (scrapy fix pass): list-method surface on
