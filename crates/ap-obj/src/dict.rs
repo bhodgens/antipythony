@@ -4521,8 +4521,14 @@ impl PySet {
     /// element (unhashable type: 'list')" (V046; the older plain-text note
     /// was wrong).
     pub fn add(&self, v: Value) -> Result<(), PyException> {
-        let h =
-            hash::py_hash(&v).map_err(|_| PyException::unhashable_set_element(v.type_name()))?;
+        // gh #569: UserInstance's STATIC fallback is 'object' — the
+        // unhashable wording must carry the CLASS name (PyObject::type_name
+        // reads the type_ref payload).
+        let tn = match &v {
+            Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => o.type_name(),
+            other => other.type_name().to_string(),
+        };
+        let h = hash::py_hash(&v).map_err(|_| PyException::unhashable_set_element(&tn))?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let bucket = state.elements.entry(h as u64).or_default();
         // gh #392: INSERT-side dedupe is values_eq ONLY. CPython's

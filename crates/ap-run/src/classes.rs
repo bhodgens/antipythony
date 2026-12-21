@@ -2055,6 +2055,18 @@ pub fn exec_class_def(
                 }
             }
         }
+        // gh #569 (hash wording): CPython's type.__new__ sets __hash__ =
+        // None when the class body defines __eq__ WITHOUT __hash__ (the
+        // implicit unhashable rule). Without the seed, hash(instance)
+        // identity-hashed and __hash__-None classes raised "'NoneType'
+        // object is not callable".
+        {
+            let has_eq = ns.get(&Value::Str(PyString::new("__eq__"))).is_some();
+            let has_hash = ns.get(&Value::Str(PyString::new("__hash__"))).is_some();
+            if has_eq && !has_hash {
+                let _ = ns.set(Value::Str(PyString::new("__hash__")), Value::None);
+            }
+        }
         let t = TypeObject::create(
             c.name.clone(),
             qualname,
