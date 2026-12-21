@@ -499,7 +499,7 @@ path = "annotationlib.py"
 upstream_path = "annotationlib.py"
 status = "deviated"
 upstream_sha256 = "1cce29393714b91e3f71571ffbedacc7f73f11ad26be10701debeb86ec059a32"
-deviated_sha256 = "a51db96b5b1f12d74b77e2f95e38343b1e9d6a14b9822466332b85b64310a863"
+deviated_sha256 = "e5c4d902687ad9a200a39564918d2912ef36100bc6a00fdc1106adf565426801"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): REPLACED by a self-declared minimal shim (docstring says so); CPython's uses t-strings (PEP 750), outside the v1 grammar. Re-declared 2026-10-22 (wave-5 audit): 2619a0f added the callable-obj annotations branch; shim-only. Re-declared 2026-10-25 (A-4 closeout): b5ca2fd (in-flight sibling snapshot) extended the minimal shim's callable-object annotations branch. Re-declared 2026-11-26 (T3 S2.5 wave, commit 4a270b5): ForwardRef.__owner__ assignment for typing.evaluate_forward_ref (pydantic chain requirement). Re-declared 2026-12-11 (gh #373 reconciliation): 3eae7e85 refreshed bytes past the recorded hash."
 
 [[file]]
