@@ -1219,6 +1219,27 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 if let Some(d) = crate::classes::dict_backing(v) {
                     return Ok(Value::Int(Int::from_i64(d.len() as i64)));
                 }
+                // gh #569 (metaclass slot faces): len(cls) calls
+                // type(cls).__len__ — the metaclass __len__ IS the class's
+                // slot (EnumType.__len__ → len(_member_map_), MetaLen → 5).
+                // The UserClass subject fell through every arm above to the
+                // 'type' has no len() raise. Consult the metaclass chain.
+                if let Value::Obj(co) = v {
+                    if co.kind == ap_obj::ObjKind::UserClass {
+                        if let Some(interp_rc) = crate::builtins_modules::current_interp() {
+                            if let Some((f, _)) =
+                                crate::classes::special_lookup(&interp_rc, v, "__len__")
+                            {
+                                return crate::interp::call_value_pub(
+                                    &interp_rc,
+                                    &f,
+                                    std::slice::from_ref(v),
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                }
                 return Err(raise(
                     "TypeError",
                     format!("object of type '{}' has no len()", v.type_name()),

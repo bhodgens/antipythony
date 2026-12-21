@@ -4590,6 +4590,31 @@ pub fn special_lookup(
                         return t.lookup_with_owner(name);
                     }
                 }
+                // gh #569 (metaclass slot faces): CPython's dunder dispatch
+                // on a class consults the METACLASS MRO — a metaclass
+                // __repr__/__str__/__len__ etc. IS the class's slot
+                // (EnumType.__repr__ → "<enum 'C'>", MetaLen → len(C)).
+                // The guard above returned None after the class-dict check,
+                // so repr/str answered the <class ...> default and len()
+                // raised 'type' has no len(). Consult the metaclass chain
+                // (mirrors the type.__mro__ scan CPython does; the metaclass
+                // value dispatches with the class as receiver).
+                if let Some(m) = o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|t| {
+                        t.metaclass
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                    })
+                {
+                    if let Some((f, owner)) = m.lookup_with_owner(name) {
+                        return Some((f, owner));
+                    }
+                }
                 return None;
             }
             let t = o
