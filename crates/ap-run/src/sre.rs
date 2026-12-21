@@ -1432,7 +1432,14 @@ impl Parser {
             return Err(self.err("missing ), unterminated subpattern", self.pos - start));
         }
         self.flags = saved;
-        Ok(body)
+        // gh #574: the scoped group must stay a GROUP node. Returning the body
+        // bare made (?i:\b)* look like a quantified bare anchor -> "nothing
+        // to repeat"; CPython accepts it (the anchor sits inside a group).
+        // Same shape as (?:...), which already wraps.
+        Ok(Node::Group {
+            index: None,
+            body: Box::new(body),
+        })
     }
 
     fn apply_verbose(&self, n: Node) -> Result<Node, crate::Flow> {
