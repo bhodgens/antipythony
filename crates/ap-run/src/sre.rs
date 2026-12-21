@@ -441,10 +441,9 @@ fn width_of_g(n: &Node, gw: &[Option<(usize, usize)>]) -> (usize, usize) {
         }
         Node::Group { body, .. } => width_of_g(body, gw),
         Node::AtomicGroup(body) => width_of_g(body, gw),
-        Node::Backref(idx) | Node::BackrefIgnore(idx) => gw
-            .get(*idx)
-            .and_then(|w| *w)
-            .unwrap_or((0, INF)),
+        Node::Backref(idx) | Node::BackrefIgnore(idx) => {
+            gw.get(*idx).and_then(|w| *w).unwrap_or((0, INF))
+        }
         Node::Cond { yes, no, .. } => {
             let (mut lo, mut hi) = width_of_g(yes, gw);
             if let Some(n2) = no {
