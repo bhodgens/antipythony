@@ -83,7 +83,7 @@ path = "_ast.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "b826e312be1c21c280d79f181f4a414d1dfcf853e351dc6d23be69d1f5a68d88"
+deviated_sha256 = "fa54cd0131cf72fee2d97a3f37608dff76c687d1ff78d0dd15d0ee7ca6c00473"
 note = "antipythony shim: native bridge module (class hierarchy + from_native dict→AST converter consumed by compile(PyCF_ONLY_AST)). W114: adds AST._field_types (ASDL list-typed fields) and per-class _optional_fields (ASDL `?` fields) so ast.dump matches CPython omit semantics; no CPython Lib/_ast.py counterpart to hash."
 
 [[file]]
@@ -91,7 +91,7 @@ path = "_ast_unparse.py"
 upstream_path = "_ast_unparse.py"
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "d13f71f55587db8acdd97f1c08f71bb21eb18ee5f0b4da24676a756d5135b5fa"
+deviated_sha256 = "d9030fc0ff6039ebda9068ef531516beecf6f6b974c891c474f3a374b1674ad7"
 note = "s023 ast.unparse surface (NEXT-0208f/02resid-b): unparse output byte-exact vs CPython 3.14.7 with our AST shapes; drift documented, byte-exactness gate lives in the stdlib slice"
 
 [[file]]
@@ -523,7 +523,7 @@ path = "ast.py"
 upstream_path = "ast.py"
 status = "deviated"
 upstream_sha256 = "5ea9a796353544bea0d706153516f04ef3d92be305d15a73238403837d77e34c"
-deviated_sha256 = "9f874b5f433c0b96df56845d72309a7dceddd129567a1f4405d52694a6d8ccb1"
+deviated_sha256 = "a0323c340e96bad24081c13479010ee28fd39bac1b9c3733c2fc9d2ae5139624"
 note = "W114 round-38: bytes/bytearray source decode in parse() (utf-8-sig, latin-1 fallback per PEP 263-lite); dump omits None-optional and empty-list fields via _optional_fields/_field_types (native _ast classes carry no typing annotations); dump/_dump_impl alias."
 
 [[file]]

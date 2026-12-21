@@ -44,11 +44,7 @@ fn assert_differential(src: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CASE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = CASE_SEQ.fetch_add(1, Ordering::SeqCst);
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_gh519_case_{}_{}.py",
-        std::process::id(),
-        n
-    ));
+    let tmp = std::env::temp_dir().join(format!("ap_gh519_case_{}_{}.py", std::process::id(), n));
     std::fs::write(&tmp, src).expect("write temp case");
     let actual = common::fenced_output(Command::new(antipythony()).arg(&tmp));
 
@@ -125,10 +121,7 @@ print(\"buffered-early\")
 time.sleep(3)
 print(\"buffered-late\")
 ";
-    let tmp = std::env::temp_dir().join(format!(
-        "ap_gh519_default_{}.py",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("ap_gh519_default_{}.py", std::process::id()));
     std::fs::write(&tmp, src).expect("write default-posture probe");
 
     let mut child = Command::new(antipythony())
@@ -139,8 +132,7 @@ print(\"buffered-late\")
     let mut out = std::io::BufReader::new(child.stdout.take().expect("pipe"));
     let t0 = Instant::now();
     let mut line = String::new();
-    out.read_line(&mut line)
-        .expect("read first line from pipe");
+    out.read_line(&mut line).expect("read first line from pipe");
     let elapsed = t0.elapsed();
     assert_eq!(line, "buffered-early\n", "control line content");
     assert!(
