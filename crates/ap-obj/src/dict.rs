@@ -3567,6 +3567,33 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
             let ys = y.items().to_vec();
             xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(a, b)| values_eq(a, b))
         }
+        // gh #569: collections.deque == deque (and deque == list/tuple —
+        // CPython deque is a MutableSequence whose richcompare walks items
+        // elementwise; the Opaque face reads its <items> backing list).
+        (Value::Obj(x), Value::Obj(y))
+            if x.kind == crate::object::ObjKind::Opaque
+                && x.name == "deque"
+                && y.kind == crate::object::ObjKind::Opaque
+                && y.name == "deque" =>
+        {
+            match (deque_items(x), deque_items(y)) {
+                (Some(xs), Some(ys)) => {
+                    xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(a, b)| values_eq(a, b))
+                }
+                _ => false,
+            }
+        }
+        (Value::List(x), Value::Obj(o)) | (Value::Obj(o), Value::List(x))
+            if o.kind == crate::object::ObjKind::Opaque && o.name == "deque" =>
+        {
+            match deque_items(o) {
+                Some(ds) => {
+                    let xs = x.items().to_vec();
+                    xs.len() == ds.len() && xs.iter().zip(ds.iter()).all(|(a, b)| values_eq(a, b))
+                }
+                None => false,
+            }
+        }
         (Value::Tuple(x), Value::Tuple(y)) => {
             x.len() == y.len() && x.0.iter().zip(y.0.iter()).all(|(a, b)| values_eq(a, b))
         }
@@ -3950,6 +3977,21 @@ pub(crate) fn bytearray_data(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>>
     }
 }
 
+/// gh #569: the collections.deque Opaque face's item snapshot (the
+/// `<items>` backing list the runtime parks on the instance). None for
+/// non-deque Opaques — the eq/cmp arms fall back to the identity default.
+pub(crate) fn deque_items(o: &crate::object::PyObject) -> Option<Vec<Value>> {
+    if o.kind == crate::object::ObjKind::Opaque && o.name == "deque" {
+        let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        match ab.get_str("<items>") {
+            Some(Value::List(l)) => Some(l.items().to_vec()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 /// gh #483: the array.array Opaque state (typecode, itemsize, buffer).
 /// The ap-run face (crates/ap-run/src/array.rs) is the implementation;
 /// this is the read-only view for the equality/ordering/hash/repr protocol
@@ -4270,6 +4312,21 @@ pub fn values_cmp(a: &Value, b: &Value) -> Result<std::cmp::Ordering, PyExceptio
             seq_cmp(&xi, &yi)
         }
         (Value::Tuple(x), Value::Tuple(y)) => seq_cmp(&x.0, &y.0),
+        // gh #569: collections.deque ordering — CPython deque is a sequence;
+        // d < d / d < list compare elementwise over the items (the Opaque
+        // face reads its <items> backing; cross-type sequence pairs keep
+        // CPython's TypeError).
+        (Value::Obj(x), Value::Obj(y))
+            if x.kind == crate::object::ObjKind::Opaque
+                && x.name == "deque"
+                && y.kind == crate::object::ObjKind::Opaque
+                && y.name == "deque" =>
+        {
+            match (deque_items(x), deque_items(y)) {
+                (Some(xs), Some(ys)) => seq_cmp(&xs, &ys),
+                _ => Err(type_err()),
+            }
+        }
         // gh #483: array ordering compares DECODED elements elementwise
         // (CPython: array('i',[1,2]) < array('i',[1,3]); cross-typecode
         // numeric pairs compare like their coerced values).
