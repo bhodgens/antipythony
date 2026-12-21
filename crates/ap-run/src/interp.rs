@@ -7027,13 +7027,26 @@ fn eval_compare_body(
                     // of 'Color' and 'Color'"; Enum defines no ordering
                     // slots). Gate the _value_ fallback on the class being
                     // int-derived (IntEnum/ReprEnum/Flag MRO contains int).
-                    let int_derived = o
-                        .class_ref
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        .map(|t| t.mro.lock().unwrap().iter().any(|m| m.name == "int"))
-                        .unwrap_or(false);
+                    // Custom-__new__ members (int.__new__(cls, v) mint) may
+                    // lack class_ref (only type_ref) — consult both.
+                    let int_derived = {
+                        let cr = o
+                            .class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let tr = o
+                            .type_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .and_then(|w| w.upgrade());
+                        cr.map(|t| t.mro.lock().unwrap().iter().any(|m| m.name == "int"))
+                            .or_else(|| {
+                                tr.map(|t| t.mro.lock().unwrap().iter().any(|m| m.name == "int"))
+                            })
+                            .unwrap_or(false)
+                    };
                     if int_derived {
                         if let Some(Value::Int(n)) = o
                             .attrs
@@ -23394,7 +23407,23 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
             }
             _ => false,
         };
-        if is_special_form_marker {
+        // gh #569: the stub _typing.TypeVar/ParamSpec classes are fn-marker
+        // backed interned Types. When the SUBJECT is the matching TypeVar
+        // marker (vendored typing.py's _is_typevar_like probes
+        // isinstance(x, TypeVar)), the marker-vs-stub-class check must
+        // reach value_isinstance's marker arm, not short-circuit False.
+        let subject_matches_stub = match (v, t) {
+            (Value::Obj(vx), Value::Obj(to))
+                if to.kind == ap_obj::ObjKind::BuiltinFn
+                    && matches!(to.name.as_str(), "TypeVar" | "ParamSpec" | "TypeVarTuple") =>
+            {
+                matches!(vx.kind, ap_obj::ObjKind::Opaque)
+                    && (vx.name == format!("typing.{}", to.name)
+                        || vx.name == format!("_typing.{} instance", to.name))
+            }
+            _ => false,
+        };
+        if is_special_form_marker && !subject_matches_stub {
             return Ok(Value::Bool(false));
         }
         // T1 (scrapy.utils.python): isinstance(func, partial) — the ap
@@ -25455,6 +25484,34 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             if crate::annotate_marker::is_annotate_marker(o) {
                 return Ok(Some(Value::Str(PyString::new("(format, /)"))));
             }
+            // gh #569 (typing NamedTuple face): the object-virtual slot
+            // markers (resolved through the MRO walk onto object; kind
+            // reports wrapper_descriptor) carry CPython's object slot
+            // signatures — inspect.signature(P.__init__) on a NamedTuple
+            // functional class answers '(self, /, *args, **kwargs)'.
+            if o.name.starts_with("__object_virtual_") && o.name.ends_with("__") {
+                // Marker name shape: "__object_virtual_" + "<slot>" + "__"
+                // where <slot> itself ends in "__" for dunders
+                // ("__object_virtual___init____"). trim_end_matches strips
+                // REPEATEDLY — it would eat into the dunder's own trailing
+                // "__" — so strip exactly one trailing "__".
+                let inner = o
+                    .name
+                    .strip_prefix("__object_virtual_")
+                    .and_then(|s| s.strip_suffix("__"))
+                    .unwrap_or(o.name.as_str());
+                match inner {
+                    "__init__" => {
+                        return Ok(Some(Value::Str(PyString::new(
+                            "(self, /, *args, **kwargs)",
+                        ))))
+                    }
+                    "__new__" => {
+                        return Ok(Some(Value::Str(PyString::new("(cls, /, *args, **kwargs)"))))
+                    }
+                    _ => {}
+                }
+            }
             let sig = match o.name.as_str() {
                 "abs" => Some("(x, /)"),
                 "all" => Some("(iterable, /)"),
@@ -25468,6 +25525,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 "hash" => Some("(obj, /)"),
                 "iter" => Some("(iterable, /)"),
                 "sum" => Some("(iterable, /, start=0)"),
+                // gh #569 (typing NamedTuple face): the object-virtual
+                // __init__ marker (resolved via the MRO walk onto object)
+                // must carry CPython's object.__init__ signature —
+                // inspect.signature(P.__init__) on a NamedTuple functional
+                // class answers '(self, /, *args, **kwargs)'.
+                s if s.starts_with("__object_virtual_") && s.ends_with("__") => s
+                    .strip_prefix("__object_virtual_")
+                    .and_then(|r| r.strip_suffix("__"))
+                    .and_then(|inner| match inner {
+                        "__init__" => Some("(self, /, *args, **kwargs)"),
+                        "__new__" => Some("(cls, /, *args, **kwargs)"),
+                        _ => None,
+                    }),
                 _ => None,
             };
             if let Some(t) = sig {
@@ -25537,6 +25607,30 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 };
                 if let Some(t) = sig {
                     return Ok(Some(Value::Str(PyString::new(t))));
+                }
+                // gh #569 (typing NamedTuple face): the object-virtual
+                // __init__/__new__ slot markers (kind BuiltinFn, name
+                // "__object_virtual_*__") resolve to kind
+                // wrapper_descriptor; CPython's object.__init__ signature
+                // answers '(self, /, *args, **kwargs)' through
+                // inspect.signature(P.__init__) on NamedTuple classes.
+                if o.name.starts_with("__object_virtual_") && o.name.ends_with("__") {
+                    let inner = o
+                        .name
+                        .strip_prefix("__object_virtual_")
+                        .and_then(|r| r.strip_suffix("__"))
+                        .unwrap_or(o.name.as_str());
+                    match inner {
+                        "__init__" => {
+                            return Ok(Some(Value::Str(PyString::new(
+                                "(self, /, *args, **kwargs)",
+                            ))))
+                        }
+                        "__new__" => {
+                            return Ok(Some(Value::Str(PyString::new("(cls, /, *args, **kwargs)"))))
+                        }
+                        _ => {}
+                    }
                 }
                 return Ok(Some(Value::None));
             }
@@ -29002,6 +29096,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // (PyInstanceMethod_New etc) while building function-record
                 // signatures; CPython method objects delegate to __func__.
                 if matches!(name, "__name__" | "__qualname__") {
+                    // gh #569: the object-virtual slot markers (kind face
+                    // reports wrapper_descriptor) answer the SLOT name
+                    // ('__init__'), not the marker token — P.__init__.
+                    // __name__ on a NamedTuple is '__init__' in CPython.
+                    if o.name.starts_with("__object_virtual_") && o.name.ends_with("__") {
+                        if let Some(inner) = o
+                            .name
+                            .strip_prefix("__object_virtual_")
+                            .and_then(|r| r.strip_suffix("__"))
+                        {
+                            return Ok(Some(Value::Str(PyString::new(inner.to_string()))));
+                        }
+                    }
                     let f = o.func.lock().unwrap_or_else(|p| p.into_inner()).clone();
                     if let Some(v) = f {
                         if let Ok(Some(nm)) = attr_get(interp, &v, "__name__") {
@@ -29139,7 +29246,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     }
                 }
                 match name {
-                    "__name__" => Ok(Some(Value::Str(PyString::new(o.name.clone())))),
+                    "__name__" => {
+                        // gh #569: the object-virtual slot markers report
+                        // CPython's SLOT name ('__init__'), not the marker
+                        // token — P.__init__.__name__ on a NamedTuple
+                        // answers '__init__' (wrapper_descriptor face).
+                        if o.name.starts_with("__object_virtual_") && o.name.ends_with("__") {
+                            if let Some(inner) = o
+                                .name
+                                .strip_prefix("__object_virtual_")
+                                .and_then(|r| r.strip_suffix("__"))
+                            {
+                                return Ok(Some(Value::Str(PyString::new(inner.to_string()))));
+                            }
+                        }
+                        Ok(Some(Value::Str(PyString::new(o.name.clone()))))
+                    }
                     // T1 (scrapy fix pass): traceback reads
                     // exc_class.__qualname__ while formatting.
                     "__qualname__" => Ok(Some(Value::Str(PyString::new(o.name.clone())))),

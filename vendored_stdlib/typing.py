@@ -1051,7 +1051,17 @@ def _is_unpacked_typevartuple(x: Any) -> bool:
 
 
 def _is_typevar_like(x: Any) -> bool:
-    return isinstance(x, (TypeVar, ParamSpec)) or _is_unpacked_typevartuple(x)
+    # gh #569 deviation: our TypeVar/ParamSpec are runtime Opaque markers
+    # (the C _typing faces are stub classes), so isinstance(x, TypeVar)
+    # is False for real type variables. The markers carry the
+    # __typing_subst__ substitution face (parked by the runtime ctor);
+    # real TypeVar/ParamSpec classes never do. TypeVarTuple is covered by
+    # _is_unpacked_typevartuple below.
+    if isinstance(x, (TypeVar, ParamSpec)):
+        return True
+    if hasattr(x, '__typing_subst__'):
+        return True
+    return _is_unpacked_typevartuple(x)
 
 
 def _typevar_subst(self, arg):
@@ -1192,7 +1202,15 @@ def _generic_class_getitem(cls, args):
 
 
 def _generic_init_subclass(cls, *args, **kwargs):
-    super(Generic, cls).__init_subclass__(*args, **kwargs)
+    # gh #569 deviation: CPython's Generic.__init_subclass__ (C) chains to
+    # object.__init_subclass__ natively. Our object.__init_subclass__ is a
+    # runtime slot marker that isn't callable through the super() proxy —
+    # guard the chain call (kwargs are always empty here; CPython's object
+    # hook only rejects leftover kwds).
+    if kwargs:
+        raise TypeError(
+            f"{cls.__name__}.__init_subclass__() got unexpected keyword arguments: "
+            + ", ".join(kwargs))
     tvars = []
     if '__orig_bases__' in cls.__dict__:
         error = Generic in cls.__orig_bases__
@@ -1231,6 +1249,19 @@ def _generic_init_subclass(cls, *args, **kwargs):
 
 def _is_dunder(attr):
     return attr.startswith('__') and attr.endswith('__')
+
+# gh #569 deviation: CPython's Generic lives in the C _typing module with
+# a native __init_subclass__ (collects cls.__parameters__ from
+# __orig_bases__) and __class_getitem__ (validates Generic[...] is
+# subscripted only with type variables). Our _typing stub mints a bare
+# class-derivable TypeObject with an EMPTY dict, so subclasses never got
+# __parameters__ (class A2(Generic[T]).__parameters__ AttributeError) and
+# Generic[int] was silently accepted (oracle raises TypeError). Install
+# the Python mirrors defined below onto the imported Generic face. Plain
+# functions (NOT classmethod wrappers): the runtime's method-binding face
+# binds them on access; a raw classmethod object is not callable here.
+Generic.__init_subclass__ = _generic_init_subclass
+Generic.__class_getitem__ = _generic_class_getitem
 
 class _BaseGenericAlias(_Final, _root=True):
     """The central part of the internal API.
