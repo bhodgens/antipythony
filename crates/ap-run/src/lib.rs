@@ -22,7 +22,10 @@ pub mod annotate_marker;
 // hand-pokeable _py_abc class attribute).
 pub mod abc_mod;
 pub mod array;
+// gh #538: traceback source-caret band computation (name-load + call-anchor
+// monoline shapes; deferred shapes disclosed in the module + pin headers).
 pub mod opcode_face;
+pub(crate) mod tb_caret;
 // gh #240: base64 legacy CLI-helper faces (encode/decode/main) — the
 // verbatim CPython 3.14 def-band installer.
 pub mod ast_bridge;
