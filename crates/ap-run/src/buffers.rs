@@ -107,6 +107,15 @@ fn attach_nd_face(
         );
         let _ = a.set(s("<nbytes>"), i(nbytes));
         let _ = a.set(s("<suboffsets>"), Value::Bool(suboffsets));
+        // gh #539: CPython's len(view) on an N-D view is shape[0] — the
+        // <len> row IS the 0-th axis (the ctor band already mints it that
+        // way for spec-slot exports; the cast(shape=) reshape and the
+        // gh #539 slice views ride the same rule here).
+        if ndim >= 1 {
+            if let Some(&d0) = shape.first() {
+                let _ = a.set(s("<len>"), i(d0));
+            }
+        }
     }
 }
 
@@ -820,7 +829,56 @@ pub fn call_memoryview_method(
                         ));
                     }
                 };
-                mv_cast(&st, &recv, &fmt)
+                let casted = mv_cast(&st, &recv, &fmt)?;
+                // gh #539: cast(shape=[...]) — CPython's 2nd argument
+                // reshapes the casted view onto an N-D stride face (the
+                // sl-460 N-D machinery consumes it). The shape product
+                // must equal the element count; the mismatch text is
+                // pinned in the gh539 differential pins (live-probed).
+                if let Some(new_shape) = _kwargs
+                    .iter()
+                    .find(|(k, _)| k == "shape")
+                    .map(|(_, v)| v.clone())
+                {
+                    let dims: Vec<i64> = match &new_shape {
+                        Value::List(l) => l
+                            .items()
+                            .iter()
+                            .filter_map(|x| x.as_int().and_then(|n| n.to_i64()))
+                            .collect(),
+                        Value::Tuple(t) => {
+                            t.0.iter()
+                                .filter_map(|x| x.as_int().and_then(|n| n.to_i64()))
+                                .collect()
+                        }
+                        Value::Int(n) => vec![n.to_i64().unwrap_or(0)],
+                        _ => Vec::new(),
+                    };
+                    let cst = mv_state(&casted)?;
+                    let prod: i64 = dims.iter().product();
+                    if dims.is_empty() || prod * cst.itemsize != cst.len * cst.itemsize {
+                        return Err(raise(
+                            "TypeError",
+                            "memoryview: product(shape) * itemsize != buffer size",
+                        ));
+                    }
+                    // C-order strides for the new shape.
+                    let mut strides = vec![0i64; dims.len()];
+                    let mut acc = cst.itemsize;
+                    for k in (0..dims.len()).rev() {
+                        strides[k] = acc;
+                        acc *= dims[k];
+                    }
+                    attach_nd_face(
+                        &casted,
+                        dims.len() as i64,
+                        &dims,
+                        &strides,
+                        cst.len * cst.itemsize,
+                        false,
+                    );
+                }
+                Ok(casted)
             }
             "__buffer__" => Ok(recv.clone()),
             _ => None_return(),
@@ -849,6 +907,30 @@ fn byte_of(v: &Value) -> Result<u8, Flow> {
     }
 }
 
+/// gh #539: the 1-D element stride in BYTES. Explicit stride face
+/// (sl-460 rows / gh #539 sliced views) -> row stride; payload views ->
+/// itemsize (the contiguous default).
+fn mv_stride0(st: &MvState) -> i64 {
+    if st.ndim >= 1 && !st.shape.is_empty() && st.strides.len() == st.ndim as usize {
+        st.strides[0]
+    } else {
+        st.itemsize
+    }
+}
+
+/// gh #539: is this a 1-D view whose element stride differs from itemsize
+/// (a strided slice — step != 1 composition)?
+fn mv_is_strided_1d(st: &MvState) -> bool {
+    st.ndim == 1 && !st.shape.is_empty() && st.strides.len() == 1 && st.strides[0] != st.itemsize
+}
+
+/// gh #539: is this a 1-D view whose element stride differs from itemsize
+/// (a strided slice — step != 1 composition)? Public: the iter arm in
+/// builtins_modules routes strided views through the element walk.
+pub fn mv_is_strided_pub(st: &MvState) -> bool {
+    mv_is_strided_1d(st)
+}
+
 /// The view's window bytes (a snapshot — iteration/eq/hash/tobytes).
 /// `<len>` is in ELEMENTS (cast views have itemsize>1); the byte window is
 /// start .. start + len*itemsize.
@@ -858,9 +940,25 @@ fn byte_of(v: &Value) -> Result<u8, Flow> {
 /// exporter's view.len — the pinned F-order sharp edge). Payload views
 /// (no shape/strides rows) keep the 1-D window logic byte-identical.
 fn view_bytes(st: &MvState) -> Vec<u8> {
-    if st.ndim > 1 && !st.shape.is_empty() && st.strides.len() == st.ndim as usize {
+    // --- sl-460 (gh #460) --- N-D slot-export views: CPython's tobytes
+    // GATHERS via the strides in C-index order and stops at nbytes (the
+    // exporter's view.len — the pinned F-order sharp edge). Payload views
+    // (no shape/strides rows) keep the 1-D window logic byte-identical.
+    let gather_nd = st.ndim > 1 && !st.shape.is_empty() && st.strides.len() == st.ndim as usize;
+    // --- gh #539 --- a 1-D view with a non-itemsize element stride (a
+    // step != 1 slice): gather ELEMENT-unit too (mv[a::2].tobytes() must
+    // skip elements, not slide a byte window).
+    let gather_1d = st.ndim == 1
+        && !st.shape.is_empty()
+        && st.strides.len() == 1
+        && st.strides[0] != st.itemsize;
+    if gather_nd || gather_1d {
         let total_items: i64 = st.shape.iter().product();
-        let want = if st.nbytes >= 0 {
+        // gh #539: a strided 1-D slice's nbytes face is the ELEMENT byte
+        // count (oracle: memoryview(b)[2:9:2].nbytes == 4 — NOT the
+        // stride span). The sl-460 N-D face keeps its explicit-nbytes
+        // sharp edge; sliced views mint explicit = -1 and derive here.
+        let want = if gather_nd && st.nbytes >= 0 {
             (st.nbytes as usize).min((total_items * st.itemsize).max(0) as usize)
         } else {
             (total_items * st.itemsize).max(0) as usize
@@ -944,7 +1042,10 @@ fn nd_read_element(st: &MvState, off: i64) -> Option<i64> {
 /// raw bytes [7, 0, 0, 0, 8, 0, 0, 0].
 pub fn mv_element_value(st: &MvState, k: i64) -> Option<Value> {
     let isz = st.itemsize.max(1) as usize;
-    let off = (st.start.max(0) + k * st.itemsize.max(1)) as usize;
+    // gh #539: ELEMENT-unit addressing rides the view's own stride (a
+    // step != 1 slice addresses start + k*stride_bytes, NOT the packed
+    // start + k*itemsize window).
+    let off = (st.start.max(0) + k * mv_stride0(st)) as usize;
     let bytes = st.data.get(off..off + isz)?;
     let le_u = |n: usize| -> u64 {
         let mut v: u64 = 0;
@@ -998,20 +1099,28 @@ pub fn mv_elements(st: &MvState) -> Vec<Value> {
 fn nest_from_rowmajor(shape: &[i64], flat: &[i64]) -> Value {
     fn rec(shape: &[i64], flat: &[i64], pos: &mut usize) -> Value {
         if shape.len() <= 1 {
-            Value::List(PyList::from_vec(
-                flat.iter().map(|x| i(*x)).collect::<Vec<Value>>(),
-            ))
-        } else {
-            let per: usize = shape[1..].iter().product::<i64>().max(0) as usize;
-            let mut rows: Vec<Value> = Vec::new();
-            for _ in 0..shape[0].max(0) {
-                let lo = *pos;
-                let hi = (lo + per).min(flat.len());
-                rows.push(rec(&shape[1..], &flat[lo..hi], pos));
-                *pos = hi;
-            }
-            Value::List(PyList::from_vec(rows))
+            let take = shape.first().copied().unwrap_or(flat.len() as i64).max(0) as usize;
+            let lo = (*pos).min(flat.len());
+            let hi = (lo + take).min(flat.len());
+            let row: Vec<Value> = flat[lo..hi].iter().map(|x| i(*x)).collect();
+            *pos = hi;
+            return Value::List(PyList::from_vec(row));
         }
+        let per: usize = shape[1..].iter().product::<i64>().max(0) as usize;
+        let mut rows: Vec<Value> = Vec::new();
+        for _ in 0..shape[0].max(0) {
+            let lo = (*pos).min(flat.len());
+            let hi = (lo + per).min(flat.len());
+            // The child consumes the SLICED window (its own cursor runs
+            // over flat[lo..hi], starting at 0); the parent's cursor
+            // advances by the window span. A shared cursor emptied every
+            // row after the first (the child left *pos at the window end
+            // and the next parent lo snapped past the data).
+            let mut child_pos = 0usize;
+            rows.push(rec(&shape[1..], &flat[lo..hi], &mut child_pos));
+            *pos = hi;
+        }
+        Value::List(PyList::from_vec(rows))
     }
     let mut pos = 0usize;
     rec(shape, flat, &mut pos)
@@ -1076,17 +1185,42 @@ fn mv_nd_slice(st: &MvState, recv: &Value, key: &Value) -> BResult {
             x => get_i(x, 1),
         })
         .unwrap_or(1);
-    if step != 1 {
-        return Err(raise(
-            "ValueError",
-            "memoryview: slices must be contiguous (v0)",
-        ));
+    if step == 0 {
+        return Err(raise("ValueError", "slice step cannot be zero"));
     }
+    // gh #539: slice INDICES are ELEMENT-unit on axis 0 (each index steps
+    // the row stride, not one byte). CPython slice.indices semantics:
+    // negative bounds count from n0; a negative step counts DOWN from the
+    // top bound and keeps the stride's sign on the sub-view.
     let norm = |x: i64| if x < 0 { n0 + x } else { x };
-    let lo = norm(lo_raw).clamp(0, n0);
-    let hi = norm(hi_raw).clamp(0, n0);
-    let rows = (hi - lo).max(0);
     let row_stride = st.strides.first().copied().unwrap_or(st.itemsize);
+    let (lo, hi, rows, stride0) = if step > 0 {
+        let lo = norm(lo_raw).clamp(0, n0);
+        let hi = norm(hi_raw).clamp(0, n0);
+        (
+            lo,
+            hi,
+            ((hi - lo) + step - 1).div_euclid(step).max(0),
+            row_stride * step,
+        )
+    } else {
+        // Negative step: default bounds flip (None lo -> n0-1, None hi ->
+        // "before 0"); walk downward; keep shape rows = visited count.
+        let lo = match parts.first() {
+            Some(Value::None) | None => n0 - 1,
+            Some(x) => norm(get_i(x, n0 - 1)).clamp(0, n0 - 1),
+        };
+        let hi = match parts.get(1) {
+            Some(Value::None) | None => -1,
+            Some(x) => norm(get_i(x, -1)).clamp(-1, n0),
+        };
+        let rows = if hi < lo {
+            ((lo - hi) + (-step) - 1).div_euclid(-step).max(0)
+        } else {
+            0
+        };
+        (lo, hi, rows, row_stride * step)
+    };
     let mut shape = st.shape.clone();
     shape[0] = rows;
     let mv = make_memoryview_obj(
@@ -1105,11 +1239,17 @@ fn mv_nd_slice(st: &MvState, recv: &Value, key: &Value) -> BResult {
         let s = st.strides.get(k).copied().unwrap_or(st.itemsize).abs();
         per_row += (sh - 1) * s;
     }
+    // gh #539: the sub-view's axis-0 stride carries the slice step
+    // (oracle: cast('B', shape=[2,4])[::-1] -> strides (-4, 1)).
+    let mut new_strides = st.strides.clone();
+    if !new_strides.is_empty() {
+        new_strides[0] = stride0;
+    }
     attach_nd_face(
         &mv,
         st.ndim,
         &shape,
-        &st.strides,
+        &new_strides,
         (rows * per_row).max(0),
         st.suboffsets,
     );
@@ -1130,6 +1270,68 @@ pub fn view_bytes_pub(st: &MvState) -> Vec<u8> {
 /// Subscript: int -> element int; slice -> NEW view over the same buffer
 /// with start/len windowing (CPython returns a memoryview).
 fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
+    // gh #539: the CPython key dialect (probed 3.14.7) — a non-int/
+    // non-slice key on ANY ndim raises `TypeError: memoryview: invalid
+    // slice key`; a 1-element int tuple indexes that element; an EMPTY
+    // tuple demands a sub-view (`NotImplementedError: sub-views are not
+    // implemented`); a tuple carrying a slice is "multi-dimensional
+    // slicing" (`NotImplementedError` ... not implemented).
+    if !matches!(key, Value::Int(_) | Value::Bool(_)) && !is_slice(key) {
+        if let Value::Tuple(t) = key {
+            if t.0.is_empty() {
+                return Err(raise(
+                    "NotImplementedError",
+                    "sub-views are not implemented",
+                ));
+            }
+            if t.0
+                .iter()
+                .all(|x| matches!(x, Value::Int(_) | Value::Bool(_)))
+            {
+                let idx: Vec<i64> =
+                    t.0.iter()
+                        .filter_map(|x| x.as_int().and_then(|n| n.to_i64()))
+                        .collect();
+                if idx.len() == 1 && st.ndim == 1 {
+                    // mv[(i,)] == mv[i] (1-D singleton tuple).
+                    return mv_getitem(st, recv, &i(idx[0]));
+                }
+                // gh #539: a tuple SHORTER than ndim (any ndim) demands a
+                // sub-view — CPython's NotImplementedError (probed:
+                // m2[(0,)] and m2[()] both raise "sub-views are not
+                // implemented" on the 2-D cast face).
+                if idx.len() < st.ndim as usize || st.ndim == 0 {
+                    return Err(raise(
+                        "NotImplementedError",
+                        "sub-views are not implemented",
+                    ));
+                }
+                let off = nd_element_offset(st, &idx)?;
+                return match nd_read_element(st, off) {
+                    Some(x) => Ok(i(x)),
+                    None => Err(raise("IndexError", "index out of bounds")),
+                };
+            }
+            // Any slice inside the tuple: the CPython key VALIDITY gate
+            // first — a tuple that MIXES an int with a slice on ANY axis
+            // raises `TypeError: memoryview: invalid slice key` (probed:
+            // m2[0,1:2], m2[:,1], m2[0:1,1], m2[0,:]); an all-slice
+            // tuple (any steps) reaches the slicing demand
+            // `NotImplementedError: multi-dimensional slicing is not
+            // implemented` (probed: m2[0:2,0:2], m2[:, :], m2[0:1,:]).
+            let has_int =
+                t.0.iter()
+                    .any(|x| matches!(x, Value::Int(_) | Value::Bool(_)));
+            if has_int {
+                return Err(raise("TypeError", "memoryview: invalid slice key"));
+            }
+            return Err(raise(
+                "NotImplementedError",
+                "multi-dimensional slicing is not implemented",
+            ));
+        }
+        return Err(raise("TypeError", "memoryview: invalid slice key"));
+    }
     // --- sl-460 (gh #460) --- N-D slot-export views: an int index is a
     // sub-view demand (CPython: NotImplementedError); a full-length tuple
     // indexes the element via the stride face.
@@ -1141,34 +1343,12 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
                     "multi-dimensional sub-views are not implemented",
                 ));
             }
-            Value::Tuple(t) => {
-                let idx: Vec<i64> =
-                    t.0.iter()
-                        .filter_map(|x| x.as_int().and_then(|n| n.to_i64()))
-                        .collect();
-                if idx.len() != t.0.len() {
-                    return Err(raise("TypeError", "invalid index (v0)"));
-                }
-                let off = nd_element_offset(st, &idx)?;
-                return match nd_read_element(st, off) {
-                    Some(x) => Ok(i(x)),
-                    None => Err(raise("IndexError", "index out of bounds")),
-                };
-            }
             Value::Obj(_) if is_slice(key) => {
                 // Axis-0 slice over the stride face: window the shape
                 // (CPython keeps ndim, re-bases on the first row span).
                 return mv_nd_slice(st, recv, key);
             }
-            other => {
-                return Err(raise(
-                    "TypeError",
-                    format!(
-                        "memoryview indices must be integers, not {}",
-                        other.type_name()
-                    ),
-                ));
-            }
+            _ => unreachable!("gh #539: tuple/non-int keys answered above"),
         }
     }
     match key {
@@ -1176,14 +1356,25 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
             let idx = n.to_i64().unwrap_or(0);
             let norm = if idx < 0 { st.len + idx } else { idx };
             if !(0..st.len).contains(&norm) {
-                return Err(raise("IndexError", "index out of range"));
+                // gh #539: CPython's 1-D int index raises the DIMENSIONAL
+                // text on ANY live 1-D view (probed 3.14.7: plain OOB and
+                // strided OOB both answer "index out of bounds on
+                // dimension 1").
+                return Err(raise("IndexError", "index out of bounds on dimension 1"));
             }
             if st.itemsize == 1 {
-                let b = view_bytes(st)[norm as usize];
+                // gh #539: ELEMENT-unit addressing via the view's stride
+                // (a step != 1 slice indexes start + k*stride).
+                let off = (st.start.max(0) + norm * mv_stride0(st)) as usize;
+                let b = st
+                    .data
+                    .get(off)
+                    .copied()
+                    .ok_or_else(|| raise("IndexError", "index out of bounds on dimension 1"))?;
                 Ok(i(b as i64))
             } else {
                 // Multi-byte element: little-endian unsigned read.
-                let off = (st.start + norm * st.itemsize) as usize;
+                let off = (st.start + norm * mv_stride0(st)) as usize;
                 let data = st.data.as_ref();
                 let mut v: i64 = 0;
                 for k in (0..st.itemsize as usize).rev() {
@@ -1193,21 +1384,15 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
             }
         }
         Value::Obj(_) if is_slice(key) => {
-            // gh #439: slicing is ELEMENT-unit for any CONTIGUOUS 1-D
-            // view (strides == itemsize — bytes views included); the old
-            // byte-faced-only restriction was the v0 posture (CPython
-            // memoryview(array('i',[1,2,3]))[1:] == <mv len 2>). A
-            // non-contiguous view keeps the v0 reject.
-            let contiguous =
-                st.ndim <= 1 || (st.strides.len() == 1 && st.strides[0] == st.itemsize);
-            if !contiguous {
-                return Err(raise(
-                    "ValueError",
-                    "memoryview: slices must be contiguous and byte-faced (v0)",
-                ));
-            }
-            // SliceObj carries its parts in slice_parts (subscript_key's
-            // contract). Normalize like slice_seq: None clamps to ends.
+            // gh #539: FULL slice semantics — the slice start/stop are in
+            // ELEMENTS (start offset scales by the element stride), a
+            // step != 1 sub-view carries stride = stride*step (negative
+            // steps walk down and flip the stride sign), and the sub-view
+            // SHARES the exporter (obj face) with C-format/itemsize ride.
+            // Oracle texts: step 0 -> ValueError "slice step cannot be
+            // zero"; a non-castable-format rule only gates cast() (a
+            // strided slice of a cast 'i' view is legal: format 'i' rides,
+            // element reads stay LE per itemsize).
             let parts = match key {
                 Value::Obj(o) => o
                     .slice_parts
@@ -1219,20 +1404,7 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
             let get_i = |x: &Value, dflt: i64| -> i64 {
                 x.as_int().and_then(|v| v.to_i64()).unwrap_or(dflt)
             };
-            let lo_raw = parts
-                .first()
-                .map(|v| match v {
-                    Value::None => 0,
-                    x => get_i(x, 0),
-                })
-                .unwrap_or(0);
-            let hi_raw = parts
-                .get(1)
-                .map(|v| match v {
-                    Value::None => st.len,
-                    x => get_i(x, st.len),
-                })
-                .unwrap_or(st.len);
+            let stride0 = mv_stride0(st);
             let step = parts
                 .get(2)
                 .map(|v| match v {
@@ -1240,25 +1412,70 @@ fn mv_getitem(st: &MvState, recv: &Value, key: &Value) -> BResult {
                     x => get_i(x, 1),
                 })
                 .unwrap_or(1);
-            if step != 1 {
-                return Err(raise(
-                    "ValueError",
-                    "memoryview: slices must be contiguous (v0)",
-                ));
+            if step == 0 {
+                return Err(raise("ValueError", "slice step cannot be zero"));
             }
             let norm = |x: i64| if x < 0 { st.len + x } else { x };
-            let lo = norm(lo_raw).clamp(0, st.len);
-            let hi = norm(hi_raw).clamp(0, st.len);
-            let nlen = (hi - lo).max(0);
-            Ok(make_memoryview_obj(
+            let (lo, nlen) = if step > 0 {
+                let lo = norm(
+                    parts
+                        .first()
+                        .map(|v| match v {
+                            Value::None => 0,
+                            x => get_i(x, 0),
+                        })
+                        .unwrap_or(0),
+                )
+                .clamp(0, st.len);
+                let hi = norm(
+                    parts
+                        .get(1)
+                        .map(|v| match v {
+                            Value::None => st.len,
+                            x => get_i(x, st.len),
+                        })
+                        .unwrap_or(st.len),
+                )
+                .clamp(0, st.len);
+                (lo, ((hi - lo) + step - 1).div_euclid(step).max(0))
+            } else {
+                let lo = match parts.first() {
+                    Some(Value::None) | None => st.len - 1,
+                    Some(x) => norm(get_i(x, st.len - 1)).clamp(0, st.len - 1),
+                };
+                let hi = match parts.get(1) {
+                    Some(Value::None) | None => -1,
+                    Some(x) => norm(get_i(x, -1)).clamp(-1, st.len),
+                };
+                let nlen = if hi < lo {
+                    ((lo - hi) + (-step) - 1).div_euclid(-step).max(0)
+                } else {
+                    0
+                };
+                (lo, nlen)
+            };
+            let mv = make_memoryview_obj(
                 st.data.clone(),
-                st.start + lo * st.itemsize,
+                st.start + lo * stride0,
                 nlen,
                 st.readonly,
                 st.obj.clone().or(Some(recv.clone())),
                 &st.format,
                 st.itemsize,
-            ))
+            );
+            // gh #539: the sub-view carries the stride face
+            // (stride0 * step — the flattened element stride), shape
+            // (nlen,), and element-count nbytes (the oracle's face for
+            // sliced views). A negative step keeps the SIGNED stride.
+            attach_nd_face(
+                &mv,
+                1,
+                &[nlen],
+                &[stride0 * step],
+                nlen * st.itemsize,
+                false,
+            );
+            Ok(mv)
         }
         other => Err(raise(
             "TypeError",
@@ -1527,6 +1744,15 @@ fn is_slice(v: &Value) -> bool {
 ///   anything elementary (with the multiple check), or to 'B'/'b'/'c'
 ///   from any 1-D view.
 fn mv_cast(st: &MvState, recv: &Value, fmt: &str) -> BResult {
+    // gh #539: a STRIDED 1-D view (step != 1 slice) is NOT C-contiguous —
+    // every cast on it raises the CPython restriction text (probed:
+    // cast strided byte->'i' AND array-fmt strided ->'B' both raise).
+    if mv_is_strided_1d(st) {
+        return Err(raise(
+            "TypeError",
+            "memoryview: casts are restricted to C-contiguous views",
+        ));
+    }
     // --- sl-460 (gh #460) --- N-D slot views: CPython's cast gate is
     // C-contiguity (and byte-family targets from a non-byte view raise
     // the pinned texts). A C-contiguous N-D view casts to 'B' by
@@ -1545,7 +1771,7 @@ fn mv_cast(st: &MvState, recv: &Value, fmt: &str) -> BResult {
             }
             let gathered = view_bytes(st);
             let n = gathered.len() as i64;
-            return Ok(make_memoryview_obj(
+            let mv = make_memoryview_obj(
                 Gc::new(gathered),
                 0,
                 n,
@@ -1553,7 +1779,8 @@ fn mv_cast(st: &MvState, recv: &Value, fmt: &str) -> BResult {
                 st.obj.clone().or(Some(recv.clone())),
                 fmt,
                 1,
-            ));
+            );
+            return Ok(mv);
         }
         if !matches!(st.format.as_str(), "B" | "b" | "c") {
             return Err(raise(

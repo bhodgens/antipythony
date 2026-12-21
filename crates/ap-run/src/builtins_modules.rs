@@ -40431,7 +40431,12 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             // gh #483: a non-byte-format view iterates its DECODED
             // ELEMENTS (memoryview(A('i',[7,8])) -> 7, 8 — probe11), not
             // the raw window bytes; byte views keep the per-byte ints.
-            let ints: Vec<Value> = if st.itemsize > 1 {
+            // gh #539: a STRIDED view (step != 1 slice) gathers
+            // ELEMENT-unit too — the packed-window slice below would walk
+            // the skipped bytes; route it through the stride-true
+            // element walk (byte views decode via mv_element_value with
+            // the stride offset).
+            let ints: Vec<Value> = if st.itemsize > 1 || crate::buffers::mv_is_strided_pub(&st) {
                 crate::buffers::mv_elements(&st)
             } else {
                 let start = st.start.max(0) as usize;
