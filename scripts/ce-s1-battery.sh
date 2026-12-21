@@ -205,7 +205,12 @@ for entry in $LEGS; do
       rm -f "$st"
     fi
     # STACK DUMP on fence timeout: syscalls name the lock, stacks name the
-    # holder. Attach gdb to a live re-run after 10 s, dump every thread, kill.
+    # holder. GitHub runners ship no gdb; install it once per battery run
+    # (sudo is passwordless there) so the dump actually happens.
+    if [ "$rc" -eq 124 ] && ! command -v gdb >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+      sudo apt-get -y update >/dev/null 2>&1 || true
+      sudo apt-get -y install gdb >/dev/null 2>&1 || true
+    fi
     if [ "$rc" -eq 124 ] && command -v gdb >/dev/null 2>&1; then
       ( cd "$DIR" && "$BIN" run "$drv" >/dev/null 2>/dev/null ) &
       gp=$!
