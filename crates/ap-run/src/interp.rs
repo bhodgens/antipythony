@@ -574,7 +574,13 @@ fn render_exc_section(
     let mut out = String::new();
     if let Some(frames) = frames {
         out.push_str("Traceback (most recent call last):\n");
-        for (qualname, line, file) in frames {
+        // gh #538: the caret band rides the INNERMOST frame's identity —
+        // the exception's own raise-site context. frames render
+        // outermost-first, so the innermost is the LAST entry.
+        let name_family =
+            crate::tb_caret::name_error_identifier(&exc.class, &exc.py_str().unwrap_or_default());
+        let last_idx = frames.len().saturating_sub(1);
+        for (idx, (qualname, line, file)) in frames.iter().enumerate() {
             let file = if file.is_empty() {
                 interp.script_path.as_str()
             } else {
@@ -586,8 +592,27 @@ fn render_exc_section(
             ));
             if let Some(src_line) = source_line_for(interp, file, *line) {
                 out.push_str("    ");
-                out.push_str(src_line.trim());
+                let trimmed = src_line.trim();
+                out.push_str(trimmed);
                 out.push('\n');
+                // gh #538: the source-caret band under the echoed line.
+                // Computed in DEDENTED coords (the echo re-indents 4);
+                // None for the deferred shapes (module header discloses).
+                let dedented = trimmed;
+                let band = crate::tb_caret::caret_band_for_frame(
+                    dedented,
+                    idx == last_idx,
+                    if idx == last_idx {
+                        name_family.as_deref()
+                    } else {
+                        None
+                    },
+                );
+                if let Some(band) = band {
+                    out.push_str("    ");
+                    out.push_str(&band);
+                    out.push('\n');
+                }
             }
         }
     }
