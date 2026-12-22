@@ -1,6 +1,0 @@
-T hash-none-slot -> 269446850
-T hash-empty-slots -> 269385338
-T hash-set-slot -> 269446886
-T eq-none-slot -> False
-T repr-none-slot -> '<__main__.NS object at 0x100f6ec20>'
-T hash-two-slots -> 269446886
