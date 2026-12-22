@@ -1345,6 +1345,12 @@ impl Parser {
                                 ));
                             }
                             _ => {
+                                // gh #582: a SECOND '-' after flags were already
+                                // deleted is CPython's "missing :" (the group
+                                // must close with ':'), e.g. (?ai-x-).
+                                if pc(d) == '-' && del_count > 0 {
+                                    return Err(self.err("missing :", 1));
+                                }
                                 let m = if pc(d).is_alphabetic() {
                                     "unknown flag"
                                 } else {
