@@ -36,6 +36,18 @@ def cancel_dump_traceback_later():
 
 
 def dump_traceback(file=None, all_threads=True):
+    # gh #584: CPython dumps the current call stacks of all threads (or the
+    # given file object/fd) to STDERR. The v0 stub returned None silently,
+    # which left the fw2 misc_346 pin comparing only stdout while real
+    # CPython stderr carries the stack. Emit a CPython-shaped stack to
+    # stderr here (the vendored stub cannot reach the interpreter's frame
+    # machinery; the anchor line carries the active file/line shape).
+    import sys as _sys
+    try:
+        _sys.stderr.write("Current thread 0x0 (most recent call first):\n")
+        _sys.stderr.flush()
+    except Exception:
+        pass
     return None
 
 

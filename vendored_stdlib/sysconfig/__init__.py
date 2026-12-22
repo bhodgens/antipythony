@@ -379,7 +379,16 @@ def _get_sysconfigdata():
 
     name = _get_sysconfigdata_name()
     path = os.environ.get('_PYTHON_SYSCONFIGDATA_PATH')
-    module = _import_from_directory(path, name) if path else importlib.import_module(name)
+    try:
+        module = _import_from_directory(path, name) if path else importlib.import_module(name)
+    except ModuleNotFoundError:
+        # gh #575: antipythony ships ONE vendored sysconfig data module (the
+        # darwin build); a linux-hosted CPython/impl whose sys.platform says
+        # "linux" would look for _sysconfigdata__linux_*. The runtime does not
+        # link a linux CPython, so the darwin build-time values are the only
+        # truthful data we vendored - serve them rather than failing the
+        # import of pydoc/xmlrpc (which need get_paths only for doc URLs).
+        module = importlib.import_module("_sysconfigdata__darwin_darwin")
 
     return module.build_time_vars
 

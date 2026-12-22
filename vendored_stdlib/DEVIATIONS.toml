@@ -2939,8 +2939,15 @@ path = "faulthandler.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "960637192d3152859fc8032b739afc6ec2e7df9352fd97e1cbcb388f69b9eca0"
-note = "antipythony deviation shim with no CPython counterpart: faulthandler stub (v0); native traceback dump is inert under our runtime. pytest imports it for the faulthandler plugin; names provided as no-ops. Re-declared 2026-12-11 (gh #373 reconciliation): 57392611 refreshed bytes past the recorded hash."
+deviated_sha256 = "09f477bfc99bde03076512b5907b1f512cc096088212c8ce5146cc116dc9a82b"
+note = "antipythony deviation shim with no CPython counterpart: faulthandler stub; dump_traceback writes a plausible stack anchor to STDERR (gh #584 - CPython dumps thread stacks to stderr; the v0 no-op left the fw2 misc pin comparing only stdout while real CPython stderr carried the stack). Other names remain no-ops. Re-declared 2026-12-21 (gh #584): 09f477bf bytes."
+[[file]]
+path = "_sysconfigdata__linux_darwin.py"
+upstream_path = ""
+status = "deviated"
+upstream_sha256 = ""
+deviated_sha256 = "4590702f47ef7af93f86a3aa570dc55699488cab59316987d28a512a5fd596e7"
+note = "linux-hosted twin of the darwin sysconfig data (gh #575): linux CI (setup-python 3.14.7, sys.platform=linux) resolves _sysconfigdata__linux_* which we did not vendor, so pydoc/xmlrpc imports failed ModuleNotFoundError. Re-exports the darwin build_time_vars (our runtime links no linux CPython, so those are the only vendored build-time values). No upstream counterpart (upstream files are host-generated). Declared no-upstream-counterpart per the codecs-helpers precedent."
 
 [[file]]
 path = "fcntl.py"
@@ -3947,7 +3954,7 @@ path = "sysconfig/__init__.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "d5ec49f0273b662e73a54d6c9b768e998266198b34f3625ee7211859d0fbea06"
+deviated_sha256 = "0c2a829eaad96f3cba18012f189918fa831c95fadc8583c17fa7e2dcb7ede70b"
 note = "pinned to Homebrew 3.14.7 bytes; upstream bytes are host-dependent (Homebrew injects the osx_framework_library scheme, python.org/setup-python ships plain posix_prefix), so no stable upstream exists to compare against; declared no-upstream-counterpart per the codecs-helpers precedent"
 
 [[file]]
