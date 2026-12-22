@@ -1,0 +1,6 @@
+T nc-mod -> '__main__'
+T nc-name -> 'NC'
+T nc-qualname -> 'NC'
+T nc3-k -> 1
+T nc3-mod -> '__main__'
+T new-class-kwargs-mod -> TypeError: 'NC4.__init_subclass__() takes no keyword arguments'
