@@ -14,4 +14,8 @@
 # Previous wave: 2026-11-07 (93 stale markers flipped, 2080 passed / 0
 # xpassed). Monotone-decreasing policy holds: ceiling stays 0.
 # Previous ceiling: 74 (measured 2026-10-20, leaf 01.01; see git history).
+<<<<<<< HEAD
 # ci: retrigger 1797963757
+=======
+# ci: retrigger 1797963762
+>>>>>>> 1893c073 (ci: retrigger workflow run)
