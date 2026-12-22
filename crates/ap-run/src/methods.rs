@@ -3993,7 +3993,7 @@ fn decode_bytes(b: &[u8], codec: &str) -> MResult {
 /// bytes.decode(codec, errors). W113: the native arms below are strict-only
 /// (the runtime ignores `errors`); non-strict modes route through the
 /// codec registry so w3lib's errors="replace" decodes like CPython.
-fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
+pub fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
     let codec_l = codec.to_ascii_lowercase();
     // Issue #13: utf_7 decode rides the mbc_utf7 engine (the native
     // _codecs.utf_7_decode primitives; CPython bytes.decode('utf_7')).
