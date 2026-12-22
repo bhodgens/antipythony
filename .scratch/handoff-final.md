@@ -63,8 +63,11 @@ Key numbers:
   (write guard taken earlier or leaked). `longgc` + `methodmem` are on the
   battery's known-red table; `CE_S1_ENFORCE_ALL` is OFF until the fix.
   Un-park steps: fix, delete both table entries, restore the env line.
-  Related: **#574** (asyncio+threading cross-thread deadlock) may share
-  the root cause.
+  Related: **#574** (asyncio+threading cross-thread deadlock) and
+  **#591** (gh206 random main differential) are the SAME class - three
+  sightings total, all linux-only, zero output, darwin green. All import
+  a module that pulls the warnings machinery (#580's lazy-load may narrow
+  them). Cross-linked on all three issues.
 
 ## Open issues
 
