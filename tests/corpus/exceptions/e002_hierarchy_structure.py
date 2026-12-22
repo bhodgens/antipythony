@@ -10,6 +10,12 @@
 # reference self-check (run 46064375840). Explicit import makes the case
 # host-agnostic: the pin now reproduces byte-exact on ANY CPython 3.14.
 import re  # noqa: F401 — ensures re.PatternError is in Exception.__subclasses__()
+# NOTE (2026-12-21): `import warnings` is load-bearing for the same reason
+# `import re` is: the pure-Python warnings fallback (_py_warnings) defines
+# _OptionError at import, so a runtime whose STARTUP imports the warnings
+# machinery lists it in Exception.__subclasses__() while a startup-minimal
+# CPython does not. Importing warnings here normalizes both sides.
+import warnings  # noqa: F401
 print(BaseException.__bases__)
 print(sorted(t.__name__ for t in BaseException.__subclasses__()))
 print(sorted(t.__name__ for t in Exception.__subclasses__()))
