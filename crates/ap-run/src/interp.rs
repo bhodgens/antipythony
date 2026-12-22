@@ -2836,12 +2836,7 @@ fn exec_stmt(
                 for p in &f.params {
                     if let Some(d) = &p.default {
                         // Evaluate against THIS frame - the def-time scope.
-                        let v = eval_expr(
-                            &def_interp,
-                            frame,
-                            d,
-                            &current_registry(&def_interp),
-                        )?;
+                        let v = eval_expr(&def_interp, frame, d, &current_registry(&def_interp))?;
                         if matches!(p.kind, ParamKind::KwOnly) {
                             kw_def_vals.push((p.name.clone(), v));
                         } else {
@@ -2856,23 +2851,15 @@ fn exec_stmt(
                             let tup = Value::Tuple(Gc::new(Tuple(
                                 def_vals.iter().map(|(_, v)| v.clone()).collect(),
                             )));
-                            let _ = a.set(
-                                Value::Str(PyString::new("__defaults__")),
-                                tup,
-                            );
+                            let _ = a.set(Value::Str(PyString::new("__defaults__")), tup);
                         }
                         if !kw_def_vals.is_empty() {
                             let kd = PyDict::new();
                             for (k2, v) in &kw_def_vals {
-                                let _ = kd.set(
-                                    Value::Str(PyString::new(k2.clone())),
-                                    v.clone(),
-                                );
+                                let _ = kd.set(Value::Str(PyString::new(k2.clone())), v.clone());
                             }
-                            let _ = a.set(
-                                Value::Str(PyString::new("__kwdefaults__")),
-                                Value::Dict(kd),
-                            );
+                            let _ =
+                                a.set(Value::Str(PyString::new("__kwdefaults__")), Value::Dict(kd));
                         }
                     }
                 }
@@ -16569,7 +16556,8 @@ fn bind_params(
             // gh #583: def-time value if the def evaluated it (shared object).
             let stored = {
                 let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                a.get(&Value::Str(PyString::new("__defaults__"))).map(|v| v.clone())
+                a.get(&Value::Str(PyString::new("__defaults__")))
+                    .map(|v| v.clone())
             };
             if let Some(Value::Tuple(t)) = stored {
                 // positional defaults order == param order among defaulted
@@ -16613,7 +16601,8 @@ fn bind_params(
                 kd.and_then(|v| match v {
                     Value::Dict(dd) => dd.get(&Value::Str(PyString::new(p.name.clone()))),
                     _ => None,
-                }).map(|v| v.clone())
+                })
+                .map(|v| v.clone())
             };
             if let Some(v) = stored {
                 set(&mut locals, &p.name, v);
