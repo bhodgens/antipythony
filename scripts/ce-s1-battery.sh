@@ -129,22 +129,13 @@ weakdict|weakdict|
 # REMOVED from the table. (fix(ce) gh #471/#472/#477/#480: four battery legs green+enforcing (battery 28/0/5 4x stable). #471 capsule lost-wiring restore (8d6db7a5 arms dropped by 4412a874/fa6093c7 churn): exec_class_def unacceptable-base + display_type_name + gcsupport weakrefable-false + set_capsule_bridge; P10 dtor fires. #472 PyDict_Contains unhashable -> -1 (R19 scoped) + ce_newref_refcnt_observable R1 row. #477 GenericGetDict attrs-store + per-handle identity (1f796871 restored). #480 t5small header ABI drift + GetDictPtr bare-object NULL + private __init__-seeded object root (shared-root A/B-broke bufferslot+nd) + value_conv token readback + units assert corrected to oracle. state.rs untouched. [unsafe-ok: 2 new gated sites, block-tail payload read + non-freeing refcnt bump, per-site SAFETY])
 known_red_reason() {
   case "$1" in
-    # gh #572: linux-only futex deadlock in the longgc probe. Strace from the
-    # fence-timeout diagnostic shows one thread parked on a futex (resumed
-    # only with ERESTARTSYS at SIGTERM) plus a 100 ms clock_nanosleep poll
-    # loop; the probe emits no output. Live runtime bug, tracked; darwin PASS,
-    # methodmem PASSES (fixed by the tier-seam Arc-key tail). Strict posture:
-    # CE_S1_ENFORCE_ALL=1 still blocks on this leg.
-    longgc|methodmem)
-      # gh #572: linux-only intermittent deadlock while a C-extension module
-      # initialises (interpreter thread blocked on PayloadSlot::borrow inside
-      # apx_method_register; no writer thread visible). Owner decision
-      # 2026-12-21: macOS is the current green target, so these two legs are
-      # PARKED with the issue as the follow-up record. Remove BOTH entries
-      # when #572 lands.
-      echo "gh #572 (PARKED - macOS-focus pass): linux-only deadlock in C-extension module init"
-      return 0
-      ;;
+    # gh #572 FIXED (03ab2db2, 2026-12-22): apx_method_register re-borrowed a
+    # module BLOCK handle's payload raw - the futex word was block data, so
+    # linux hung intermittently while darwin's zeroed blocks passed. Fix:
+    # mod_key = mn (module_payload_any already answers both faces). Both legs
+    # verified green on LXC 140 (linux) + darwin; table entry REMOVED per the
+    # remove-when-landed commitment above.
+    *) ;;
   esac
   return 1
 }
