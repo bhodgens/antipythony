@@ -1,0 +1,16 @@
+T nt-call-type -> 'P'
+T nt-call-ctor -> 'P(x=1, y=2)'
+T nt-call-fields -> ('x', 'y')
+T nt-call-annots -> "{'x': <class 'int'>, 'y': <class 'int'>}"
+T nt-call-mod -> '__main__'
+Traceback (most recent call last):
+  File "/Volumes/tmp/apwt/stdlib-sweep/probe569/p2.py", line 16, in <module>
+    class G(typing.Generic[int]):
+            ~~~~~~~~~~~~~~^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/typing.py", line 402, in inner
+    return func(*args, **kwds)
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/typing.py", line 1140, in _generic_class_getitem
+    raise TypeError(
+        f"Parameters to {cls.__name__}[...] must all be type variables "
+        f"or parameter specification variables.")
+TypeError: Parameters to Generic[...] must all be type variables or parameter specification variables.

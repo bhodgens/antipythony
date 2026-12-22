@@ -1,0 +1,17 @@
+T len-color -> 3
+T str-color -> "<enum 'Color'>"
+T lt-members -> TypeError: "'<' not supported between instances of 'Color' and 'Color'"
+T gt-members -> TypeError: "'>' not supported between instances of 'Color' and 'Color'"
+T le-members -> TypeError: "'<=' not supported between instances of 'Color' and 'Color'"
+T sort-members -> TypeError: "'<' not supported between instances of 'Color' and 'Color'"
+T funcapi-str -> "<enum 'Color'>"
+T funcapi-len -> 2
+T funcapi-repr -> '<C2.X: 1>'
+T funcapi-int-miss -> ValueError: '5 is not a valid C2'
+T funcapi-int -> 1
+T funcapi-intenum-str -> '1'
+T funcapi-strenum-str -> 'x'
+T funcapi-dict -> '[<C3.A: 10>, <C3.B: 20>]'
+T str-fmt -> 'Color.RED'
+T format-fmt -> 'Color.RED'
+T member-call-str -> 'RED'
