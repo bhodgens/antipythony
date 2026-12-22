@@ -1733,6 +1733,12 @@ pub unsafe extern "C" fn apx_method_register(
         .into_owned();
     let h = m as CeHandle;
     // T5 pyfunc round-2b: module tokens may ride the layout block face.
+    // gh #572 root cause: `module_payload_any` returns (name, ns) for BOTH
+    // faces — the raw `(*h).payload.borrow()` below that used to derive
+    // mod_key REINTERPRETED layout-block bytes as a PayloadSlot RwLock when
+    // the handle was a pymodule block (futex word = garbage block data →
+    // try_read fails → read_contended sleeps forever; the intermittent
+    // longgc/methodmem/gh206 linux-only hang, darwin zeroes usually passed).
     let Some((mn, ns)) = crate::exports_pyfunc::module_payload_any(h) else {
         return -1;
     };
@@ -1740,14 +1746,8 @@ pub unsafe extern "C" fn apx_method_register(
         ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
         crate::state::marker_for(&mn, &n),
     );
-    let mod_key = {
-        // module name from the handle payload
-        let o = &*(m as CeHandle);
-        match o.payload.borrow().as_ref() {
-            Some(CePayload::Module { name, .. }) => name.clone(),
-            _ => String::new(),
-        }
-    };
+    // gh #572: mn IS the module name — no second borrow of the handle.
+    let mod_key = mn;
     crate::api::method_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
