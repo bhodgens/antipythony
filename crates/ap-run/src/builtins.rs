@@ -6403,7 +6403,16 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
                 Some(Value::Bool(b)) => *b as i32,
                 Some(_) => 1,
             };
-            *interp.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = Some(code);
+            // gh #593: a SystemExit raised in a NON-MAIN thread must not
+            // set the process exit code — CPython ends only that thread
+            // (the main thread keeps running and the process exits 0).
+            // The worker bootstrap (threading.rs worker_bootstrap) already
+            // discards SystemExit; the latch here is the leak. Gate on the
+            // thread registry: main thread = ident 0 / no entry.
+            let is_main = crate::threading::get_ident_value() == 0;
+            if is_main {
+                *interp.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = Some(code);
+            }
             // SystemExit unwinds: uncaught → exit code per C-29 (SystemExit
             // does NOT print a traceback).
             Some(Err(Flow::Raise(ExceptionValue::new(
