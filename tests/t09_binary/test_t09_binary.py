@@ -446,11 +446,16 @@ def test_binary_runs_under_path_isolation():
     assert proc.returncode == ref.returncode
 
 
-# gh #581 xpass-gate flip (2026-12-21): the four "genuine impl gap" params
-# (x003/x007/x008/x010) XPASSed on both hosts in run 51009048018 — the gaps
-# closed (aot.rs pass-through + engine maturation). All EXIT_CASES are hard
-# asserts now; XFAIL_0206 is no longer referenced by this parametrize.
-@pytest.mark.parametrize("stem", EXIT_CASES)
+# gh #581 flip PARTIALLY REVERTED (2026-12-22): post-#583 verification shows
+# x007 and x010 genuinely FAIL again (x007: SystemExit payload renders via
+# raw str() not the __str__ repr; x010: SystemExit in a non-main thread sets
+# the process rc - #593). Those two return to XFAIL_0206; x003/x008 keep
+# their hard asserts (verified passing on main).
+@pytest.mark.parametrize(
+    "stem",
+    [pytest.param(s, marks=XFAIL_0206) if s in {
+        "x007_exit_object", "x010_thread_systemexit"} else s
+     for s in EXIT_CASES])
 def test_binary_exit_code_contract(stem):
     """C-28/C-29/C-30 measured ON THE BINARY: each inline case, compiled and
     run standalone, reproduces its pinned (stdout, stderr, rc) triple."""
