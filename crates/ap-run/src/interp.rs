@@ -2815,6 +2815,68 @@ fn exec_stmt(
                 }
             };
             let func = builtins::make_function(id, &f.name);
+            let func = builtins::make_function(id, &f.name);
+            // gh #583 (CPython def-time defaults, S-02-7): evaluate EVERY
+            // parameter default ONCE, here at the def statement, in the
+            // DEFINING frame, in source order - then share the values across
+            // calls. The old call-time re-evaluation (eval_default in
+            // call_function) is only correct for PURE defaults; `def g(k=i)`
+            // in a loop must snapshot the CURRENT i (CPython 0 1 2; the
+            // re-read printed 2 2 2). Values park on the function attrs;
+            // call_function prefers them and never re-evaluates. A raising
+            // default raises at def time (CPython behavior).
+            // gh #583 evaluation block (see comment above).
+            {
+                // The DEFINING frame is this LocalDef's frame (module level
+                // here); nested defs reuse the same machinery via their own
+                // LocalDef execution.
+                let def_interp = interp.clone();
+                let mut def_vals: Vec<(String, Value)> = Vec::new();
+                let mut kw_def_vals: Vec<(String, Value)> = Vec::new();
+                for p in &f.params {
+                    if let Some(d) = &p.default {
+                        // Evaluate against THIS frame - the def-time scope.
+                        let v = eval_expr(
+                            &def_interp,
+                            frame,
+                            d,
+                            &current_registry(&def_interp),
+                        )?;
+                        if matches!(p.kind, ParamKind::KwOnly) {
+                            kw_def_vals.push((p.name.clone(), v));
+                        } else {
+                            def_vals.push((p.name.clone(), v));
+                        }
+                    }
+                }
+                if !def_vals.is_empty() || !kw_def_vals.is_empty() {
+                    if let Value::Obj(fo) = &func {
+                        let a = fo.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        if !def_vals.is_empty() {
+                            let tup = Value::Tuple(Gc::new(Tuple(
+                                def_vals.iter().map(|(_, v)| v.clone()).collect(),
+                            )));
+                            let _ = a.set(
+                                Value::Str(PyString::new("__defaults__")),
+                                tup,
+                            );
+                        }
+                        if !kw_def_vals.is_empty() {
+                            let kd = PyDict::new();
+                            for (k2, v) in &kw_def_vals {
+                                let _ = kd.set(
+                                    Value::Str(PyString::new(k2.clone())),
+                                    v.clone(),
+                                );
+                            }
+                            let _ = a.set(
+                                Value::Str(PyString::new("__kwdefaults__")),
+                                Value::Dict(kd),
+                            );
+                        }
+                    }
+                }
+            }
             // Wave-75: record the defining module's __name__ so
             // func.__module__ doesn't fall back to the "builtins"
             // hardcoded fallback (inspect.signature's
@@ -16438,6 +16500,26 @@ fn bind_params(
         } else if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == &p.name) {
             set(&mut locals, &p.name, v.clone());
         } else if let Some(d) = &p.default {
+            // gh #583: def-time value if the def evaluated it (shared object).
+            let stored = {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                a.get(&Value::Str(PyString::new("__defaults__"))).map(|v| v.clone())
+            };
+            if let Some(Value::Tuple(t)) = stored {
+                // positional defaults order == param order among defaulted
+                // positional params; index by the count of defaults before p.
+                let idx = pos_consumable
+                    .iter()
+                    .take_while(|q| !std::ptr::eq(*q, p))
+                    .filter(|q| q.default.is_some())
+                    .count();
+                let got = t.iter().nth(idx).cloned();
+                if let Some(v) = got {
+                    set(&mut locals, &p.name, v);
+                    pos_consumed += 1;
+                    continue;
+                }
+            }
             let v = eval_default(interp, o, d)?;
             set(&mut locals, &p.name, v);
         } else {
@@ -16458,8 +16540,21 @@ fn bind_params(
         if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == &p.name) {
             set(&mut locals, &p.name, v.clone());
         } else if let Some(d) = &p.default {
-            let v = eval_default(interp, o, d)?;
-            set(&mut locals, &p.name, v);
+            // gh #583: def-time kw-only default (shared object).
+            let stored = {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let kd = a.get(&Value::Str(PyString::new("__kwdefaults__")));
+                kd.and_then(|v| match v {
+                    Value::Dict(dd) => dd.get(&Value::Str(PyString::new(p.name.clone()))),
+                    _ => None,
+                }).map(|v| v.clone())
+            };
+            if let Some(v) = stored {
+                set(&mut locals, &p.name, v);
+            } else {
+                let v = eval_default(interp, o, d)?;
+                set(&mut locals, &p.name, v);
+            }
         } else if matches!(p.kind, ParamKind::KwOnly) {
             return Err(raise(
                 "TypeError",
