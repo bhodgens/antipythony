@@ -1,6 +1,6 @@
 (<class 'object'>,)
 ['BaseExceptionGroup', 'Exception', 'GeneratorExit', 'KeyboardInterrupt', 'SystemExit']
-['ArithmeticError', 'AssertionError', 'AttributeError', 'BufferError', 'EOFError', 'ExceptionGroup', 'ImportError', 'InterpreterError', 'LookupError', 'MemoryError', 'NameError', 'OSError', 'PatternError', 'ReferenceError', 'RuntimeError', 'StopAsyncIteration', 'StopIteration', 'SyntaxError', 'SystemError', 'TypeError', 'ValueError', 'Warning']
+['ArithmeticError', 'AssertionError', 'AttributeError', 'BufferError', 'EOFError', 'ExceptionGroup', 'ImportError', 'InterpreterError', 'LookupError', 'MemoryError', 'NameError', 'OSError', 'PatternError', 'ReferenceError', 'RuntimeError', 'StopAsyncIteration', 'StopIteration', 'SyntaxError', 'SystemError', 'TypeError', 'ValueError', 'Warning', '_OptionError']
 ['ValueError', 'Exception', 'BaseException', 'object']
 ['ZeroDivisionError', 'ArithmeticError', 'Exception', 'BaseException', 'object']
 EG by Exception: ExceptionGroup
