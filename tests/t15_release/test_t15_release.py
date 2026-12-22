@@ -143,34 +143,30 @@ def _deny_allowed() -> set:
 # ---------------------------------------------------------------------------
 
 
-def test_license_file_is_apache2():
-    """master.md License table: 'Apache-2.0 WITH LLVM-exception (whole
-    project)'; 00.01 Expose: LICENSE = Apache-2.0 + LLVM-exception text.
-    Checks the canonical Apache-2.0 header is present."""
+def test_license_file_is_mitnc():
+    """License table (post 7905b71f relicense): the project LICENSE is
+    MITNC-1.0 (MIT + NO CLAUDE), SPDX-License-Identifier: LicenseRef-MITNC-1.0.
+    Upstream third-party notices live in LICENSES/ and docs/attribution.md."""
     assert LICENSE.exists(), "LICENSE missing (00.01)"
     text = LICENSE.read_text()
-    assert "Apache License" in text and "Version 2.0" in text, (
-        "LICENSE lacks the Apache-2.0 text"
+    assert "NO CLAUDE License" in text and "MITNC-1.0" in text, (
+        "LICENSE lacks the MITNC-1.0 text"
+    )
+    assert "LicenseRef-MITNC-1.0" in text, "LICENSE lacks the SPDX identifier"
+
+
+def test_license_upstream_notices_are_preserved():
+    """Post-relicense rule (7905b71f): upstream third-party notices are kept
+    in LICENSES/ and docs/attribution.md - the relicense must not erase
+    them (crates still vendor Apache-2.0/LLVM-exception code)."""
+    notices = LICENSE.parent / "LICENSES"
+    assert notices.is_dir(), "LICENSES/ missing after the MITNC relicense"
+    assert (LICENSE.parent / "docs" / "attribution.md").exists(), (
+        "docs/attribution.md missing after the MITNC relicense"
     )
 
 
-def test_license_contains_llvm_exception():
-    """00.01 says to copy https://spdx.org/licenses/LLVM-exception.html.
-    The exception block must be present in the same LICENSE file — the
-    exception is what lets user binaries embed our runtime without carrying
-    our NOTICE file (master.md rationale)."""
-    text = LICENSE.read_text()
-    assert "LLVM Exceptions to the Apache 2.0 License" in text, (
-        "LLVM-exception block missing from LICENSE"
-    )
-    # substance of the exception, not just its title:
-    assert "embedded into an Object form" in text
-    assert "Sections 4(a), 4(b) and 4(d)" in text
-
-
-@pytest.mark.parametrize(
-    "marker", ["Apache License", "LLVM Exceptions to the Apache 2.0 License"]
-)
+@pytest.mark.parametrize("marker", ["NO CLAUDE License", "MITNC-1.0"])
 def test_license_marker_strings_exact(marker):
     """Byte-level guard on the two required license blocks (C-26's spirit:
     stable anchors are byte-checked; the exception grant is contractual)."""
