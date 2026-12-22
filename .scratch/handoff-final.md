@@ -1,0 +1,102 @@
+# HANDOFF — antipythony CI-greening + bench lane (2026-12-21)
+
+Session `20261217_010214_59c029` (Hermes, default profile).
+Main worktree `/Users/caimlas/git/antipythony` (now on `main` @ `97c686e8`).
+
+## Landed
+
+- **PR #531 merged** (squash) 2026-12-21T20:25Z with 49 commits: the whole
+  CI-greening set (regex parser/matcher rules, errno/libc table, CE
+  prototype, import/locale/oracle-split masks, tier-seam Arc-key fix,
+  battery diagnostics). `origin/main` after that: `eda57670`.
+- **PR #528 merged** (scope register, docs-only) after three follow-up
+  fixes on main: `44b9901c` (workflow null-env), `e242f2ca` (known_red
+  return code), `20d1f4b7` (corpus pin regen).
+- **Main-only fixes**: `ea9ef579` (conformance oracle pinned to 3.14.7 +
+  t3chat probe copy re-sync), `3eaed7fa` (corpus startup-agnostic
+  warnings import), `9e7b1ee1` (conformance runs even when rust fails),
+  `9fdc82c2` (license tests track MITNC relicense, gh #582),
+  `337fef40` (sre dash face, gh #582's last re_fuzz divergence),
+  `3dbbef38` (bench measurement-stability block), `97c686e8` (scope
+  register landing).
+
+## Bench state (primitive perf)
+
+- Latest measured run (main `eda57670`): **39 PASS / 25 FAIL / 0 ERROR**.
+- Non-base64 fails = **17** (12 dict, 2 hashlib, 2 json.loads, 1 str.join).
+- The other 8 are base64 rows that FAIL only against the NEON PR #162443
+  target (24/14 GB/s); they are 10-20x FASTER than CPython.
+- **Variance**: three gated runs of the same binary gave 39/25, 39/25,
+  38/26; base64 GB/s spread 26-44%. Near-parity rows can flip verdict
+  (md5 x2, sha256 48KiB, str.split 48KiB, list.sort_1M). Documented in
+  `docs/primitive-perf-report.md` "Measurement stability".
+
+## Perf campaign findings (subagents, 2026-12-21)
+
+Deliverables: `/Volumes/tmp/apwt/jitreview/JIT-REVIEW.md`,
+`/Volumes/tmp/apwt/stagedB/{STAGE-D-PLAN,D1,D2,D3}.md + aot_p09.json`,
+`/Volumes/tmp/apwt/fastpath/FINDINGS.md`. Issues: #576 (JIT review),
+#577 (Stage-D program), #578 (module-level compile entry, 4.1x measured),
+#579 (AOT dict 2.5x SLOWER than interpreter - boxed subscript seam).
+
+Key numbers:
+- Fused dict lane: 40.5 vs 538.4 ns/op with kill switch (13.3x), 4.7x vs
+  tree, still 1.3x behind CPython. JIT default flip = 1 probe faster,
+  8 slower/flat -> NOT recommended.
+- Module-level compilation entry: 550 ns/item at module scope vs 133
+  ns/item inside a compiled function (4.1x) - highest-leverage cheap win,
+  benefits every tier.
+- AOT dict rows are the slowest lane (boxed subscript seam, no typed
+  regions); Stage D (unboxed smi dict, D1/D2/D3 staged plan with 12-entry
+  risk register) must land on the AOT path first.
+- plans/fast-path verdict: lane is real and byte-exact (1.7-2.9x over
+  tree on dispatch-bound shapes) but the exit gate as written is
+  unreachable by dispatch work; keep as differential reference + wasm
+  tier, do not fund as a perf campaign.
+
+## Parked (owner decision: macOS is the green target)
+
+- **gh #572**: linux-only intermittent deadlock during C-extension module
+  init. Evidence: interpreter thread blocked in `PayloadSlot::borrow`
+  (`RwLock::read_contended`) inside `apx_method_register` during `PyInit`;
+  only 3 threads exist; slot trace shows reads only from the blocked thread
+  (write guard taken earlier or leaked). `longgc` + `methodmem` are on the
+  battery's known-red table; `CE_S1_ENFORCE_ALL` is OFF until the fix.
+  Un-park steps: fix, delete both table entries, restore the env line.
+  Related: **#574** (asyncio+threading cross-thread deadlock) may share
+  the root cause.
+
+## Open issues
+
+572 (linux module-init deadlock), 574 (linux startup deadlock, other
+lane), 569 (8 stdlib-face divergence families), 576-579 (perf campaign),
+580 (startup `_OptionError` face), 581 (conformance skipped-when-rust-
+fails - FIXED in 9e7b1ee1, issue kept for the nightly-always follow-up).
+
+## Environment lessons (do not rediscover)
+
+- Pinned toolchain 1.95 has rustfmt: `rustup run 1.95.0-aarch64-apple-darwin
+  cargo fmt --all -- --check`.
+- Helper resolver wants helpers NEWER than the newest `crates/*/src` file:
+  build test bins first, then helpers, then run.
+- ce-s1 battery needs an ABSOLUTE repo root.
+- unsafe-ratchet baseline must be regenerated in the same commit as any
+  change that moves unsafe line counts.
+- Pre-commit unsafe bypass: `ALLOW_UNSAFE_COMMIT=1` + `[unsafe-ok: <reason>]`.
+- CI: a step `env:` with only comments parses to null and GitHub rejects the
+  whole workflow file - remove the key instead.
+- `known_red_reason` must `return 0` on a match or the caller's `|| reason=""`
+  discards it.
+- Conformance job now runs `if: always()` (#581) - latent main reds surface.
+
+## Cleanup state
+
+Done: worktrees `scopeland`, `scope-register`, `denyfix`, `gh454fix2`
+removed; branches `fix/deny-mitnc`, `scope-land` deleted (local+remote);
+lane targets cleaned (`gh454fix2` 16 GB, stray `/var/tmp` 1.6 GB);
+sibling session WIP preserved in stash ("sibling-session WIP preserved at
+handoff (2026-12-21)").
+
+Remaining: nothing required. Optional: free the other landed lane targets
+(gh439/gh441/gh445/gh447/gh498/gh504/gh508/gh536-gh539) the same way when
+disk pressure returns.
