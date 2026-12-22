@@ -1012,7 +1012,7 @@ upstream_path = "collections/__init__.py"
 status = "deviated"
 upstream_sha256 = "cb8367b8edd188662143ea2e3942d360c2deae51c72fd779ec898f5076d2c2b9"
 <<<<<<< HEAD
-deviated_sha256 = "4f94780a104a06e06103ec0dd961bd1152ddb64207d662087b95aee4715754b6"
+deviated_sha256 = "ddf1dd3cb960cf1c8dc252e5e0c75037a7f7ea98bca68007c82efdc461b411ca"
 =======
 deviated_sha256 = "05c3ab3c1145e8afbd30fb6c0ac60cab6b2e232f3854c3061e9e77299d3a1fc5"
 >>>>>>> c2e5fb6b (fix(ci): re-declare collections.py/dataclasses.py deviated hashes after the sweep3 edits (stdlib-provenance gate; deviated rows are hand-declared, --fix preserves them))
