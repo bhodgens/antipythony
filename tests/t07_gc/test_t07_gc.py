@@ -271,11 +271,11 @@ def test_no_nondeterministic_addresses_leak(case):
 
 
 # ---------------------------------------------------------------------------
-# Half 2 — ap-conform differential gate (xfail until 02.04 lands)
+# Half 2 — ap-conform differential gate (2026-12-21: marker REMOVED — both
+# hosts XPASSed; the 02.04 gc slice is green, see the XPASS_CEILING flip note)
 # ---------------------------------------------------------------------------
 
 
-@xfail_ap
 def test_ap_conform_gc_slice_green_tier0():
     # 02.04 Gate, first clause: "allocation-heavy corpus slice green".
     # gc014 (2000-instance finalizer stress) + the 10k probe below make
@@ -294,10 +294,9 @@ def test_ap_conform_gc_slice_green_tier0():
 # echo) keeps its marker (genuine darwin XFAIL; ubuntu side unmeasured with
 # a healthy seam until this lands); the slice rollup keeps its marker
 # because it aggregates gc018.
-@pytest.mark.parametrize(
-    "case",
-    [pytest.param(c, marks=xfail_ap) if c == "gc018_unraisable_source_echo_strip"
-     else c for c in CASES])
+# 2026-12-21 flip (gh #581 xpass-gate red): gc018 also XPASSes on darwin
+# now — all params pass, so the whole conditional-marker construct goes.
+@pytest.mark.parametrize("case", CASES)
 def test_ap_conform_case_green_tier0(case):
     proc = run_conform(str(SCRIPTS[case]))
     assert proc.returncode == 0, (
