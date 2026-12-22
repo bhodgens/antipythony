@@ -1,5 +1,24 @@
 0
-# 2026-11-28 flip wave (issue #29, leaf 01.02 protocol): the conformance
+# 2026-12-22 wave (XPASS ceiling breach run 51010789086 + 50951151538,
+# issue #29 burn-down protocol): linux CI's conformance pytest XPASSed 5
+# formerly-xfailed tests after the merged fix bands landed; all 5 verified
+# genuinely green locally on darwin (314 passed / 6 xfailed / 0 failed
+# across t07_gc + t09_binary + test_a12_mined_corpus with healthy seams)
+# and the stale strict=False markers were removed in the same commit:
+#   - t07_gc: test_ap_conform_case_green_tier0[gc018_unraisable_source_echo_strip]
+#     + test_ap_conform_gc_slice_green_tier0 (ap-gc/conform gate; last two
+#     xfail_ap holders — 02.04 gate now hard-asserts throughout),
+#   - t09_binary: test_binary_exit_code_contract[x003_exit_str] +
+#     [x008_exit_list] (02.06 binary exit contract flipped to hard
+#     asserts; x007_exit_object / x010_thread_systemexit keep their
+#     marker — verified still genuinely failing on darwin too),
+#   - test_a12_mined_corpus: hashlib_api_shape (A-1/A-2 hashlib backfill;
+#     joins b32/b64/strict_validate from the gh #581 flip).
+# Remaining genuine xfails unchanged: t07 none, t09 path_isolation
+# (linux-conditional) + x007/x010 exit params + XFAIL_0402, a12
+# b16_roundtrip/hex_sep_invalid/hexlify_unhexlify/realpath_edges.
+# Monotone-decreasing policy holds: ceiling stays 0.
+# Previous wave: 2026-11-28 (issue #29, leaf 01.02): the conformance
 # pytest legs were red because stale strict=False markers produced 58 XPASSes
 # on ubuntu / 104 on darwin once the CI APX_IMPL seam stopped carrying the
 # bogus `run` verb (ap-run-eval is clap-strict) and ap-conform's --tier

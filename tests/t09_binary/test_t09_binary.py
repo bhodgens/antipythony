@@ -48,7 +48,10 @@ sys.path.insert(0, str(REPO_ROOT / "tests" / "tools"))
 from _ref_python import reference_or_skip  # noqa: E402
 
 XFAIL_0206 = pytest.mark.xfail(
-    strict=False, reason="awaits 02.06 AoT static binary (build verb + artifact)"
+    strict=False,
+    reason="02.06 AoT static binary: x007_exit_object / x010_thread_systemexit "
+    "still fail against the binary (genuine impl gaps; 2026-12-22 wave "
+    "flipped the stale x003/x008 markers)",
 )
 XFAIL_0402 = pytest.mark.xfail(
     strict=False,
@@ -382,6 +385,9 @@ def test_ap_conform_self_comparison_green_on_slice(rel):
 #    x008_exit_list / x010_thread_systemexit: real XFAILs in the full
 #    post-fix darwin run (2249 passed / 104 xpassed, 2026-11-28); the other
 #    seven EXIT params pass on both hosts and are now hard asserts.
+#    [2026-12-22 XPASS wave, linux run 51010789086: x003/x008 XPASSed and
+#    their markers were removed — all eleven EXIT params are hard asserts;
+#    x007/x010 had already flipped in the 2026-11-28 wave.]
 # ---------------------------------------------------------------------------
 
 
@@ -449,15 +455,21 @@ def test_binary_runs_under_path_isolation():
 @pytest.mark.parametrize(
     "stem",
     [pytest.param(s, marks=XFAIL_0206) if s in {
-        # issue #29 flip wave (2026-11-28 full darwin run): these four exit
-        # cases STILL fail against the binary (genuine impl gaps); the other
-        # seven params pass on BOTH CI hosts and are now hard asserts.
-        "x003_exit_str", "x007_exit_object", "x008_exit_list",
-        "x010_thread_systemexit"} else s
+        # 2026-12-22 XPASS wave (linux run 51010789086): x003/x008 XPASSed
+        # after the merged exit-path fixes landed and their markers were
+        # removed. x007_exit_object / x010_thread_systemexit STILL fail
+        # against the binary on BOTH hosts (xfailed in the darwin
+        # verification run too) and keep the 02.06 marker.
+        "x007_exit_object", "x010_thread_systemexit"} else s
      for s in EXIT_CASES])
 def test_binary_exit_code_contract(stem):
     """C-28/C-29/C-30 measured ON THE BINARY: each inline case, compiled and
-    run standalone, reproduces its pinned (stdout, stderr, rc) triple."""
+    run standalone, reproduces its pinned (stdout, stderr, rc) triple.
+
+    2026-12-22 XPASS wave (linux CI run 51010789086): the last two
+    stale params (x003_exit_str / x008_exit_list) XPASSed once the
+    merged exit-path fixes landed (verified green on darwin too) and
+    are hard asserts now; x007/x010 remain genuine XFAILs."""
     app = build_binary(CASES / (stem + ".py"), f"{stem}_app")
     compare_case(app, stem)
 

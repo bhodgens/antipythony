@@ -73,8 +73,6 @@ PROBES = Path(__file__).resolve().parent / "probes"
 sys.path.insert(0, str(REPO_ROOT / "tests" / "tools"))
 from _ref_python import reference_or_skip  # noqa: E402
 
-XFAIL_REASON = "awaits 02.04 ap-gc (MMTk) + ap-conform --impl seam"
-
 CASES = sorted(p.stem for p in GC_CORPUS.glob("gc*.py"))
 SCRIPTS = {stem: GC_CORPUS / (stem + ".py") for stem in CASES}
 
@@ -148,7 +146,12 @@ def run_conform(corpus_arg: str) -> subprocess.CompletedProcess:
     )
 
 
-xfail_ap = pytest.mark.xfail(strict=False, reason=XFAIL_REASON)
+xfail_ap = pytest.mark.xfail(
+    strict=False,
+    reason="awaits 02.04 ap-gc (MMTk) + ap-conform --impl seam "
+    "(2026-12-22 XPASS wave: no remaining users — kept for the next "
+    "impl-side gate that cites 02.04)",
+)
 
 # ---------------------------------------------------------------------------
 # Half 1 — fixture re-verification (GREEN today, no implementation needed)
@@ -271,11 +274,11 @@ def test_no_nondeterministic_addresses_leak(case):
 
 
 # ---------------------------------------------------------------------------
-# Half 2 — ap-conform differential gate (xfail until 02.04 lands)
-# ---------------------------------------------------------------------------
+# 2026-12-22 wave (XPASS ceiling, linux CI run 51010789086): the last two
+# xfail_ap holders (gc018 + the slice rollup) went XPASS once the merged
+# ap-gc fixes landed — the Half-2 ap-conform differential gate is now a
+# hard assert throughout, and xfail_ap has no remaining users.
 
-
-@xfail_ap
 def test_ap_conform_gc_slice_green_tier0():
     # 02.04 Gate, first clause: "allocation-heavy corpus slice green".
     # gc014 (2000-instance finalizer stress) + the 10k probe below make
@@ -290,14 +293,13 @@ def test_ap_conform_gc_slice_green_tier0():
 # splice fixed (crates/ap-conform/src/main.rs), the per-case tier-0 gate
 # runs for real: 19/20 params XPASS on darwin (full run 2026-11-28); the
 # previous ubuntu XFAIL wave was the harness spawn bug (ENOENT /
-# "unexpected argument run"), not engine gaps. gc018 (unraisable source
-# echo) keeps its marker (genuine darwin XFAIL; ubuntu side unmeasured with
-# a healthy seam until this lands); the slice rollup keeps its marker
-# because it aggregates gc018.
-@pytest.mark.parametrize(
-    "case",
-    [pytest.param(c, marks=xfail_ap) if c == "gc018_unraisable_source_echo_strip"
-     else c for c in CASES])
+# "unexpected argument run"), not engine gaps.
+# 2026-12-22 wave (XPASS ceiling, linux CI run 51010789086): the merged
+# ap-gc fixes turned the last two holders green — gc018 (unraisable
+# source echo) and the slice rollup that aggregates it both XPASS on
+# ubuntu AND darwin (verified locally, 314 passed / 0 failed). The last
+# xfail_ap marks are gone; the whole Half-2 gate is now hard asserts.
+@pytest.mark.parametrize("case", CASES)
 def test_ap_conform_case_green_tier0(case):
     proc = run_conform(str(SCRIPTS[case]))
     assert proc.returncode == 0, (
