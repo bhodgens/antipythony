@@ -88,23 +88,31 @@ print(\"late-buffered\")
     let mut line = String::new();
     out.read_line(&mut line)
         .expect("read flushed line from pipe");
-    let elapsed = t0.elapsed();
+    let flushed_at = t0.elapsed();
     assert_eq!(
         line, "progress-1\n",
         "flush=True line content diverges (got {line:?})"
-    );
-    assert!(
-        elapsed.as_secs() < 2,
-        "flush=True line arrived after {:.2}s — the kwarg is still a no-op \
-         (the line must reach the pipe DURING the sleep barrier)",
-        elapsed.as_secs_f64()
     );
     // Drain the rest; the process must exit clean.
     let mut rest = String::new();
     out.read_to_string(&mut rest).expect("drain");
     let status = child.wait().expect("wait wedge probe");
+    let exit_at = t0.elapsed();
     assert_eq!(status.code(), Some(0), "wedge probe exit code");
     assert_eq!(rest, "late-buffered\n", "post-barrier line content");
+    // MECHANISM (not wall clock): with a real flush the flushed line arrives ~one process
+    // startup before the 3s sleep barrier ends, so exit follows the first line by >= the
+    // remaining sleep. With a no-op kwarg BOTH lines are buffered and land together at
+    // exit: interval ~0. Interval form is robust to cold exec latency of the 235MB debug
+    // binary (measured 1.8-3.2s page-in from cargo-run parents on macOS), which wall-clock
+    // thresholds misread as "flush is a no-op".
+    let interval = exit_at.saturating_sub(flushed_at);
+    assert!(
+        interval.as_secs_f64() >= 2.5,
+        "flushed line and exit are {:.2}s apart — the kwarg is still a no-op \
+         (with a real flush the 3s sleep barrier must still be pending after the line lands)",
+        interval.as_secs_f64()
+    );
     let _ = std::fs::remove_file(&tmp);
 }
 
