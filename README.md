@@ -75,7 +75,9 @@ chain. Current state:
   code: scrapy crawls end-to-end with byte-identical output, pytest
   suites run verdict-identical to CPython, the hermes-agent chat-turn
   gate runs sha256-identical, and fastapi TestClient requests answer
-  byte-exact (stretch-ladder campaign, gh #20: T3/T4/T5 CLOSED).
+  byte-exact (stretch-ladder campaign, gh #20: T3/T4/T5 milestones
+  passed; the targets are REOPENED to full-GREEN gates - gh
+  #598/#599/#600).
 - Native static binary compilation (`antipythony build app.py -o app` —
   17.7 MB Mach-O linking only libSystem, macOS aarch64 verified) and
   WasmGC module output (51/51 corpus cases byte-exact).
@@ -98,7 +100,7 @@ chain. Current state:
 | 02 Native backend | object model, executor, classes, GC, stdlib, threading, tier-1 JIT, no-GIL, AoT binary | **COMPLETE through 02.09** (tier-1 bench gate PASS; AoT verified; GIL deleted; 02.10 scheduler 2b/2c landed). Remaining depth: 02.08-full coverage-audit gaps, T121 release re-verify |
 | 03 WASM backend | ap-ir to WasmGC, wasmtime host | **COMPLETE** — corpus byte-exact (stdout/stderr/rc) through the ap-host CLI in both build profiles; byte-exactness tolerance WITHDRAWN for the wasm-lowered surface |
 | 04 Packaging | uv integration, CLI, release/install | **COMPLETE** — uv fetch + purity + cache, release CI matrix, `build --wasm` + `host` verb, hybrid artifact (native binary with embedded wasm payload) |
-| 05 Ecosystem | T1 scrapy, T2 pytest, T3 hermes-agent, T4 fastapi, T5 comfyui/torch | T1 GREEN, T2 GREEN (full gate), **T3 CLOSED (t3chat S0–S5 stdout sha256-identical vs CPython 3.14.7), T4 CLOSED (TestClient GET 200 byte-exact), T5 CLOSED for campaign scope (zero signal exits; named numpy/torch stops)** — stretch-ladder campaign 2026-12, gh #20 |
+| 05 Ecosystem | T1 scrapy, T2 pytest, T3 hermes-agent, T4 fastapi, T5 comfyui/torch; new tiers T6 pip, T7 rich, T8 httpx, T9 PyNum, T10 Django | T1 GREEN, T2 GREEN (full gate), **T3/T4/T5 REOPENED (gh #598/#599/#600) - the 2026-12 campaign milestones advance to full GREEN gates per owner ruling**, T6-T10 filed (gh #601-#605), ladder order T6->T10 |
 | 10 C extensions (stretch) | CPython C-API subset | **bands S1 + S2 LANDED** (pydantic-core face; buffer protocol incl. N-D fills, memoryview face, weakref/structseq tokens). Remaining: the structural C-API delta for the torch pybind11 band, recorded CPython-arm divergences |
 
 ### The stdlib surface wave (landed on main, all byte-exact vs CPython 3.14.7)
@@ -185,35 +187,36 @@ data only, never published. Full dependency analysis:
 `docs/path-to-targets.md`; tracking epic: gh #20.
 
 Status vocabulary: GREEN = gate passed (byte-/verdict-identical vs
-CPython). REACH = the critical blocker is removed, the rest is known
+CPython, gated by a repeatable CI suite, not a hand-run ladder).
+REACH = the critical blocker is removed, the rest is known
 depth work, final gate not yet run. Walls mapped = failure points
 identified and priced. Blocked = gated on a named missing capability.
+CLOSED is reserved for work items with the verdict already recorded -
+it is never a substitute for a target's GREEN.
 
 - T1 scrapy 2.19.0: GREEN - harness spider + full CrawlerProcess crawl
   byte-identical to CPython; native multibyte CJK codecs landed
   (docs/t1-gate.md).
 - T2 pytest 9.1.1: GREEN - pytest.main runs suites verdict-identical under
   default config; tier-2 fixtures pass; the full gate is green.
-- T3 hermes-agent: **CLOSED** (stretch-ladder campaign, gh #20) — t3chat
-  S0–S5 stdout sha256-identical vs CPython 3.14.7. Landed on the way:
-  pydantic_core pure-Python validator face (gh #438), importlib relative
-  levels (gh #447), dict/rebind + SimpleNamespace identity faces
-  (gh #445/#487), traceback lifecycle (gh #441).
-- T4 fastapi: **CLOSED** — TestClient GET 200 `{'msg':'pong','n':1}`
-  byte-exact vs oracle, 10/10 ladder runs (gh #497). The wall chain
-  gh #447→#496 (forward refs, TypedDict faces, union identity, native
-  array module, `async with` + thread-scoped `super()` + fcntl/portal
-  band) all landed; first-exposure residuals tracked (gh #493, #498).
-- T5 comfyui/torch: **CLOSED for campaign scope** — zero signal exits;
-  numpy stops at a named docstring row, torch at the pybind11 `torch._C`
-  band (gh #444 enumeration; PEP 489 multi-phase init landed). Remaining
-  depth = the structural C-API delta for pybind11 (priced, owner-gated).
+- T3 hermes-agent: **REOPENED (gh #598)** - t3chat S0-S5 stdout
+  sha256-identical vs CPython 3.14.7 was a campaign milestone, not a
+  verdict; the target stays worked until the full chat-turn path is
+  GREEN and CI-gated (owner ruling 2026-12-21: CLOSED-at-scope is not
+  accepted).
+- T4 fastapi: **REOPENED (gh #599)** - the TestClient GET milestone
+  (gh #497) advances to the live-server + route-matrix gate.
+- T5 comfyui/torch: **REOPENED (gh #600)** - the zero-signal-exit slice
+  advances to the numpy-complete + pybind11-band + workflow-execution
+  gate.
+- T6 pip (gh #601), T7 rich (gh #602), T8 httpx (gh #603), T9 PyNum
+  (gh #604), T10 Django (gh #605, LAST): new stretch tiers added by the
+  same ruling, in ladder order.
 
-History (campaign gh #20 dependency order, all resolved): gh #437
+History (campaign gh #20 dependency order): gh #437
 (engine) -> gh #438 (extension face) -> gh #439 (Plan 10 S2) -> T3/T4/T5
-close chain gh #440–#498. Residuals open post-merge: gh #493 (union
-hash), gh #494 (T1 parsel fallback), gh #498 (dict/thread disclosed
-faces), gh #518/#519 (cross-build + flush=True tells).
+close chain gh #440–#498 (residuals #493/#494/#498/#518/#519 closed;
+epic #20 REOPENED 2026-12-21 with child register #598-#605).
 
 ## Architecture
 
