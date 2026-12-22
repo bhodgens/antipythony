@@ -103,3 +103,17 @@ handoff (2026-12-21)").
 Remaining: nothing required. Optional: free the other landed lane targets
 (gh439/gh441/gh445/gh447/gh498/gh504/gh508/gh536-gh539) the same way when
 disk pressure returns.
+
+
+## FINAL UPDATE (2026-12-22, ~14:00 MST): #572 family FIXED
+- Root cause: apx_method_register re-borrowed a module BLOCK handle's payload
+  raw (exports.rs) - futex word was block data -> intermittent linux deadlock.
+- Fix: 03ab2db2 (mod_key = mn; module_payload_any already answers both faces).
+  Un-park: 833a5e49 (known_red entries removed).
+- Verified: LXC 140 linux gdb capture (both real drivers exit normally, zero
+  CONTENDED rows after fix) + darwin drivers DONE + ap-ce 67 tests green.
+- #572/#574/#591 CLOSED with evidence + reopen conditions.
+- Repro assets: CT 140 /root/apx-main (clone @ 1384fb8), /root/repro_572_v2.sh,
+  gdb + APX_SLOT_TRACE=1 recipe. pct push (not scp) stages files into the CT.
+- Remaining open: #580 (lazy _py_warnings - may now be moot, the deadlock was
+  NOT warnings-related), #578/#579/#577 (perf impl), #581, #569 (other session).
