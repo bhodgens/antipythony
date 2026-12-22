@@ -4491,6 +4491,53 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
                 ev.tb = tb;
             }
             ev.instance = Some(v.clone());
+            // gh #588: fall THROUGH to the user-__str__ pickle arm below.
+            // This arm previously `return Ok(ev)`'d, so any exception
+            // instance that carries a recorded __ap_tb__ (i.e. any
+            // exception being re-raised or caught-and-inspected with a
+            // tb snapshot) skipped the __str__-into-args pickling —
+            // str(exc) inside the except block then rendered the raw
+            // args-join instead of the class's custom __str__ text
+            // (CalledProcessError's vendored __str__ -> empty str when
+            // args==()). Storing the pickle into ev.args here is exactly
+            // what the fall-through arm would have done; the tb chain is
+            // already set and untouched by it.
+            if let Some(t) = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| crate::classes::class_of_value(&interp, v))
+            {
+                if let Some((sf, owner)) = t.lookup_with_owner("__str__") {
+                    let is_default = matches!(&sf, Value::Obj(f) if f.kind == ap_obj::ObjKind::Function && owner.name == "BaseException");
+                    if !is_default {
+                        let s = call_value(
+                            &interp,
+                            &Arc::new(Frame::new_module(interp.globals.clone())),
+                            &sf,
+                            std::slice::from_ref(v),
+                            &[],
+                        )?;
+                        if let Value::Str(s) = s {
+                            let joined: Vec<String> = {
+                                let mut parts = Vec::new();
+                                let args_snap =
+                                    o.args.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                for a in &args_snap {
+                                    if let Ok(t) = crate::builtins::py_str_of(a) {
+                                        parts.push(t);
+                                    }
+                                }
+                                parts
+                            };
+                            if s.as_str() != joined.join(", ") {
+                                ev.args = vec![Value::Str(s)];
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(ev);
         }
     }
