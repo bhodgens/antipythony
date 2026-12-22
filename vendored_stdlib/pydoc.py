@@ -561,8 +561,20 @@ class Doc:
 
     docmodule = docclass = docroutine = docother = docproperty = docdata = fail
 
-    def getdocloc(self, object, basedir=sysconfig.get_path('stdlib')):
+    def getdocloc(self, object, basedir=None):
         """Return the location of module docs or None"""
+        # APX-DEV: resolve the stdlib dir lazily. The eager default evaluated
+        # sysconfig.get_path('stdlib') at CLASS-BODY exec time, which imported
+        # _sysconfigdata_<platform>_<multiarch> and died on hosts whose
+        # sysconfigdata module isn't vendored (linux CI: gh #589, fw2 misc
+        # pins). CPython's face here is the resolved path only for
+        # PYTHONDOCS-adjacent docloc output; deferring keeps that face while
+        # letting the import succeed where no sysconfigdata exists.
+        if basedir is None:
+            try:
+                basedir = sysconfig.get_path('stdlib')
+            except Exception:
+                basedir = ''
 
         try:
             file = inspect.getabsfile(object)
