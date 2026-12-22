@@ -4203,6 +4203,13 @@ pub fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
 /// utf-16, mac_roman, ...). CPython consults the codec registry; route
 /// through the vendored `codecs` module's lookup(). Returns the decoded
 /// str, or the LookupError CPython would raise for an unknown codec.
+/// gh #606: public entry for the str(bytes, encoding[, errors]) decode form
+/// (builtins.rs builtin_str routes here; the vendored punycode decode calls
+/// str(text[:pos], "ascii", errors) at punycode.py:199).
+pub fn bytes_decode_pub(b: &[u8], codec: &str, errors: &str) -> Result<Value, ExceptionValue> {
+    fallback_decode(b, codec, errors)
+}
+
 fn fallback_decode(b: &[u8], codec: &str, errors: &str) -> Result<Value, ExceptionValue> {
     let unknown = || ExceptionValue::msg("LookupError", format!("unknown encoding: {}", codec));
     let interp = crate::interp::current_interp_handle();

@@ -1295,65 +1295,64 @@ pub fn builtin_str(args: &[Value]) -> BResult {
         ));
     }
     if args.len() >= 2 {
-        // gh #586: CPython's 2/3-arg str() has TWO faces:
-        //   str(bytes, encoding[, errors])  -> DECODE (pickle.py depends on it:
-        //     str(self.read(len), 'utf-8', 'surrogatepass') at 4 sites)
-        //   str(str, encoding) -> TypeError "decoding str is not supported"
-        //   str(non-bytes, encoding) -> TypeError "decoding to str: need a
-        //     bytes-like object, <type> found"
-        // The old arm rejected every 2-arg call, so vendored pickle.loads
-        // died on its FIRST SHORT_BINUNICODE read (facenames differential).
-        let is_bytes = matches!(args[0], Value::Bytes(_));
-        let is_str0 = matches!(args[0], Value::Str(_));
-        if is_bytes {
-            let enc = args.get(1).expect("len>=2");
-            return match enc {
-                Value::Str(x) => {
-                    let errors = match args.get(2) {
-                        None | Some(Value::None) => "strict".to_string(),
-                        Some(Value::Str(e)) => e.as_str().to_string(),
-                        Some(other) => {
-                            return Err(raise(
-                                "TypeError",
-                                format!(
-                                    "decode() argument 'errors' must be str, not {}",
-                                    other.type_name()
-                                ),
-                            ))
-                        }
-                    };
-                    // Route through the bytes.decode engine (methods.rs):
-                    // strict/surrogatepass/surrogateescape semantics match.
-                    let b = match &args[0] {
-                        Value::Bytes(b) => b.as_slice().to_vec(),
-                        _ => unreachable!(),
-                    };
-                    crate::methods::decode_bytes_err(&b, x.as_str(), &errors)
-                }
-                Value::None => Err(raise(
-                    "TypeError",
-                    "str() argument 'encoding' must be str, not None",
-                )),
-                other => Err(raise(
+        // gh #606: str(bytes, encoding[, errors]) DECODES in CPython (punycode
+        // decode goes through str(text[:pos], "ascii", errors)). Only a STR
+        // first argument with a str encoding is the unsupported decode form.
+        if matches!(args.first(), Some(Value::Str(_))) {
+            return match args.get(1) {
+                Some(Value::Str(_)) => Err(raise("TypeError", "decoding str is not supported")),
+                Some(other) => Err(raise(
                     "TypeError",
                     format!(
                         "str() argument 'encoding' must be str, not {}",
                         other.type_name()
                     ),
                 )),
+                None => unreachable!(),
             };
         }
-        if is_str0 {
-            return Err(raise("TypeError", "decoding str is not supported"));
-        }
-        // arg0 is neither bytes nor str: CPython's "decoding to str" face.
-        return Err(raise(
-            "TypeError",
-            format!(
-                "decoding to str: need a bytes-like object, {} found",
-                args[0].type_name()
-            ),
-        ));
+        return match args.get(1) {
+            Some(Value::Str(enc)) => {
+                let errors = match args.get(2) {
+                    Some(Value::Str(e)) => e.as_str().to_string(),
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "str() argument 'errors' must be str, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                    None => "strict".to_string(),
+                };
+                let bytes: Vec<u8> = match args.first() {
+                    Some(Value::Bytes(bt)) => bt.as_ref().clone(),
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "str() argument 'encoding' must be str, not {} — first arg must be str or bytes-like",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                    None => unreachable!(),
+                };
+                match crate::methods::bytes_decode_pub(&bytes, enc.as_str(), &errors) {
+                    Ok(v) => Ok(v),
+                    Err(f) => Err(Flow::Raise(f)),
+                }
+            }
+            Some(other) => Err(raise(
+                "TypeError",
+                format!(
+                    "str() argument 'encoding' must be str, not {}",
+                    other.type_name()
+                ),
+            )),
+            None => unreachable!(),
+        };
     }
     match args.first() {
         None => Ok(Value::Str(PyString::new(""))),
