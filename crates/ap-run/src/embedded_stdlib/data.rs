@@ -13,8 +13,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 /// The zlib-compressed source blob (per-entry streams, level 9).
-pub static EMBEDDED_STDLIB_BLOB: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/embedded_stdlib/embedded_stdlib.z"));
+pub static EMBEDDED_STDLIB_BLOB: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/embedded_stdlib/embedded_stdlib.z"
+));
 
 /// (import path, blob offset, compressed len, uncompressed len) —
 /// byte-order sorted by path, generated (binary_search ready).
@@ -46,8 +48,18 @@ pub static EMBEDDED_STDLIB_INDEX: &[(&str, u32, u32, u32)] = &[
     ("_sitebuiltins", 127310, 1037, 2699),
     ("_string_errors", 128347, 361, 592),
     ("_sysconfigdata__darwin_darwin", 128708, 10807, 54977),
-    ("_sysconfigdata__linux_aarch64-linux-gnu", 139515, 10807, 54977),
-    ("_sysconfigdata__linux_x86_64-linux-gnu", 150322, 10807, 54977),
+    (
+        "_sysconfigdata__linux_aarch64-linux-gnu",
+        139515,
+        10807,
+        54977,
+    ),
+    (
+        "_sysconfigdata__linux_x86_64-linux-gnu",
+        150322,
+        10807,
+        54977,
+    ),
     ("_threading_local", 161129, 1513, 4363),
     ("_weakrefset", 162642, 1021, 3962),
     ("abc", 163663, 2012, 6538),
@@ -146,26 +158,111 @@ pub static EMBEDDED_STDLIB_INDEX: &[(&str, u32, u32, u32)] = &[
     ("cryptography.hazmat.backends", 508283, 119, 128),
     ("cryptography.hazmat.decrepit", 508402, 111, 135),
     ("cryptography.hazmat.decrepit.ciphers", 508513, 118, 154),
-    ("cryptography.hazmat.decrepit.ciphers.algorithms", 508631, 242, 395),
+    (
+        "cryptography.hazmat.decrepit.ciphers.algorithms",
+        508631,
+        242,
+        395,
+    ),
     ("cryptography.hazmat.primitives", 508873, 141, 206),
-    ("cryptography.hazmat.primitives.asymmetric", 509014, 193, 249),
-    ("cryptography.hazmat.primitives.asymmetric.dh", 509207, 218, 571),
-    ("cryptography.hazmat.primitives.asymmetric.dsa", 509425, 232, 626),
-    ("cryptography.hazmat.primitives.asymmetric.ec", 509657, 440, 1373),
-    ("cryptography.hazmat.primitives.asymmetric.ed25519", 510097, 147, 213),
-    ("cryptography.hazmat.primitives.asymmetric.padding", 510244, 200, 318),
-    ("cryptography.hazmat.primitives.asymmetric.rsa", 510444, 269, 702),
-    ("cryptography.hazmat.primitives.asymmetric.utils", 510713, 155, 247),
-    ("cryptography.hazmat.primitives.asymmetric.x25519", 510868, 147, 207),
+    (
+        "cryptography.hazmat.primitives.asymmetric",
+        509014,
+        193,
+        249,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.dh",
+        509207,
+        218,
+        571,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.dsa",
+        509425,
+        232,
+        626,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.ec",
+        509657,
+        440,
+        1373,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.ed25519",
+        510097,
+        147,
+        213,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.padding",
+        510244,
+        200,
+        318,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.rsa",
+        510444,
+        269,
+        702,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.utils",
+        510713,
+        155,
+        247,
+    ),
+    (
+        "cryptography.hazmat.primitives.asymmetric.x25519",
+        510868,
+        147,
+        207,
+    ),
     ("cryptography.hazmat.primitives.ciphers", 511015, 202, 346),
-    ("cryptography.hazmat.primitives.ciphers.algorithms", 511217, 250, 494),
-    ("cryptography.hazmat.primitives.ciphers.algorithms._mod", 511467, 268, 761),
-    ("cryptography.hazmat.primitives.ciphers.modes", 511735, 263, 514),
-    ("cryptography.hazmat.primitives.ciphers.modes._mod", 511998, 322, 1239),
+    (
+        "cryptography.hazmat.primitives.ciphers.algorithms",
+        511217,
+        250,
+        494,
+    ),
+    (
+        "cryptography.hazmat.primitives.ciphers.algorithms._mod",
+        511467,
+        268,
+        761,
+    ),
+    (
+        "cryptography.hazmat.primitives.ciphers.modes",
+        511735,
+        263,
+        514,
+    ),
+    (
+        "cryptography.hazmat.primitives.ciphers.modes._mod",
+        511998,
+        322,
+        1239,
+    ),
     ("cryptography.hazmat.primitives.hashes", 512320, 380, 772),
-    ("cryptography.hazmat.primitives.hashes._mod", 512700, 368, 1121),
-    ("cryptography.hazmat.primitives.serialization", 513068, 329, 906),
-    ("cryptography.hazmat.primitives.serialization._mod", 513397, 547, 1706),
+    (
+        "cryptography.hazmat.primitives.hashes._mod",
+        512700,
+        368,
+        1121,
+    ),
+    (
+        "cryptography.hazmat.primitives.serialization",
+        513068,
+        329,
+        906,
+    ),
+    (
+        "cryptography.hazmat.primitives.serialization._mod",
+        513397,
+        547,
+        1706,
+    ),
     ("cryptography.utils", 513944, 385, 707),
     ("csv", 514329, 8825, 34798),
     ("ctypes", 523154, 6083, 22131),
