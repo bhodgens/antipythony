@@ -6279,6 +6279,16 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
             Some(r)
         }
         "exit" => {
+            // gh #584: CPython's sys.exit accepts at most ONE argument —
+            // sys.exit(1, 2) raises TypeError "exit expected at most 1
+            // argument, got 2" at the call site (probed 3.14.7). kwargs are
+            // likewise rejected.
+            if args.len() > 1 {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!("exit expected at most 1 argument, got {}", args.len()),
+                )));
+            }
             // gh-195: latch the CPython-exact status mapping (probed 3.14.7,
             // same contract as the run_module SystemExit arm in interp.rs):
             // int fitting C long passes through (the OS truncates & 0xFF),

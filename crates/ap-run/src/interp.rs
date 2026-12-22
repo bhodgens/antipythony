@@ -384,9 +384,51 @@ pub fn run_module(
                             // CPython prints str(code) through the (real)
                             // stderr stream during finalization — after our
                             // stdout flush above, matching that byte order.
-                            let text = crate::builtins::py_str_of(other)
-                                .map(|s| format!("{s}\n"))
-                                .unwrap_or_else(|_| "<unprintable SystemExit code>\n".to_string());
+                            // gh #594: if the payload defines __str__, the
+                            // raw value coercion skipped the user method
+                            // (finalization has no current-interp request,
+                            // so py_str_of's __str__ dispatch was skipped).
+                            // Dispatch __str__ through the LIVE interp here,
+                            // falling back to py_str_of for non-Obj payloads.
+                            let text = match other {
+                                Value::Obj(o) => {
+                                    // gh #594: dispatch __str__ through the
+                                    // user method chain (instance dict then
+                                    // class MRO) — the payload may define it.
+                                    let interp = CURRENT_INTERP
+                                        .with(|c| c.borrow().clone())
+                                        .expect("SystemExit finalizer: no live interpreter");
+                                    let str_call = (|| -> Option<EResult> {
+                                        let (f, _owner) = crate::classes::special_lookup(
+                                            &interp.rc(),
+                                            other,
+                                            "__str__",
+                                        )?;
+                                        let recv = other.clone();
+                                        Some(crate::interp::call_value_pub(
+                                            &interp.rc(),
+                                            &f,
+                                            &[recv],
+                                            &[],
+                                        ))
+                                    })();
+                                    match str_call {
+                                        Some(Ok(Value::Str(sv))) => {
+                                            format!("{}\n", sv.as_str())
+                                        }
+                                        _ => crate::builtins::py_str_of(other)
+                                            .map(|s| format!("{s}\n"))
+                                            .unwrap_or_else(|_| {
+                                                "<unprintable SystemExit code>\n".to_string()
+                                            }),
+                                    }
+                                }
+                                _ => crate::builtins::py_str_of(other)
+                                    .map(|s| format!("{s}\n"))
+                                    .unwrap_or_else(|_| {
+                                        "<unprintable SystemExit code>\n".to_string()
+                                    }),
+                            };
                             let _ = stderr.write_all(text.as_bytes());
                             1
                         }
@@ -15107,6 +15149,32 @@ fn call_type_ctor(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> EResult {
+    // gh #584: CPython's SystemExit accepts at most ONE argument —
+    // sys.exit(1, 2) raises TypeError "exit expected at most 1 argument,
+    // got 2" AT THE CALL SITE (probed on 3.14.7). Our engine accepted any
+    // arity and the finalizer printed the tuple. kwargs path: CPython
+    // accepts none; a kwarg is the same TypeError.
+    if name == "SystemExit" {
+        let argc = args.len() + kwargs.len();
+        if argc > 1 {
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "exit expected at most 1 argument, got {}",
+                    argc
+                ),
+            ));
+        }
+        if !kwargs.is_empty() {
+            // single kwarg still rejected by CPython (no keyword params)
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "exit() takes no keyword arguments"
+                ),
+            ));
+        }
+    }
     // ppfix-random: random.Random(seed) — the native MT19937-backed class.
     // The module ns carries a marker("random.Random") BuiltinFn; instance
     // methods dispatch via native_attr "random.Random" arms.Construction
