@@ -15746,19 +15746,14 @@ fn call_type_ctor(
         if argc > 1 {
             return Err(raise(
                 "TypeError",
-                format!(
-                    "exit expected at most 1 argument, got {}",
-                    argc
-                ),
+                format!("exit expected at most 1 argument, got {}", argc),
             ));
         }
         if !kwargs.is_empty() {
             // single kwarg still rejected by CPython (no keyword params)
             return Err(raise(
                 "TypeError",
-                format!(
-                    "exit() takes no keyword arguments"
-                ),
+                format!("exit() takes no keyword arguments"),
             ));
         }
     }
