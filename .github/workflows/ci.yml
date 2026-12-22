@@ -267,7 +267,13 @@ jobs:
     # AP_REQUIRE_REFERENCE=1, and the env-honoring pytest suites get
     # AP_CONFORM_REFERENCE_PYTHON from the export step below.
     name: conformance pytest (${{ matrix.os }})
+    # gh #581: this job was `needs: [rust]` only, so it was SKIPPED whenever
+    # the rust job failed - and a real conformance divergence (the startup
+    # _OptionError face, fixed in 3eaed7fa) hid behind that skip for weeks.
+    # `always()` makes the job START regardless of rust; the matrix job's
+    # result is still required because it supplies the OS list.
     needs: [rust, conformance-matrix]
+    if: always() && needs.conformance-matrix.result == 'success'
     strategy:
       fail-fast: false
       matrix:
