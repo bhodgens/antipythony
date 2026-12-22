@@ -10,6 +10,12 @@
 # python-build-standalone interpreter does not — the explicit import makes
 # the 22-count pin byte-reproducible on any CPython 3.14 (see e002).
 import re  # noqa: F401 — ensures re.PatternError is in Exception.__subclasses__()
+# NOTE (2026-12-21): `import warnings` is load-bearing for the same reason
+# `import re` is: the pure-Python warnings fallback (_py_warnings) defines
+# _OptionError at import, so a runtime whose STARTUP imports the warnings
+# machinery lists it in Exception.__subclasses__() while a startup-minimal
+# CPython does not. Importing warnings here normalizes both sides.
+import warnings  # noqa: F401
 subs = sorted(Exception.__subclasses__(), key=lambda t: t.__name__)
 print(len(subs))
 GROUPY = {"ExceptionGroup", "BaseExceptionGroup"}
