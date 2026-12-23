@@ -24436,6 +24436,20 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
 }
 
 fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option<Value>, Flow> {
+    // gh #580: LAZY _warnings fill — the FIRST attribute read of the
+    // `_warnings` module face imports _py_warnings and fills the face
+    // (delegating markers + shared state) before answering, so every read
+    // route (getattr, from-import probing, dir) sees the filled face.
+    // Startup itself only BUILDS the C face (no _py_warnings import — the
+    // _OptionError leak gh #580 fixes).
+    if let Value::Obj(o) = obj {
+        if o.kind == ap_obj::ObjKind::Module
+            && o.name == "_warnings"
+            && crate::importer::sys_modules_get("_py_warnings").is_none()
+        {
+            crate::builtins_modules::fill__warnings_from_pyw_interp(interp);
+        }
+    }
     // hp-lazydunders: bound-method mint fast path for PRIMITIVE receivers
     // (dict/list/set/frozenset/str). The full walk below is ~1200 lines of
     // sequential kind/name checks; a Dict receiver asking for "get" (the
@@ -29834,6 +29848,18 @@ pub fn attr_get_public(
     obj: &Value,
     name: &str,
 ) -> Result<Option<Value>, Flow> {
+    // gh #580: LAZY _warnings fill — first attribute read of the `_warnings`
+    // module face imports _py_warnings and fills the shared-state/delegating
+    // surface before the normal path answers (startup builds the C face with
+    // NO _py_warnings import; CPython parity).
+    if let Value::Obj(o) = obj {
+        if o.kind == ap_obj::ObjKind::Module
+            && o.name == "_warnings"
+            && crate::importer::sys_modules_get("_py_warnings").is_none()
+        {
+            return attr_get__warnings_lazy_fill(interp, obj, name);
+        }
+    }
     // T5-R46 diagnostic pin (trace-gated, cheap): name the receiver of the
     // '.base' fetch the probe chain dies on.
     if std::env::var_os("APX_CE_R46_TRACE").is_some() && name == "base" {
@@ -29863,6 +29889,21 @@ pub fn attr_get_public(
             other => eprintln!("[r46] .base recv {:?}", other.type_name()),
         }
     }
+    attr_get(interp, obj, name)
+}
+
+/// gh #580: the LAZY _warnings fill entry. Imports _py_warnings on the first
+/// `_warnings` attribute read (via builtins_modules::fill__warnings_from_pyw)
+/// and answers the triggering read against the FILLED ns.
+fn attr_get__warnings_lazy_fill(
+    interp: &Arc<Interpreter>,
+    obj: &Value,
+    name: &str,
+) -> Result<Option<Value>, Flow> {
+    if crate::importer::sys_modules_get("_py_warnings").is_some() {
+        return attr_get(interp, obj, name);
+    }
+    crate::builtins_modules::fill__warnings_from_pyw_interp(interp);
     attr_get(interp, obj, name)
 }
 

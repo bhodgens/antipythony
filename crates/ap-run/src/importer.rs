@@ -2908,6 +2908,15 @@ pub fn import_from_module(
 /// Attribute read on a module value (module_ns dict), native modules included.
 fn attr_on_module(_interp: &Arc<Interpreter>, mv: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = mv {
+        // gh #580: the lazy _warnings fill rides the public attr hook so the
+        // from-import path (warnings.py's `from _warnings import warn, ...`)
+        // triggers it too — the direct ns read must see the FILLED face.
+        if o.kind == ap_obj::ObjKind::Module
+            && o.name == "_warnings"
+            && sys_modules_get("_py_warnings").is_none()
+        {
+            crate::builtins_modules::fill__warnings_from_pyw_interp(_interp);
+        }
         let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ns) = &*ns {
             return ns.get_str(name);

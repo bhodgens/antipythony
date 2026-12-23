@@ -1355,6 +1355,13 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
     // os.path is posixpath), so `posixpath.join is os.path.join` holds.
     let name = if name == "posixpath" { "os.path" } else { name };
     if let Some(v) = module_cache_get(name) {
+        // gh #580: the LAZY _warnings fill — a cached `_warnings` face must
+        // pull its _py_warnings names/state on the first resolve (the eager
+        // build used to import _py_warnings at module-build time; the leak
+        // put _OptionError in Exception.__subclasses__() at startup).
+        if name == "_warnings" {
+            fill__warnings_from_pyw_interp(interp);
+        }
         return Some(v);
     }
     let builder = registry()
@@ -3466,6 +3473,18 @@ fn build__io(_i: &crate::frame::Interpreter) -> Value {
 /// imports it at load; the real warnings chain runs through _py_warnings.
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
 fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
+    // gh #580: NO eager _py_warnings import here. CPython's _warnings is a
+    // C module — its startup face creates NO Python-level exception classes;
+    // importing the vendored _py_warnings at build time leaked its
+    // _OptionError(Exception) into Exception.__subclasses__() and red-diffed
+    // every startup-face probe (corpus exceptions e002/e014). The C face is
+    // built from the static defaults below; the _py_warnings names (warn /
+    // warn_explicit delegating markers + the shared state objects) fill
+    // LAZILY on first attribute access — see the "<lazy_pyw>" branch in
+    // call_native_marker_impl and the "_warnings" arm in
+    // interp::attr_get_public. Once `warnings` is imported the delegation
+    // marker identity contract (gh #323/#333) is byte-identical to the old
+    // eager shape.
     let (m, ns) = new_module("_warnings");
     // gh #323: the C face must SHARE the warnings state with _py_warnings
     // (filters/defaultaction/onceregistry are THE SAME objects — CPython's C
@@ -3473,43 +3492,24 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
     // warn/warn_explicit must be PyCFunction-kind faces that BEHAVE like the
     // Python impl (W110: route through _showwarnmsg). Delegating markers
     // park the _py_warnings function objects; the kind face flips via
-    // is_cface_marker.
-    let pyw = current_interp()
-        .and_then(|interp| crate::importer::import_module(&interp, "_py_warnings").ok());
-    if let Some(pyw) = &pyw {
-        if let Value::Obj(po) = pyw {
-            if let Some(pns) = &*po.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-                for name in [
-                    "warn",
-                    "warn_explicit",
-                    "_filters_mutated",
-                    "_filters_mutated_lock_held",
-                ] {
-                    if let Some(target) = pns.get(&s(name)) {
-                        let _ = ns.set(
-                            s(name),
-                            make_delegating_marker(&format!("_warnings.{name}"), target.clone()),
-                        );
-                    }
-                }
-                for name in [
-                    "filters",
-                    "defaultaction",
-                    "onceregistry",
-                    "_warnings_context",
-                ] {
-                    if let Some(v) = pns.get(&s(name)) {
-                        let _ = ns.set(s(name), v.clone());
-                    }
-                }
-                if let Some(v) = pns.get(&s("_filters_version")) {
-                    let _ = ns.set(s("_filters_version"), v.clone());
-                }
-                if let Some(v) = pns.get(&s("_lock")) {
-                    let _ = ns.set(s("_lock"), v.clone());
-                }
-            }
+    // is_cface_marker. gh #580: the parking happens in the LAZY fill
+    // (fill__warnings_from_pyw below) — not at this builder's exec.
+    for name in [
+        "warn",
+        "warn_explicit",
+        "_filters_mutated",
+        "_filters_mutated_lock_held",
+    ] {
+        // gh #580 lazy shape: a PLACEHOLDER marker whose <delegate> fills on
+        // first access (fill__warnings_from_pyw). Before the fill the
+        // call arm routes through the same lazy import — identical
+        // behavior, zero startup import.
+        let o = PyObject::new(ap_obj::ObjKind::BuiltinFn, &format!("_warnings.{name}"));
+        {
+            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = a.set(s("<lazy_pyw>"), s(name));
         }
+        let _ = ns.set(s(name), Value::Obj(o));
     }
     for n in [
         "simplefilter",
@@ -3598,6 +3598,91 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
     };
     prime(&ns, Some(_i));
     finish(m, ns)
+}
+
+/// gh #580: the LAZY _py_warnings fill. Runs on the first attribute read of
+/// the `_warnings` face (interp::attr_get_public arm) — imports the vendored
+/// _py_warnings then, copies the shared state objects and parks the Python
+/// function objects on the placeholder markers' <delegate> slots (the exact
+/// contract the eager build used to satisfy; gh #323/#333). The imports run
+/// with the ns guard released; the read that triggered the fill re-fetches
+/// and answers from the filled ns.
+pub(crate) fn fill__warnings_from_pyw_interp(interp: &crate::frame::Interpreter) {
+    let _ = interp;
+    fill__warnings_from_pyw();
+}
+
+pub(crate) fn fill__warnings_from_pyw() {
+    let Some(interp) = current_interp() else {
+        return;
+    };
+    let Ok(pyw) = crate::importer::import_module(&interp, "_py_warnings") else {
+        return;
+    };
+    let Value::Obj(po) = pyw else {
+        return;
+    };
+    let Some(slot) = crate::importer::sys_modules_get("_warnings") else {
+        return;
+    };
+    let Value::Obj(mo) = slot else {
+        return;
+    };
+    let pns_snapshot = po
+        .module_ns
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|ns| ns.clone());
+    let Some(pns) = pns_snapshot else {
+        return;
+    };
+    // No lock is held across this body (the attr arm released its guard).
+    if let Some(wns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+        // Delegating markers: park the _py_warnings function object on the
+        // placeholder's <delegate> slot (call_native_marker_impl unwraps it).
+        for name in [
+            "warn",
+            "warn_explicit",
+            "_filters_mutated",
+            "_filters_mutated_lock_held",
+        ] {
+            if let Some(target) = pns.get(&s(name)) {
+                if let Some(Value::Obj(ph)) = wns.get(&s(name)) {
+                    let _ = ph
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<delegate>"), target.clone());
+                } else {
+                    let _ = wns.set(
+                        s(name),
+                        make_delegating_marker(&format!("_warnings.{name}"), target.clone()),
+                    );
+                }
+            }
+        }
+        // Shared state: THE SAME objects as the _py_warnings face (CPython's
+        // C module + Python fallback mutate one registry).
+        for name in [
+            "filters",
+            "defaultaction",
+            "onceregistry",
+            "_warnings_context",
+        ] {
+            if let Some(v) = pns.get(&s(name)) {
+                let _ = wns.set(s(name), v.clone());
+            }
+        }
+        if let Some(v) = pns.get(&s("_filters_version")) {
+            let _ = wns.set(s("_filters_version"), v.clone());
+        }
+        if let Some(v) = pns.get(&s("_lock")) {
+            let _ = wns.set(s("_lock"), v.clone());
+        }
+    }
+    // Drop the MutexGuard temp before `mo` (dropped after it) — E0597.
+    drop(mo);
 }
 
 /// gh #323: C _warnings lock state — acquire/release track a depth counter
@@ -32363,6 +32448,11 @@ pub fn call_native(
                 | "_filters_mutated" => {
                     if let Some(interp) = current_interp() {
                         let interp = std::sync::Arc::new(interp);
+                        // gh #580: fill the lazy _py_warnings names first (the
+                        // eager build pre-filled them at module build time).
+                        if crate::importer::sys_modules_get("_py_warnings").is_none() {
+                            fill__warnings_from_pyw();
+                        }
                         if let Ok(pyw) = crate::importer::import_module(&interp, "_py_warnings") {
                             if let Ok(Some(f)) =
                                 crate::interp::attr_get_public(&interp, &pyw, fname)
@@ -35052,6 +35142,19 @@ pub fn call_native_marker_impl(
     // Face-gap fleet: delegating markers (make_delegating_marker) park the
     // real (Python) impl in the marker attrs — unwrap and call it. Runs
     // FIRST so the parked function always wins over name-based arms.
+    // gh #580: an UNFILLED lazy _warnings placeholder (<lazy_pyw>) routes
+    // through the fill first (the eager shape parked <delegate> at build
+    // time) — after the fill the <delegate> unwrap below answers.
+    if let Some(m) = &marker_obj {
+        let is_lazy_pyw = m
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&s("<lazy_pyw>"));
+        if is_lazy_pyw {
+            fill__warnings_from_pyw();
+        }
+    }
     if let Some(m) = &marker_obj {
         let delegated = m
             .attrs
