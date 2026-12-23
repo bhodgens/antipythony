@@ -142,3 +142,25 @@ late waves); EVERY merge was rebased onto origin/main first - check git diff
 main..branch for deletions of sibling files before merging.
 Open after this campaign: 13 (614/613 = sibling staged; 605-600 stretch ladder;
 591 sibling branch; 581 bookkeeping; 20 umbrella).
+
+
+## BENCH vs CPYTHON (2026-12-23, darwin M-series, post-campaign tip 972ef3a8+)
+JIT lane (run verb, 64 rows): 44 PASS / 20 FAIL vs same-host CPython 3.14.7.
+- PARITY (0.9-1.2x): hashlib md5/sha256 (~0.98x), list.sort/sorted (0.90-1.26x),
+  json.dumps (1.1-1.2x), str.split (1.05-1.20x), list.sort_1M 0.90x, json.loads 1MiB 0.94x.
+- FASTER than CPython: base64 family 13-26x, unhexlify 2.6-3.6x, hex(big) 1.6-1.7x,
+  int(str) 2.6-4.3x, int.to_bytes 2.5-3.7x, str.upper 2.7-3.8x, str.find 3.5-4.8x,
+  zlib.compress 2.5-7.2x.
+- GAPS: dict family 0.17-0.35x (4-6x slower - the known boxed-subscript seam, #579
+  closed the AOT side; the JIT tree path remains), json.loads 48KiB 0.71x,
+  str.join 48KiB 0.76x.
+AOT lane (native binaries, 6/9 probes compile; p06/p08/p10 fail codegen verify):
+- base64 family 12-25x FASTER than CPython; hexlify 0.8-0.9x, unhexlify 3.6x faster.
+- dict rows 5.5-9.7x SLOWER than CPython (better than the 2.5x-vs-interpreter
+  pre-#579 in relative terms vs CPython; interpreter remains faster than AOT on dict).
+- hashlib 1.3-1.7x slower; zlib decompress ~parity; compress 1.7-4.7x faster.
+- int/str conversions mostly FASTER (0.23-0.76x = faster).
+Artifacts: /Volumes/tmp/bench_report_run_jit.json (64 rows),
+/Volumes/tmp/aot_bench_report.json (44 AOT rows), /Volumes/tmp/aotbins/ (built probes).
+AOT coverage gap: p06_str/p08_sort/p10_json fail codegen verifier - filing as the
+AOT-coverage follow-up (issue needed).
