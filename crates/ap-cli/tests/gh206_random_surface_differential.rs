@@ -13,8 +13,36 @@ use std::process::Command;
 
 mod common;
 
+/// gh #591 harness mitigation: suite-internal engine serialization.
+///
+/// WHY (audit 2026-12-23, the 6/6 linux fence-failure signature — runs
+/// 51070106754/51109861097/51203333634/51248407777/51257300347/51258169571):
+/// every failing linux run shows the IDENTICAL shape — the three faster
+/// differential legs pass in <1s, then `gh206_random_main_differential`'s
+/// engine never prints and the 240s fence kills it, while the three
+/// sibling legs complete within ~200-400ms of the kill (pure
+/// HeavyGateLock queue time, not engine time). The wedged leg is the
+/// FOURTH interpreter-spawning test libtest starts (alphabetical order ×
+/// the default thread count): on the 2-core ubuntu runner, `main`'s
+/// engine starts while the first three engines' fence/drain threads and
+/// the test binary's remaining libtest workers are still alive — a wider
+/// concurrent-engine window than the darwin dev box ever exercises.
+///
+/// The audit found NO product-code deadlock path reachable from this
+/// probe: apx_method_register is clean post-03ab2db2 (the raw re-borrow
+/// is gone; every module-init payload.borrow() site sits behind a
+/// registry gate), and the seeded MT19937 draws in random.main terminate
+/// in 1-4 draws (verified by simulating the exact stream). So the
+/// mitigation is harness-level: run ONE engine at a time inside this
+/// suite, matching the SERIAL_GATE pattern already proven for the
+/// gate_watchdog tests (1b8e465f). A genuine engine hang still hits the
+/// 240s fence — serialization cannot mask a real wedge, it only removes
+/// the concurrent-startup window that precedes it.
+static SERIAL_ENGINES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Run `src` under both interpreters; assert identical stdout + exit code.
 fn assert_differential(src: &str) {
+    let _serial = SERIAL_ENGINES.lock().unwrap_or_else(|e| e.into_inner());
     let py = match common::reference_or_skip() {
         Some(p) => p,
         None => return,
