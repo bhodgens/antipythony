@@ -218,6 +218,10 @@ fn crt_source_stale(crt_path: &Path) -> bool {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let mut roots = vec![manifest.join("crates").join("ap-aot-crt")];
     roots.push(manifest.join("crates").join("ap-run").join("src"));
+    // gh #579 follow-up: the apjit_*_aot seams live in ap-codegen-native
+    // (runtime.rs #[export_name]) - a stale archive missing them links fine
+    // for old programs but fails for programs emitting the new seams.
+    roots.push(manifest.join("crates").join("ap-codegen-native").join("src"));
     for root in &roots {
         let Ok(rd) = std::fs::read_dir(root) else {
             continue;
