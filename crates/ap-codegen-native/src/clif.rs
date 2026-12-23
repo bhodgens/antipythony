@@ -368,6 +368,7 @@ fn jit_compile_module(
         let mut emit_state = EmitState {
             name_table,
             site_counter: &mut site_counter,
+            aot_object_emit: false,
         };
         // ABI entry hand-off: emit the jump to the lowered CFG's block 0
         // BEFORE emit_cfg so the entry block is inserted into the layout
@@ -534,6 +535,7 @@ pub fn emit_cfg_into_object<M: Module>(
         let mut emit_state = EmitState {
             name_table: &mut name_table,
             site_counter: &mut site_counter,
+            aot_object_emit: true,
         };
         // ABI entry hand-off (identical to compile_baseline — the layout
         // entry block jumps to clif_blocks[0], whose body opens with the
@@ -661,6 +663,11 @@ fn i64_return(name: &str) -> bool {
             // PC stage 3 leaf 03-b: the BARE-get VALUE seam (raw i64 key
             // register; raw i64 VALUE out; sentinel convention).
             | "apjit_h_dict_get_val_t"
+            // gh #579: the AOT dict fast-path family (typed raw terminals
+            // over the boxed twins; kill-switch fallback discipline).
+            | "apjit_h_subscript_aot"
+            | "apjit_h_dict_get_aot"
+            | "apjit_h_iter_next_aot"
             // Boxed-prefix lever: the typed IterNext seam (raw value/flags).
             | "apjit_h_iter_next_t"
     )
@@ -730,6 +737,12 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_dict_get_bit_t" => &[0, 0, 0, 0, 0],
         // PC stage 3 leaf 03-b: the BARE-get VALUE seam (obj, key, dst).
         "apjit_h_dict_get_val_t" => &[0, 0, 0],
+        // gh #579: the AOT dict fast-path family. Arities match the boxed
+        // twins exactly (h_subscript / h_dict_get / h_iter_next) — the emit
+        // arms are pure face swaps on the identical call signature.
+        "apjit_h_subscript_aot" => &[0, 0, 0, 0],
+        "apjit_h_dict_get_aot" => &[0, 0, 0, 0, 0, 0],
+        "apjit_h_iter_next_aot" => &[0, 0, 0, 0],
         // P09 tier-1 Stage B: the guarded dict-subscript family. Entry
         // guards are i64-returning (sentinel convention); the typed
         // get/set carry the unboxed smi key.
@@ -872,6 +885,21 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
             "apjit_h_dict_get_val_t",
             crate::runtime::h_dict_get_val_t as *const u8,
         ),
+        // gh #579: the AOT dict fast-path family (typed raw terminals over
+        // the boxed twins; declared + emitted only from the object/AOT
+        // pipeline).
+        (
+            "apjit_h_subscript_aot",
+            crate::runtime::h_subscript_aot as *const u8,
+        ),
+        (
+            "apjit_h_dict_get_aot",
+            crate::runtime::h_dict_get_aot as *const u8,
+        ),
+        (
+            "apjit_h_iter_next_aot",
+            crate::runtime::h_iter_next_aot as *const u8,
+        ),
         ("apjit_h_slot_dict_v", h_slot_dict_v as *const u8),
         ("apjit_h_subscript_dict_t", h_subscript_dict_t as *const u8),
         // PC stage 2 sub-c: the unboxed smi-row probe (typed-region
@@ -939,6 +967,13 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
 struct EmitState<'a> {
     name_table: &'a mut Vec<String>,
     site_counter: &'a mut SiteCounter<'a>,
+    /// gh #579: true only for the OBJECT (AOT `antipythony build`) pipeline
+    /// (`emit_cfg_into_object`). The JIT tier-0 baseline (`compile_baseline`,
+    /// `jit_compile_module`) keeps `false` and lowers Subscript/DictGet/
+    /// IterNext exactly as before — the tier-0 feedback cells feed tier-up,
+    /// so their face must not move. Read by the three AOT fast-path emit
+    /// arms to face-swap the boxed twin for the typed raw-terminal seam.
+    aot_object_emit: bool,
 }
 
 /// Emit the whole CFG. Fail-closed on any unhandled inst/terminator.
@@ -1092,6 +1127,7 @@ pub fn compile_baseline_with_osr(func: &Func, fn_key: u64) -> Result<JitFunc, Co
         let mut emit_state = EmitState {
             name_table: &mut name_table,
             site_counter: &mut site_counter,
+            aot_object_emit: false,
         };
         fb.switch_to_block(entry);
         fb.ins().jump(clif_blocks[0], &[]);
@@ -1469,7 +1505,27 @@ fn emit_cfg_with_osr<M: Module>(
                     // BinOp at :1098) so the helper can (a) record the
                     // (obj_tag, key_tag) pair and (b) dispatch to the
                     // specialized dict helper off the recorded snapshot.
-                    let f = helpers["apjit_h_subscript"];
+                    let f = if state.aot_object_emit {
+                        // gh #579 (AOT object emit ONLY): the typed dict
+                        // subscript fast path. h_subscript_aot runs the
+                        // IDENTICAL boxed-twin ABI (slot, obj, idx, dst ->
+                        // HelperStatus) but first tries the UNBOXED raw
+                        // terminal (dict stamp re-check + get_i64_raw_
+                        // unboxed probe) with no Value clones, no
+                        // RwLock'd seam read, no String re-parse; every
+                        // other shape (non-dict receiver, non-int key,
+                        // miss, abstain, unwired, APX_NO_AOT_DICT_FAST=1)
+                        // falls back to the boxed body VERBATIM inside the
+                        // seam — one helper call, byte-exact by fallback,
+                        // no side-exit edges in the emitted CFG (the twin
+                        // baseline stays structurally available for the
+                        // object file's raise path). The JIT tier-0 lane
+                        // keeps the boxed face (its feedback cells feed
+                        // tier-up).
+                        helpers["apjit_h_subscript_aot"]
+                    } else {
+                        helpers["apjit_h_subscript"]
+                    };
                     let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*obj));
                     let a2 = iconst!(fb, temp_slot(*idx));
@@ -1538,7 +1594,20 @@ fn emit_cfg_with_osr<M: Module>(
                     // rides as the first immediate (the (obj, key) tag
                     // pair the bare-get typing arm reads; h_dict_get
                     // records on success, same discipline as h_subscript).
-                    let f = helpers["apjit_h_dict_get"];
+                    let f = if state.aot_object_emit {
+                        // gh #579 (AOT object emit ONLY): the typed d.get
+                        // fast path — same ABI as the boxed seam, raw
+                        // unboxed terminal first (the exact h_dict_get_
+                        // val_t read the fused lane uses: i64-magnitude
+                        // hit → raw payload + write-through; miss → the
+                        // None/default answer; anything else → the boxed
+                        // body verbatim incl. the \0FALLBACK composed
+                        // route). APX_NO_AOT_DICT_FAST=1 → the boxed body
+                        // for every call (the A/B lever).
+                        helpers["apjit_h_dict_get_aot"]
+                    } else {
+                        helpers["apjit_h_dict_get"]
+                    };
                     let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*o));
                     let a2 = iconst!(fb, temp_slot(*k));
@@ -1574,7 +1643,19 @@ fn emit_cfg_with_osr<M: Module>(
                     // helper records (val_tag, IterVal) so loop shapes
                     // with no other specializable site accumulate
                     // hotness.
-                    let f = helpers["apjit_h_iter_next"];
+                    let f = if state.aot_object_emit {
+                        // gh #579 (AOT object emit ONLY): the typed dict
+                        // iter fast path — same ABI as the boxed helper,
+                        // the D7 raw pull FIRST (RawSmiStep: zero boxed
+                        // Value mints per element; produced/exc/exhausted
+                        // write exactly what the boxed body writes),
+                        // RawSmiStep::Boxed → the boxed body VERBATIM.
+                        // APX_NO_AOT_DICT_FAST=1 → the boxed body for
+                        // every pull (the A/B lever).
+                        helpers["apjit_h_iter_next_aot"]
+                    } else {
+                        helpers["apjit_h_iter_next"]
+                    };
                     let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*it));
                     let a2 = iconst!(fb, temp_slot(*dst));
@@ -4141,6 +4222,7 @@ pub fn compile_osr_entry_typed(
         let mut emit_state = EmitState {
             name_table: Box::leak(Box::new(osr_name_table)),
             site_counter: &mut site_counter,
+            aot_object_emit: false,
         };
         emit_cfg_with_osr(
             &mut fb,
@@ -5090,6 +5172,7 @@ pub fn compile_osr_entry(
         let mut emit_state = EmitState {
             name_table: Box::leak(Box::new(name_table)),
             site_counter: &mut site_counter,
+            aot_object_emit: false,
         };
         // The OSR body executes the full baseline lowering with the OSR
         // poll sites DISABLED (osr_fn_key = 0: an OSR-entry frame that

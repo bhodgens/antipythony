@@ -2688,6 +2688,191 @@ pub extern "C" fn h_iter_new(ctx: &mut ExecCtx, obj: u32, dst: u32) -> HelperSta
     }
 }
 
+// ---------------------------------------------------------------------------
+// gh #579 — the AOT dict fast-path family (object-file lane only).
+//
+// The built binary's `d[k]` / `d.get(k)` / `for k in d` used to pay the
+// BOXED seam chain per access: three slot Value clones, an RwLock'd host
+// seam read, dispatch into the tree-walker's methods, then (on error) a
+// String re-parse — measured 2.5x the tree interpreter on the p09 dict
+// rows (aot_p09.json). These seams run the IDENTICAL boxed-twin ABI (the
+// emit arms are pure face swaps — clif.rs, aot_object_emit) but answer
+// the typed dict shape from the UNBOXED raw terminals first:
+//
+//   h_subscript_aot   : dict receiver + int key → hash_i64 +
+//                       get_i64_raw_unboxed (the #172-safe probe),
+//                       write-through the stored boxed handle; every
+//                       other shape → the boxed body VERBATIM.
+//   h_dict_get_aot    : the same read + the get semantics (miss → the
+//                       default/None answer; the composed \0FALLBACK
+//                       route preserved through the boxed body).
+//   h_iter_next_aot   : the D7 raw pull first (RawSmiStep — zero boxed
+//                       Value mints per element on the claimed smi
+//                       cursor); RawSmiStep::Boxed → the boxed body
+//                       VERBATIM.
+//
+// Byte-exactness rests on the fallback discipline, not on re-derived
+// semantics: every non-claimed shape re-runs the exact boxed body the
+// binary ran before this change (same clones, same seam read, same
+// error rendering). The kill switch APX_NO_AOT_DICT_FAST=1 (read ONCE,
+// OnceLock, the seamdbg precedent) disables the fast path entirely for
+// the A/B — the seam then delegates every call to the boxed body, and
+// the binary is byte-identical to the pre-#579 artifact's behavior.
+// ---------------------------------------------------------------------------
+
+/// gh #579: the kill switch, read ONCE (the seamdbg/APX-knob precedent —
+/// no per-access env read). true = APX_NO_AOT_DICT_FAST=1 → every seam in
+/// this family delegates to its boxed twin.
+fn aot_dict_fast_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("APX_NO_AOT_DICT_FAST").as_deref() == Ok("1"))
+}
+
+/// gh #579: the AOT dict subscript fast path. ABI identical to h_subscript
+/// (ctx, slot, obj, idx, dst → HelperStatus). Fast shape: a dict receiver
+/// holding an i64-magnitude int key → the unboxed probe
+/// (get_i64_raw_unboxed) + write-through of the STORED boxed handle (the
+/// h_subscript_dict_t convention — no re-canonicalization). Everything
+/// else (non-dict receiver, non-int key, miss, #172 abstain, kill switch,
+/// unwired) re-runs the boxed body verbatim.
+#[export_name = "apjit_h_subscript_aot"]
+pub extern "C" fn h_subscript_aot(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    dst: u32,
+) -> HelperStatus {
+    if !aot_dict_fast_disabled() {
+        let o = &ctx.slots[obj as usize];
+        let k = &ctx.slots[idx as usize];
+        // Receiver + key shape gate (structural — no user code can run in
+        // either test, so no recursion/hotness accounting drift vs the
+        // boxed body is observable on the fast path).
+        if let (Value::Dict(d), key) = (o, k) {
+            if let Value::Int(i) = key {
+                if let Some(key) = i.to_i64() {
+                    let h = ap_obj::hash::hash_i64(key) as u64;
+                    match d.get_i64_raw_unboxed(key, h) {
+                        ap_obj::dict::RawI64Get::Hit(_raw, boxed) => {
+                            // gh #358 W1 convention: write-through the
+                            // STORED boxed value (the variant the dict
+                            // actually holds — raw/box stay one
+                            // consistent pair). The raw payload equals
+                            // the handle's i64 magnitude by the terminal's
+                            // Hit contract; the boxed form is canonical
+                            // (int.rs normalization), so this is the same
+                            // Value the boxed seam would clone.
+                            ctx.slots[dst as usize] = boxed;
+                            return 0;
+                        }
+                        // Definitive miss → the exact KeyError rendering
+                        // from the boxed body. Abstain (#172/#175
+                        // undecidable entry class / contended try_lock /
+                        // kill-switch) → the boxed ladder verdict.
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    h_subscript(ctx, slot, obj, idx, dst)
+}
+
+/// gh #579: the AOT d.get fast path. ABI identical to h_dict_get
+/// (ctx, slot, obj, k, dv, has_dv, dst → HelperStatus). Fast shape: a
+/// dict receiver + int key whose i64-magnitude hit value is an
+/// i64-magnitude int → the raw terminal + write-through. Misses and
+/// abstains are get-LEGAL answers (the default/None value class the
+/// register conventions cannot carry) → the boxed body verbatim (it owns
+/// the exact default flow + the composed \0FALLBACK route).
+#[export_name = "apjit_h_dict_get_aot"]
+pub extern "C" fn h_dict_get_aot(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    k: u32,
+    dv: u32,
+    has_dv: i64,
+    dst: u32,
+) -> HelperStatus {
+    if !aot_dict_fast_disabled() {
+        let o = &ctx.slots[obj as usize];
+        let key = &ctx.slots[k as usize];
+        if let (Value::Dict(d), Value::Int(i)) = (o, key) {
+            if let Some(key) = i.to_i64() {
+                let h = ap_obj::hash::hash_i64(key) as u64;
+                if let ap_obj::dict::RawI64Get::Hit(_raw, boxed) = d.get_i64_raw_unboxed(key, h) {
+                    // Same write-through convention as the subscript seam;
+                    // the boxed seam's record + slot write are subsumed
+                    // (the fast answer IS the boxed answer — the hit
+                    // handle is the stored Value, not a re-derivation).
+                    ctx.slots[dst as usize] = boxed;
+                    return 0;
+                }
+            }
+        }
+    }
+    h_dict_get(ctx, slot, obj, k, dv, has_dv, dst)
+}
+
+/// gh #579: the AOT dict iter fast path. ABI identical to h_iter_next
+/// (ctx, slot, it, dst, st → HelperStatus). Fast shape: the D7 raw pull
+/// claims the iterator (a live dict/list/tuple/range/set cursor over a
+/// smi run) → the element rides the RawSmiStep answer with ZERO boxed
+/// Value mints; produced/exhausted/exc write exactly what the boxed body
+/// writes (st=False+value / st=True / parked exception), minus the
+/// ic_record_tag2 hotness record (a counters-only delta — the tier-0
+/// feedback cell is a JIT-lane instrument; an AOT binary never tiers up).
+/// RawSmiStep::Boxed → the boxed body verbatim.
+#[export_name = "apjit_h_iter_next_aot"]
+pub extern "C" fn h_iter_next_aot(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    it: u32,
+    dst: u32,
+    st: u32,
+) -> HelperStatus {
+    if !aot_dict_fast_disabled() {
+        if let Some(raw_f) = iter_next_smi_fast() {
+            match raw_f(&ctx.slots[it as usize]) {
+                // EVERY non-Boxed variant is a CONSUMED pull (the raw seam
+                // advanced the shared cursor and owns this element): write
+                // the value exactly like the boxed produced arm and return.
+                // Falling through to the boxed body on the family variants
+                // would RE-PULL and skip elements (the build row exposed it:
+                // the dictcomp's list iteration double-advanced). Only
+                // RawSmiStep::Boxed means "not consumed — the boxed stepper
+                // takes this pull" (the fall-back contract).
+                RawSmiStep::Smi(k)
+                | RawSmiStep::SmiVal(k)
+                | RawSmiStep::SmiList(k)
+                | RawSmiStep::SmiTuple(k)
+                | RawSmiStep::SmiRange(k)
+                | RawSmiStep::SmiSet(k) => {
+                    ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(k));
+                    ctx.slots[st as usize] = Value::Bool(false);
+                    return 0;
+                }
+                RawSmiStep::Exhausted => {
+                    ctx.slots[st as usize] = Value::Bool(true);
+                    return 0;
+                }
+                RawSmiStep::Exc(class_msg) => {
+                    ctx.slots[st as usize] = Value::Bool(false);
+                    return park_exc(ctx, intern_class_exc(&class_msg, "StopIteration"));
+                }
+                RawSmiStep::Boxed => {
+                    // Not a raw-claimed shape (or the cache refused
+                    // WITHOUT advancing): the boxed body owns the
+                    // iterator (fall-back contract — the safe re-pull).
+                }
+            }
+        }
+    }
+    h_iter_next(ctx, slot, it, dst, st)
+}
+
 /// `next(it)` — one protocol step. Writes the VALUE into `dst` and the
 /// exhausted flag into `st` (boxed bool: True = StopIteration, False =
 /// value produced). The st convention makes the loop's exit edge an

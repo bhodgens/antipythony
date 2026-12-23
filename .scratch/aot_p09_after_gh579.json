@@ -1,0 +1,40 @@
+{
+  "artifact": "aot_p09_after_gh579",
+  "purpose": "gh #579 evidence: AOT dict rows after the typed dict subscript/get/iter fast path (apjit_h_{subscript,dict_get,iter_next}_aot), vs the Stage-D baseline in aot_p09.json. Same probe, same lane definition, same machine.",
+  "generated_at_utc": "2026-12-23T16:05:00Z",
+  "source": {
+    "worktree": "/Volumes/tmp/apwt/fix-579 (branch fix/579-dict-fast)",
+    "base_commit": "8e578591",
+    "probe": "tests/bench/primitive/probes/p09_dict.py (unmodified committed probe)",
+    "build": "CARGO_TARGET_DIR=/Volumes/tmp/aptarget/fix579 cargo build --release --locked -p ap-cli --bin antipythony -p ap-aot-crt; antipythony build p09_dict.py -o probe_new",
+    "aot_build_notices": "identical to baseline: make_keys/run_size/run_size_named tree-walk, 6 workload fns lowered natively (all four measured workload bodies native)",
+    "method": "median of N process runs per lane; per-row value = probe's own best-of-5 best_s; ns/op = median(best_s)/32000; lanes: ON = ./probe_new, OFF = APX_NO_AOT_DICT_FAST=1 ./probe_new (the kill switch; byte-identical behavior to the pre-#579 binary)",
+    "load_note": "Host NOT in a quiet window during any run of this campaign (loadavg 9-42 on 24 cores); run-to-run spread on the 32k rows < 3%; absolute ns are upper bounds; ratios are the usable signal"
+  },
+  "results_ns_per_op_32k": {
+    "row":          ["dict.getitem_32k", "dict.get_32k", "dict.iter_32k", "dict.build_32k"],
+    "cpython_base": [32.99, 30.56, 14.15, 18.82],
+    "interp_base":  [101.99, 126.10, 61.33, 99.89],
+    "aot_before":   [260.98, 268.83, 110.23, 149.95],
+    "aot_after":    [123.7, 121.3, 73.6, 81.7],
+    "aot_after_off_ab": [254.1, 261.0, 105.6, 145.3],
+    "speedup_vs_before": [2.11, 2.22, 1.50, 1.84],
+    "aot_after_vs_cpython": [0.265, 0.252, 0.193, 0.231],
+    "aot_after_vs_interp": [0.828, 1.040, 0.837, 0.818]
+  },
+  "a_b_proof": {
+    "kill_switch": "APX_NO_AOT_DICT_FAST=1 (read once at first seam call, OnceLock)",
+    "result": "OFF lane reproduces the pre-#579 baseline within the run-to-run noise band (-2.6% to -4.2%, same direction as the session's own baseline drift); ON lane halves get/getitem. The delta is the fast path, nothing else.",
+    "bug_found_by_ab": "first build's iter arm fell through to the boxed body on the SmiList/SmiTuple/SmiRange/SmiSet RawSmiStep variants — those are CONSUMED pulls, so the boxed re-pull double-advanced the iterator (dict.build row 'sped up' because the dictcomp skipped elements). Fixed before any number was reported: every non-Boxed variant now writes the value exactly like the boxed produced arm; only RawSmiStep::Boxed falls back. The A/B ON/OFF build-row delta was the detector."
+  },
+  "remaining_gap": {
+    "note": "get/getitem now sit at ~124 ns/op = 0.83-1.04x the TREE interpreter (was 2.5x slower), still ~3.7-4.0x CPython's 33 ns (loop included). The residual is the per-access helper-call + try_lock + probe-walk floor (the same tier-1 45 ns region-entry floor family) — going lower needs the Stage-D D2 published-descriptor inline probe (call-free), which is out of this issue's scope."
+  },
+  "honesty": {
+    "not_quiet_window": true,
+    "not_verified": [
+      "No counter-level proof that every access took the fast path (no TIER1 counter wired to the AOT seams); the A/B kill-switch delta is the evidence.",
+      "ns/op for the 6144/32768 rows re-measured only once (campaign focus is the _32k acceptance rows)."
+    ]
+  }
+}
