@@ -395,10 +395,18 @@ pub fn run_module(
                                     // gh #594: dispatch __str__ through the
                                     // user method chain (instance dict then
                                     // class MRO) — the payload may define it.
-                                    let interp = CURRENT_INTERP
-                                        .with(|c| c.borrow().clone())
-                                        .expect("SystemExit finalizer: no live interpreter");
                                     let str_call = (|| -> Option<EResult> {
+                                        // gh #612: thread the handle through
+                                        // rc() instead of unwrapping the
+                                        // thread-local — a finalizer running
+                                        // OFF the bootstrap thread (e.g. the
+                                        // AoT CRT's big-stack interpreter
+                                        // thread, gh #593's worker path)
+                                        // reads None here and the old
+                                        // .expect() aborted the process
+                                        // instead of falling back to the
+                                        // default repr.
+                                        let interp = CURRENT_INTERP.with(|c| c.borrow().clone())?;
                                         let (f, _owner) = crate::classes::special_lookup(
                                             &interp.rc(),
                                             other,

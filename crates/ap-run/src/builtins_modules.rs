@@ -39,6 +39,84 @@ mod gh214_tables;
 #[path = "signal_mod.rs"]
 pub(crate) mod signal_mod;
 
+pub(crate) fn fill__warnings_from_pyw_interp(interp: &crate::frame::Interpreter) {
+    let _ = interp;
+    fill__warnings_from_pyw();
+}
+
+pub(crate) fn fill__warnings_from_pyw() {
+    let Some(interp) = current_interp() else {
+        return;
+    };
+    let Ok(pyw) = crate::importer::import_module(&interp, "_py_warnings") else {
+        return;
+    };
+    let Value::Obj(po) = pyw else {
+        return;
+    };
+    let Some(slot) = crate::importer::sys_modules_get("_warnings") else {
+        return;
+    };
+    let Value::Obj(mo) = slot else {
+        return;
+    };
+    let pns_snapshot = po
+        .module_ns
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|ns| ns.clone());
+    let Some(pns) = pns_snapshot else {
+        return;
+    };
+    // No lock is held across this body (the attr arm released its guard).
+    if let Some(wns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+        // Delegating markers: park the _py_warnings function object on the
+        // placeholder's <delegate> slot (call_native_marker_impl unwraps it).
+        for name in [
+            "warn",
+            "warn_explicit",
+            "_filters_mutated",
+            "_filters_mutated_lock_held",
+        ] {
+            if let Some(target) = pns.get(&s(name)) {
+                if let Some(Value::Obj(ph)) = wns.get(&s(name)) {
+                    let _ = ph
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<delegate>"), target.clone());
+                } else {
+                    let _ = wns.set(
+                        s(name),
+                        make_delegating_marker(&format!("_warnings.{name}"), target.clone()),
+                    );
+                }
+            }
+        }
+        // Shared state: THE SAME objects as the _py_warnings face (CPython's
+        // C module + Python fallback mutate one registry).
+        for name in [
+            "filters",
+            "defaultaction",
+            "onceregistry",
+            "_warnings_context",
+        ] {
+            if let Some(v) = pns.get(&s(name)) {
+                let _ = wns.set(s(name), v.clone());
+            }
+        }
+        if let Some(v) = pns.get(&s("_filters_version")) {
+            let _ = wns.set(s("_filters_version"), v.clone());
+        }
+        if let Some(v) = pns.get(&s("_lock")) {
+            let _ = wns.set(s("_lock"), v.clone());
+        }
+    }
+    // Drop the MutexGuard temp before `mo` (dropped after it) — E0597.
+    drop(mo);
+}
+
 // gh #396: the per-platform SIG constant bands + NSIG + valid-signal set
 // (darwin arm byte-identical to the gh #220 landing; linux arm carries the
 // glibc values, three-way verified — see the module's header comment).

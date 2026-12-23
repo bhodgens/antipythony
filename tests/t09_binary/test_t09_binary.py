@@ -446,21 +446,14 @@ def test_binary_runs_under_path_isolation():
     assert proc.returncode == ref.returncode
 
 
-# gh #581 flip RESTORED (2026-12-23): #594 (SystemExit __str__ dispatch +
-# arity gate, d10ae37f) and #593 (thread SystemExit latch, 1384fb86) both
-# LANDED and verified byte-exact vs 3.14.7 — x007/x010 pass on linux CI
-# (issue #610 era: they XPASSed there, breaching the 0 ceiling). The
-# DARWIN AOT binary still renders the payload via raw str() (<__main__.S
-# object>) — the __str__ dispatch fires in run-mode but not in the
-# compiled binary on darwin (linux-AOT dispatches fine; platform split
-# tracked in gh #611). darwin skips these two with the issue link; linux
-# runs them as hard tests.
-@pytest.mark.parametrize(
-    "stem",
-    [pytest.param(s, marks=pytest.mark.skipif(
-        sys.platform == "darwin" and s in {"x007_exit_object", "x010_thread_systemexit"},
-        reason="darwin-AOT SystemExit payload __str__ dispatch gap (gh #611)"))
-     for s in EXIT_CASES])
+# gh #612 FIXED (2026-12-23): the darwin AOT gap was a STALE CRT staticlib —
+# the archive the `build` verb linked was built BEFORE #594 (d10ae37f) landed
+# in ap-run, so the compiled binary baked the pre-#594 interpreter (run mode
+# was fresh; the split was stale-artifact, not platform). The build verb now
+# refreshes a stale CRT before linking (crates/ap-cli/src/build.rs) and the
+# finalizer no longer .expect()s the thread-local handle (interp.rs). Both
+# cases run as hard tests on every host.
+@pytest.mark.parametrize("stem", EXIT_CASES)
 def test_binary_exit_code_contract(stem):
     """C-28/C-29/C-30 measured ON THE BINARY: each inline case, compiled and
     run standalone, reproduces its pinned (stdout, stderr, rc) triple."""

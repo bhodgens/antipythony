@@ -167,12 +167,73 @@ fn crt_with_on_demand_build(
     hybrid: bool,
 ) -> Result<PathBuf, String> {
     match probe() {
-        Ok(p) => Ok(p),
+        Ok(p) => {
+            // gh #612 staleness gate: an EXISTING staticlib can predate the
+            // newest ap-run/ap-aot-crt source (mtime-only existence lookup
+            // never rebuilds) — the produced binary then bakes a STALE
+            // interpreter (observed: a darwin AOT binary rendered SystemExit
+            // payloads via raw str() because the CRT archive on disk was
+            // built before the #594 __str__ dispatch landed in ap-run; the
+            // CLI itself was fresh). Inside a live checkout, `cargo build -p
+            // ap-aot-crt` is incremental (~seconds when up to date) — always
+            // refresh before linking; an installed binary keeps the plain
+            // existence semantics (no checkout to rebuild against).
+            if crt_source_stale(&p) {
+                match ensure_crt_built(AotTarget::MacosNative, hybrid) {
+                    Ok(()) => {
+                        // Re-resolve: the rebuild rewrites the archive in
+                        // place; the same path is expected, but probe again
+                        // rather than assume.
+                        return probe().map_err(|orig| {
+                            format!("CRT rebuilt (was stale) but re-probe failed: {orig}")
+                        });
+                    }
+                    Err(_) => {
+                        // Stale AND unbuildable: hand back the stale path
+                        // (pre-#612 behavior) — the loud not-found contract
+                        // is for a MISSING archive, not a stale one.
+                        return Ok(p);
+                    }
+                }
+            }
+            Ok(p)
+        }
         Err(orig) => match ensure_crt_built(AotTarget::MacosNative, hybrid) {
             Ok(()) => probe().map_err(|_| orig),
             Err(_) => Err(orig),
         },
     }
+}
+
+/// gh #612: true when any source file of the CRT's dependency subgraph is
+/// NEWER than the built staticlib. Only the CRT crate's OWN sources are
+/// walked plus ap-run's (the CRT statically embeds the whole ap-run
+/// interpreter; a newer interp.rs with an older archive is exactly the
+/// stale-binary shape observed in gh #612). Cargo's own fingerprinting
+/// handles transitive deps (ap-obj etc.) when `ensure_crt_built` runs.
+fn crt_source_stale(crt_path: &Path) -> bool {
+    let Ok(crt_mtime) = std::fs::metadata(crt_path).and_then(|m| m.modified()) else {
+        return false; // unreadable metadata: keep the found path
+    };
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let mut roots = vec![manifest.join("crates").join("ap-aot-crt")];
+    roots.push(manifest.join("crates").join("ap-run").join("src"));
+    for root in &roots {
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                if let Ok(mt) = entry.metadata().and_then(|m| m.modified()) {
+                    if mt > crt_mtime {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn crt_staticlib(target: AotTarget) -> Result<PathBuf, String> {
