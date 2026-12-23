@@ -3394,6 +3394,23 @@ fn run_frame(
                 pop_exc(interp, frame, unbind_slot, &mut locals, code);
                 pc += 1;
             }
+            Instr::ClearFast(slot) => {
+                // gh #623: unbind a HIDDEN slot (the comp accumulator /
+                // clause targets after the comprehension completes). The
+                // slot held the result list the consumer just took; leaving
+                // it bound pins the whole element graph in the module
+                // lane's frame-lifetime locals Vec past `del` (the
+                // collector's subtract-refs seeding then reads the pin as
+                // an external reference — gc013/gc020's red). Only hidden
+                // slots carry this opcode (the lowerer emits it solely in
+                // the comp epilogue), and hidden slots are excluded from
+                // sync_slots_into_frame, so the unbind is unobservable.
+                let s = slot as usize;
+                if s < locals.len() {
+                    locals[s] = None;
+                }
+                pc += 1;
+            }
             Instr::ResumeUnwind => {
                 // Re-propagate the parked in-flight exception (the
                 // lowerer's finally-unwind epilogue / no-match arc ends

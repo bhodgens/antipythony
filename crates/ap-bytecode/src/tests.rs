@@ -915,7 +915,10 @@ fn opcode_names_table_in_sync_leaf_fpcalls() {
     // StoreAttr + CallFunctionKw ride the same table discipline.
     let names: Vec<&str> = OPCODE_NAMES.to_vec();
     // gh #578 added ExecTree (statement-granular module dispatch) - table grew to 44.
-    assert_eq!(names.len(), 44);
+    // gh #623 added ClearFast (comp hidden-slot unbind) - table grew to 45.
+    assert_eq!(names.len(), 45);
+    assert_eq!(names[43], "ExecTree");
+    assert_eq!(names[44], "ClearFast");
     assert_eq!(names[32], "StoreAttr");
     assert_eq!(names[33], "CallFunctionKw");
     let sa = Instr::StoreAttr { idx: 0 };
@@ -1105,6 +1108,7 @@ fn opcode_names_table_in_sync() {
             op: BinKind::Add,
         },
         Instr::ExecTree(0),
+        Instr::ClearFast(0),
     ];
     assert_eq!(samples.len(), OPCODE_NAMES.len());
     let mut seen = std::collections::HashSet::new();
@@ -1113,7 +1117,7 @@ fn opcode_names_table_in_sync() {
         assert!(!name.is_empty());
         assert!(seen.insert(name), "duplicate opcode name {name}");
     }
-    assert_eq!(all.len(), 44);
+    assert_eq!(all.len(), 45);
 }
 
 #[test]

@@ -299,6 +299,19 @@ pub enum Instr {
     /// stmts[idx] through the entry pointer). Function bodies NEVER emit
     /// this (call_body_bytecode's contract is whole-body fallback).
     ExecTree(u32),
+    /// gh #623: unbind local slot `slot` (`locals[slot] = None` — the
+    /// unbound marker, NOT a `Some(Value::None)` store). The comprehension
+    /// lowerer emits it right after the epilogue's `LoadFast(acc_slot)`:
+    /// the accumulator was just handed to the consumer, and the module
+    /// lane inlines comps into the MODULE frame whose locals Vec lives
+    /// for the whole script — an uncleared slot would pin the result
+    /// (and its whole element graph) past `del`, making the collector
+    /// seed it reachable forever (gc013/gc020 count fence). CPython's
+    /// comp frame dies instead; this opcode is the equivalent lifetime
+    /// cut for the inlined shape. Never emitted for a VISIBLE slot
+    /// (hidden slots only — sync_slots_into_frame never exports them, so
+    /// the unbind is unobservable to Python reads).
+    ClearFast(u16),
 }
 
 impl Instr {
@@ -397,13 +410,14 @@ impl Instr {
             Self::LoadFastConstBinOp { .. } => 41,
             Self::LoadFast2BinOp { .. } => 42,
             Self::ExecTree(_) => 43,
+            Self::ClearFast(_) => 44,
         }
     }
 }
 
 /// One name per opcode, discriminant order (kept in sync with
 /// `Instr::opcode_index`; `decode::disassemble` and tests rely on it).
-pub const OPCODE_NAMES: [&str; 44] = [
+pub const OPCODE_NAMES: [&str; 45] = [
     "LoadConst",
     "LoadFast",
     "LoadGlobal",
@@ -448,4 +462,5 @@ pub const OPCODE_NAMES: [&str; 44] = [
     "LoadFastConstBinOp",
     "LoadFast2BinOp",
     "ExecTree",
+    "ClearFast",
 ];

@@ -64,6 +64,7 @@ struct CtlSnap {
     try_depth: u16,
     operand_depth: u32,
     inside_finally: bool,
+    temps_len: usize,
 }
 
 /// gh #578 module-level bytecode entry: lower a module's statement block the
@@ -123,6 +124,7 @@ pub fn lower_module_body(stmts: &[Stmt]) -> Result<(CodeObject, Vec<(u32, usize)
             try_depth: lw.try_depth,
             operand_depth: lw.operand_depth,
             inside_finally: lw.inside_finally,
+            temps_len: lw.comp_temps.len(),
         };
         match lw.lower_stmt(s) {
             Ok(()) => {}
@@ -138,6 +140,7 @@ pub fn lower_module_body(stmts: &[Stmt]) -> Result<(CodeObject, Vec<(u32, usize)
                 lw.excs.truncate(exc_mark);
                 lw.loop_stack.truncate(ctl.loop_len);
                 lw.comp_scopes.truncate(ctl.comp_len);
+                lw.comp_temps.truncate(ctl.temps_len);
                 lw.fin_bodies.truncate(ctl.fin_len);
                 lw.hidden_slots = ctl.hidden;
                 lw.try_depth = ctl.try_depth;
@@ -221,6 +224,14 @@ struct Lowerer {
     /// entries (the dispatch loop's locals vec is slot-indexed), but they
     /// are EXCLUDED from local_names/frame sync (see hidden_slots below).
     comp_scopes: Vec<HashMap<String, u16>>,
+    /// gh #623: hidden temp slots allocated by the CURRENT comprehension
+    /// (the dict-comp `<comp_k>`/`<comp_v>` pair) — cleared in the
+    /// epilogue alongside acc + clause targets (see lower_comprehension).
+    /// Pushed/popped with the comp's own scope (the field is drained in
+    /// the epilogue AND by the statement-rollback control-snapshot path,
+    /// whose `hidden` counter restore already frees the slot NUMBERS —
+    /// this vec only names which of them carried values).
+    comp_temps: Vec<u16>,
     /// Hidden slot count (comprehension targets live at
     /// n_locals..n_locals+hidden). sync_slots_into_frame iterates
     /// local_names (visible only), so hidden slots never sync back to the
@@ -294,6 +305,7 @@ impl Lowerer {
             cur_line: 0,
             loop_stack: Vec::new(),
             comp_scopes: Vec::new(),
+            comp_temps: Vec::new(),
             hidden_slots: 0,
             excs: crate::exctable::ExcTable::new(),
             try_depth: 0,
@@ -1929,8 +1941,15 @@ impl Lowerer {
                 }
                 // Stack [.., key, value]; no rotate opcode this leaf — park
                 // key/value in temp slots, rebuild [acc, key, value].
+                // gh #623: these temps are allocated ONCE (outside the
+                // back-edge) — the same two slots are re-stored per element
+                // and re-read per element, so they hold the LAST element's
+                // key/value at comp exit. They join the epilogue clear via
+                // comp_temps below.
                 let k_slot = self.alloc_hidden_slot("<comp_k>");
                 let v_slot = self.alloc_hidden_slot("<comp_v>");
+                self.comp_temps.push(k_slot);
+                self.comp_temps.push(v_slot);
                 self.emit_at_line(Instr::StoreFast(v_slot), self.cur_line);
                 self.emit_at_line(Instr::StoreFast(k_slot), self.cur_line);
                 // StoreSubscript stack discipline (lower_store_target's
@@ -1957,10 +1976,25 @@ impl Lowerer {
 
         // Leave the implicit scope (targets stay hidden — sync exports
         // visible local_names only).
-        self.comp_scopes.pop().expect("comp scope pushed");
+        let scope = self.comp_scopes.pop().expect("comp scope pushed");
 
         // The comprehension's value.
         self.emit_at_line(Instr::LoadFast(acc_slot), self.cur_line);
+        // gh #623: unbind every hidden slot this comp allocated (acc +
+        // clause targets + the dict-comp k/v temps). The module lane
+        // inlines comps into the MODULE frame whose locals Vec lives for
+        // the whole script — without this, the acc slot keeps the result
+        // list (and its element graph) reachable past `del` (CPython's
+        // comp frame dying is what releases it there). Hidden slots are
+        // sync-excluded, so the clear is Python-invisible.
+        self.emit_at_line(Instr::ClearFast(acc_slot), self.cur_line);
+        let temps = std::mem::take(&mut self.comp_temps);
+        for slot in temps {
+            self.emit_at_line(Instr::ClearFast(slot), self.cur_line);
+        }
+        for (_, slot) in scope.iter() {
+            self.emit_at_line(Instr::ClearFast(*slot), self.cur_line);
+        }
         Ok(())
     }
 }
