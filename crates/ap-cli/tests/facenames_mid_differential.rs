@@ -454,4 +454,4 @@ print(sorted(n for n in dir(stringprep) if n.startswith("in_table"))[:5])
 "#,
     );
 }
-# gh #606 verified byte-exact vs oracle (ToUnicode/ToASCII), linux CI run pending
+// gh #606: verified byte-exact vs oracle (ToUnicode/ToASCII); linux CI run pending
