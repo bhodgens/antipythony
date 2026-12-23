@@ -53,6 +53,19 @@ pub fn lower_fn(fn_def: &FnDef) -> LowerOutcome {
     }
 }
 
+/// gh #619: the control-state slice the module-lane per-statement rollback
+/// restores (see lower_module_body). Field-for-field the mutable control
+/// frames a partially-emitted statement can leave open.
+struct CtlSnap {
+    loop_len: usize,
+    comp_len: usize,
+    fin_len: usize,
+    hidden: u16,
+    try_depth: u16,
+    operand_depth: u32,
+    inside_finally: bool,
+}
+
 /// gh #578 module-level bytecode entry: lower a module's statement block the
 /// way function bodies lower (same emission, same peephole, same tables) with
 /// an EMPTY slot table — module-level code has no compile-time locals (every
@@ -87,23 +100,52 @@ pub fn lower_module_body(stmts: &[Stmt]) -> Result<(CodeObject, Vec<(u32, usize)
         // contiguous, so a failed statement truncates back to these marks.
         let exc_mark = lw.excs.len();
         let line_mark = lw.lines.len();
+        // gh #619 (linux classes-slice regression): snapshot the CONTROL
+        // state too. A statement can fail MID-EMISSION with open control
+        // frames — a `try` whose body holds an unsupported statement
+        // (lower_try_handlers bumps try_depth then `?`-returns), a `for`/
+        // `while` whose body fails (loop_stack + the for-leg's
+        // operand_depth), a `try/finally` (fin_bodies + inside_finally),
+        // or a comprehension expr that half-scoped (comp_scopes +
+        // hidden_slots). Without a restore, the per-statement rollback
+        // below left those frames dangling: the debug build's clean-
+        // rollback asserts panicked (every CI linux conformance red at
+        // 5d891f9c..972ef3a8 — classes c012/c013/c017/c020/c032, e014,
+        // SD01, V013/V068, t1_005 — "partial statement emission with open
+        // control frames", rc 134), and the release build silently carried
+        // stale fin_bodies/loop_stack into LATER statements' lowering
+        // (break/continue/return would inline a dead try's finally body).
+        let ctl = CtlSnap {
+            loop_len: lw.loop_stack.len(),
+            comp_len: lw.comp_scopes.len(),
+            fin_len: lw.fin_bodies.len(),
+            hidden: lw.hidden_slots,
+            try_depth: lw.try_depth,
+            operand_depth: lw.operand_depth,
+            inside_finally: lw.inside_finally,
+        };
         match lw.lower_stmt(s) {
             Ok(()) => {}
             Err(u) => {
                 // Per-statement fallback. Clean rollback: discard any
-                // partial emission for THIS statement. A top-level try
-                // fails INSIDE lower_try's emission (its begin_range arcs
-                // are already in the exc table) — the exc mark above
-                // restores the table; loop/try frames cannot be open at
-                // top level (assert), and the operand stack is empty at
-                // every statement boundary.
-                debug_assert!(
-                    lw.loop_stack.is_empty() && lw.try_depth == 0,
-                    "partial statement emission with open control frames"
-                );
-                debug_assert!(lw.operand_depth == 0, "partial emission left operands");
+                // partial emission for THIS statement and restore the
+                // snapshotted control state (the asserts below are
+                // invariants that hold by construction after the restore,
+                // not by luck — pre-restore the frames may legitimately be
+                // open). The exc mark restores the exc table; loop/try
+                // frames cannot SURVIVE the rollback (restored to `ctl`).
                 lw.instrs.truncate(start as usize);
                 lw.excs.truncate(exc_mark);
+                lw.loop_stack.truncate(ctl.loop_len);
+                lw.comp_scopes.truncate(ctl.comp_len);
+                lw.fin_bodies.truncate(ctl.fin_len);
+                lw.hidden_slots = ctl.hidden;
+                lw.try_depth = ctl.try_depth;
+                lw.operand_depth = ctl.operand_depth;
+                lw.inside_finally = ctl.inside_finally;
+                debug_assert_eq!(lw.loop_stack.len(), ctl.loop_len);
+                debug_assert_eq!(lw.try_depth, ctl.try_depth);
+                debug_assert_eq!(lw.operand_depth, ctl.operand_depth);
                 // Rewind the line/site tables the partial emission
                 // appended to (both keyed by instr_idx — drop the tails).
                 lw.sites.retain_before(start);
