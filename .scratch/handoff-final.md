@@ -117,3 +117,28 @@ disk pressure returns.
   gdb + APX_SLOT_TRACE=1 recipe. pct push (not scp) stages files into the CT.
 - Remaining open: #580 (lazy _py_warnings - may now be moot, the deadlock was
   NOT warnings-related), #578/#579/#577 (perf impl), #581, #569 (other session).
+
+
+## SUBAGENT CAMPAIGN CLOSEOUT (2026-12-23)
+Six fixer subagents dispatched/merged across three waves, all reviewed adversarially
+(orchestrator-independent probes) before merge:
+- Wave 1: #611 (88c27b7c - str-mixin enum, class-shape str() interception hoisted),
+  #612 (10bdf820 - stale CRT staticlib + finalizer Option-interp; build.rs staleness
+  gate), #580 (9aae5b92 - lazy _py_warnings; startup subclasses byte-exact).
+- Wave 2: #618 (8e578591 - super() in property getters via #481 staging + Generic
+  dual-base MRO dedupe), #578 (f8f2fd66 lineage - module-level bytecode entry,
+  statement-granular, APX_NO_MODULE_BC; honest 1.062x + two latent bc bugs: dup
+  <module> tb entry, c028 compare bool-vs-slot).
+- Wave 3: #579 (19879aed - AOT typed dict subscript/get/iter fast paths, 1.5-2.2x,
+  APX_NO_AOT_DICT_FAST; A/B caught a consumed-pull double-advance bug), #569
+  (0fde2802 - 8 stdlib face families; 2 disclosed remainders: plain-Enum member-vs-int
+  != face, tb caret art for d[E()]=1).
+- Orchestrator follow-ups: f9d5dffe (ap-codegen-native into the CRT staleness gate -
+  new seams made stale archives a link error), b211a273 (object-virtual __ne__ derives
+  from __eq__ - mock assert_called_with), 6876faac (ce-spike PyImport_Import cast for
+  linux arm headers).
+Merge discipline lesson: fixer branches repeatedly forked from stale mains (3 of 3
+late waves); EVERY merge was rebased onto origin/main first - check git diff
+main..branch for deletions of sibling files before merging.
+Open after this campaign: 13 (614/613 = sibling staged; 605-600 stretch ladder;
+591 sibling branch; 581 bookkeeping; 20 umbrella).
