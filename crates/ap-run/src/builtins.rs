@@ -1384,6 +1384,48 @@ pub fn builtin_str(args: &[Value]) -> BResult {
             format!("str() takes at most 3 arguments ({} given)", args.len()),
         ));
     }
+    // gh #611: the str.__new__(cls, text) CLASS SHAPE must be intercepted
+    // BEFORE the 2/3-arg decode faces below. enum's W110 _find_new_ resolves
+    // _new_member_ to the builtins.str CALLABLE for str-mixin enums, so
+    // member creation arrives here as str(NS, 'hi') (the gh #260 comment
+    // below). Since gh #586 made the `args.len() >= 2` block return on every
+    // path, this shape fell into the "decoding to str: need a bytes-like
+    // object, type found" face and class NS(str, enum.Enum) died at
+    // _proto_member.__set_name__ (vendored enum.py:272). CPython's own face
+    // for direct str(NS, 'hi') is that same TypeError, but the ENUM route is
+    // str.__new__(NS, 'hi') semantics: the member wrapper, not an error.
+    if let [Value::Obj(ao), text] = args {
+        if ao.kind == ap_obj::ObjKind::UserClass {
+            let interp_opt = crate::builtins_modules::current_interp();
+            if let Some(interp) = interp_opt {
+                let ao_v = Value::Obj(ao.clone());
+                if let Some(t) = crate::classes::class_of_value(&interp, &ao_v) {
+                    if t.mro.lock().unwrap().iter().any(|m| m.name == "str") {
+                        let io =
+                            ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
+                        *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                            Some(std::sync::Arc::downgrade(&t));
+                        *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                            Some(t.clone());
+                        if let Value::Str(sv) = text {
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__ap_str__")),
+                                Value::Str(sv.clone()),
+                            );
+                        }
+                        let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                            Value::Str(PyString::new("__ap_tuple_payload__")),
+                            text.clone(),
+                        );
+                        return Ok(Value::Obj(io));
+                    }
+                }
+            }
+        }
+        if matches!(ao.kind, ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type) {
+            return builtin_str(std::slice::from_ref(text));
+        }
+    }
     if args.len() >= 2 {
         // gh #586: CPython's 2/3-arg str() has TWO faces:
         //   str(bytes, encoding[, errors])  -> DECODE (pickle.py depends on it:
