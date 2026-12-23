@@ -221,7 +221,12 @@ fn crt_source_stale(crt_path: &Path) -> bool {
     // gh #579 follow-up: the apjit_*_aot seams live in ap-codegen-native
     // (runtime.rs #[export_name]) - a stale archive missing them links fine
     // for old programs but fails for programs emitting the new seams.
-    roots.push(manifest.join("crates").join("ap-codegen-native").join("src"));
+    roots.push(
+        manifest
+            .join("crates")
+            .join("ap-codegen-native")
+            .join("src"),
+    );
     for root in &roots {
         let Ok(rd) = std::fs::read_dir(root) else {
             continue;
