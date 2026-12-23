@@ -347,11 +347,63 @@ fn preflight_or_panic() {
 /// The interpreter-side RSS self-guard (ap_run::rss_guard, default 25% of
 /// RAM) also covers these spawns; this fence adds the tighter 6 GB test cap
 /// + deadline + the cross-process lock.
+
+/// gh #591: process-global engine-serialization gate (see fenced_output).
+/// Acquire/run/release only — the guard is never held across anything that
+/// could re-enter `fenced_output`. `AP_SERIAL_ENGINES=0` disables it; when
+/// `AP_SERIAL_ENGINES_LOG=1`, emits a timestamped hold line so a run log
+/// can prove no two engines overlapped.
+fn engine_serial_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static SERIAL_ENGINES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SERIAL_LOG: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if std::env::var("AP_SERIAL_ENGINES").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let log = std::env::var("AP_SERIAL_ENGINES_LOG").ok().as_deref() == Some("1");
+    if log {
+        SERIAL_LOG.get_or_init(|| {
+            eprintln!(
+                "[serial-engines] active (global engine serialization on, pid {})",
+                std::process::id()
+            );
+        });
+    }
+    let guard = SERIAL_ENGINES.lock().unwrap_or_else(|e| e.into_inner());
+    if log {
+        eprintln!(
+            "[serial-engines] hold    {} ms pid {} tid {:?}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            std::process::id(),
+            std::thread::current().id()
+        );
+    }
+    Some(guard)
+}
+
 pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
     // Scrub inherited APX_* diagnostics from the shell (false-RED stats
     // line); explicit per-test env is re-applied by sanitize().
     diagnostic_env::sanitize(cmd);
     preflight_or_panic();
+    // gh #591 GLOBAL engine serialization: ONE fenced engine subprocess at
+    // a time across ALL suites in a cargo-test invocation. Each integration
+    // test target is its own process with its own test threads, so a
+    // per-suite mutex (db94cc7e) only serialized within one file — the
+    // abc band still fenced out because sibling suites started engines
+    // concurrently. This static lives in the shared tests/common harness,
+    // so every suite that calls fenced_output serializes against every
+    // other suite in the same test BINARY (libtest runs all of a binary's
+    // suites on one thread pool); the existing HeavyGateLock below covers
+    // the cross-binary direction. Simple acquire/run/release: the guard
+    // drops only after the child is reaped and its pipes drained, and
+    // fenced_output never calls anything that re-enters it — no deadlock.
+    //
+    // AP_SERIAL_ENGINES=0 opts out (powerful multi-core runners where the
+    // concurrent-startup window is not a hazard).
+    let _serial_engines = engine_serial_lock();
     let _lock = HeavyGateLock::acquire();
     let mut child = cmd
         .stdin(std::process::Stdio::null())
