@@ -33,6 +33,21 @@ typedef struct {
    contract the antipythony walker implements). */
 static PyObject *apx_current_module = NULL;
 
+/* gh #614: dotted spec names must install into the SUBMODULE their
+   prefix names (pydantic_core.core_schema.X -> the cs module), matching
+   the engine's dotted-name FromSpec route; without routing, nested types
+   land in the LAST-created module and pydantic resolves the LAZY
+   Generic mint instead of the slotted type. */
+static PyObject *apx_cs_module = NULL; /* set at cs creation */
+
+static PyObject *apx_route_module(const char *name) {
+    if (strncmp(name, "pydantic_core.core_schema.", 26) == 0 &&
+        apx_cs_module) {
+        return apx_cs_module;
+    }
+    return apx_current_module;
+}
+
 static PyObject *apx_from_spec_impl(const apx_Spec4 *s4, PyType_Slot *sl) {
     Py_ssize_t n = 0;
     while (sl && sl[n].pfunc) n++;
@@ -50,10 +65,43 @@ static PyObject *apx_from_spec_impl(const apx_Spec4 *s4, PyType_Slot *sl) {
        renamed either). */
     s5.slots = sl;
     PyObject *t = PyType_FromSpec(&s5);
-    if (t && apx_current_module) {
-        const char *dot = strchr(s4->name, '.');
+    if (0) {
+        /* DISABLED for bisect: Minted types must be SUBSCRIPTABLE: pydantic annotates
+           core_schema.ValidationInfo[Any] (functional_validators.py:637);
+           typing.Generic.__class_getitem__ gives the PEP 585 alias face
+           (gh #614 oracle-arm). */
+        PyObject *typing = PyImport_Import("typing");
+        if (typing) {
+            PyObject *gen = PyObject_GetAttrString(typing, "Generic");
+            Py_DECREF(typing);
+            if (gen) {
+                PyObject *cgi =
+                    PyObject_GetAttrString(gen, "__class_getitem__");
+                Py_DECREF(gen);
+                if (cgi) {
+                    if (PyObject_SetAttrString(
+                            t, "__class_getitem__", cgi) < 0) {
+                        PyErr_Clear();
+                    }
+                    Py_DECREF(cgi);
+                } else {
+                    PyErr_Clear();
+                }
+            } else {
+                PyErr_Clear();
+            }
+        } else {
+            PyErr_Clear();
+        }
+    }
+    if (t) {
+        /* LAST dot: nested spec names (pydantic_core.core_schema.X) must
+           install under the BARE member name (gh #614 oracle-arm; strchr
+           took the first dot and minted 'core_schema.X' keys). */
+        const char *dot = strrchr(s4->name, '.');
         const char *bare = dot ? dot + 1 : s4->name;
-        if (PyModule_AddObject(apx_current_module, bare, t) < 0) {
+        PyObject *target = apx_route_module(s4->name);
+        if (target && PyModule_AddObject(target, bare, t) < 0) {
             Py_DECREF(t);
             return NULL;
         }
@@ -72,6 +120,10 @@ static PyObject *apx_module_create_impl(const apx_ModuleDef4 *d) {
     def_storage.m_methods = d->m_methods;
     PyObject *m = PyModule_Create2(&def_storage, 1013);
     apx_current_module = m;
+    if (d->m_name &&
+        strcmp(d->m_name, "pydantic_core.core_schema") == 0) {
+        apx_cs_module = m;
+    }
     return m;
 }
 

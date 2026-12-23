@@ -62,6 +62,10 @@ typedef struct {
 #define Py_tp_getset  73
 #define Py_tp_repr    75
 #define Py_tp_str     76
+#define Py_tp_getattr 3
+/* --- leaf slice-A --- bf slot ids (CPython typeslots.h, probed 3.14). */
+#define Py_bf_getbuffer     1
+#define Py_bf_releasebuffer 2
 
 typedef struct {
     const char *name;
@@ -84,6 +88,8 @@ apx_PyObject *apx_Py_False(void);
 #define Py_True   apx_Py_True()
 #define Py_False  apx_Py_False()
 #define Py_RETURN_NONE return Py_None
+#define Py_RETURN_TRUE return Py_True
+#define Py_RETURN_FALSE return Py_False
 
 void Py_IncRef(PyObject *);
 void Py_DecRef(PyObject *);
@@ -117,6 +123,7 @@ apx_PyObject *apx_PyExc_SystemError(void);
 #define PyExc_OverflowError      apx_PyExc_OverflowError()
 #define PyExc_ZeroDivisionError  apx_PyExc_ZeroDivisionError()
 #define PyExc_MemoryError        apx_PyExc_MemoryError()
+#define PyExc_BaseExceptionGroup apx_PyExc_BaseExceptionGroup()
 #define PyExc_SystemError        apx_PyExc_SystemError()
 
 /* ------------------------------------------------------------------ */
@@ -124,6 +131,7 @@ apx_PyObject *apx_PyExc_SystemError(void);
 /* ------------------------------------------------------------------ */
 
 PyObject *PyLong_FromLong(long);
+PyObject *PyLong_FromString(const char *, char **, int);
 PyObject *PyLong_FromLongLong(long long);
 PyObject *PyLong_FromUnsignedLong(unsigned long);
 /* leaf 1005a: the container band returns sizes as Python ints. */
@@ -170,6 +178,9 @@ int PyType_Ready(PyObject *);
    (usize index under the hood) or -1 with error set. */
 long apx_PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots);
 #define PyType_FromSpec(spec, slots) apx_PyType_FromSpec((spec), (slots))
+/* GH #93 identity escape: the minted heaptype BLOCK address for a
+   registered spec (0 = no block — the pre-#93 token-only shape). */
+long apx_spec_heaptype_block(long spec_index);
 
 /* ------------------------------------------------------------------ */
 /* Call surface (leaf 10.04: REAL call-backs into the runtime)         */
@@ -314,6 +325,15 @@ int PyDict_Update(PyObject *mp, PyObject *other);
 int PyDict_MergeFromSeq2(PyObject *d, PyObject *seq2, int override_);
 int PyDict_Next(PyObject *mp, Py_ssize_t *ppos, PyObject **pkey,
                 PyObject **pvalue);
+/* Plan 10 S2 slice 3: the dict-watcher tier (crates/ap-ce/src/
+   exports_weakdict.rs). The CPython 3.14 cpython/dictobject.h surface:
+   the callback returns int, events ADDED=0 MODIFIED=1 DELETED=2 CLONED=3
+   CLEARED=4 DEALLOCATED=5. */
+typedef int (*apx_PyDict_WatchCallback)(int event, PyObject *dict,
+                                        PyObject *key, PyObject *new_value);
+int PyDict_AddWatcher(apx_PyDict_WatchCallback callback);
+int PyDict_Watch(int watcher_id, PyObject *dict);
+int PyDict_Unwatch(int watcher_id, PyObject *dict);
 
 /* PyList residual */
 Py_ssize_t PyList_Size(PyObject *);
@@ -361,6 +381,25 @@ void PyErr_Restore(PyObject *exc, PyObject *val, PyObject *tb);
 void PyErr_SetObject(PyObject *exc, PyObject *val);
 PyObject *PyErr_GetRaisedException(void);
 void PyErr_SetRaisedException(PyObject *exc);
+/* Plan 10 S2 slice 3: the weakref tier (crates/ap-ce/src/
+   exports_weakdict.rs) — the stable-abi3 weakref C-API surface.
+   PyWeakref_GetRef: 1 live (strong ref out) / 0 dead (*out = NULL) /
+   -1 error. PyObject_ClearWeakRefs: void (the dealloc-path helper). */
+PyObject *PyWeakref_NewRef(PyObject *ob, PyObject *callback);
+int PyWeakref_GetRef(PyObject *reference, PyObject **object);
+void PyObject_ClearWeakRefs(PyObject *object);
+
+/* Plan 10 S2 slice 3: the arena tier (cpython/objimpl.h face — ctx +
+   alloc + free, NO realloc member on 3.14). Get/Set are void. */
+typedef struct {
+    void *ctx;
+    void *(*alloc)(void *ctx, size_t size);
+    void (*free)(void *ctx, void *ptr, size_t size);
+} apx_PyObjectArenaAllocator;
+#define PyObjectArenaAllocator apx_PyObjectArenaAllocator
+void PyObject_GetArenaAllocator(PyObjectArenaAllocator *allocator);
+void PyObject_SetArenaAllocator(PyObjectArenaAllocator *allocator);
+
 PyObject *PyErr_NewException(const char *name, PyObject *base, PyObject *dict);
 PyObject *PyErr_NewExceptionWithDoc(const char *name, const char *doc,
                                     PyObject *base, PyObject *dict);
@@ -388,6 +427,18 @@ PyObject *PyCode_NewEmpty(const char *filename, const char *funcname,
                           int lineno);
 
 PyObject *PyGen_GetCode(PyObject *gen);
+
+/* --- fix-t5-frameval: the frame-eval introspection band (CPython 3.14
+   ceval.h / cpython/code.h exact signatures). PyTracefunc is CPython's
+   (obj, frame, what, arg) -> int callback; SetProfileAllThreads records
+   it (see NEXT-T5-FRAMEVAL.md). --- */
+int PyCode_Addr2Line(PyObject *code, int byte_offset);
+PyObject *PyEval_GetBuiltins(void);
+PyObject *PyEval_GetFrame(void);
+PyObject *PyEval_GetFrameLocals(void);
+typedef int (*PyTracefunc)(PyObject *obj, PyObject *frame, int what,
+                           PyObject *arg);
+void PyEval_SetProfileAllThreads(PyTracefunc func, PyObject *arg);
 
 /* --- leaf 1006 --- */
 /* S1 hard-members band: PyLong import/export (CPython 3.14
@@ -467,6 +518,10 @@ PyObject *PyStaticMethod_New(PyObject *callable);
 PyObject *PyInstanceMethod_New(PyObject *callable);
 PyObject *apx_PyMethod_Function(PyObject *m); /* m.__func__ (new ref) */
 PyObject *apx_PyMethod_Self(PyObject *m);     /* m.__self__ (new ref) */
+/* T5 descfunc (gh #75): the instancemethod GET_FUNCTION face (the raw +0x10
+   word pybind's overload-chain sibling walk reads). Returns the wrapped
+   callable (new reference); NULL on a non-instancemethod arg. */
+PyObject *apx_PyInstanceMethod_Function(PyObject *im);
 
 /* Type tokens (function-like on the source-shim model). The _name
    accessors answer the token's type NAME (the "method"/"function"/...
@@ -527,6 +582,67 @@ PyGILState_STATE PyGILState_Ensure(void);
 void *PyEval_SaveThread(void);
 void PyEval_RestoreThread(void *tstate);
 int PyEval_ThreadsInitialized(void);
+
+/* T5 R7 threadstate/tss/interp band (fix-t5-r7): the bookkeeping model
+   (single interpreter, no GIL — states are opaque identity tokens; the
+   attach/detach bracket is a process-global cell flip). CPython 3.14.7
+   signatures, exact spellings; opaque tokens ride as void*. */
+void *PyThreadState_Get(void);
+void *PyThreadState_GetUnchecked(void);
+void *_PyThreadState_GetCurrent(void);
+void PyEval_AcquireThread(void *tstate);
+void PyEval_ReleaseThread(void *tstate);
+void *PyGILState_GetThisThreadState(void);
+void *PyInterpreterState_Get(void);
+void *PyInterpreterState_GetDict(void *interp);
+void *PyInterpreterState_ThreadHead(void *interp);
+void *PyThreadState_New(void *interp);
+void PyThreadState_Clear(void *tstate);
+void PyThreadState_Delete(void *tstate);
+void PyThreadState_DeleteCurrent(void);
+void *PyThreadState_Swap(void *tstate);
+void *PyThreadState_Next(void *tstate);
+void *PyThreadState_GetDict(void);
+void *PyThreadState_GetFrame(void *tstate);
+/* The TSS keyed table. The key struct is opaque here; Py_tss_NEEDS_INIT
+   is zero-initialization (declare the struct layout for the caller). */
+typedef struct { unsigned long long _apx_key; } Py_tss_t;
+int PyThread_tss_create(Py_tss_t *key);
+int PyThread_tss_set(Py_tss_t *key, void *value);
+void *PyThread_tss_get(Py_tss_t *key);
+void PyThread_tss_delete(Py_tss_t *key);
+
+
+/* T5 R6 manageddict/unstable band (fix-t5-r6): the CPython 3.14 unstable
+   C-API tier the torch chain stops at (_PyObject_ClearManagedDict).
+   Manageddict operates on the managed dict (the instance __dict__ store
+   getattr answers from). Visitproc/freefunc: CPython typedefs. */
+typedef int (*apx_visitproc)(PyObject *, void *);
+typedef void (*apx_freefunc)(void *);
+#define visitproc apx_visitproc
+#define freefunc apx_freefunc
+void PyObject_ClearManagedDict(PyObject *obj);
+int PyObject_VisitManagedDict(PyObject *obj, visitproc visit, void *arg);
+int _PyObject_SetManagedDict(PyObject *obj, PyObject *new_dict);
+Py_ssize_t PyUnstable_Eval_RequestCodeExtraIndex(freefunc free);
+int PyUnstable_Code_SetExtra(PyObject *code, Py_ssize_t index, void *extra);
+int PyUnstable_Code_GetExtra(PyObject *code, Py_ssize_t index, void **extra);
+int PyUnstable_TryIncRef(PyObject *op);
+void PyUnstable_EnableTryIncRef(PyObject *op);
+
+/* T5 EFH band (fix-t5-efh): the eval-frame-hook family the torch R10
+   chain gates at (_PyEval_EvalFrameDefault). CPython 3.14.7 signatures
+   (pystate.c / pycore_pystate.h / ceval.c). The hook type:
+   PyObject *(*)(PyThreadState *, _PyInterpreterFrame *, int). */
+typedef PyObject *(*apx_frame_eval_func)(void *, void *, int);
+#define _PyFrameEvalFunction apx_frame_eval_func
+PyObject *_PyEval_EvalFrameDefault(void *tstate, void *frame, int throwflag);
+_PyFrameEvalFunction _PyInterpreterState_GetEvalFrameFunc(void *interp);
+void _PyInterpreterState_SetEvalFrameFunc(void *interp,
+                                          _PyFrameEvalFunction eval_frame);
+void _PyEval_StopTheWorld(void *interp);
+void _PyEval_StartTheWorld(void *interp);
+int _PyEval_SliceIndex(PyObject *v, Py_ssize_t *pi);
 
 #ifdef __cplusplus
 }
@@ -597,6 +713,12 @@ apx_PyObject *apx_PyUnicode_Type(void);
 #define PyTuple_Type       (*apx_PyTuple_Type())
 #define PyUnicode_Type     (*apx_PyUnicode_Type())
 
+/* T5 R3: the arm-neutral POINTER spelling of a _Type token (same-source
+   differential sources). Here &(*accessor()) collapses to the accessor's
+   token pointer. (The CPython compat header spells it (&X) — the struct
+   address IS the type object pointer there.) */
+#define APX_TYPE_TOKEN(t)  (&(t))
+
 /* Behavior members (Rust side; CPython-spelled symbols). */
 PyObject *PyByteArray_AsString(PyObject *);
 Py_ssize_t PyByteArray_Size(PyObject *);
@@ -605,17 +727,37 @@ PyObject *PyCMethod_New(PyMethodDef *def, PyObject *self, PyObject *module,
                         PyObject *type_);
 int PyCallable_Check(PyObject *);
 void *PyCapsule_Import(const char *name, int no_block);
+/* Plan 10 S2 slice 2: the capsule tier (crates/ap-ce/src/exports_capsule.rs).
+   The stable-abi3 surface: New/GetPointer/IsValid/GetDestructor/SetDestructor/
+   GetContext/SetContext/GetName/SetName + the PyCapsule_Type token fn. */
+PyObject *PyCapsule_New(void *pointer, const char *name, void *destructor);
+void *PyCapsule_GetPointer(PyObject *capsule, const char *name);
+int PyCapsule_IsValid(PyObject *capsule, const char *name);
+void *PyCapsule_GetDestructor(PyObject *capsule);
+int PyCapsule_SetDestructor(PyObject *capsule, void *destructor);
+void *PyCapsule_GetContext(PyObject *capsule);
+int PyCapsule_SetContext(PyObject *capsule, void *context);
+const char *PyCapsule_GetName(PyObject *capsule);
+int PyCapsule_SetName(PyObject *capsule, const char *name);
+int PyCapsule_CheckExact(PyObject *capsule);
+#define PyCapsule_Type (*apx_PyCapsule_Type())
+PyObject *apx_PyCapsule_Type(void);
 PyObject *PyComplex_FromDoubles(double real, double imag);
 double PyComplex_RealAsDouble(PyObject *);
 double PyComplex_ImagAsDouble(PyObject *);
 void PyErr_PrintEx(int exit_on_error);
+#define PyErr_Print() PyErr_PrintEx(1)
 int PyErr_WarnEx(PyObject *category, const char *message, Py_ssize_t stack_level);
 void PyErr_WriteUnraisable(PyObject *exc);
 PyObject *PyException_GetCause(PyObject *);
 PyObject *PyException_GetTraceback(PyObject *);
 void PyException_SetCause(PyObject *, PyObject *);
 int PyException_SetTraceback(PyObject *, PyObject *);
-PyObject *PyImport_Import(const char *name);
+/* gh #550: CPython's PyImport_Import takes a str OBJECT (PyObject *name);
+   the historic `const char *` spelling made gcc reject CPython-style
+   callers (pydantic_diff: PyImport_Import(PyUnicode_FromString(...))).
+   The runtime keeps the dual-shape accept for legacy sources. */
+PyObject *PyImport_Import(PyObject *name);
 Py_ssize_t PyInterpreterState_GetID(void);
 PyObject *PyIter_NextItem(PyObject *iter, int *has_next);
 PyObject *PyLong_AsUnsignedLongLong(PyObject *);
@@ -685,17 +827,136 @@ int Py_IsFinalizing(void);
 int Py_IsInitialized(void);
 PyObject *Py_GetConstant(unsigned int constant_id);
 
+/* --- Plan 10 S2: the buffer protocol tier ----------------------------
+   The Py_buffer struct (CPython pybuffer.h field order — stable abi3
+   shape), getbuffer/releasebuffer proc types, PyBUF flags, and the
+   PyObject_GetBuffer / PyBuffer_* / PyMemoryView_* /
+   PyStructSequence_* surface (crates/ap-ce/src/exports_buffer.rs). */
+
+typedef struct {
+    void *buf;
+    PyObject *obj;        /* owned reference */
+    Py_ssize_t len;
+    Py_ssize_t itemsize;
+    int readonly;
+    int ndim;
+    char *format;
+    Py_ssize_t *shape;
+    Py_ssize_t *strides;
+    Py_ssize_t *suboffsets;
+    void *internal;
+} apx_Py_buffer;
+#define Py_buffer apx_Py_buffer
+
+typedef int (*getbufferproc)(PyObject *, apx_Py_buffer *, int);
+typedef void (*releasebufferproc)(PyObject *, apx_Py_buffer *);
+
+#define PyBUF_MAX_NDIM 64
+#define PyBUF_SIMPLE 0
+#define PyBUF_WRITABLE 0x0001
+#define PyBUF_WRITEABLE PyBUF_WRITABLE
+#define PyBUF_FORMAT 0x0004
+#define PyBUF_ND 0x0008
+#define PyBUF_STRIDES (0x0010 | PyBUF_ND)
+#define PyBUF_C_CONTIGUOUS (0x0020 | PyBUF_STRIDES)
+#define PyBUF_F_CONTIGUOUS (0x0040 | PyBUF_STRIDES)
+#define PyBUF_ANY_CONTIGUOUS (0x0080 | PyBUF_STRIDES)
+#define PyBUF_INDIRECT (0x0100 | PyBUF_STRIDES)
+#define PyBUF_CONTIG (PyBUF_ND | PyBUF_WRITABLE)
+#define PyBUF_CONTIG_RO (PyBUF_ND)
+#define PyBUF_STRIDED (PyBUF_STRIDES | PyBUF_WRITABLE)
+#define PyBUF_STRIDED_RO (PyBUF_STRIDES)
+#define PyBUF_RECORDS (PyBUF_STRIDES | PyBUF_WRITABLE | PyBUF_FORMAT)
+#define PyBUF_RECORDS_RO (PyBUF_STRIDES | PyBUF_FORMAT)
+#define PyBUF_FULL (PyBUF_INDIRECT | PyBUF_WRITABLE | PyBUF_FORMAT)
+#define PyBUF_FULL_RO (PyBUF_INDIRECT | PyBUF_FORMAT)
+#define PyBUF_READ  0x100
+#define PyBUF_WRITE 0x200
+
+int PyObject_CheckBuffer(PyObject *obj);
+int PyObject_GetBuffer(PyObject *obj, apx_Py_buffer *view, int flags);
+void PyBuffer_Release(apx_Py_buffer *view);
+int PyBuffer_IsContiguous(const apx_Py_buffer *view, char fort);
+int PyBuffer_FillInfo(apx_Py_buffer *view, PyObject *o, void *buf,
+                      Py_ssize_t len, int readonly, int flags);
+void PyBuffer_FillContiguousStrides(int ndims, Py_ssize_t *shape,
+                                    Py_ssize_t *strides, int itemsize,
+                                    char fort);
+PyObject *PyMemoryView_FromObject(PyObject *base);
+PyObject *PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int flags);
+PyObject *PyMemoryView_FromBuffer(const apx_Py_buffer *info);
+PyObject *PyMemoryView_GetContiguous(PyObject *base, int buffertype,
+                                     char order);
+
+/* The struct-sequence exposure (PyStructSequence_Field's name/doc pair
+   flattened: the C consumers build a NULL-terminated char* array). */
+typedef struct {
+    const char *name;
+    const char *doc;
+} apx_PyStructSequence_Field;
+#define PyStructSequence_Field apx_PyStructSequence_Field
+typedef struct {
+    const char *name;
+    int n_in_sequence;
+    apx_PyStructSequence_Field *fields;
+} apx_PyStructSequence_Desc;
+#define PyStructSequence_Desc apx_PyStructSequence_Desc
+
+void PyStructSequence_InitType(PyObject *type_, const char *name,
+                               apx_PyStructSequence_Field *fields);
+PyObject *PyStructSequence_New(PyObject *type_);
+void PyStructSequence_SetItem(PyObject *o, Py_ssize_t i, PyObject *v);
+PyObject *PyStructSequence_GetItem(PyObject *o, Py_ssize_t i);
+PyObject *PyStructSequence_NewType(apx_PyStructSequence_Desc *desc);
+
+/* --- leaf slice-B/C (gh #439 residual) --- the buffer helper tier.
+   Slice B: PyBuffer_FillContiguousStrides/PyBuffer_IsContiguous now
+   implement the REAL multi-dimensional CPython loops (no signature
+   change — the decls above already cover them). Slice C: the
+   memoryview/weakref/structseq token helpers.
+
+   PyMemoryView_Check / PyMemoryView_GET_BUFFER: CPython spells these as
+   macros over &PyMemoryView_Type; the source-shim model cannot (no data
+   symbol), so they are exported FN faces (crates/ap-ce/src/
+   exports_buffer.rs) — GET_BUFFER answers a stable process-lifetime
+   Py_buffer snapshot block, refreshed on every call.
+   PyWeakref_GetObject: the LEGACY accessor (deprecated 3.13, still a
+   real symbol on 3.14) — live referent / Py_None for dead / NULL +
+   SystemError BadInternalCall for non-weakrefs (crates/ap-ce/src/
+   exports_weakdict.rs).
+   PyStructSequence_UnnamedField: CPython's `const char * const` data
+   symbol — accessor-fn pattern like every other data token here. */
+int PyMemoryView_Check(PyObject *op);
+apx_Py_buffer *PyMemoryView_GET_BUFFER(PyObject *op);
+PyObject *PyWeakref_GetObject(PyObject *ref);
+/* gh #454/CI tail: the accessor RETURNS const char* (exports_buffer.rs
+   apx_PyStructSequence_UnnamedField -> *const c_char, the CPython
+   `const char * const` data-symbol value) - the old `apx_PyObject *`
+   declaration here was a header/impl type mismatch that GCC 14+ rejects
+   as an error (ubuntu-26 CI: nd.c PyUnicode_FromString(UnnamedField),
+   -Wincompatible-pointer-types = hard error; clang merely warns). */
+const char *apx_PyStructSequence_UnnamedField(void);
+#define PyStructSequence_UnnamedField (apx_PyStructSequence_UnnamedField())
+/* The BufferError exception token (PyExc_ accessor pattern; the Rust
+   side is apx_exc!(apx_PyExc_BufferError, ...) in exports.rs — the
+   demand the FillInfo NULL-view/READ/WRITE dialect rows raise). */
+apx_PyObject *apx_PyExc_BufferError(void);
+#define PyExc_BufferError apx_PyExc_BufferError()
+
 /* --- leaf tier1-pydiff: arm-neutral aliases for the differential -----
    sources (tests/ce-s1/pydantic_diff.c). The CPython arm defines the
    SAME names in apx_cpython_compat.h so one source compiles both ways. */
 static inline int apx_iter_next_impl(PyObject *it, PyObject **out) {
     /* This header's PyIter_NextItem stores has_next in the out-slot;
-       fetch the item via the return and mirror CPython's (item, rc)
-       contract for the diff driver: rc==0 (has_next==1), *out = item. */
+       fetch the item via the return and mirror CPython 3.14's rc contract
+       for the diff driver: rc==1 with an item, rc==0 on exhaustion
+       (probed live: r=1,1,0). gh #475 (pydantic_diff X3/X5/X7 rows): the
+       previous (0=item, 1=done) mapping was INVERTED vs the oracle — the
+       pins X3 0 / X5 0 / X7 "1 1" are the CPython rc values. */
     int has = 0;
     PyObject *v = PyIter_NextItem(it, &has);
     *out = v;
-    return has == 1 ? 0 : 1;
+    return has == 1 ? 1 : 0;
 }
 #define apx_iter_next(it, out)   apx_iter_next_impl((it), (out))
 #define apx_unicode_maxchar()    PyUnicode_FromString("") /* maxchar token */
@@ -717,3 +978,88 @@ static inline int apx_iter_next_impl(PyObject *it, PyObject **out) {
 #define apx_tuple_type()         (&PyTuple_Type)
 #define apx_unicode_type()       (&PyUnicode_Type)
 #define apx_modinit PyObject *
+
+/* ------------------------------------------------------------------ */
+/* gh #189 — the numpy band's _Py* FUNCTION faces. CPython spells      */
+/* these with the leading underscore; the declarations ride here so    */
+/* build-ext modules (and the wheel-compiled extensions) see the real  */
+/* prototypes. The antipythony arm resolves them against the exporting */
+/* binary (the band faces in exports_numpy.rs / apx_shim.c); the       */
+/* CPython arm (APX_CPYTHON_BUILD) resolves against libpython.         */
+/* ------------------------------------------------------------------ */
+typedef unsigned int Py_UCS4;
+typedef struct _apx_tstate_fwd PyThreadState;
+typedef void PyVarObject;
+typedef void PyTypeObject;
+#include <stdarg.h>
+#include <stdio.h>
+/* helpers the family differential uses (existing S1 faces; declared here
+ * for the build-ext consumer) */
+char *PyBytes_AsString(PyObject *o);
+PyObject *Py_BuildValue(const char *fmt, ...);
+PyObject *PyImport_AddModule(const char *name);
+PyObject *PyIter_Next(PyObject *iter);
+Py_ssize_t PySequence_Size(PyObject *o);
+PyObject *PyNumber_Absolute(PyObject *o);
+Py_ssize_t PyNumber_AsSsize_t(PyObject *o, PyObject *exc);
+PyObject *PyNumber_Divmod(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_FloorDivide(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Lshift(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Multiply(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Negative(PyObject *o);
+PyObject *PyNumber_Positive(PyObject *o);
+PyObject *PyNumber_Power(PyObject *o1, PyObject *o2, PyObject *o3);
+PyObject *PyNumber_Rshift(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Subtract(PyObject *o1, PyObject *o2);
+PyObject *PyUnicode_AsASCIIString(PyObject *u, const char *errors);
+PyObject *PyUnicode_AsLatin1String(PyObject *u, const char *errors);
+Py_UCS4 *PyUnicode_AsUCS4(PyObject *u, Py_UCS4 *buf, Py_ssize_t buflen, int copy_null);
+Py_UCS4 *PyUnicode_AsUCS4Copy(PyObject *u);
+int PyUnicode_CompareWithASCIIString(PyObject *u, const char *str);
+PyObject *PyUnicode_Concat(PyObject *left, PyObject *right);
+int PyUnicode_Contains(PyObject *u, PyObject *element);
+PyObject *PyUnicode_Format(PyObject *fmt, PyObject *args);
+PyObject *PyUnicode_FromEncodedObject(PyObject *o, const char *enc, const char *errors);
+PyObject *PyUnicode_Replace(PyObject *s, PyObject *s1, PyObject *s2, Py_ssize_t n);
+PyObject *PyUnicode_Substring(PyObject *s, Py_ssize_t start, Py_ssize_t end);
+int PyUnicode_Tailmatch(PyObject *s, PyObject *substr, Py_ssize_t start, Py_ssize_t end, int dir);
+PyObject *PySequence_Concat(PyObject *o1, PyObject *o2);
+PyObject *PySequence_InPlaceConcat(PyObject *o1, PyObject *o2);
+PyObject *PySequence_InPlaceRepeat(PyObject *o, Py_ssize_t n);
+PyObject *PySequence_Repeat(PyObject *o, Py_ssize_t n);
+PyObject *PySeqIter_New(PyObject *o);
+int PyOS_snprintf(char *str, size_t size, const char *format, ...);
+double PyOS_string_to_double(const char *s, char **endptr, PyObject *exc);
+long PyOS_strtol(const char *s, char **endptr, int base);
+unsigned long PyOS_strtoul(const char *s, char **endptr, int base);
+PyObject *PyDictProxy_New(PyObject *dict);
+int PyErr_CheckSignals(void);
+PyObject *PyErr_FormatV(PyThreadState *tstate, PyObject *exc, const char *fmt, va_list vargs);
+PyObject *PyErr_SetFromErrno(PyObject *exc);
+int PyErr_WarnFormat(PyObject *cat, Py_ssize_t level, const char *fmt, ...);
+PyObject *PyFloat_FromString(PyObject *v);
+PyThreadState *PyInterpreterState_Main(void);
+PyObject *PyLong_FromUnicodeObject(PyObject *s, int base);
+int PyLong_IsZero(PyObject *o);
+int PyModule_AddIntConstant(PyObject *m, const char *name, long value);
+PyObject *PyModule_GetDict(PyObject *m);
+PyObject *PyObject_Bytes(PyObject *o);
+PyObject *PyObject_Format(PyObject *o, PyObject *spec);
+int PyObject_InitVar(PyVarObject *op, PyTypeObject *t, Py_ssize_t size);
+void *PyObject_Malloc(size_t size);
+int PyObject_Print(PyObject *o, FILE *fp, int flags);
+void *PyObject_Realloc(void *p, size_t n);
+PyObject *PySys_GetObject(const char *name);
+int PyTraceMalloc_Track(unsigned int domain, uintptr_t ptr, size_t size);
+void PyTraceMalloc_Untrack(unsigned int domain, uintptr_t ptr);
+int PyUnstable_Object_IsUniquelyReferenced(PyObject *o);
+int PyUnstable_Object_IsUniqueReferencedTemporary(PyObject *o);
+PyObject *PyVectorcall_Call(PyObject *callable, PyObject *tuple, PyObject *dict);
+PyObject *PyContextVar_New(const char *name, PyObject *def);
+int PyContextVar_Get(PyObject *var, PyObject *def, PyObject **value);
+PyObject *PyContextVar_Set(PyObject *var, PyObject *value);
+PyObject *Py_GenericAlias(PyObject *origin, PyObject *item);
+int Py_EnterRecursiveCall(const char *where);
+void Py_LeaveRecursiveCall(void);
+int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min, Py_ssize_t max, ...);
+int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kw, const char *fmt, char **kwlist, va_list va);

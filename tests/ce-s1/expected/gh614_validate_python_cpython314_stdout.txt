@@ -1,0 +1,6 @@
+OK user hello 3
+FS ['content', 'role', 'turn']
+EXTRA None
+PRIVATE None
+OK2 assistant bye 9
+FS2 ['content', 'role', 'turn']

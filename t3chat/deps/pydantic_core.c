@@ -34,6 +34,13 @@
 #else
 #include "apx_python.h"
 #endif
+/* METH_KEYWORDS rows need a PyCFunction cast on CPython; the engine's
+   apx surface has no PyCFunction type - the cast must vanish there. */
+#ifdef APX_CPYTHON_BUILD
+#define APXPFN (PyCFunction)
+#else
+#define APXPFN
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -111,11 +118,26 @@ static PyObject *cs_schema_mk(const char *kind, PyObject *kwds) {
 /* ride the trailing forwarded dict per the bridge contract).           */
 /* ------------------------------------------------------------------ */
 
+#ifdef APX_CPYTHON_BUILD
+/* CPython arm: real keyword support (pydantic calls every factory with
+   kwargs; the bridge's trailing-dict contract exists only on the
+   engine). METH_KEYWORDS = METH_VARARGS(1) | 2, (self, args, kwargs);
+   the kwargs dict is the schema payload itself. */
+#define CS_FACTORY(cname, kind)                                                \
+    static PyObject *cs_##cname(PyObject *self, PyObject *args,                \
+                                PyObject *kwargs) {                            \
+        (void)self;                                                            \
+        return cs_schema_mk(kind, kwargs);                                     \
+    }
+#define CS_FACTORY_FLAGS 3
+#else
 #define CS_FACTORY(cname, kind)                                                \
     static PyObject *cs_##cname(PyObject *self, PyObject *args) {              \
         (void)self;                                                            \
         return cs_schema_mk(kind, kwd_dict(args));                             \
     }
+#define CS_FACTORY_FLAGS 1
+#endif
 
 /* The 89 factory names pydantic 2.14.1 calls (measured sweep of
    site-packages/pydantic, session record §survey). kind = the schema
@@ -264,97 +286,97 @@ static PyModuleDef pce_holder_def = {
 
 /* The method table (one row per measured name; same impl per row). */
 static PyMethodDef cs_factory_methods[] = {
-    {"any_schema", cs_any_schema, 1, 0},
-    {"arguments_parameter", cs_arguments_parameter, 1, 0},
-    {"arguments_schema", cs_arguments_schema, 1, 0},
-    {"arguments_v3_parameter", cs_arguments_v3_parameter, 1, 0},
-    {"arguments_v3_schema", cs_arguments_v3_schema, 1, 0},
-    {"bool_schema", cs_bool_schema, 1, 0},
-    {"bytes_schema", cs_bytes_schema, 1, 0},
-    {"call_schema", cs_call_schema, 1, 0},
-    {"callable_schema", cs_callable_schema, 1, 0},
-    {"chain_schema", cs_chain_schema, 1, 0},
-    {"complex_schema", cs_complex_schema, 1, 0},
-    {"computed_field", cs_computed_field, 1, 0},
-    {"counter_schema", cs_counter_schema, 1, 0},
-    {"custom_error_schema", cs_custom_error_schema, 1, 0},
-    {"dataclass_args_schema", cs_dataclass_args_schema, 1, 0},
-    {"dataclass_field", cs_dataclass_field, 1, 0},
-    {"dataclass_schema", cs_dataclass_schema, 1, 0},
-    {"date_schema", cs_date_schema, 1, 0},
-    {"datetime_schema", cs_datetime_schema, 1, 0},
-    {"decimal_schema", cs_decimal_schema, 1, 0},
-    {"definition_reference_schema", cs_definition_reference_schema, 1, 0},
-    {"definitions_schema", cs_definitions_schema, 1, 0},
-    {"deque_schema", cs_deque_schema, 1, 0},
-    {"dict_schema", cs_dict_schema, 1, 0},
-    {"ellipsis_schema", cs_ellipsis_schema, 1, 0},
-    {"enum_schema", cs_enum_schema, 1, 0},
-    {"float_schema", cs_float_schema, 1, 0},
-    {"fraction_schema", cs_fraction_schema, 1, 0},
-    {"frozendict_schema", cs_frozendict_schema, 1, 0},
-    {"frozenset_schema", cs_frozenset_schema, 1, 0},
-    {"generator_schema", cs_generator_schema, 1, 0},
-    {"int_schema", cs_int_schema, 1, 0},
-    {"invalid_schema", cs_invalid_schema, 1, 0},
-    {"is_instance_schema", cs_is_instance_schema, 1, 0},
-    {"is_subclass_schema", cs_is_subclass_schema, 1, 0},
-    {"iter_union_choices", cs_iter_union_choices, 1, 0},
-    {"json_or_python_schema", cs_json_or_python_schema, 1, 0},
-    {"json_schema", cs_json_schema, 1, 0},
-    {"lax_or_strict_schema", cs_lax_or_strict_schema, 1, 0},
-    {"list_schema", cs_list_schema, 1, 0},
-    {"literal_schema", cs_literal_schema, 1, 0},
-    {"missing_sentinel_schema", cs_missing_sentinel_schema, 1, 0},
-    {"model_field", cs_model_field, 1, 0},
-    {"model_fields_schema", cs_model_fields_schema, 1, 0},
-    {"model_schema", cs_model_schema, 1, 0},
-    {"multi_host_url_schema", cs_multi_host_url_schema, 1, 0},
-    {"named_tuple_field", cs_named_tuple_field, 1, 0},
-    {"named_tuple_schema", cs_named_tuple_schema, 1, 0},
-    {"no_info_after_validator_function", cs_no_info_after_validator_function, 1, 0},
-    {"no_info_before_validator_function", cs_no_info_before_validator_function, 1, 0},
-    {"no_info_plain_validator_function", cs_no_info_plain_validator_function, 1, 0},
-    {"no_info_wrap_validator_function", cs_no_info_wrap_validator_function, 1, 0},
-    {"none_schema", cs_none_schema, 1, 0},
-    {"nullable_schema", cs_nullable_schema, 1, 0},
-    {"ordered_dict_schema", cs_ordered_dict_schema, 1, 0},
-    {"plain_serializer_function_ser_schema", cs_plain_serializer_function_ser_schema, 1, 0},
-    {"rebuild", cs_rebuild, 1, 0},
-    {"set_schema", cs_set_schema, 1, 0},
-    {"simple_ser_schema", cs_simple_ser_schema, 1, 0},
-    {"str_schema", cs_str_schema, 1, 0},
-    {"tagged_union_schema", cs_tagged_union_schema, 1, 0},
-    {"time_schema", cs_time_schema, 1, 0},
-    {"timedelta_schema", cs_timedelta_schema, 1, 0},
-    {"to_string_ser_schema", cs_to_string_ser_schema, 1, 0},
-    {"tuple_schema", cs_tuple_schema, 1, 0},
-    {"typed_dict_field", cs_typed_dict_field, 1, 0},
-    {"typed_dict_schema", cs_typed_dict_schema, 1, 0},
-    {"union_schema", cs_union_schema, 1, 0},
-    {"url_schema", cs_url_schema, 1, 0},
-    {"uuid_schema", cs_uuid_schema, 1, 0},
-    {"with_default_schema", cs_with_default_schema, 1, 0},
-    {"with_info_after_validator_function", cs_with_info_after_validator_function, 1, 0},
-    {"with_info_before_validator_function", cs_with_info_before_validator_function, 1, 0},
-    {"with_info_plain_validator_function", cs_with_info_plain_validator_function, 1, 0},
-    {"with_info_wrap_validator_function", cs_with_info_wrap_validator_function, 1, 0},
-    {"wrap_serializer_function_ser_schema", cs_wrap_serializer_function_ser_schema, 1, 0},
-    {"format_ser_schema", cs_format_ser_schema, 1, 0},
-    {"filter_dict_schema", cs_filter_dict_schema, 1, 0},
-    {"filter_seq_schema", cs_filter_seq_schema, 1, 0},
-    {"model_ser_schema", cs_model_ser_schema, 1, 0},
-    {"general_after_validator_function", cs_general_after_validator_function, 1, 0},
-    {"general_before_validator_function", cs_general_before_validator_function, 1, 0},
-    {"general_plain_validator_function", cs_general_plain_validator_function, 1, 0},
-    {"general_wrap_validator_function", cs_general_wrap_validator_function, 1, 0},
-    {"field_after_validator_function", cs_field_after_validator_function, 1, 0},
-    {"field_before_validator_function", cs_field_before_validator_function, 1, 0},
-    {"field_plain_validator_function", cs_field_plain_validator_function, 1, 0},
-    {"field_wrap_validator_function", cs_field_wrap_validator_function, 1, 0},
-    {"tuple_positional_schema", cs_tuple_positional_schema, 1, 0},
-    {"tuple_variable_schema", cs_tuple_variable_schema, 1, 0},
-    {"deprecated", cs_deprecated, 1, 0},
+    {"any_schema", APXPFN cs_any_schema, CS_FACTORY_FLAGS, 0},
+    {"arguments_parameter", APXPFN cs_arguments_parameter, CS_FACTORY_FLAGS, 0},
+    {"arguments_schema", APXPFN cs_arguments_schema, CS_FACTORY_FLAGS, 0},
+    {"arguments_v3_parameter", APXPFN cs_arguments_v3_parameter, CS_FACTORY_FLAGS, 0},
+    {"arguments_v3_schema", APXPFN cs_arguments_v3_schema, CS_FACTORY_FLAGS, 0},
+    {"bool_schema", APXPFN cs_bool_schema, CS_FACTORY_FLAGS, 0},
+    {"bytes_schema", APXPFN cs_bytes_schema, CS_FACTORY_FLAGS, 0},
+    {"call_schema", APXPFN cs_call_schema, CS_FACTORY_FLAGS, 0},
+    {"callable_schema", APXPFN cs_callable_schema, CS_FACTORY_FLAGS, 0},
+    {"chain_schema", APXPFN cs_chain_schema, CS_FACTORY_FLAGS, 0},
+    {"complex_schema", APXPFN cs_complex_schema, CS_FACTORY_FLAGS, 0},
+    {"computed_field", APXPFN cs_computed_field, CS_FACTORY_FLAGS, 0},
+    {"counter_schema", APXPFN cs_counter_schema, CS_FACTORY_FLAGS, 0},
+    {"custom_error_schema", APXPFN cs_custom_error_schema, CS_FACTORY_FLAGS, 0},
+    {"dataclass_args_schema", APXPFN cs_dataclass_args_schema, CS_FACTORY_FLAGS, 0},
+    {"dataclass_field", APXPFN cs_dataclass_field, CS_FACTORY_FLAGS, 0},
+    {"dataclass_schema", APXPFN cs_dataclass_schema, CS_FACTORY_FLAGS, 0},
+    {"date_schema", APXPFN cs_date_schema, CS_FACTORY_FLAGS, 0},
+    {"datetime_schema", APXPFN cs_datetime_schema, CS_FACTORY_FLAGS, 0},
+    {"decimal_schema", APXPFN cs_decimal_schema, CS_FACTORY_FLAGS, 0},
+    {"definition_reference_schema", APXPFN cs_definition_reference_schema, CS_FACTORY_FLAGS, 0},
+    {"definitions_schema", APXPFN cs_definitions_schema, CS_FACTORY_FLAGS, 0},
+    {"deque_schema", APXPFN cs_deque_schema, CS_FACTORY_FLAGS, 0},
+    {"dict_schema", APXPFN cs_dict_schema, CS_FACTORY_FLAGS, 0},
+    {"ellipsis_schema", APXPFN cs_ellipsis_schema, CS_FACTORY_FLAGS, 0},
+    {"enum_schema", APXPFN cs_enum_schema, CS_FACTORY_FLAGS, 0},
+    {"float_schema", APXPFN cs_float_schema, CS_FACTORY_FLAGS, 0},
+    {"fraction_schema", APXPFN cs_fraction_schema, CS_FACTORY_FLAGS, 0},
+    {"frozendict_schema", APXPFN cs_frozendict_schema, CS_FACTORY_FLAGS, 0},
+    {"frozenset_schema", APXPFN cs_frozenset_schema, CS_FACTORY_FLAGS, 0},
+    {"generator_schema", APXPFN cs_generator_schema, CS_FACTORY_FLAGS, 0},
+    {"int_schema", APXPFN cs_int_schema, CS_FACTORY_FLAGS, 0},
+    {"invalid_schema", APXPFN cs_invalid_schema, CS_FACTORY_FLAGS, 0},
+    {"is_instance_schema", APXPFN cs_is_instance_schema, CS_FACTORY_FLAGS, 0},
+    {"is_subclass_schema", APXPFN cs_is_subclass_schema, CS_FACTORY_FLAGS, 0},
+    {"iter_union_choices", APXPFN cs_iter_union_choices, CS_FACTORY_FLAGS, 0},
+    {"json_or_python_schema", APXPFN cs_json_or_python_schema, CS_FACTORY_FLAGS, 0},
+    {"json_schema", APXPFN cs_json_schema, CS_FACTORY_FLAGS, 0},
+    {"lax_or_strict_schema", APXPFN cs_lax_or_strict_schema, CS_FACTORY_FLAGS, 0},
+    {"list_schema", APXPFN cs_list_schema, CS_FACTORY_FLAGS, 0},
+    {"literal_schema", APXPFN cs_literal_schema, CS_FACTORY_FLAGS, 0},
+    {"missing_sentinel_schema", APXPFN cs_missing_sentinel_schema, CS_FACTORY_FLAGS, 0},
+    {"model_field", APXPFN cs_model_field, CS_FACTORY_FLAGS, 0},
+    {"model_fields_schema", APXPFN cs_model_fields_schema, CS_FACTORY_FLAGS, 0},
+    {"model_schema", APXPFN cs_model_schema, CS_FACTORY_FLAGS, 0},
+    {"multi_host_url_schema", APXPFN cs_multi_host_url_schema, CS_FACTORY_FLAGS, 0},
+    {"named_tuple_field", APXPFN cs_named_tuple_field, CS_FACTORY_FLAGS, 0},
+    {"named_tuple_schema", APXPFN cs_named_tuple_schema, CS_FACTORY_FLAGS, 0},
+    {"no_info_after_validator_function", APXPFN cs_no_info_after_validator_function, CS_FACTORY_FLAGS, 0},
+    {"no_info_before_validator_function", APXPFN cs_no_info_before_validator_function, CS_FACTORY_FLAGS, 0},
+    {"no_info_plain_validator_function", APXPFN cs_no_info_plain_validator_function, CS_FACTORY_FLAGS, 0},
+    {"no_info_wrap_validator_function", APXPFN cs_no_info_wrap_validator_function, CS_FACTORY_FLAGS, 0},
+    {"none_schema", APXPFN cs_none_schema, CS_FACTORY_FLAGS, 0},
+    {"nullable_schema", APXPFN cs_nullable_schema, CS_FACTORY_FLAGS, 0},
+    {"ordered_dict_schema", APXPFN cs_ordered_dict_schema, CS_FACTORY_FLAGS, 0},
+    {"plain_serializer_function_ser_schema", APXPFN cs_plain_serializer_function_ser_schema, CS_FACTORY_FLAGS, 0},
+    {"rebuild", APXPFN cs_rebuild, CS_FACTORY_FLAGS, 0},
+    {"set_schema", APXPFN cs_set_schema, CS_FACTORY_FLAGS, 0},
+    {"simple_ser_schema", APXPFN cs_simple_ser_schema, CS_FACTORY_FLAGS, 0},
+    {"str_schema", APXPFN cs_str_schema, CS_FACTORY_FLAGS, 0},
+    {"tagged_union_schema", APXPFN cs_tagged_union_schema, CS_FACTORY_FLAGS, 0},
+    {"time_schema", APXPFN cs_time_schema, CS_FACTORY_FLAGS, 0},
+    {"timedelta_schema", APXPFN cs_timedelta_schema, CS_FACTORY_FLAGS, 0},
+    {"to_string_ser_schema", APXPFN cs_to_string_ser_schema, CS_FACTORY_FLAGS, 0},
+    {"tuple_schema", APXPFN cs_tuple_schema, CS_FACTORY_FLAGS, 0},
+    {"typed_dict_field", APXPFN cs_typed_dict_field, CS_FACTORY_FLAGS, 0},
+    {"typed_dict_schema", APXPFN cs_typed_dict_schema, CS_FACTORY_FLAGS, 0},
+    {"union_schema", APXPFN cs_union_schema, CS_FACTORY_FLAGS, 0},
+    {"url_schema", APXPFN cs_url_schema, CS_FACTORY_FLAGS, 0},
+    {"uuid_schema", APXPFN cs_uuid_schema, CS_FACTORY_FLAGS, 0},
+    {"with_default_schema", APXPFN cs_with_default_schema, CS_FACTORY_FLAGS, 0},
+    {"with_info_after_validator_function", APXPFN cs_with_info_after_validator_function, CS_FACTORY_FLAGS, 0},
+    {"with_info_before_validator_function", APXPFN cs_with_info_before_validator_function, CS_FACTORY_FLAGS, 0},
+    {"with_info_plain_validator_function", APXPFN cs_with_info_plain_validator_function, CS_FACTORY_FLAGS, 0},
+    {"with_info_wrap_validator_function", APXPFN cs_with_info_wrap_validator_function, CS_FACTORY_FLAGS, 0},
+    {"wrap_serializer_function_ser_schema", APXPFN cs_wrap_serializer_function_ser_schema, CS_FACTORY_FLAGS, 0},
+    {"format_ser_schema", APXPFN cs_format_ser_schema, CS_FACTORY_FLAGS, 0},
+    {"filter_dict_schema", APXPFN cs_filter_dict_schema, CS_FACTORY_FLAGS, 0},
+    {"filter_seq_schema", APXPFN cs_filter_seq_schema, CS_FACTORY_FLAGS, 0},
+    {"model_ser_schema", APXPFN cs_model_ser_schema, CS_FACTORY_FLAGS, 0},
+    {"general_after_validator_function", APXPFN cs_general_after_validator_function, CS_FACTORY_FLAGS, 0},
+    {"general_before_validator_function", APXPFN cs_general_before_validator_function, CS_FACTORY_FLAGS, 0},
+    {"general_plain_validator_function", APXPFN cs_general_plain_validator_function, CS_FACTORY_FLAGS, 0},
+    {"general_wrap_validator_function", APXPFN cs_general_wrap_validator_function, CS_FACTORY_FLAGS, 0},
+    {"field_after_validator_function", APXPFN cs_field_after_validator_function, CS_FACTORY_FLAGS, 0},
+    {"field_before_validator_function", APXPFN cs_field_before_validator_function, CS_FACTORY_FLAGS, 0},
+    {"field_plain_validator_function", APXPFN cs_field_plain_validator_function, CS_FACTORY_FLAGS, 0},
+    {"field_wrap_validator_function", APXPFN cs_field_wrap_validator_function, CS_FACTORY_FLAGS, 0},
+    {"tuple_positional_schema", APXPFN cs_tuple_positional_schema, CS_FACTORY_FLAGS, 0},
+    {"tuple_variable_schema", APXPFN cs_tuple_variable_schema, CS_FACTORY_FLAGS, 0},
+    {"deprecated", APXPFN cs_deprecated, CS_FACTORY_FLAGS, 0},
     {0, 0, 0, 0},
 };
 
@@ -421,9 +443,17 @@ static PyObject *cs_getattr(PyObject *self, PyObject *args) {
     }
     const char *nm = PyUnicode_AsUTF8(name);
     if (!nm) return 0;
-    /* ns hit first (eager surface; identity-stable reads). */
-    PyObject *t = PyObject_GetAttr(self, name);
+    /* ns hit first (eager surface; identity-stable reads). gh #614
+       oracle-arm fix: this MUST be a dict lookup, not PyObject_GetAttr —
+       a module-attr read that misses re-enters THIS PEP-562 hook on
+       CPython (module_getattro -> __getattr__) and the mint arm's
+       GetAttr-after-FromSpec re-entered it forever (sampled: pure
+       cs_getattr/PyObject_GetAttr recursion, 99% CPU). The engine's
+       module attr walk answered without re-entry, masking the shape. */
+    PyObject *ns = PyModule_GetDict(self);
+    PyObject *t = ns ? PyDict_GetItemWithError(ns, name) : 0;
     if (t) {
+        Py_INCREF(t);
         return t;
     }
     PyErr_Clear();
@@ -438,17 +468,102 @@ static PyObject *cs_getattr(PyObject *self, PyObject *args) {
         }
         return pt;
     }
-    /* Anything else: a plain real type. */
+    /* Anything else: a plain real type. Cache-into-ns split by runtime:
+       gh #614 oracle-arm finding — on CPython a bare GetAttr after
+       FromSpec re-enters this PEP-562 hook (the minted type never lands
+       in the ns) -> infinite _Py_module_getattro recursion; the engine's
+       dotted-name FromSpec route installs into the ns itself, so the
+       GetAttr identity read terminates there. CPython arm: AddObject the
+       minted type, then return it (identity-stable repeat reads too). */
     char spec_name[256];
     snprintf(spec_name, sizeof spec_name, "pydantic_core.core_schema.%s", nm);
     PyType_Spec spec = {spec_name, 0, 0, 0};
     PyType_Slot slots[] = {{0, 0}};
+#ifdef APX_CPYTHON_BUILD
+    /* CPython arm: mint `class name(typing.Generic[T])` through the
+       Python call surface (the cs_protocol_type posture). A bare
+       FromSpec type is not SUBSCRIPTABLE and pydantic annotates
+       core_schema.ValidationInfo[Any] (functional_validators.py:637);
+       setattr'ing __class_getitem__ onto the FromSpec type bus-errored
+       (sampled), while the parameterized-Generic subclass is the honest
+       PEP 585 face. Install into the cs ns for identity-stable repeats. */
+    PyObject *typing = PyImport_Import(PyUnicode_FromString("typing"));
+    if (!typing) return 0;
+    PyObject *tvfn = PyObject_GetAttrString(typing, "TypeVar");
+    if (!tvfn) { Py_DECREF(typing); return 0; }
+    char tvname[128];
+    snprintf(tvname, sizeof tvname, "_%s_T", nm);
+    PyObject *tvar = PyObject_CallFunction(tvfn, "s", tvname);
+    Py_DECREF(tvfn);
+    if (!tvar) { Py_DECREF(typing); return 0; }
+    PyObject *gen = PyObject_GetAttrString(typing, "Generic");
+    Py_DECREF(typing);
+    if (!gen) { Py_DECREF(tvar); return 0; }
+    /* bases = (Generic[tvar],) via gen[tvar] (a _GenericAlias). */
+    PyObject *genalias = PyObject_GetItem(gen, tvar);
+    Py_DECREF(gen);
+    Py_DECREF(tvar);
+    if (!genalias) return 0;
+    /* type() with a _GenericAlias base cannot resolve MRO entries;
+       types.new_class(nm, (genalias,)) is the supported mint. */
+    PyObject *types_mod = PyImport_Import(PyUnicode_FromString("types"));
+    if (!types_mod) {
+        Py_DECREF(genalias);
+        return 0;
+    }
+    PyObject *new_class = PyObject_GetAttrString(types_mod, "new_class");
+    Py_DECREF(types_mod);
+    if (!new_class) {
+        Py_DECREF(genalias);
+        return 0;
+    }
+    PyObject *tv = PyUnicode_FromString(nm);
+    PyObject *bases = PyTuple_New(1);
+    if (!tv || !bases) {
+        Py_XDECREF(tv); Py_XDECREF(bases);
+        Py_DECREF(genalias); Py_DECREF(new_class);
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_RuntimeError, "cs_getattr: alloc");
+        }
+        return 0;
+    }
+    PyTuple_SetItem(bases, 0, genalias);   /* steals */
+    PyObject *cargs = PyTuple_New(2);
+    PyTuple_SetItem(cargs, 0, tv);     /* steals */
+    PyTuple_SetItem(cargs, 1, bases);  /* steals */
+    t = PyObject_Call(new_class, cargs, 0);
+    Py_DECREF(new_class);
+    Py_DECREF(cargs);
+    if (!t) return 0;
+    /* new_class defaults __module__ to the caller frame; align it. */
+    PyObject *modnm = PyUnicode_FromString("pydantic_core.core_schema");
+    if (modnm) {
+        PyObject_SetAttrString(t, "__module__", modnm);
+        Py_DECREF(modnm);
+    }
+    PyErr_Clear();
+    if (PyModule_AddObject(self, nm, t) < 0) {
+        Py_DECREF(t);
+        return 0;
+    }
+    Py_INCREF(t);
+    return t;
+#else
+    /* Engine: the dotted-name FromSpec route installs into the ns
+       itself; fetch the installed object for the identity-stable ref. */
     if (PyType_FromSpec(&spec, slots) < 0) {
         return 0;
     }
-    t = PyObject_GetAttr(self, name);
-    if (!t) return 0;
+    t = PyDict_GetItemWithError(ns, name);
+    if (!t) {
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_AttributeError, nm);
+        }
+        return 0;
+    }
+    Py_INCREF(t);
     return t;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -512,6 +627,26 @@ static PyObject *fn_apply_validators(PyObject *self, PyObject *args) {
 /* forwarded dict).                                                     */
 /* ------------------------------------------------------------------ */
 
+#ifdef APX_CPYTHON_BUILD
+/* CPython arm: METH_KEYWORDS — self_instance rides the real kwds. */
+static PyObject *sv_validate_python(PyObject *self, PyObject *args,
+                                    PyObject *kwds) {
+    Py_ssize_t n = PyTuple_Size(args);
+    if (n < 1) {
+        PyErr_SetString(PyExc_TypeError,
+                        "validate_python expected the input data");
+        return 0;
+    }
+    PyObject *value = PyTuple_GetItem(args, 0);
+    PyObject *self_instance = 0;
+    if (kwds) {
+        PyObject *si_key = PyUnicode_FromString("self_instance");
+        if (!si_key) return 0;
+        self_instance = PyDict_GetItemWithError(kwds, si_key);
+        Py_DECREF(si_key);
+        if (!self_instance) PyErr_Clear();
+    }
+#else
 static PyObject *sv_validate_python(PyObject *self, PyObject *args) {
     Py_ssize_t n = PyTuple_Size(args);
     if (n < 1) {
@@ -526,36 +661,53 @@ static PyObject *sv_validate_python(PyObject *self, PyObject *args) {
     if (kw) {
         self_instance = PyDict_GetItemString(kw, "self_instance");
     }
+#endif
     if (self_instance && !is_dict(value)) {
         PyErr_SetString(PyExc_TypeError,
                         "validate_python: input must be a dict");
         return 0;
     }
     if (self_instance) {
-        /* CPython pydantic_core order: __pydantic_fields_set__ FIRST
-           (BaseModel.__setattr__ reads it on every field set). */
+        /* gh #614: populate the instance the way the REAL pydantic_core
+           does — DIRECT __dict__ writes, never PyObject_SetAttr. SetAttr
+           routes through pydantic's BaseModel.__setattr__ override ->
+           _model_field_setattr_handler, which reads
+           model.__pydantic_fields_set__ BEFORE this face has set it ->
+           AttributeError('<Model> object has no attribute <field>')
+           escaping the C call (the bridge wraps it as SystemError
+           "returned a result with an exception set" — the recorded wall).
+           Real core writes the model dict at C level (bypassing
+           __setattr__), then publishes fields_set/extra/private. */
+        PyObject *inst_dict = PyObject_GetAttrString(self_instance, "__dict__");
+        if (!inst_dict) return 0;
+        if (!is_dict(inst_dict)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "validate_python: self_instance has no __dict__");
+            Py_DECREF(inst_dict);
+            return 0;
+        }
+        dict_merge_str(inst_dict, value);
         PyObject *keys = PyDict_Keys(value);
-        if (!keys) return 0;
+        if (!keys) {
+            Py_DECREF(inst_dict);
+            return 0;
+        }
         PyObject *fs = PySet_New(0);
         if (!fs) {
             Py_DECREF(keys);
+            Py_DECREF(inst_dict);
             return 0;
         }
         Py_ssize_t kn = PyList_Size(keys);
         for (Py_ssize_t i = 0; i < kn; i++) {
-            PyObject *k = PyList_GetItem(keys, i);
-            PyObject *v = PyDict_GetItem(value, k);
-            PySet_Add(fs, k);
-            PyObject_SetAttr(self_instance, k, v);
+            PySet_Add(fs, PyList_GetItem(keys, i));
         }
         Py_DECREF(keys);
-        PyObject_SetAttrString(self_instance, "__pydantic_fields_set__", fs);
+        PyDict_SetItemString(inst_dict, "__pydantic_fields_set__", fs);
         Py_DECREF(fs);
-        PyObject *none_v = Py_None;
-        Py_INCREF(none_v);
-        PyObject_SetAttrString(self_instance, "__pydantic_extra__", none_v);
-        PyObject_SetAttrString(self_instance, "__pydantic_private__", none_v);
-        Py_DECREF(none_v);
+        PyDict_SetItemString(inst_dict, "__pydantic_extra__", Py_None);
+        PyDict_SetItemString(inst_dict, "__pydantic_private__", Py_None);
+        Py_DECREF(inst_dict);
         Py_INCREF(self_instance);
         return self_instance;
     }
@@ -594,10 +746,10 @@ static PyObject *sv_iter_errors(PyObject *self, PyObject *args) {
 }
 
 static PyMethodDef validator_methods[] = {
-    {"validate_python", sv_validate_python, 1, 0},
-    {"validate_json", sv_validate_python, 1, 0},
-    {"validate_strings", sv_validate_python, 1, 0},
-    {"validate_assignment", sv_validate_assignment, 1, 0},
+    {"validate_python", APXPFN sv_validate_python, CS_FACTORY_FLAGS, 0},
+    {"validate_json", APXPFN sv_validate_python, CS_FACTORY_FLAGS, 0},
+    {"validate_strings", APXPFN sv_validate_python, CS_FACTORY_FLAGS, 0},
+    {"validate_assignment", APXPFN sv_validate_assignment, 1, 0},
     {"isinstance_python", sv_isinstance_python, 1, 0},
     {"isinstance_json", sv_isinstance_python, 1, 0},
     {"iter_errors", sv_iter_errors, 1, 0},
@@ -671,11 +823,52 @@ static PyMethodDef config_methods[] = {
     {0, 0, 0, 0},
 };
 
+#ifdef APX_CPYTHON_BUILD
+/* CPython tp_init ABI: int (*)(self, args, kwds). CoreConfig is called
+   with KWARGS only (core_schema.CoreConfig(title=..), _config.py:218);
+   store each kwarg as an instance attr so the .get() face reads it. */
+static int cc_init_kwds(PyObject *self, PyObject *args, PyObject *kwds) {
+    (void)args;
+    if (kwds && PyDict_Size(kwds) > 0) {
+        PyObject *keys = PyDict_Keys(kwds);
+        if (!keys) return -1;
+        Py_ssize_t n = PyList_Size(keys);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyObject *k = PyList_GetItem(keys, i);
+            PyObject *v = PyDict_GetItemWithError(kwds, k);
+            if (!v) {
+                Py_DECREF(keys);
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_RuntimeError, "cc_init: key lost");
+                }
+                return -1;
+            }
+            /* FromSpec'd CoreConfig instances carry no __dict__ (the
+               spec's basicsize is object-level); park the config on the
+               TYPE so the .get() face reads it through instance attr
+               lookup. Oracle-arm staging posture: one live CoreConfig
+               per model class in the ladder path. */
+            if (PyObject_SetAttr((PyObject *)Py_TYPE(self), k, v) < 0) {
+                Py_DECREF(keys);
+                return -1;
+            }
+        }
+        Py_DECREF(keys);
+    }
+    return 0;
+}
+static PyType_Slot config_slots[] = {
+    {Py_tp_init, (void *)cc_init_kwds},
+    {Py_tp_methods, config_methods},
+    {0, 0},
+};
+#else
 static PyType_Slot config_slots[] = {
     {Py_tp_init, store_init},
     {Py_tp_methods, config_methods},
     {0, 0},
 };
+#endif
 
 static PyType_Slot validator_slots[] = {
     {Py_tp_init, store_init},
@@ -1074,6 +1267,15 @@ static PyObject *pc_init(void) {
     if (apx_PyModule_AddFunctions(cs, cs_hooks) != 0) {
         return 0;
     }
+#ifdef APX_CPYTHON_BUILD
+    /* The CPython compat FromSpec impl routes by dotted prefix; mint the
+       SLOTTED CoreConfig into the cs ns now that cs exists (pydantic
+       resolves core_schema.CoreConfig there and CALLS it with kwargs —
+       the plain lazy mint would reject them). */
+    if (add_type("pydantic_core.core_schema.CoreConfig", config_slots) < 0) {
+        return 0;
+    }
+#endif
     /* TYPE name surface, registered EAGERLY (the runtime-side module Value
        snapshots the ce ns at AddObject; later lazy ns writes would not
        propagate). Handler names that pydantic SUBCLASSES with Protocol
@@ -1121,12 +1323,21 @@ static PyObject *pc_init(void) {
         "WrapValidatorFunctionSchema",
     };
     char cs_full[192];
-    for (unsigned long i = 0; i < sizeof(cs_type_names) / sizeof(cs_type_names[0]);
+    #ifndef APX_CPYTHON_BUILD
+    /* Engine arm: eager TYPE registration (the runtime-side module Value
+       snapshots the ce ns at AddObject; later lazy ns writes would not
+       propagate). CPython arm: these names are served LAZILY by
+       cs_getattr's Generic-subclass mint instead (a FromSpec type is not
+       subscriptable and pydantic annotates ValidationInfo[Any];
+       gh #614 oracle-arm). */
+for (unsigned long i = 0; i < sizeof(cs_type_names) / sizeof(cs_type_names[0]);
          i++) {
         snprintf(cs_full, sizeof cs_full, "pydantic_core.core_schema.%s",
                  cs_type_names[i]);
         if (add_type(cs_full, plain_empty_slots) < 0) return 0;
     }
+#endif
+
     PyModule_AddObject(m, "core_schema", cs);
     /* _pydantic_core nested module: _schema_gather (a MODULE-shaped
        callable with MissingDefinitionError + gather_schemas_for_cleaning
