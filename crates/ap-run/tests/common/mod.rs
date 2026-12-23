@@ -187,6 +187,50 @@ impl Drop for HeavyGateLock {
     }
 }
 
+/// gh #591: process-global engine-serialization gate, shared by
+/// `fenced_output` and `run_aprun_eval_with_env`. ONE fenced engine
+/// subprocess at a time across ALL suites in a cargo-test invocation: each
+/// integration test target is its own process with its own libtest thread
+/// pool, so per-suite mutexes (db94cc7e) only serialized within one file
+/// while sibling suites still started engines concurrently — the remaining
+/// linux fence-hang band. The static lives in the shared tests/common
+/// harness, so every suite in this test binary serializes against every
+/// other; the existing HeavyGateLock covers the cross-binary direction.
+/// Acquire/run/release only — the guard drops when the child is reaped and
+/// its pipes drained, and neither executor re-enters the other: no
+/// deadlock. `AP_SERIAL_ENGINES=0` opts out (powerful multi-core runners);
+/// `AP_SERIAL_ENGINES_LOG=1` emits timestamped hold lines so a run log can
+/// prove no two engines overlapped.
+fn engine_serial_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static SERIAL_ENGINES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SERIAL_LOG: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if std::env::var("AP_SERIAL_ENGINES").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let log = std::env::var("AP_SERIAL_ENGINES_LOG").ok().as_deref() == Some("1");
+    if log {
+        SERIAL_LOG.get_or_init(|| {
+            eprintln!(
+                "[serial-engines] active (global engine serialization on, pid {})",
+                std::process::id()
+            );
+        });
+    }
+    let guard = SERIAL_ENGINES.lock().unwrap_or_else(|e| e.into_inner());
+    if log {
+        eprintln!(
+            "[serial-engines] hold    {} ms pid {} tid {:?}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            std::process::id(),
+            std::thread::current().id()
+        );
+    }
+    Some(guard)
+}
+
 /// Run ANY command under the same fence as `run_aprun_eval` (RSS cap +
 /// deadline + cross-process heavy lock), collecting full Output.
 ///
@@ -205,6 +249,8 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
     // last line and break exception-tail byte pins (false RED).
     diagnostic_env::sanitize(cmd);
     preflight_or_panic();
+    // gh #591 GLOBAL engine serialization (see engine_serial_lock).
+    let _serial_engines = engine_serial_lock();
     let _lock = HeavyGateLock::acquire();
     let mut child = cmd
         .stdin(std::process::Stdio::null())
@@ -413,6 +459,10 @@ pub fn run_aprun_eval(src: &str) -> (Vec<u8>, Vec<u8>, i32) {
 /// global state (parallel test threads share the parent environment).
 pub fn run_aprun_eval_with_env(src: &str, extra_env: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>, i32) {
     preflight_or_panic();
+    // gh #591 GLOBAL engine serialization (see engine_serial_lock): the
+    // abc_class / async_with bands spawn engines through this executor,
+    // not fenced_output, and were the remaining linux fence-hang band.
+    let _serial_engines = engine_serial_lock();
     let _lock = HeavyGateLock::acquire();
     let dir = std::env::temp_dir().join(format!(
         "aprun-probe-{}-{}",
