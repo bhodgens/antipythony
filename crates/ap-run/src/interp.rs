@@ -16917,7 +16917,16 @@ pub(crate) fn call_function(
             // when its tb head is ALREADY this frame's entry — the dedupe
             // stamp; skip the frame-exit insert for this pass (the tb chain
             // keeps exactly one entry per frame visit).
-            let b6_dedupe = exc.raise_line == 0;
+            // gh #610: raise_line==0 alone is NOT the bare-reraise marker —
+            // implicit op raises (subscript/attr/BinOp errors from eval_expr,
+            // no Stmt::Raise on the path) never set raise_line, so the old
+            // arm misread every op-raise as a same-frame reraise and skipped
+            // THIS frame's exc.tb insert entirely (f's entry vanished:
+            // e018-b [58] vs CPython [58,53]; minimal case ours [5] vs [5,3]).
+            // Match the bc-side guard (bytecode_interp 3272): marker AND the
+            // tb head is genuinely this frame.
+            let b6_dedupe =
+                exc.raise_line == 0 && exc.tb.first().is_some_and(|(q, _, _)| q == &entry.qualname);
             let bc_self_stamped = crate::bytecode_interp::bc_exit_tb_stamped_take();
             if bc_self_stamped {
                 return Err(Flow::Raise(exc));
@@ -30309,7 +30318,12 @@ fn exec_try_unwind(
             // IS the arrival chain (the frame-exit hook will re-stamp the
             // same entry, deduped by the tb head check).
             let mut exc_inflight = exc.clone();
-            exc_inflight.tb = exc_tb_at_catch.clone();
+            // gh #610: exc_tb_at_catch was cloned BEFORE the catching-frame
+            // stamp (30205) — using it here handed sys.exc_info() an arrival
+            // chain missing the <module>@call-line entry (e016-e020 probe
+            // rows: a-frames [36,28] vs CPython [42,36,28]). The stamped
+            // `exc` (the handler-arm clone) carries the complete chain.
+            exc_inflight.tb = exc.tb.clone();
             if exc_inflight.tb.len() >= 2 {
                 *interp
                     .current_exception
