@@ -136,3 +136,40 @@ print(type(s).__name__, s == "hi")
 "#,
     );
 }
+
+/// gh #611 RED arm: the CI shape that filed the issue (`import enum; class
+/// NS(str, enum.Enum): X = 'hi'` at vendored enum.py:576 super().__new__,
+/// dying with "decoding to str: need a bytes-like object, type found").
+/// The failing CI tip (PR #563 @ 89c45050) carried the gh #583 defaults-once
+/// band (c4b43512) WITHOUT main's gh #598/#599 synthesized-base identity fix
+/// (50aee682): classdict members parked on class-body functions presented a
+/// FRESH class value for the `str` base, enum._find_new_ resolved
+/// _new_member_ to the CALLABLE builtins.str, and member creation ran
+/// str(cls, 'hi') — the 2-arg decode face. Pinned AFTER 50aee682: must stay
+/// byte-identical; also pins a TYPE OBJECT def-default inside a class body
+/// (the gh #583 interaction the issue suspected — parked type-object
+/// defaults must never reach a str-decode path; verified green at both the
+/// pre-fix and post-fix tips, so the defaults-once engine is exonerated).
+#[test]
+fn gh611_strenum_defaults_once_interaction() {
+    common::interpreter_gate();
+    assert_differential(
+        r#"
+import enum
+
+class NS(str, enum.Enum):
+    X = "hi"
+
+print(NS.X, str(NS.X), NS.X.value)
+print(NS.__bases__[0] is str, NS._member_type_ is str)
+
+class C:
+    def f(self, x=str):
+        return (x is str, x.__name__)
+
+c = C()
+print(c.f())
+print(C.f.__defaults__[0].__name__)
+"#,
+    );
+}
