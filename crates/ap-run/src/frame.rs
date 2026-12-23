@@ -425,7 +425,11 @@ impl Frame {
     /// scope reads go straight to globals — S-03-3's "not an enclosing
     /// scope" rule, and CPython class-body semantics).
     pub fn new_class(parent: &Arc<Frame>, ns: Gc<PyDict>) -> Frame {
-        Frame {
+        // gh #569 family 5: class-body frames carry `class-ns:NAME` in
+        // qualname — the __module__ call-site walk (classes.rs dynamic_type)
+        // recognizes the shape and takes this frame's PARENT (the frame that
+        // executed `class X: ...`) as the call site.
+        let mut f = Frame {
             locals: RefCell::new(crate::frame::NameMap::default()),
             // s013/s024: the class body executes inside a FUNCTION that has
             // its own locals (closure vars, params). CPython's class body
@@ -462,7 +466,9 @@ impl Frame {
             class_ns: Some(ns),
             class_ns_inst: None,
             is_comp: false,
-        }
+        };
+        f.qualname = format!("class-ns:{}", f.qualname);
+        f
     }
 
     pub fn store_local(&self, name: &str, v: Value) {

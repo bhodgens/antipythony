@@ -4757,8 +4757,8 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
             let mut rest: Vec<Value> = args[1..].to_vec();
             for (k, v) in kwargs {
                 let slot = match (short, k.as_str()) {
-                    ("match" | "fullmatch" | "search", "pos") => 1usize,
-                    ("match" | "fullmatch" | "search", "endpos") => 2usize,
+                    ("match" | "fullmatch" | "search" | "finditer", "pos") => 1usize,
+                    ("match" | "fullmatch" | "search" | "finditer", "endpos") => 2usize,
                     ("sub" | "subn", "count") => 2usize,
                     ("split", "maxsplit") => 1usize,
                     _ => continue,
@@ -4972,24 +4972,41 @@ fn re_op_form(
         }
         "finditer" => {
             // eager list-backed iterator of Match objects
+            // gh #569 family 8: CPython Pattern.finditer(string, pos, endpos)
+            // scans the pos..endpos WINDOW (Match.span stays string-relative
+            // with the scan window recorded on the MatchBox).
+            let start = rest
+                .get(1)
+                .and_then(|v| v.as_int())
+                .and_then(|i| i.to_i64())
+                .unwrap_or(0)
+                .max(0) as usize;
+            let end = rest
+                .get(2)
+                .and_then(|v| v.as_int())
+                .and_then(|i| i.to_i64())
+                .map(|i| (i.max(0) as usize).min(usize::MAX))
+                .unwrap_or(usize::MAX);
             let is_bytes = matches!(required(rest, op)?, Value::Bytes(_));
             let text = re_str_arg(required(rest, op)?, op)?;
             let chars: Vec<u32> = crate::sre::code_points(&text);
             let _c = &pat.compiled;
             let mut m = crate::sre::engine_for(pat, &chars);
             let mut out: Vec<Value> = Vec::new();
-            let mut pos = 0usize;
-            while pos <= chars.len() {
+            let mut pos = start;
+            let scan_end = end.min(chars.len());
+            while pos <= scan_end {
                 let r = crate::sre::run_from(&mut m, pat, pos)?;
                 let res = match r {
-                    Some(r) => r,
+                    Some(r) if r.end <= scan_end => r,
+                    Some(_) => break,
                     None => break,
                 };
                 let mb = Arc::new(crate::sre::MatchBox {
                     pattern: pat.clone(),
                     text: text.clone(),
-                    pos: 0,
-                    endpos: chars.len(),
+                    pos: start,
+                    endpos: scan_end,
                     result: res.clone(),
                     is_bytes,
                 });
@@ -39354,6 +39371,43 @@ pub fn call_builtin_values(
             ("pyset", "add") => {
                 if let Value::Set(st) = &recv {
                     let v = a(1).ok_or_else(|| raise("TypeError", "add expected 1 argument"))?;
+                    // gh #569 family 7: a USER-INSTANCE element hashes
+                    // through the product __hash__ consult (None-slot /
+                    // __eq__-without-__hash__ raise with the SET-ELEMENT
+                    // phrasing — CPython set_add_entry raises before
+                    // insert). Other elements keep V046's plain text.
+                    if matches!(&v, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                        if let Some(iv) = crate::builtins_modules::current_interp() {
+                            match crate::interp::user_hash_pub(&iv, &v) {
+                                Some(Ok(_)) => {}
+                                Some(Err(Flow::Raise(e))) => {
+                                    let inner = e.args.first().and_then(|ev| match ev {
+                                        ap_obj::Value::Str(s) => Some(
+                                            s.as_str()
+                                                .trim_start_matches("unhashable type: '")
+                                                .trim_end_matches('\'')
+                                                .to_string(),
+                                        ),
+                                        _ => None,
+                                    });
+                                    if e.class == "TypeError" {
+                                        if let Some(inner) = inner {
+                                            return Err(raise(
+                                                "TypeError",
+                                                format!(
+                                                    "cannot use '{}' as a set element (unhashable type: '{}')",
+                                                    inner, inner
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    return Err(Flow::Raise(e));
+                                }
+                                Some(Err(other)) => return Err(other),
+                                None => {}
+                            }
+                        }
+                    }
                     // V046: set.add uses the PLAIN unhashable text (the
                     // set-element phrasing is the display/ctor path).
                     st.add(v).map_err(Flow::from_py)?;

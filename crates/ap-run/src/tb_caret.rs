@@ -971,6 +971,82 @@ fn subscript_band(occ: &SubOcc) -> String {
     )
 }
 
+/// gh #569 family 7: band for `X in Y` inside a call argument — CPython
+/// anchors the WHOLE membership expression (`print(E() in d)` -> band from
+/// E through d). Returns the space-padded `^` band over left..right.
+fn find_membership_span(ded: &str, mask: &[bool]) -> Option<String> {
+    let chars: Vec<char> = ded.chars().collect();
+    // The ` in ` keyword (space-delimited, unmasked).
+    let mut i = 0usize;
+    while i + 4 <= chars.len() {
+        if !mask[i]
+            && !mask[i + 3]
+            && chars[i] == ' '
+            && chars[i + 1] == 'i'
+            && chars[i + 2] == 'n'
+            && chars[i + 3] == ' '
+        {
+            // left operand start: walk back over spaces from i.
+            let mut l = i;
+            while l > 0 && chars[l - 1] == ' ' {
+                l -= 1;
+            }
+            // right operand end: scan forward to the last unmasked char
+            // before the closing paren / end of line.
+            let mut r = i + 3;
+            let mut last = r;
+            while r < chars.len() {
+                if !mask[r] && chars[r] == ')' {
+                    break;
+                }
+                if !mask[r] && chars[r] != ' ' {
+                    last = r;
+                }
+                r += 1;
+            }
+            if last > l && last < chars.len() {
+                return Some(format!("{}{}", " ".repeat(l), "^".repeat(last + 1 - l)));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// gh #569 family 7: outer-call band for a dotted callee (`s.add(E())` ->
+/// `~~~~~^^^^^`). Like call_anchor but allows `.NAME` callee chains and
+/// skips the full-line-call suppression (the oracle bands these).
+fn dotted_call_band(ded: &str) -> Option<String> {
+    let chars: Vec<char> = ded.chars().collect();
+    // First unmasked `(`.
+    let paren_col = chars.iter().position(|&c| c == '(')?;
+    // Matching close.
+    let mut depth = 0i32;
+    let mut close = None;
+    for (j, &c) in chars.iter().enumerate().skip(paren_col) {
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(j);
+                break;
+            }
+        }
+    }
+    let close = close?;
+    // The callee is everything before `(` up to the statement start (after
+    // leading spaces); no trailing residual after `)` for the store shapes
+    // this arm serves (oracle bands `s.add(E())` whole-call).
+    Some(format!(
+        "{}{}{}",
+        " ".repeat(0),
+        "~".repeat(paren_col),
+        "^".repeat(close + 1 - paren_col)
+    ))
+}
+
 /// Find a `.NAME` attribute access; returns (chain_base_start, attr_end).
 /// Requires exact adjacency (`.` immediately before NAME, NAME chars
 /// immediately after) — spaced `obj . attr` lines band nothing (oracle).
@@ -1292,6 +1368,36 @@ pub(crate) fn caret_band_for_frame(
             if exc_msg.starts_with("cannot unpack non-iterable") {
                 if let Some(b) = unpack_band(ded, exc_class, exc_msg) {
                     return Some(b);
+                }
+                return None;
+            }
+            // gh #569 family 7 (hash None-slot): the dict-key/set-element
+            // unhashable store/contains raise. Oracle bands (3.14.7):
+            //   d[[1]] = 3   -> `    ~^^^^^`   (the subscript d[[1]])
+            //   s.add(E())   -> `    ~~~~~^^^^^` (the OUTER call s.add(...))
+            //   print(E() in d) -> `          ^^^^^^^^` (the `E() in d` span)
+            if exc_msg.contains("as a dict key (unhashable type:")
+                || exc_msg.contains("as a set element (unhashable type:")
+            {
+                // `in`/set-element inside a call argument: the band covers
+                // the whole membership expression (left..right). The call
+                // anchor machinery below cannot express the inner span, so
+                // derive it here: the FIRST `X in Y` segment inside the
+                // line's parens (the failing token is the left operand).
+                if exc_msg.contains("as a dict key") && !ded.contains('=') {
+                    if let Some(in_col) = find_membership_span(ded, &mask) {
+                        return Some(in_col);
+                    }
+                }
+                // set.add(x) / other call shapes: outer-call band (~ over
+                // callee, ^ over the args — the call_anchor face, dotted
+                // callee allowed).
+                if let Some(b) = dotted_call_band(ded) {
+                    return Some(b);
+                }
+                // Bare subscript store: band the first subscript.
+                if let Some(occ) = subscript_occurrences(ded, &mask).first() {
+                    return Some(subscript_band(occ));
                 }
                 return None;
             }

@@ -587,18 +587,89 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             // Issue #66: hash ONCE — the old path paid py_hash here for the
             // unhashable check AND again inside d.get() (hash_int's 2^61-1
             // modulo was a visible leaf in the P09 getitem profile).
-            let h = match ap_obj::ops::hash(key) {
-                Ok(h) => h as u64,
-                Err(_) => {
-                    let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
-                    return Err(raise(
-                        "TypeError",
-                        format!(
-                            "cannot use '{}' as a dict key (unhashable type: '{}')",
-                            key_type_name(key),
-                            inner
-                        ),
-                    ));
+            // gh #569 family 7: a USER-INSTANCE key hashes through the
+            // product __hash__ consult FIRST (py_hash's identity fallback
+            // never errs for a UserInstance).
+            let h = if matches!(key, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                if let Some(iv) = crate::builtins_modules::current_interp() {
+                    match crate::interp::user_hash_pub(&iv, key) {
+                        Some(Ok(h)) => h as u64,
+                        // gh #569 wording: the dict READ surface re-phrases
+                        // the bare unhashable TypeError with the dict-key
+                        // dialect (CPython dict_contains/lookdict).
+                        Some(Err(Flow::Raise(e))) => {
+                            let inner = e.args.first().and_then(|v| match v {
+                                ap_obj::Value::Str(s) => Some(
+                                    s.as_str()
+                                        .trim_start_matches("unhashable type: '")
+                                        .trim_end_matches('\'')
+                                        .to_string(),
+                                ),
+                                _ => None,
+                            });
+                            if e.class == "TypeError" {
+                                if let Some(inner) = inner {
+                                    let outer = inner.clone();
+                                    return Err(raise(
+                                        "TypeError",
+                                        format!(
+                                            "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                            outer, inner
+                                        ),
+                                    ));
+                                }
+                            }
+                            return Err(Flow::Raise(e));
+                        }
+                        Some(Err(other)) => return Err(other),
+                        None => match ap_obj::ops::hash(key) {
+                            Ok(h) => h as u64,
+                            Err(_) => {
+                                let inner = first_unhashable_type(key)
+                                    .unwrap_or_else(|| key_type_name(key));
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                        key_type_name(key),
+                                        inner
+                                    ),
+                                ));
+                            }
+                        },
+                    }
+                } else {
+                    match ap_obj::ops::hash(key) {
+                        Ok(h) => h as u64,
+                        Err(_) => {
+                            let inner =
+                                first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                    key_type_name(key),
+                                    inner
+                                ),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                match ap_obj::ops::hash(key) {
+                    Ok(h) => h as u64,
+                    Err(_) => {
+                        let inner =
+                            first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                key_type_name(key),
+                                inner
+                            ),
+                        ));
+                    }
                 }
             };
             // gh #392: identity-before-equality for NaN keys — CPython's
@@ -969,6 +1040,32 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 let _is_generic = t.lookup("__class_getitem__").is_some()
                     || t.mro.lock().unwrap().iter().any(|m| m.name == "Generic")
                     || o.name == "Generic";
+                // gh #569 family 4 (NamedTuple-call / Generic face): CPython's
+                // _generic_class_getitem REJECTS non-TypeVar parameters on
+                // Generic itself — `class G(Generic[int])` raises
+                // TypeError "Parameters to Generic[...] must all be type
+                // variables or parameter specification variables." Our
+                // inert placeholder accepted any argument, so the bad base
+                // silently built. Raise at the SUBSCRIPTION site (the same
+                // place CPython does — the class statement's base eval).
+                if o.name == "Generic" {
+                    let is_typevar = |p: &Value| -> bool {
+                        match p {
+                            Value::Obj(po) => po.name.contains("TypeVar"),
+                            _ => false,
+                        }
+                    };
+                    let params: Vec<Value> = match &key {
+                        Value::Tuple(tp) => tp.0.clone(),
+                        one => vec![key.clone()],
+                    };
+                    if params.iter().any(|p| !is_typevar(p)) {
+                        return Err(raise(
+                            "TypeError",
+                            "Parameters to Generic[...] must all be type variables or parameter specification variables.".to_string(),
+                        ));
+                    }
+                }
                 // 02.08-c fix: classes deriving from builtin containers
                 // (`class SelectorList(list)`) get PEP 560
                 // __class_getitem__ from the C base — parsel's
@@ -1828,26 +1925,86 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
             // own PyException carries the bare `hash()` phrasing, which
             // is a DIFFERENT byte string — the V043 text is owned here,
             // exactly as it was pre-C1).
-            let h = match ap_obj::ops::hash(key) {
-                Ok(h) => h,
-                Err(_) => {
-                    // V043 exact: outer = the key's own type (bytearray face
-                    // via key_type_name), inner = the FIRST unhashable
-                    // member for tuple/list keys — the same scan the
-                    // subscript_get Dict arm runs. (The pre-C1 body minted
-                    // outer twice here — a tuple-with-list STORE key read
-                    // `unhashable type: 'tuple'` vs the pinned inner
-                    // 'list'; C1 preserved that text verbatim, this
-                    // tier-route leaf re-ran the corpus pin and caught it.)
-                    let outer = key_type_name(key);
-                    let inner = first_unhashable_type(key).unwrap_or_else(|| outer.clone());
-                    return Err(Flow::Raise(ExceptionValue::msg(
-                        "TypeError",
-                        format!(
-                            "cannot use '{}' as a dict key (unhashable type: '{}')",
-                            outer, inner
-                        ),
-                    )));
+            // gh #569 family 7: a USER-INSTANCE key hashes through the
+            // product __hash__ consult FIRST — py_hash's identity fallback
+            // alone made `d[eq_only_instance] = v` store silently where
+            // CPython raises. Native unhashables (list/dict/set) keep the
+            // V043 text below.
+            let h = if matches!(key, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                match crate::interp::user_hash_pub(
+                    &crate::builtins_modules::current_interp()
+                        .ok_or_else(|| raise("SystemError", "no interpreter"))?,
+                    key,
+                ) {
+                    Some(Ok(h)) => h,
+                    // gh #569 wording: the dict WRITE surface re-phrases the
+                    // bare unhashable TypeError with the dict-key dialect.
+                    Some(Err(Flow::Raise(e))) => {
+                        let inner = e.args.first().and_then(|v| match v {
+                            ap_obj::Value::Str(s) => Some(
+                                s.as_str()
+                                    .trim_start_matches("unhashable type: '")
+                                    .trim_end_matches('\'')
+                                    .to_string(),
+                            ),
+                            _ => None,
+                        });
+                        if e.class == "TypeError" {
+                            if let Some(inner) = inner {
+                                let outer = inner.clone();
+                                return Err(Flow::Raise(ExceptionValue::msg(
+                                    "TypeError",
+                                    format!(
+                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                        outer, inner
+                                    ),
+                                )));
+                            }
+                        }
+                        return Err(Flow::Raise(e));
+                    }
+                    Some(Err(other)) => return Err(other),
+                    None => match ap_obj::ops::hash(key) {
+                        Ok(h) => h,
+                        Err(_) => {
+                            // V043 exact: outer = the key's own type (bytearray face
+                            // via key_type_name), inner = the FIRST unhashable
+                            // member for tuple/list keys — the same scan the
+                            // subscript_get Dict arm runs.
+                            let outer = key_type_name(key);
+                            let inner = first_unhashable_type(key).unwrap_or_else(|| outer.clone());
+                            return Err(Flow::Raise(ExceptionValue::msg(
+                                "TypeError",
+                                format!(
+                                    "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                    outer, inner
+                                ),
+                            )));
+                        }
+                    },
+                }
+            } else {
+                match ap_obj::ops::hash(key) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        // V043 exact: outer = the key's own type (bytearray face
+                        // via key_type_name), inner = the FIRST unhashable
+                        // member for tuple/list keys — the same scan the
+                        // subscript_get Dict arm runs. (The pre-C1 body minted
+                        // outer twice here — a tuple-with-list STORE key read
+                        // `unhashable type: 'tuple'` vs the pinned inner
+                        // 'list'; C1 preserved that text verbatim, this
+                        // tier-route leaf re-ran the corpus pin and caught it.)
+                        let outer = key_type_name(key);
+                        let inner = first_unhashable_type(key).unwrap_or_else(|| outer.clone());
+                        return Err(Flow::Raise(ExceptionValue::msg(
+                            "TypeError",
+                            format!(
+                                "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                outer, inner
+                            ),
+                        )));
+                    }
                 }
             };
             let existed = d.contains_hashed(key, h as u64);
@@ -3353,7 +3510,50 @@ pub fn call_method(
             Some(Ok(Value::Obj(view)))
         }
         (Value::Set(s), "add") => {
-            let r = s.add(one_arg(args)?.clone()).map_err(Flow::from_py);
+            // gh #569 family 7: a USER-INSTANCE element hashes through the
+            // product consult (None-slot / __eq__-without-__hash__ raise
+            // "cannot use 'X' as a set element (unhashable type: 'X')");
+            // py_hash's identity fallback would store silently.
+            let elem = one_arg(args)?.clone();
+            if matches!(&elem, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                if let Some(iv) = crate::builtins_modules::current_interp() {
+                    match crate::interp::user_hash_pub(&iv, &elem) {
+                        Some(Ok(_)) => {}
+                        // gh #569 wording: the set INSERT surface re-phrases
+                        // the bare unhashable TypeError with the set-element
+                        // dialect.
+                        Some(Err(Flow::Raise(e))) => {
+                            let inner = e.args.first().and_then(|v| match v {
+                                ap_obj::Value::Str(s) => Some(
+                                    s.as_str()
+                                        .trim_start_matches("unhashable type: '")
+                                        .trim_end_matches('\'')
+                                        .to_string(),
+                                ),
+                                _ => None,
+                            });
+                            if e.class == "TypeError" {
+                                if let Some(inner) = inner {
+                                    return Some(Err(raise(
+                                        "TypeError",
+                                        format!(
+                                            "cannot use '{}' as a set element (unhashable type: '{}')",
+                                            inner, inner
+                                        ),
+                                    )));
+                                }
+                            }
+                            return Some(Err(Flow::Raise(e)));
+                        }
+                        Some(Err(other)) => return Some(Err(other)),
+                        None => {
+                            let r = s.add(elem).map_err(Flow::from_py);
+                            return Some(r.map(|_| Value::None));
+                        }
+                    }
+                }
+            }
+            let r = s.add(elem).map_err(Flow::from_py);
             Some(r.map(|_| Value::None))
         }
         // 02.04a (interp bug #19): set.copy() (abc cache bookkeeping).
@@ -4479,11 +4679,46 @@ pub fn dict_get_terminal(
         }
     }
 
+    // gh #569 family 7: a USER-INSTANCE key hashes through the product
+    // __hash__ consult FIRST (py_hash's identity fallback never errs for
+    // a UserInstance, so the Err arm below only ever sees native
+    // unhashables).
+    if matches!(key, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+        if let Some(iv) = crate::builtins_modules::current_interp() {
+            match crate::interp::user_hash_pub(&iv, key) {
+                Some(Ok(h)) => {
+                    return Ok(d
+                        .get_hashed(key, h as u64)
+                        .unwrap_or_else(|| default.clone()));
+                }
+                Some(Err(Flow::Raise(e2))) => return Err(Flow::Raise(e2)),
+                Some(Err(other)) => return Err(other),
+                None => {}
+            }
+        }
+    }
     match ap_obj::ops::hash(key) {
         Ok(h) => Ok(d
             .get_hashed(key, h as u64)
             .unwrap_or_else(|| default.clone())),
         Err(e) if e.class == "TypeError" => {
+            // gh #569 family 7: user-instance keys consult the product
+            // __hash__ face before the V043 wording (py_hash's identity
+            // fallback never errs for a UserInstance, so this arm only
+            // fires for native unhashables — the consult below covers the
+            // None-slot / __eq__-without-__hash__ instances).
+            if let Some(iv) = crate::builtins_modules::current_interp() {
+                match crate::interp::user_hash_pub(&iv, key) {
+                    Some(Ok(h)) => {
+                        return Ok(d
+                            .get_hashed(key, h as u64)
+                            .unwrap_or_else(|| default.clone()));
+                    }
+                    Some(Err(Flow::Raise(e2))) => return Err(Flow::Raise(e2)),
+                    Some(Err(other)) => return Err(other),
+                    None => {}
+                }
+            }
             let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
             Err(raise(
                 "TypeError",

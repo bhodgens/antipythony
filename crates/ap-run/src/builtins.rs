@@ -1160,6 +1160,39 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 }
             }
             _ => {
+                // gh #569 family 3 (EnumType len): len(EnumClass) = member
+                // count — CPython EnumType.__len__ reads _member_names_.
+                // A UserClass VALUE whose metaclass is EnumType (or which
+                // carries the enum _member_names_ row) sizes via it.
+                if let Value::Obj(uo) = v {
+                    if uo.kind == ap_obj::ObjKind::UserClass {
+                        let is_enum_cls = uo
+                            .class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(|t| {
+                                let meta_enum = t
+                                    .metaclass
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .as_ref()
+                                    .map(|m| m.name == "EnumType")
+                                    .unwrap_or(false);
+                                meta_enum || t.dict.get_str("_member_names_").is_some()
+                            })
+                            .unwrap_or(false);
+                        if is_enum_cls {
+                            if let Some(interp_rc) = crate::builtins_modules::current_interp() {
+                                if let Ok(Some(Value::List(names))) =
+                                    crate::interp::attr_get_public(&interp_rc, v, "_member_names_")
+                                {
+                                    return Ok(Value::Int(Int::from_i64(names.len() as i64)));
+                                }
+                            }
+                        }
+                    }
+                }
                 // gh #249: a bytes-SUBCLASS instance (UserInstance carrying
                 // the __ap_bytes__ payload) sizes as the payload (CPython:
                 // bytes.__len__ of the C layout).
@@ -12390,5 +12423,17 @@ fn builtin_type_new(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     if let Some(m) = class_of_value(&interp, &args[0]) {
         *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) = Some(m);
     }
-    Ok(ap_obj::classes::make_class_value(t))
+    let class_v = ap_obj::classes::make_class_value(t.clone());
+    // gh #569 family 3 (functional enum API): CPython type.__new__ fires the
+    // __set_name__ hooks on the namespace descriptors. Our class-stmt route
+    // fired them in exec_class_def; the FUNCTIONAL route (enum.Enum('S',
+    // {'A': 1}) -> vendored _create_ -> super().__new__(metacls, ...) -> HERE)
+    // had no hook pass, so the _proto_member rows never converted (list(S)
+    // empty, S.A stayed the raw descriptor). Mirror CPython: hooks run HERE.
+    // gh #501-pin: make_class_value ran first so the hooks see the finished
+    // class value (same ordering exec_class_def uses).
+    if let Some(interp) = crate::builtins_modules::current_interp() {
+        crate::classes::run_set_name_hooks_pub(&interp, &class_v, &t)?;
+    }
+    Ok(class_v)
 }

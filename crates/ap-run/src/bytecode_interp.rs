@@ -2493,10 +2493,55 @@ fn run_frame(
                     (Value::Dict(d), "get") if argc == 1 => {
                         Some(crate::methods::dict_get_terminal(d, &args[0], &Value::None))
                     }
-                    (Value::Set(s), "add") if argc == 1 => match s.add(args[0].clone()) {
-                        Ok(()) => Some(Ok(Value::None)),
-                        Err(e) => Some(Err(Flow::from_py(e))),
-                    },
+                    (Value::Set(s), "add") if argc == 1 => {
+                        // gh #569 family 7: a USER-INSTANCE element hashes
+                        // through the product __hash__ consult first (the
+                        // fast arm skipped it; CPython raises the set-element
+                        // TypeError before insert).
+                        let elem = args[0].clone();
+                        if matches!(&elem, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance)
+                        {
+                            if let Some(iv) = crate::builtins_modules::current_interp() {
+                                match crate::interp::user_hash_pub(&iv, &elem) {
+                                    Some(Ok(_)) => {}
+                                    Some(Err(Flow::Raise(e))) => {
+                                        let inner = e.args.first().and_then(|v| match v {
+                                            ap_obj::Value::Str(s) => Some(
+                                                s.as_str()
+                                                    .trim_start_matches("unhashable type: '")
+                                                    .trim_end_matches('\'')
+                                                    .to_string(),
+                                            ),
+                                            _ => None,
+                                        });
+                                        if e.class == "TypeError" {
+                                            if let Some(inner) = inner {
+                                                return Err(raise_flow(
+                                                    "TypeError",
+                                                    format!(
+                                                        "cannot use '{}' as a set element (unhashable type: '{}')",
+                                                        inner, inner
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                        return Err(Flow::Raise(e));
+                                    }
+                                    Some(Err(other)) => {
+                                        // fp-exceptions: this fast arm runs
+                                        // inside run_frame (Result<Option,
+                                        // Flow>) — return the Flow directly.
+                                        return Err(other);
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        match s.add(elem) {
+                            Ok(()) => Some(Ok(Value::None)),
+                            Err(e) => Some(Err(Flow::from_py(e))),
+                        }
+                    }
                     _ => None,
                 };
                 if let Some(r) = fast {

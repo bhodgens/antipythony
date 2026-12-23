@@ -131,6 +131,12 @@ pub mod bytecode_interp;
 pub mod ic;
 
 pub use aot_runtime::AotFnEntry;
+
+/// gh #569 family 7: infallible int-hash face for the user-hash consult
+/// (hash_int cannot fail for an in-range/ap_resize-checked Int payload).
+pub fn hash_public_int(n: &ap_obj::Int) -> i64 {
+    ap_obj::hash::hash_int(n).unwrap_or(-2)
+}
 use ap_obj::exc::PyException;
 pub use exc_hier::ExceptionValue;
 pub use frame::Interpreter;

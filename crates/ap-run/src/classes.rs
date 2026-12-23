@@ -322,22 +322,88 @@ pub fn dynamic_type(
     // 02.08-c: exec_class_def seeds __module__ from the DEFINING frame's
     // globals __name__ BEFORE calling here; dynamic_type (enum._simple_enum,
     // namedtuple) has no frame context and keeps the builtins default.
-    // gh #501 remainder (new-class-ctor row) ATTEMPT + REVERT: reading the
-    // innermost py_frame's globals __name__ here fixed types.new_class's
-    // <class 'types.NC'> face but REGRESSED zoneinfo's subclass-banned row
-    // (the ZoneInfo native creation path executes under an importlib frame,
-    // so the innermost frame mis-attributes __module__ to
-    // 'importlib.resources._common'). CPython reads the CALL SITE of the
-    // type() call; disambiguating ctor-internal frames needs a
-    // frame-provenance seam that doesn't exist yet — priced with both rows
-    // named.
+    // gh #501 remainder (new-class-ctor row) — gh #569 family 5: the seam
+    // the original attempt priced as missing. CPython's type.__new__ reads
+    // __module__ from the frame executing the type() CALL (the caller of
+    // type_new): types.new_class's body runs INSIDE types.py, so a class
+    // created through it reports 'types'. Mirror that: walk py_frames OUT
+    // past the interp.rs::call_value frames (they carry the type-value
+    // receiver `v`/`f` in scope) to the nearest frame whose globals
+    // __name__ differs from the receiver VALUE's own module slot; fall
+    // back to that frame's module name. If no such frame exists, the
+    // nearest globals __name__ (native context) wins. ZoneInfo (native
+    // creation under an importlib frame) keeps its pinned 'zoneinfo'
+    // module row: the walk starts ABOVE the receiver-bearing interp
+    // frames, so importlib's frame never shadows the creation context.
     if t.dict
         .get(&Value::Str(PyString::new("__module__")))
         .is_none()
     {
+        let recv_mod: Option<String> = {
+            // The metaclass resolved above: plain `type` carries no
+            // __module__ attr row (recv None -> walk enabled); a USER
+            // metaclass has its own module context (recv Some -> the
+            // call site is that metaclass's caller, not the walk).
+            let tv = class_value_for_public(&resolved);
+            match &tv {
+                Value::Obj(vo) => vo
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__module__")))
+                    .and_then(|m| match m {
+                        Value::Str(s) => Some(s.as_str().to_string()),
+                        _ => None,
+                    }),
+                _ => None,
+            }
+        };
+        let mut call_site_mod: Option<String> = None;
+        if recv_mod.is_none() {
+            if let Some(iv) = crate::builtins_modules::current_interp() {
+                let st = iv.py_frames.lock().unwrap_or_else(|p| p.into_inner());
+                // Walk innermost -> outermost; skip frame-kind lies:
+                //  * `<module>` (module_frame shim — claims the RUNNING
+                //    script's globals while executing inside a dynamic-ctor
+                //    route);
+                //  * `class-ns:*` (class BODY — its parent executed the
+                //    class stmt; but a parent that is ITSELF a module_frame
+                //    shim (nested new_class) keeps the walk going).
+                for fr in st.iter().rev() {
+                    if fr.is_module {
+                        continue;
+                    }
+                    if let Some(rest) = fr.qualname.strip_prefix("class-ns:") {
+                        // The class stmt's call site is the class frame's
+                        // parent UNLESS that parent is itself a shim (the
+                        // exec_body/exec() inside new_class — then the
+                        // honest call site is deeper).
+                        if let Some(p) = fr.parent.as_ref() {
+                            if !p.is_module {
+                                if let Some(Value::Str(mn)) =
+                                    p.globals.get(&Value::Str(PyString::new("__name__")))
+                                {
+                                    call_site_mod = Some(mn.as_str().to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = rest;
+                        continue;
+                    }
+                    if let Some(Value::Str(mn)) =
+                        fr.globals.get(&Value::Str(PyString::new("__name__")))
+                    {
+                        call_site_mod = Some(mn.as_str().to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let module_default = call_site_mod.unwrap_or_else(|| ap_obj::MODULE_NAME.to_string());
         let _ = t.dict.set(
             Value::Str(PyString::new("__module__")),
-            Value::Str(PyString::new(ap_obj::MODULE_NAME)),
+            Value::Str(PyString::new(module_default)),
         );
     }
     run_set_name_hooks(interp, &class_v, &t)?;
@@ -1619,6 +1685,33 @@ pub fn exec_class_def(
         );
     }
 
+    // gh #569 family 4 (Generic __parameters__): CPython Generic.__init_
+    // subclasses carry __parameters__ = the TypeVars from the Generic[...]
+    // subscript bases (each _GenericAlias base contributes its __args__).
+    // Ours parked __orig_bases__ but never derived __parameters__, so
+    // G2.__parameters__ AttributeError'd. Only when an alias base exists.
+    {
+        let mut params: Vec<Value> = Vec::new();
+        for b in &statement_bases {
+            if let Some(Value::Obj(bo)) = Some(b) {
+                if let Some(Value::Tuple(args)) = bo
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__args__")))
+                {
+                    params.extend(args.0.iter().cloned());
+                }
+            }
+        }
+        if !params.is_empty() {
+            let _ = ns.set(
+                Value::Str(PyString::new("__parameters__")),
+                Value::Tuple(Gc::new(Tuple(params))),
+            );
+        }
+    }
+
     // 3. Resolve base TypeRefs (S-03-1: `class A:` == `class A(object):`).
     let mut base_types: Vec<Arc<TypeRef>> = Vec::new();
     for b in &bases_v {
@@ -1962,7 +2055,7 @@ pub fn exec_class_def(
             c.name.clone(),
             qualname,
             base_types.clone(),
-            ns,
+            ns.clone(),
             flags,
             None,
         )
@@ -1979,6 +2072,20 @@ pub fn exec_class_def(
             }
             raise("TypeError", ap_obj::classes::mro_error_message(&e))
         })?;
+        // gh #569 family 7 (hash None-slot, implicit half): CPython
+        // type.__new__ sets __hash__ = None when __eq__ is defined in the
+        // class body WITHOUT __hash__ (slot inheritance: the implicit
+        // None lives IN THE CLASS DICT). The ns variable here is the SAME
+        // dict the class carries, so park the None row when the body has
+        // __eq__ but no __hash__ of its own.
+        {
+            let has_own = |k: &str| ns.get_str(k).is_some();
+            if has_own("__eq__") && !has_own("__hash__") {
+                let _ = t
+                    .dict
+                    .set(Value::Str(PyString::new("__hash__")), Value::None);
+            }
+        }
         // T1-d: propagate the builtin-base marker — a class deriving from a
         // tuple/list/set/str subclass (directly via 3-arg type() or a class
         // stmt) keeps the backing-builtin construction semantics.
@@ -2880,10 +2987,15 @@ pub fn object_class(interp: &Interpreter) -> Arc<TypeRef> {
         None,
     )
     .expect("object mro");
-    // s016 (ABC subclasshook): CPython's object type dict exposes __hash__
-    // (and __eq__) — collections.abc._check_methods probes
-    // "__hash__ in B.__dict__" over C.__mro__ to decide Hashable. Our
-    // object dict lacked it, so Hashable subclass checks answered False.
+    // gh #569 family 7 (hash None-slot): CPython's object type does NOT
+    // carry __hash__ as an inherited-from slot — slot inheritance models
+    // "defined on this type" vs "None". Our runtime needs object.__hash__
+    // reachable for the identity-hash route, so the row stays — but a
+    // USER class body with `__hash__ = None` (or the implicit
+    // __eq__-without-__hash__ walk at type.__new__) OVERWRITES the row in
+    // the SUBCLASS dict, and lookup finds the subclass row FIRST (MRO
+    // order). The None-row marker is honored at the hash() dispatch
+    // (interp.rs) — the object row never reads None.
     {
         let _ = t.dict.set(
             Value::Str(PyString::new("__hash__")),
@@ -3433,6 +3545,25 @@ pub fn module_frame(interp: &Arc<Interpreter>) -> Arc<Frame> {
 }
 
 fn run_set_name_hooks(
+    interp: &Arc<Interpreter>,
+    cls: &Value,
+    t: &Arc<TypeRef>,
+) -> Result<(), Flow> {
+    run_set_name_hooks_impl(interp, cls, t)
+}
+
+/// gh #569 family 3: public seam for builtin_type_new (type.__new__ fires
+/// the __set_name__ hooks on the namespace descriptors — the functional
+/// enum route rides this).
+pub fn run_set_name_hooks_pub(
+    interp: &Arc<Interpreter>,
+    cls: &Value,
+    t: &Arc<TypeRef>,
+) -> Result<(), Flow> {
+    run_set_name_hooks_impl(interp, cls, t)
+}
+
+fn run_set_name_hooks_impl(
     interp: &Arc<Interpreter>,
     cls: &Value,
     t: &Arc<TypeRef>,
@@ -4299,7 +4430,43 @@ pub fn special_lookup(
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
                 .and_then(|w| w.upgrade())?;
-            t.lookup_with_owner(name)
+            // gh #569 family 6 (Mock magic-method faces): a class-dict row
+            // that is a DESCRIPTOR (unittest.mock MagicProxy carries
+            // __get__ and creates the child mock on access) binds through
+            // __get__(obj, owner) — the raw proxy returned unbound made
+            // str(mock) die with "'MagicProxy' object is not callable".
+            // CPython's slot machinery binds descriptors on every type
+            // lookup; mirror that here. Non-descriptors (plain functions,
+            // builtins) keep the (value, owner) shape the callers bind.
+            if let Some((f, owner)) = t.lookup_with_owner(name) {
+                if let Value::Obj(fo) = &f {
+                    if fo.kind == ap_obj::ObjKind::UserInstance {
+                        let is_descr =
+                            crate::classes::special_lookup(interp, &f, "__get__").is_some();
+                        if is_descr {
+                            let owner_v = class_value_for_public(&owner);
+                            let interp_arc = match crate::builtins_modules::current_interp() {
+                                Some(i) => i,
+                                None => return Some((f, owner)),
+                            };
+                            if let Ok(Some(bound)) =
+                                crate::interp::attr_get_public(&interp_arc, &f, "__get__")
+                            {
+                                if let Ok(r) = crate::interp::call_value_pub(
+                                    &interp_arc,
+                                    &bound,
+                                    &[v.clone(), owner_v],
+                                    &[],
+                                ) {
+                                    return Some((r, owner));
+                                }
+                            }
+                        }
+                    }
+                }
+                return Some((f, owner));
+            }
+            return None;
         }
         // T1-d fix (incremental/_Inf inside Version tuples): elementwise
         // tuple ordering consults the ORDERING dunders on OBJECT elements

@@ -5215,6 +5215,46 @@ pub(crate) fn eval_expr(
                             // __hash__ recurses sees one more guard frame
                             // there. Mirror it exactly.
                             interp.enter_call()?;
+                            // gh #569 family 7: a USER-INSTANCE key hashes
+                            // through the product consult first — py_hash's
+                            // identity fallback made `d.get(eq_instance)`
+                            // answer the default where CPython raises.
+                            if matches!(&k, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance)
+                            {
+                                match crate::interp::user_hash_pub(interp, &k) {
+                                    Some(Ok(_)) => {}
+                                    Some(Err(Flow::Raise(e))) => {
+                                        // dict READ dialect re-phrase.
+                                        let inner = e.args.first().and_then(|v| match v {
+                                            ap_obj::Value::Str(s) => Some(
+                                                s.as_str()
+                                                    .trim_start_matches("unhashable type: '")
+                                                    .trim_end_matches('\'')
+                                                    .to_string(),
+                                            ),
+                                            _ => None,
+                                        });
+                                        interp.exit_call();
+                                        if e.class == "TypeError" {
+                                            if let Some(inner) = inner {
+                                                return Err(raise(
+                                                    "TypeError",
+                                                    format!(
+                                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                                        inner, inner
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                        return Err(Flow::Raise(e));
+                                    }
+                                    Some(Err(other)) => {
+                                        interp.exit_call();
+                                        return Err(other);
+                                    }
+                                    None => {}
+                                }
+                            }
                             // gh #266: `d.get(unhashable)` must raise
                             // CPython's dict-key TypeError exactly like the
                             // composed route the tree tier runs (the
@@ -7068,7 +7108,6 @@ fn eval_compare_body(
     // int.__new__(Derived, value) — enum IntEnum members) delegate
     // ordering comparisons to the payload ints.
     if matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE) {
-        let _ = &op;
         let unpack = |v: &Value| -> Option<ap_obj::Int> {
             if let Value::Obj(o) = v {
                 if o.kind == ap_obj::ObjKind::UserInstance {
@@ -7083,13 +7122,33 @@ fn eval_compare_body(
                     // W111: enum members built via a CUSTOM __new__ (inspect
                     // _ParameterKind) write their own _value_ int attr;
                     // CPython orders IntEnum members by value.
+                    // gh #569 family 3 (ordering gate): a PLAIN Enum member
+                    // keeps object.__hash__/__eq__ semantics — NO ordering.
+                    // CPython: Color.RED < Color.GREEN raises TypeError
+                    // "'<' not supported between instances of 'Color' and
+                    // 'Color'". Gate the payload arm on an int MIXIN base.
                     if let Some(Value::Int(n)) = o
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .get(&Value::Str(PyString::new("_value_")))
                     {
-                        return Some(n.clone());
+                        let int_mixin = o
+                            .class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(|t| {
+                                t.mro
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .iter()
+                                    .any(|m| m.name == "int")
+                            })
+                            .unwrap_or(false);
+                        if int_mixin {
+                            return Some(n.clone());
+                        }
                     }
                 }
             }
@@ -7815,6 +7874,44 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             // type: 'list')`, V043's display/subscript sibling), NOT the
             // bare `unhashable type: 'list'` py_hash text (pre-existing
             // divergence on this arm, corrected here to CPython's text).
+            // gh #569 family 7: a USER-INSTANCE key hashes through the
+            // product __hash__ consult BEFORE the probe — py_hash's
+            // identity fallback never errs for a UserInstance, so the
+            // Err arm below only sees native unhashables.
+            if matches!(a, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                if let Some(iv) = crate::builtins_modules::current_interp() {
+                    match crate::interp::user_hash_pub(&iv, a) {
+                        Some(Ok(h)) => {
+                            return Ok(d.contains_hashed(a, h as u64));
+                        }
+                        Some(Err(Flow::Raise(e))) => {
+                            let inner = e.args.first().and_then(|ev| match ev {
+                                ap_obj::Value::Str(s) => Some(
+                                    s.as_str()
+                                        .trim_start_matches("unhashable type: '")
+                                        .trim_end_matches('\'')
+                                        .to_string(),
+                                ),
+                                _ => None,
+                            });
+                            if e.class == "TypeError" {
+                                if let Some(inner) = inner {
+                                    return Err(raise(
+                                        "TypeError",
+                                        format!(
+                                            "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                            inner, inner
+                                        ),
+                                    ));
+                                }
+                            }
+                            return Err(Flow::Raise(e));
+                        }
+                        Some(Err(other)) => return Err(other),
+                        None => {}
+                    }
+                }
+            }
             let h = match ap_obj::ops::hash(a) {
                 Ok(h) => h,
                 // CPython dict_contains: a TypeError from PyObject_Hash is
@@ -7912,6 +8009,41 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             Ok(d.contains_hashed(a, h as u64))
         }
         Value::Set(s) | Value::Frozen(s) => {
+            // gh #569 family 7: a USER-INSTANCE probe hashes FIRST — CPython
+            // set_contains raises "cannot use 'X' as a set element" before
+            // any member walk when the probe is unhashable.
+            if matches!(a, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                if let Some(iv) = crate::builtins_modules::current_interp() {
+                    match crate::interp::user_hash_pub(&iv, a) {
+                        Some(Ok(_)) => {}
+                        Some(Err(Flow::Raise(e))) => {
+                            let inner = e.args.first().and_then(|v| match v {
+                                ap_obj::Value::Str(s) => Some(
+                                    s.as_str()
+                                        .trim_start_matches("unhashable type: '")
+                                        .trim_end_matches('\'')
+                                        .to_string(),
+                                ),
+                                _ => None,
+                            });
+                            if e.class == "TypeError" {
+                                if let Some(inner) = inner {
+                                    return Err(raise(
+                                        "TypeError",
+                                        format!(
+                                            "cannot use '{}' as a set element (unhashable type: '{}')",
+                                            inner, inner
+                                        ),
+                                    ));
+                                }
+                            }
+                            return Err(Flow::Raise(e));
+                        }
+                        Some(Err(other)) => return Err(other),
+                        None => {}
+                    }
+                }
+            }
             for e in s.iter() {
                 if value_is(&e, a) {
                     return Ok(true);
@@ -21875,8 +22007,60 @@ fn class_protocol_builtin(
                 }
             }
         }
-        "hash" if is_user_instance => Some(
-            match crate::classes::special_lookup(interp, subject.unwrap(), "__hash__") {
+        "hash" if is_user_instance => {
+            // gh #569 family 7 (hash None-slot): CPython's slot inheritance —
+            // `__hash__ = None` in the class dict means UNHASHABLE
+            // (TypeError "unhashable type: '<name>'"), and `__eq__` without
+            // `__hash__` sets `__hash__ = None` implicitly. `Value::None`
+            // as the looked-up slot VALUE is that marker, not a callable.
+            // Between object/Enum (inheritance stays live) and a user
+            // override, only a None-valued class-dict row takes this arm.
+            let subj = subject.unwrap();
+            // gh #569 family 7 wording: CPython names the RECEIVER's class
+            // (type_name of the instance), never 'object'.
+            let subj_name = match subj {
+                Value::Obj(o) => o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| o.name.clone()),
+                other => other.type_name().to_string(),
+            };
+            let (has_eq, is_obj_eq) = match crate::classes::special_lookup(interp, subj, "__eq__") {
+                Some((_, owner)) => (true, owner.name == "object"),
+                None => (false, false),
+            };
+            let hash_row = crate::classes::special_lookup(interp, subj, "__hash__");
+            let mut handled = true;
+            // The object row is ALWAYS reachable (our object type carries
+            // the virtual-hash marker), so the __eq__-without-__hash__
+            // implicit face keys on WHERE __hash__ resolves: owner ==
+            // object AND a real (non-object) __eq__ row exists.
+            let hash_owner_is_object =
+                matches!(&hash_row, Some((_, owner)) if owner.name == "object");
+            if hash_owner_is_object && has_eq && !is_obj_eq {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!("unhashable type: '{}'", subj_name),
+                )));
+            }
+            match hash_row {
+                // __hash__ = None explicitly in the class dict (a subclass
+                // row, not the inherited object.__hash__ route) => unhashable.
+                Some((Value::None, owner)) if owner.name != "object" => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!("unhashable type: '{}'", subj_name),
+                    )));
+                }
+                _ => handled = false,
+            }
+            let _ = handled;
+            // Normal route (below): inherited object.__hash__/Enum route or
+            // a user override.
+            match hash_row {
                 Some((f, owner)) if owner.name == "object" || owner.name == "Enum" => {
                     // W111: inherited hash (object/Enum.__hash__) on an
                     // int-derived instance (IntEnum members) hashes by the
@@ -21898,36 +22082,53 @@ fn class_protocol_builtin(
                         // enum's own `_value_` int attr — no __ap_int__
                         // payload. CPython's int mixin wins the MRO for
                         // IntEnum, so hash(member) == hash(int value).
+                        // gh #569 family 7: gate on an int MIXIN base — a
+                        // PLAIN Enum member keeps object identity hash.
                         if let Some(Value::Int(n)) = o
                             .attrs
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .get(&Value::Str(PyString::new("_value_")))
                         {
-                            return Some(Ok(Value::Int(n.clone())));
+                            let int_mixin = o
+                                .class_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .map(|t| {
+                                    t.mro
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .iter()
+                                        .any(|m| m.name == "int")
+                                })
+                                .unwrap_or(false);
+                            if int_mixin {
+                                return Some(Ok(Value::Int(n.clone())));
+                            }
                         }
                     }
-                    call_value(
+                    Some(call_value(
                         interp,
                         &module_frame_pub(),
                         &f,
                         &[subject.unwrap().clone()],
                         &[],
-                    )
+                    ))
                 }
-                Some((f, _)) => call_value(
+                Some((f, _)) => Some(call_value(
                     interp,
                     &module_frame_pub(),
                     &f,
                     &[subject.unwrap().clone()],
                     &[],
-                ),
+                )),
                 None => match ap_obj::ops::hash(subject.unwrap()) {
-                    Ok(h) => Ok(Value::Int(ap_obj::Int::from_i64(h))),
-                    Err(e) => Err(Flow::from_py(e)),
+                    Ok(h) => Some(Ok(Value::Int(ap_obj::Int::from_i64(h)))),
+                    Err(e) => Some(Err(Flow::from_py(e))),
                 },
-            },
-        ),
+            }
+        }
         "type" => {
             // type(x) on class-bearing values returns the metaclass CLASS
             // (identity: type(A) is type, c001); builtin values keep the
@@ -22700,6 +22901,126 @@ pub fn user_repr_pub(
     which: &str,
 ) -> Result<Option<String>, Flow> {
     user_repr(interp, v, which)
+}
+
+/// gh #569 family 7: the PRODUCT-side user-__hash__ consult — the exact
+/// logic the `hash()` builtin dispatch runs (special_lookup __hash__,
+/// the None-row / __eq__-without-__hash__ unhashable faces, the W111
+/// int-payload arms, the user override call), as a tristate:
+///   Some(Ok(h))  — a concrete hash (payload or user __hash__ return)
+///   Some(Err(_)) — the CPython unhashable TypeError (None-slot face)
+///   None         — no user route; caller falls back to ap_obj identity hash
+pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64, Flow>> {
+    if !matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+        return None;
+    }
+    let hash_row = crate::classes::special_lookup(interp, v, "__hash__");
+    let (has_eq, is_obj_eq) = match crate::classes::special_lookup(interp, v, "__eq__") {
+        Some((_, owner)) => (true, owner.name == "object"),
+        None => (false, false),
+    };
+    // Receiver's class name for the CPython wording.
+    let subj_name = match v {
+        Value::Obj(o) => o
+            .class_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| o.name.clone()),
+        other => other.type_name().to_string(),
+    };
+    // The object row is ALWAYS reachable (our object type carries the
+    // virtual-hash marker), so the __eq__-without-__hash__ implicit face
+    // keys on WHERE __hash__ resolves: owner == object AND a real
+    // (non-object) __eq__ row exists => CPython's implicit __hash__ = None.
+    let hash_owner_is_object = matches!(&hash_row, Some((_, owner)) if owner.name == "object");
+    if hash_owner_is_object && has_eq && !is_obj_eq {
+        return Some(Err(Flow::Raise(ExceptionValue::msg(
+            "TypeError",
+            format!("unhashable type: '{}'", subj_name),
+        ))));
+    }
+    match hash_row {
+        Some((Value::None, owner)) if owner.name != "object" => Some(Err(Flow::Raise(
+            ExceptionValue::msg("TypeError", format!("unhashable type: '{}'", subj_name)),
+        ))),
+        Some((f, owner)) if owner.name == "object" || owner.name == "Enum" => {
+            // W111 int-payload arms (IntEnum members hash by value).
+            if let Value::Obj(o) = v {
+                if let Some(Value::Int(n)) = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_int__")))
+                {
+                    return Some(Ok(crate::hash_public_int(&n.clone())));
+                }
+                // gh #312/_569: gate the _value_ arm on an int MIXIN base —
+                // a PLAIN Enum member keeps object identity hash.
+                if let Some(Value::Int(n)) = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("_value_")))
+                {
+                    let int_mixin = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| {
+                            t.mro
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .any(|m| m.name == "int")
+                        })
+                        .unwrap_or(false);
+                    if int_mixin {
+                        return Some(Ok(crate::hash_public_int(&n.clone())));
+                    }
+                }
+            }
+            match call_value(
+                interp,
+                &module_frame_pub(),
+                &f,
+                std::slice::from_ref(v),
+                &[],
+            ) {
+                Ok(Value::Int(n)) => Some(Ok(crate::hash_public_int(&n))),
+                Ok(Value::Bool(b)) => Some(Ok(if b { 1 } else { 0 })),
+                Ok(other) => Some(Err(raise(
+                    "TypeError",
+                    format!(
+                        "__hash__ method should return an integer, not '{}'",
+                        other.type_name()
+                    ),
+                ))),
+                Err(e) => Some(Err(e)),
+            }
+        }
+        Some((f, _)) => match call_value(
+            interp,
+            &module_frame_pub(),
+            &f,
+            std::slice::from_ref(v),
+            &[],
+        ) {
+            Ok(Value::Int(n)) => Some(Ok(crate::hash_public_int(&n))),
+            Ok(Value::Bool(b)) => Some(Ok(if b { 1 } else { 0 })),
+            Ok(other) => Some(Err(raise(
+                "TypeError",
+                format!(
+                    "__hash__ method should return an integer, not '{}'",
+                    other.type_name()
+                ),
+            ))),
+            Err(e) => Some(Err(e)),
+        },
+        None => None,
+    }
 }
 
 /// repr() that renders user __repr__ through containers (V066's

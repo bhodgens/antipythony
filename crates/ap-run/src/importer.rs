@@ -3419,6 +3419,9 @@ fn typing_stub_module(interp: &crate::frame::Interpreter) -> Value {
     }
     // Generic must be a class-derivable base: a real (object-derived)
     // TypeObject so `class Protocol(Generic)` and subclasses synthesize MROs.
+    // gh #569 family 4 (Generic __module__): CPython Generic.__module__ ==
+    // 'typing'. The mint left __module__ unset (the make_class_value
+    // default stamps the RUNNING script's module — __main__).
     let generic = ap_obj::classes::TypeObject::create(
         "Generic".to_string(),
         "Generic".to_string(),
@@ -3428,7 +3431,20 @@ fn typing_stub_module(interp: &crate::frame::Interpreter) -> Value {
         None,
     )
     .expect("Generic mro");
-    let _ = ns.set(s("Generic"), ap_obj::classes::make_class_value(generic));
+    let _ = generic
+        .dict
+        .set(Value::Str(PyString::new("__module__")), s("typing"));
+    let generic_v = ap_obj::classes::make_class_value(generic.clone());
+    // The alias repr face (park_generic_alias_repr) reads __module__ from
+    // the class VALUE attrs — mirror the dict row there.
+    if let Value::Obj(gvo) = &generic_v {
+        let _ = gvo
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(Value::Str(PyString::new("__module__")), s("typing"));
+    }
+    let _ = ns.set(s("Generic"), generic_v);
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)

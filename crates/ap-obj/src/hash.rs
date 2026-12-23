@@ -261,10 +261,31 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                 // hash(member) == hash(int value). The str probe above only
                 // served the StrEnum band; int-valued members fell through
                 // to the identity hash (hash(SIGTERM) != hash(15)).
+                // gh #569 family 7 correction: CPython 3.14 hashes a member
+                // by its MIXIN (__hash__ = int.__hash__ only when the MRO
+                // has an int base). A PLAIN Enum member (no int base) keeps
+                // object.__hash__ = IDENTITY even when _value_ is an int —
+                // hash(Plain.A) != hash(_value_) there. Gate the payload arm
+                // on the class MRO carrying an int base.
                 if let Some(crate::Value::Int(n)) =
                     attrs.get(&crate::Value::Str(crate::PyString::new("_value_")))
                 {
-                    return hash_int(&n.clone());
+                    let int_mixin = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| {
+                            t.mro
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .any(|m| m.name == "int")
+                        })
+                        .unwrap_or(false);
+                    if int_mixin {
+                        return hash_int(&n.clone());
+                    }
                 }
             }
             // gh #456: PEP 585 aliases hash structurally (CPython
