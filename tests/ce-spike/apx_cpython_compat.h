@@ -70,7 +70,7 @@ static PyObject *apx_from_spec_impl(const apx_Spec4 *s4, PyType_Slot *sl) {
            core_schema.ValidationInfo[Any] (functional_validators.py:637);
            typing.Generic.__class_getitem__ gives the PEP 585 alias face
            (gh #614 oracle-arm). */
-        PyObject *typing = PyImport_Import("typing");
+        PyObject *typing = PyImport_Import((const char *)"typing");
         if (typing) {
             PyObject *gen = PyObject_GetAttrString(typing, "Generic");
             Py_DECREF(typing);
