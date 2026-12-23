@@ -70,11 +70,15 @@ use ap_bytecode::code::CodeObject;
 use ap_bytecode::instr::{BinKind, CompareOp, Instr, UnaryKind};
 use ap_bytecode::pool::Const;
 use ap_ir::expr::{BinOp, CmpOp, UnaryOp};
+
+#[allow(unused_imports)]
+use ap_ir;
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter, Loc};
+use crate::interp::FnRegistry;
 use crate::ic::IcTable;
 use crate::iter::IterState;
 use crate::Flow;
@@ -92,6 +96,22 @@ struct Compiled {
     /// cache-insert; the dispatch loop indexes it directly — no per-step
     /// binary search).
     dense_lines: Arc<Vec<u32>>,
+    /// gh #578 (module lane ONLY): the tree statement slice + the
+    /// (instr_idx -> stmt idx) sites the ExecTree opcode dispatches through.
+    /// None for function bodies (call_body_bytecode never emits ExecTree).
+    module_tree: Option<Arc<ModuleTree>>,
+}
+
+/// gh #578: a module body's tree-walker escape hatches. The stmts Arc keeps
+/// the module IR alive as long as the compiled body lives in BC_CACHE (the
+/// cache key is the module frame pointer; the frame pins the run's IR for
+/// the process, so the slice never dangles).
+struct ModuleTree {
+    stmts: Vec<ap_ir::Stmt>,
+    /// instr_idx -> statement index (only ExecTree instructions appear).
+    sites: Vec<(u32, usize)>,
+    /// The registry the tree arms resolve through (exec_stmt's `reg`).
+    reg: Arc<FnRegistry>,
 }
 
 thread_local! {
@@ -447,6 +467,128 @@ pub fn call_body_bytecode(
     run_frame(interp, entry, frame, &c)
 }
 
+// ---------------------------------------------------------------------------
+// gh #578: the module-level compilation entry.
+// ---------------------------------------------------------------------------
+
+/// gh #578 kill-switch: APX_NO_MODULE_BC=1 disables the module bytecode
+/// path entirely — the module body tree-walks verbatim (byte-identical A/B
+/// for the gh #578 merge gate). Read once per process (the APX_NO_FUSED_
+/// FORLOOP OnceLock precedent — env reads are not free on the hot path and
+/// the knob is an A/B gate, not a runtime control).
+pub(crate) fn module_bc_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_NO_MODULE_BC")
+            .map(|v| v != "1")
+            .unwrap_or(true)
+    })
+}
+
+/// Route one module statement block through the BytecodeInterp.
+///
+/// gh #578: the bytecode/JIT lanes were reachable only from call_function,
+/// so module-level statements always tree-walked — the same dict.get body
+/// measured 4.1x slower at module level than inside a compiled function.
+/// This entry mirrors the function path's contract exactly:
+///
+/// Ok(None) = fallback (lowerer rejected / kill-switch engaged) — the
+/// caller runs the tree-walker's exec_block, byte-identical.
+/// Ok(Some(_)) = the block completed (Value::None; a module body never
+/// returns). Err(Flow::Raise(..)) = the block raised.
+///
+/// The compiled body runs against the MODULE frame itself (is_module=true),
+/// so StoreGlobal/LoadGlobal/lookup_name_pub — the opcodes a null-slot-table
+/// lowering emits — resolve through the same globals/builtins chain the
+/// tree-walker's store_name/lookup_name use for module scope. n_locals is
+/// 0 (module bodies have no compile-time locals), so run_frame's param
+/// prefill loop is empty by construction.
+pub fn call_module_body_bytecode(
+    interp: &Arc<Interpreter>,
+    frame: &Arc<Frame>,
+    stmts: &[ap_ir::Stmt],
+) -> Result<Option<Value>, Flow> {
+    debug_assert!(
+        frame.is_module,
+        "module bytecode entry needs a module frame"
+    );
+    if !module_bc_enabled() {
+        return Ok(None);
+    }
+    // Cache identity: the module FRAME pointer. A run's module frame is
+    // created once (exec_module); embedded re-execs mint fresh frames, each
+    // with their own compiled body (the statement block is per-run IR).
+    let key = Arc::as_ptr(frame) as usize;
+    let compiled = BC_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache
+            .entry(key)
+            .or_insert_with(|| match ap_bytecode::lower_module_body(stmts) {
+                Ok((code, tree_sites)) => {
+                    debug_assert!(
+                        code.validate().is_ok(),
+                        "module lowerer emitted an invalid CodeObject"
+                    );
+                    let dense = dense_lines_of(&code);
+                    BC_COMPILES.fetch_add(1, Ordering::Relaxed);
+                    Some(Arc::new(Compiled {
+                        code: Arc::new(code),
+                        dense_lines: Arc::new(dense),
+                        module_tree: Some(Arc::new(ModuleTree {
+                            stmts: stmts.to_vec(),
+                            sites: tree_sites,
+                            reg: crate::interp::current_registry_for(interp),
+                        })),
+                    }))
+                }
+                Err(_) => {
+                    BC_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            })
+            .clone()
+    });
+    let Some(c) = compiled else {
+        return Ok(None); // fallback table
+    };
+    // The dispatch loop consults entry only for traceback attribution
+    // (qualname) and file resolution; a module entry IS `<module>` with the
+    // run's script file. Build the synthetic entry mirroring exec_module's
+    // frame posture (plain-name scope root, module globals).
+    let entry = module_entry_for(interp, frame);
+    BC_EXECS.fetch_add(1, Ordering::Relaxed);
+    run_frame(interp, &entry, frame, &c)
+}
+
+/// The synthetic `<module>` FnEntry (gh #578): a zero-param, empty-body def
+/// carrying the module frame's identity for traceback attribution. The
+/// dispatch loop never executes entry.def.body — every statement rides the
+/// lowered CodeObject — and no registry row is created (the module body is
+/// not a callable Python object).
+fn module_entry_for(interp: &Arc<Interpreter>, frame: &Arc<Frame>) -> FnEntry {
+    let def = ap_ir::item::FnDef {
+        name: "<module>".to_string(),
+        params: Vec::new(),
+        return_ann: None,
+        decorators: Vec::new(),
+        body: ap_ir::item::FnBody { blocks: Vec::new() },
+        is_generator: false,
+        is_async: false,
+        ret_ty: ap_ir::types::TypeLattice::Unknown,
+        def_line: 1,
+    };
+    FnEntry {
+        def: Arc::new(def),
+        scope_path: String::new(),
+        qualname: "<module>".to_string(),
+        globals: frame.globals.clone(),
+        scope: None,
+        scope_table: frame.scope_table.get(),
+        declared_globals: crate::frame::empty_declared(),
+        declared_nonlocals: crate::frame::empty_declared(),
+    }
+}
+
 /// Lower + prepare once per function. None = tree-walker fallback.
 fn compile_for(entry: &FnEntry) -> Option<Arc<Compiled>> {
     if entry.def.is_generator {
@@ -473,6 +615,7 @@ fn compile_for(entry: &FnEntry) -> Option<Arc<Compiled>> {
     Some(Arc::new(Compiled {
         code: Arc::new(code),
         dense_lines: Arc::new(dense),
+        module_tree: None,
     }))
 }
 
@@ -1608,7 +1751,20 @@ fn run_frame(
                     .get(idx as usize)
                     .map(|n| n.as_str())
                     .unwrap_or("<name>");
-                if let Some(site) = ic_site_of(code, pc) {
+                // gh #578: the module lane's loop-carried stores (every
+                // module-level `for k in keys:` body rebinds k/v/h in
+                // GLOBALS) bump the globals epoch every iteration, so a
+                // module-frame IC row can never survive a loop pass — the
+                // cache is fill-only overhead there (measured: +80ns/iter
+                // of fill cost with ghit=0). Function bodies keep the IC:
+                // their globals are call-stable. A module body takes the
+                // same lookup_name_pub chain the tree-walker walks (one
+                // contains_str probe less than the IC fill path).
+                if frame.is_module {
+                    let v = hop!(crate::interp::lookup_name_pub(interp, frame, name));
+                    stack.push(v);
+                    pc += 1;
+                } else if let Some(site) = ic_site_of(code, pc) {
                     let g_epoch = frame.globals.mutation_epoch();
                     let b_epoch = interp.builtins.mutation_epoch();
                     let g_ptr = crate::ic::gc_ptr(&frame.globals);
@@ -1663,16 +1819,17 @@ fn run_frame(
             }
             Instr::StoreGlobal(idx) => {
                 // Module-namespace store. Unreachable for bytecode-routed
-                // function bodies (every assigned name gets a slot; `global`
-                // declarations are lowerer-rejected) — defensive arm writes
-                // the frame's globals dict directly.
-                let name = code
-                    .names
-                    .get(idx as usize)
-                    .map(|n| n.clone())
-                    .unwrap_or_else(|| "<name>".to_string());
+                // FUNCTION bodies (every assigned name gets a slot; `global`
+                // declarations are lowerer-rejected) — but it IS the hot
+                // path for gh #578's module lane (every module-level `x = v`
+                // is a globals binding). gh #366 discipline: borrow the
+                // name (no per-dispatch String clone — the store is
+                // statement-atomic and frame.store_global takes &str).
+                let Some(name) = code.names.get(idx as usize) else {
+                    break Err((cur_line, raise_flow("SystemError", "StoreGlobal name OOB")));
+                };
                 let v = pop!();
-                frame.store_global(&name, v);
+                frame.store_global(name, v);
                 pc += 1;
             }
 
@@ -1833,6 +1990,22 @@ fn run_frame(
                 }
                 let b = pop!();
                 let a = pop!();
+                // c028 (gh #578 gate finding): __eq__/__ne__ return the
+                // SLOT'S RAW VALUE (the tree Expr::Compare arm pushes
+                // user_compare_value's result unboxed — `1 == REq()` is
+                // "reflected-eq", not True). compare_values_pub boolifies
+                // via is_truthy, so Eq/NotEq route through the SAME
+                // raw-value walk the tree uses; ordering ops keep the
+                // bool contract (their slots are bool by definition).
+                if matches!(op_ir, CmpOp::Eq | CmpOp::NotEq) {
+                    if let Some(rv) =
+                        crate::interp::user_compare_value_pub(interp, op_ir, &a, &b)
+                    {
+                        stack.push(rv?);
+                        pc += 1;
+                        continue;
+                    }
+                }
                 let r = hop!(crate::interp::compare_values_pub(interp, &a, op_ir, &b));
                 stack.push(Value::Bool(r));
                 pc += 1;
@@ -3218,6 +3391,71 @@ fn run_frame(
                 break Err((cur_line, Flow::Raise(exc)));
             }
 
+            // ---- gh #578 module-lane tree escape ----------------------------
+            Instr::ExecTree(stmt_i) => {
+                // Statement-granularity fallback: hand the exact IR
+                // statement to the tree-walker's exec_stmt (the reference
+                // implementation). Only the module lane emits this; the
+                // tree slice rides Compiled.module_tree. Borrow, NEVER
+                // clone: a per-dispatch clone frees its Box at arm end and
+                // the next def's clone can land on the recycled address —
+                // the nested-def dedupe key (scope_path, frame.def_line,
+                // AST addr, frame_id) then collides across distinct defs
+                // (the g-gets-h's-fn_id probe). Same discipline as the
+                // tree walk, which execs the registry-owned node by ref.
+                sync_frame_line(frame, cur_line);
+                let (tree_ref, reg) = {
+                    let Some(tree) = c.module_tree.as_ref() else {
+                        break Err((
+                            cur_line,
+                            raise_flow("SystemError", "ExecTree outside a module bytecode frame"),
+                        ));
+                    };
+                    let Some(s) = tree.stmts.get(stmt_i as usize) else {
+                        break Err((cur_line, raise_flow("SystemError", "ExecTree stmt OOB")));
+                    };
+                    (s, tree.reg.clone())
+                };
+                let r = crate::interp::exec_stmt_public(interp, frame, tree_ref, &reg);
+                match r {
+                    Ok(crate::interp::StmtOutPub::Next) => {}
+                    Ok(crate::interp::StmtOutPub::Unwind(f)) => {
+                        // Break/Continue/Return cannot occur at module top
+                        // level (the tree path's module frame arm swallows
+                        // them); route through the exception table like any
+                        // in-flight unwind so a try INSIDE a compiled
+                        // module statement's enclosing structure stays
+                        // consistent... there is none at top level: treat
+                        // as the tree path does.
+                        break Err((cur_line, f));
+                    }
+                    // `yield` in a module body is a generator job the
+                    // tree-walker handles via the sink protocol; relay
+                    // identically (defensive — module-statement yield is
+                    // a SyntaxError upstream).
+                    Err(Flow::YieldBack(v)) => crate::interp::gen_sink_push_pub(interp, v),
+                    Err(f) => {
+                        // Route a raise through THIS frame's exception
+                        // table (hop! discipline — a lowered try wrapping
+                        // the statement catches here).
+                        if let Flow::Raise(ref exc) = f {
+                            if let Some(entry) = code.excs.find_handler(pc as u32) {
+                                if unwind_site_line == 0 {
+                                    unwind_site_line = cur_line;
+                                }
+                                stack.truncate(entry.stack_depth as usize);
+                                exc_enter(interp, frame, exc.clone(), tb_base);
+                                pc = entry.handler as usize;
+                                pc += 1;
+                                continue 'dispatch;
+                            }
+                        }
+                        break Err((cur_line, f));
+                    }
+                }
+                pc += 1;
+            }
+
             // ---- fallback marker (entry filters it; never dispatched) ----
             Instr::FallbackToTreeWalk => {
                 break Err((
@@ -3241,6 +3479,22 @@ fn run_frame(
     // interpreter-wide deque carried only <module>). Stamp HERE where
     // cur_line is exact; the bc flag tells the shared exit to skip its own
     // insert for THIS frame (no double-count).
+    //
+    // gh #578 MODULE-FRAME EXCEPTION: the module frame's `<module>` entry
+    // is owned by exec_module's Err arm (its exact line/file discipline —
+    // frame.last_line + script_path, dedupe-free prepend). run_frame's
+    // generic stamp would prepend a SECOND `<module>` entry (the
+    // probe_tb duplicate head). Skip the whole stamp block for module
+    // frames — sync line/slots only, then propagate raw; exec_module
+    // stamps exactly as it always did.
+    if frame.is_module {
+        if let Err((line_at_fail, _)) = &mut outcome {
+            sync_frame_line(frame, *line_at_fail);
+            sync_slots_into_frame(frame, entry, code, &locals);
+            let (_l, f) = outcome.err().expect("checked Err above");
+            return Err(f);
+        }
+    }
     if let Err((line_at_fail, Flow::Raise(ref mut exc))) = &mut outcome {
         BC_EXIT_TB_STAMPED.with(|s| s.set(true));
         // gh #441 (band, b9-bc): the propagate-out frame entry line:

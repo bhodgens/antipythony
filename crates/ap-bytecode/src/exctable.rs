@@ -72,6 +72,13 @@ impl ExcTable {
         &mut self.entries
     }
 
+    /// gh #578 (module-lane per-statement fallback): drop every entry past
+    /// `mark` (a rolled-back partial try emission). Entries append in
+    /// statement order, so the tail is contiguous.
+    pub fn truncate(&mut self, mark: usize) {
+        self.entries.truncate(mark);
+    }
+
     /// Sort by (start ASC, depth DESC) — find_handler's scan order.
     pub fn sort(&mut self) {
         self.entries.sort_by(|a, b| {

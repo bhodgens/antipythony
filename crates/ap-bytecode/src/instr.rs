@@ -285,6 +285,20 @@ pub enum Instr {
     LoadFastConstBinOp { slot: u16, b: u32, op: BinKind },
     /// `locals[a] op locals[b]` (LoadFast,LoadFast,BinOp 0.42M).
     LoadFast2BinOp { a: u16, b: u16, op: BinKind },
+    /// gh #578 (module lane ONLY): execute the module statement at tree
+    /// index `idx` through the tree-walker's exec_stmt — the reference
+    /// implementation itself. The module lowerer emits this for any
+    /// top-level statement its start set does not cover (imports, def/class
+    /// binders, del, with, ...), at STATEMENT granularity: the statement
+    /// fails cleanly before any partial emission (top level has no
+    /// enclosing loop/try to corrupt — loop_stack empty, exc table empty),
+    /// so interleaving ExecTree statements with compiled statements is
+    /// semantically the verbatim tree walk of the whole block. The
+    /// statement's IR rides the entry (call_module_body_bytecode keeps the
+    /// stmt slice alive for the dispatch; the dispatch loop pulls
+    /// stmts[idx] through the entry pointer). Function bodies NEVER emit
+    /// this (call_body_bytecode's contract is whole-body fallback).
+    ExecTree(u32),
 }
 
 impl Instr {
@@ -382,13 +396,14 @@ impl Instr {
             Self::LoadConst2BinOp { .. } => 40,
             Self::LoadFastConstBinOp { .. } => 41,
             Self::LoadFast2BinOp { .. } => 42,
+            Self::ExecTree(_) => 43,
         }
     }
 }
 
 /// One name per opcode, discriminant order (kept in sync with
 /// `Instr::opcode_index`; `decode::disassemble` and tests rely on it).
-pub const OPCODE_NAMES: [&str; 43] = [
+pub const OPCODE_NAMES: [&str; 44] = [
     "LoadConst",
     "LoadFast",
     "LoadGlobal",
@@ -432,4 +447,5 @@ pub const OPCODE_NAMES: [&str; 43] = [
     "LoadConst2BinOp",
     "LoadFastConstBinOp",
     "LoadFast2BinOp",
+    "ExecTree",
 ];

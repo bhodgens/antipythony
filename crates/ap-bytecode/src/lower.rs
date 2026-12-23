@@ -53,6 +53,95 @@ pub fn lower_fn(fn_def: &FnDef) -> LowerOutcome {
     }
 }
 
+/// gh #578 module-level bytecode entry: lower a module's statement block the
+/// way function bodies lower (same emission, same peephole, same tables) with
+/// an EMPTY slot table — module-level code has no compile-time locals (every
+/// assignment IS a global binding), so every assigned name stays
+/// lowerer-rejected at slot_of and rides StoreGlobal; every read rides
+/// LoadGlobal through the interpreter's full lookup chain. Both opcodes
+/// already carry the exact module-scope semantics the tree-walker produces
+/// (store_name's `frame.is_module => store_global` arm; lookup_name's
+/// globals→builtins chain), so a lowered module body is byte-identical to the
+/// tree walk of the same block.
+///
+/// STATEMENT granularity: a top-level statement the start set does not cover
+/// (import, def/class binder, del, with, ...) emits `Instr::ExecTree(stmt_i)`
+/// — the dispatcher hands that exact IR statement to the tree-walker's
+/// exec_stmt, the reference implementation. Top level has no enclosing
+/// loop/try state to corrupt (loop_stack empty, exc table empty, operand
+/// stack empty at every statement boundary), so a failed statement is a
+/// clean per-statement fallback: the mixed stream executes exactly what the
+/// verbatim tree walk executes, with the hot statements (the module driver
+/// loops) riding the compiled lane. Returns the CodeObject plus the
+/// stmt-index map (instr_idx -> tree statement index) the dispatch consults.
+pub fn lower_module_body(stmts: &[Stmt]) -> Result<(CodeObject, Vec<(u32, usize)>), Unsupported> {
+    let mut lw = Lowerer::new();
+    // Emission. Line 1 head (the <module> prologue line; a Stmt::Line marker
+    // heads every real statement, so cur_line tracks the source exactly).
+    lw.cur_line = 1;
+    lw.lines.record(0, 1);
+    let mut tree_sites: Vec<(u32, usize)> = Vec::new();
+    for (i, s) in stmts.iter().enumerate() {
+        let start = lw.instrs.len() as u32;
+        // Rollback marks (recorded BEFORE emission): every appended tail is
+        // contiguous, so a failed statement truncates back to these marks.
+        let exc_mark = lw.excs.len();
+        let line_mark = lw.lines.len();
+        match lw.lower_stmt(s) {
+            Ok(()) => {}
+            Err(u) => {
+                // Per-statement fallback. Clean rollback: discard any
+                // partial emission for THIS statement. A top-level try
+                // fails INSIDE lower_try's emission (its begin_range arcs
+                // are already in the exc table) — the exc mark above
+                // restores the table; loop/try frames cannot be open at
+                // top level (assert), and the operand stack is empty at
+                // every statement boundary.
+                debug_assert!(
+                    lw.loop_stack.is_empty() && lw.try_depth == 0,
+                    "partial statement emission with open control frames"
+                );
+                debug_assert!(lw.operand_depth == 0, "partial emission left operands");
+                lw.instrs.truncate(start as usize);
+                lw.excs.truncate(exc_mark);
+                // Rewind the line/site tables the partial emission
+                // appended to (both keyed by instr_idx — drop the tails).
+                lw.sites.retain_before(start);
+                lw.lines.retain_before(line_mark as u32);
+                // The tree arm re-syncs cur_line from the IR (exec_stmt
+                // touch_line + the dispatch loop's sync on ExecTree), so a
+                // stale cur_line is inert.
+                lw.emit_at_line(Instr::ExecTree(i as u32), lw.cur_line);
+                tree_sites.push((lw.cur_instr_idx(), i));
+            }
+        }
+    }
+    // Implicit `return None` on fall-off-the-end (S-02-11, same as fn bodies).
+    lw.emit(Instr::ReturnNone);
+    lw.peephole_fuse_binop_triples();
+    // ExecTree operands are statement indices, NOT instruction indices —
+    // the peephole remap above only rewrites jump targets and never
+    // touches ExecTree payloads (verify: ExecTree is not a jump).
+    Ok((
+        CodeObject {
+            name: "<module>".to_string(),
+            def_line: 1,
+            n_locals: lw.n_locals + lw.hidden_slots as usize,
+            local_names: lw.local_names_sorted(),
+            instrs: lw.instrs,
+            consts: lw.consts,
+            names: lw.names,
+            lines: lw.lines,
+            sites: lw.sites,
+            excs: {
+                lw.excs.sort();
+                lw.excs
+            },
+        },
+        tree_sites,
+    ))
+}
+
 /// Convenience: true iff `f` fully lowered.
 pub fn lowers_cleanly(f: &FnDef) -> bool {
     matches!(lower_fn(f), LowerOutcome::Code(_))

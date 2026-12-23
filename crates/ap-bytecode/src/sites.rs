@@ -115,6 +115,17 @@ impl SiteTable {
         }
     }
 
+    /// gh #578 (module-lane per-statement fallback): drop every site whose
+    /// instruction sits at or after `from` (a rolled-back partial emission).
+    /// Site ids are positional: keep the head, truncate the tail, and shrink
+    /// the dense map to match.
+    pub fn retain_before(&mut self, from: u32) {
+        let cut = self.sites.partition_point(|s| s.instr_idx < from);
+        self.sites.truncate(cut);
+        self.slots.truncate(cut);
+        self.by_instr.truncate(from as usize);
+    }
+
     pub fn slot(&self, id: u32) -> Option<CacheSlot> {
         self.slots.get(id as usize).copied()
     }

@@ -1463,7 +1463,28 @@ fn exec_module(
     // thread-local — it must be set BEFORE the module body runs, not only
     // for the atexit drain.
     builtins_modules::set_current_interp(interp);
-    let outcome = exec_block(interp, &frame, &stmts, &reg);
+    // gh #578 module-level bytecode entry: route the module statement block
+    // through the same lowering + dispatch lane function bodies use. The
+    // Ok(None)-means-fallback contract mirrors call_function's bytecode arm
+    // exactly: a lowerer rejection (imports, defs/classes under the
+    // module-granularity rule, etc.) or the APX_NO_MODULE_BC=1 kill switch
+    // runs the tree-walker verbatim — byte-identical. The def/class
+    // pre-binding pass above already ran regardless: it only pre-allocates
+    // defining-frame cell storage (no observable binding), and
+    // Stmt::LocalDef/LocalClass shapes are lowerer-rejected here, so a
+    // bytecode-dispatched module body never contained one.
+    let outcome = match crate::bytecode_interp::call_module_body_bytecode(interp, &frame, &stmts) {
+        // Dispatched and completed: the Value::None "return" is the
+        // implicit ReturnNone (a module body has no return statement).
+        Ok(Some(_)) => Ok(()),
+        // Ok(None) = lowerer fallback / kill-switch — the tree-walker
+        // rides, byte-identical (call_function's Ok(None) arm).
+        Ok(None) => exec_block(interp, &frame, &stmts, &reg),
+        // Break/Continue/Return are impossible at module top level;
+        // the tree path's Err(_) => Ok(()) arm swallows them.
+        Err(Flow::Raise(exc)) => Err(Flow::Raise(exc)),
+        Err(_) => Ok(()),
+    };
     // s016: retire the module's python frame (mirror of the push above).
     interp
         .py_frames
@@ -1615,6 +1636,39 @@ fn gen_sink_push(interp: &Arc<Interpreter>, v: Value) {
 enum StmtOut {
     Next,
     Unwind(Flow),
+}
+
+// ---------------------------------------------------------------------------
+// gh #578 public shims: the module bytecode lane's ExecTree opcode executes
+// single module statements through the tree-walker's exec_stmt (the
+// reference implementation). exec_stmt/StmtOut/gen_sink_push are private;
+// these narrow wrappers expose exactly what the dispatch arm needs.
+// ---------------------------------------------------------------------------
+
+/// Tree-arm outcome mirror for bytecode_interp's ExecTree dispatch.
+pub enum StmtOutPub {
+    Next,
+    Unwind(Flow),
+}
+
+/// One statement through the tree-walker (gh #578 ExecTree arm). Byte-for-
+/// byte the exec_stmt every module statement rides today — same safepoint
+/// poll, same touch_line, same arms.
+pub fn exec_stmt_public(
+    interp: &Arc<Interpreter>,
+    frame: &Arc<Frame>,
+    s: &Stmt,
+    reg: &Arc<FnRegistry>,
+) -> Result<StmtOutPub, Flow> {
+    exec_stmt(interp, frame, s, reg).map(|out| match out {
+        StmtOut::Next => StmtOutPub::Next,
+        StmtOut::Unwind(f) => StmtOutPub::Unwind(f),
+    })
+}
+
+/// The generator-sink push (gh #578 ExecTree arm, defensive yield relay).
+pub fn gen_sink_push_pub(interp: &Arc<Interpreter>, v: Value) {
+    gen_sink_push(interp, v)
 }
 
 /// v0 line tracking: the IR is span-free (vendor-clean ap-ir), so the
@@ -17267,6 +17321,13 @@ pub(crate) fn call_function(
 }
 
 fn current_registry(interp: &Arc<Interpreter>) -> Arc<FnRegistry> {
+    current_registry_for(interp)
+}
+
+/// Interp-keyed registry fetch (gh #578: the module bytecode lane's
+/// ModuleTree pins the registry its ExecTree tree-arms resolve through —
+/// distinct from the thread-local `current_registry_pub`).
+pub fn current_registry_for(interp: &Arc<Interpreter>) -> Arc<FnRegistry> {
     interp
         .registry
         .lock()
@@ -24284,6 +24345,19 @@ fn user_next(interp: &Arc<Interpreter>, v: &Value) -> EResult {
 
 /// Raw-value user __eq__/__ne__ dispatch (c028: the slot's return value IS
 /// the comparison result, truthiness applied by the caller).
+/// Public form of user_compare_value (gh #578: the bytecode lane's
+/// Compare opcode must push __eq__/__ne__'s RAW slot value — c028's
+/// `1 == REq()` is "reflected-eq", not True — the same walk the tree's
+/// Expr::Compare arm runs).
+pub fn user_compare_value_pub(
+    interp: &Arc<Interpreter>,
+    op: CmpOp,
+    a: &Value,
+    b: &Value,
+) -> Option<EResult> {
+    user_compare_value(interp, op, a, b)
+}
+
 fn user_compare_value(
     interp: &Arc<Interpreter>,
     op: CmpOp,

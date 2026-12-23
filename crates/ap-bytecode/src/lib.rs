@@ -44,6 +44,6 @@ pub use code::CodeObject;
 pub use decode::disassemble;
 pub use instr::{CompareOp, Instr, UnaryKind, OPCODE_NAMES};
 pub use linetable::LineTable;
-pub use lower::{lower_fn, lower_module_fn, Unsupported};
+pub use lower::{lower_fn, lower_module_body, lower_module_fn, Unsupported};
 pub use pool::ConstPool;
 pub use sites::{SiteKind, SiteTable};

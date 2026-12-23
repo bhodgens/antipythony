@@ -91,6 +91,14 @@ impl LineTable {
         }
         t
     }
+
+    /// gh #578 (module-lane per-statement fallback): drop every entry at or
+    /// after `from` (a rolled-back partial emission). Monotonic order means
+    /// the tail is contiguous — a single truncate.
+    pub fn retain_before(&mut self, from: u32) {
+        let cut = self.entries.partition_point(|e| e.instr_idx < from);
+        self.entries.truncate(cut);
+    }
 }
 
 #[cfg(test)]
