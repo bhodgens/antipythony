@@ -914,7 +914,7 @@ fn comp_targets_shadow_enclosing_locals() {
 fn opcode_names_table_in_sync_leaf_fpcalls() {
     // StoreAttr + CallFunctionKw ride the same table discipline.
     let names: Vec<&str> = OPCODE_NAMES.to_vec();
-    assert_eq!(names.len(), 43);
+    assert_eq!(names.len(), 44);
     assert_eq!(names[32], "StoreAttr");
     assert_eq!(names[33], "CallFunctionKw");
     let sa = Instr::StoreAttr { idx: 0 };
@@ -1103,6 +1103,7 @@ fn opcode_names_table_in_sync() {
             b: 1,
             op: BinKind::Add,
         },
+        Instr::ExecTree(0),
     ];
     assert_eq!(samples.len(), OPCODE_NAMES.len());
     let mut seen = std::collections::HashSet::new();
@@ -1111,7 +1112,7 @@ fn opcode_names_table_in_sync() {
         assert!(!name.is_empty());
         assert!(seen.insert(name), "duplicate opcode name {name}");
     }
-    assert_eq!(all.len(), 43);
+    assert_eq!(all.len(), 44);
 }
 
 #[test]
@@ -1760,6 +1761,7 @@ fn fused_opcodes_carry_no_site_and_are_not_jumps() {
             b: 1,
             op: BinKind::Add,
         },
+        Instr::ExecTree(0),
     ];
     for op in ops {
         assert_eq!(op.site_id(), None);
