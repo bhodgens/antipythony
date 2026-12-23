@@ -2557,6 +2557,51 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                 None,
             )
             .map_err(|_| raise("TypeError", "cannot synthesize builtin base class"))?;
+            // gh #598/#599 (str/Enum shared wall): IDENTITY PRESERVATION for
+            // interned builtin-base Types. The synthesized payload must not
+            // present a DIFFERENT class value than the interned Type PyObject
+            // the program holds: `class B(str, Enum)` answers
+            // `B.__bases__[0]` through class_value_for(base payload) — a
+            // fresh make_class_value here minted a NEW UserClass, so
+            // `B.__bases__[0] is str` was False (CPython: True) and
+            // enum._find_new_ resolved _new_member_ to the CALLABLE
+            // builtins.str instead of the str.__new__ call shape, dying at
+            // member creation with "decoding to str: need a bytes-like
+            // object". Wire the payload's class_value slot to the matched
+            // Type PyObject (install-if-none: make_class_value adopts an
+            // existing value) — __bases__/__mro__ faces then carry the SAME
+            // object the name `str` binds. Covers every builtin base the W110
+            // name table names (int/str/float/bytes/tuple/list/dict/set/
+            // frozenset/bool/complex/range/slice/bytearray); non-builtin
+            // synthesized bases (threading.Thread, io stubs) keep the legacy
+            // fresh-value face (no program-visible name binds them).
+            if matches!(
+                o.name.as_str(),
+                "int"
+                    | "str"
+                    | "float"
+                    | "bytes"
+                    | "tuple"
+                    | "list"
+                    | "dict"
+                    | "set"
+                    | "frozenset"
+                    | "bool"
+                    | "complex"
+                    | "range"
+                    | "slice"
+                    | "bytearray"
+            ) {
+                let existing = t
+                    .class_value
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if existing.is_none() {
+                    *(t.class_value.write().unwrap_or_else(|p| p.into_inner())) =
+                        Some(Value::Obj(o.clone()));
+                }
+            }
             // Class-1b (gh #327): the _collections_abc-backed stub Types
             // (os.PathLike, io.IOBase family, collections.ChainMap family,
             // ...) carry the ABCMeta flavor — the synthesized payload must
@@ -4840,6 +4885,78 @@ pub fn attr_get_opt(
                 Ok(t) => t,
                 Err(_) => return Ok(None),
             };
+            // gh #598/#599 (str/Enum shared wall): for interned BUILTIN type
+            // names the throwaway payload's faces must present the interned
+            // Type PyObject as the class value — __mro__/__bases__ elements
+            // answer through class_value_for(payload), and enum.py
+            // _find_data_type_ (vendored, W110 band) adds the MRO element to
+            // data_types verbatim. Without the wiring, _member_type_ was a
+            // fresh `<class '__main__.str'>` UserClass and every
+            // `member_type is str` identity check inside enum.py went False
+            // (CPython: True) — the downstream _find_new_ substitution then
+            // called the builtins.str callable face and member creation died
+            // at the 2-arg decode TypeError. Install-if-none (make_class_value
+            // adopts an existing value), same discipline as the base_type_ref
+            // arm above.
+            if matches!(
+                o.name.as_str(),
+                "int"
+                    | "str"
+                    | "float"
+                    | "bytes"
+                    | "tuple"
+                    | "list"
+                    | "dict"
+                    | "set"
+                    | "frozenset"
+                    | "bool"
+                    | "complex"
+                    | "range"
+                    | "slice"
+                    | "bytearray"
+            ) {
+                let existing = t
+                    .class_value
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if existing.is_none() {
+                    *(t.class_value.write().unwrap_or_else(|p| p.into_inner())) =
+                        Some(Value::Obj(o.clone()));
+                }
+            }
+            // gh #598/#599 second half: `getattr(<interned builtin Type>,
+            // '__new__')` must answer the TYPE'S slot face, not the
+            // object.__new__ virtual marker. enum._find_new_ probes
+            // `getattr(member_type, '__new__')`; answering __object_new2__
+            // made its W110 band substitute the builtins CALLABLE
+            // (`builtins.str`) as _new_member_, so member creation ran
+            // str(cls, 'a') — the 2-arg decode face — and died. Answer the
+            // per-type ctor marker (the W113 container-marker twin: tuple
+            // already answers __tuple__new__); the interp dispatch arm mints
+            // the derived wrapper instance exactly like the tuple face.
+            if name == "__new__"
+                && matches!(
+                    o.name.as_str(),
+                    "int"
+                        | "str"
+                        | "float"
+                        | "bytes"
+                        | "dict"
+                        | "set"
+                        | "frozenset"
+                        | "bool"
+                        | "complex"
+                        | "range"
+                        | "bytearray"
+                )
+            {
+                let f = ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("{}.__new__", o.name),
+                );
+                return Ok(Some(Value::Obj(f)));
+            }
             let cls_v = ap_obj::classes::make_class_value(t.clone());
             match class_attr_get(interp, &cls_v, &t, name) {
                 Ok(v) => Ok(Some(v)),

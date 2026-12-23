@@ -12284,6 +12284,116 @@ fn call_value_inner_impl(
                     // `tuple.__new__(cls, args)`): tuple/list/set-derived
                     // __new__ allocates a DERIVED instance of the RECEIVING
                     // class (args[0]) with the payload built from the rest.
+                    // gh #598/#599 (str/Enum shared wall): the interned
+                    // builtin-type __new__ markers (classes.rs interned-Type
+                    // attr arm) — enum._find_new_ resolves _new_member_ to
+                    // this face when member_type is a builtin data type
+                    // (CPython: str.__new__ etc). Allocate the DERIVED
+                    // instance of the receiving class (args[0]) with the
+                    // payload parked per base family: str-face enums carry
+                    // __ap_str__ (the gh #260 shape), bytes-family carries
+                    // __ap_bytes__, int-face carries __ap_int__, dict/set
+                    // carry the container payload.
+                    if matches!(
+                        o.name.as_str(),
+                        "str.__new__"
+                            | "int.__new__"
+                            | "float.__new__"
+                            | "bytes.__new__"
+                            | "dict.__new__"
+                            | "set.__new__"
+                            | "frozenset.__new__"
+                            | "bool.__new__"
+                            | "complex.__new__"
+                            | "range.__new__"
+                            | "bytearray.__new__"
+                    ) {
+                        let cls = args.first().cloned().unwrap_or(Value::None);
+                        let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
+                        if let Value::Obj(co) = &cls {
+                            let t_upgrade = co
+                                .type_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .and_then(|w| w.upgrade());
+                            let cref = match t_upgrade {
+                                Some(t) => Some(t),
+                                None => co
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone(),
+                            };
+                            if let Some(t) = cref {
+                                let io = ap_obj::PyObject::new(
+                                    ap_obj::ObjKind::UserInstance,
+                                    t.name.clone(),
+                                );
+                                *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(std::sync::Arc::downgrade(&t));
+                                *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(t.clone());
+                                let base = o.name.strip_suffix(".__new__").unwrap_or("");
+                                match base {
+                                    "str" | "bytearray" => {
+                                        if let Some(Value::Str(sv)) = rest.first() {
+                                            let _ = io
+                                                .attrs
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .set(
+                                                    Value::Str(PyString::new("__ap_str__")),
+                                                    Value::Str(sv.clone()),
+                                                );
+                                        }
+                                    }
+                                    "bytes" => {
+                                        if let Some(v) = rest.first() {
+                                            let _ = io
+                                                .attrs
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .set(
+                                                    Value::Str(PyString::new("__ap_bytes__")),
+                                                    v.clone(),
+                                                );
+                                        }
+                                    }
+                                    "int" | "float" | "bool" | "complex" | "range" => {
+                                        if let Some(v) = rest.first() {
+                                            let _ = io
+                                                .attrs
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .set(
+                                                    Value::Str(PyString::new("__ap_int__")),
+                                                    v.clone(),
+                                                );
+                                        }
+                                    }
+                                    _ => {
+                                        // dict/set/frozenset: park the container payload.
+                                        if let Some(v) = rest.first() {
+                                            let _ = io
+                                                .attrs
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .set(
+                                                    Value::Str(PyString::new(
+                                                        "__ap_tuple_payload__",
+                                                    )),
+                                                    v.clone(),
+                                                );
+                                        }
+                                    }
+                                }
+                                return Ok(Value::Obj(io));
+                            }
+                        }
+                        // Not a derived class receiver: fall through to the
+                        // plain builtin ctor (str('a') etc).
+                    }
                     if matches!(o.name.as_str(), "__tuple__new__" | "__list__new__") {
                         let cls = args.first().cloned().unwrap_or(Value::None);
                         let rest: Vec<Value> = args.iter().skip(1).cloned().collect();

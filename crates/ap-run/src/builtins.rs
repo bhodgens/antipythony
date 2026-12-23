@@ -352,9 +352,65 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
             // gh #537: str-model instances (a __ap_str__ payload) str() as
             // the payload text — CPython str.__str__ is the text itself
             // (print(S('xyz')) renders xyz).
-            if o.kind == ap_obj::ObjKind::UserInstance {
+            // gh #598/#599 ENUM-MEMBER exception: a str-mixin Enum member
+            // (carries _name_) strs through its CLASS __str__ (Enum.__str__ —
+            // B.__str__ == Enum.__str__ after the vendored
+            // EnumType.__new__ repr band), i.e. 'B.A', NOT the payload text.
+            // The gh #260 __new__ route now parks __ap_str__ on every member,
+            // so the payload face must yield to the enum-member face here.
+            let is_enum_member_instance = o.kind == ap_obj::ObjKind::UserInstance
+                && o.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("_name_")))
+                    .is_some();
+            if o.kind == ap_obj::ObjKind::UserInstance && !is_enum_member_instance {
                 if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
                     return Ok(p.as_str_opt().unwrap_or_default().to_string());
+                }
+            }
+            // gh #598/#599: the enum-member face ANSWERS here — the class
+            // __str__ (Enum.__str__, parked on B by the vendored repr band)
+            // renders 'B.A'. Dispatch the Function with the pending-super
+            // stage (same W113 discipline as the marker band above).
+            if is_enum_member_instance {
+                if let Some(interp) = crate::builtins_modules::current_interp() {
+                    if let Some((f, owner)) = crate::classes::special_lookup(&interp, v, "__str__")
+                    {
+                        if matches!(&f, Value::Obj(fo)
+                            if fo.kind == ap_obj::ObjKind::Function)
+                        {
+                            interp.set_pending_super(((owner.clone(), v.clone(), false)));
+                            let r = crate::interp::call_value_pub(
+                                &interp,
+                                &f,
+                                std::slice::from_ref(v),
+                                &[],
+                            )
+                            .map_err(|flow| match flow {
+                                crate::Flow::Raise(e) => ap_obj::exc::PyException::new(
+                                    Box::leak(e.class.clone().into_boxed_str()),
+                                    e.args
+                                        .first()
+                                        .map(|a| crate::builtins::py_str_of(a).unwrap_or_default())
+                                        .unwrap_or_default(),
+                                ),
+                                _ => ap_obj::exc::PyException::new("SystemError", ""),
+                            })?;
+                            return match r {
+                                Value::Str(sv) => {
+                                    Ok(sv.as_str_opt().unwrap_or_default().to_string())
+                                }
+                                other => Err(ap_obj::exc::PyException::new(
+                                    "TypeError",
+                                    format!(
+                                        "__str__ returned non-string (type {})",
+                                        other.type_name()
+                                    ),
+                                )),
+                            };
+                        }
+                    }
                 }
             }
             // gh #537: bytes/bytearray-model instances (a __ap_bytes__
