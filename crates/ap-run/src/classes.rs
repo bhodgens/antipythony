@@ -5387,11 +5387,31 @@ fn instance_attr(
     // the DESCRIPTOR'S message survives any generic miss rewrite
     // (3.14 oracle P1/P5/probe6 rows).
     let mut descr_miss: Option<String> = None;
-    if let Some((entry, _owner)) = t.lookup_with_owner(name) {
+    if let Some((entry, def_owner)) = t.lookup_with_owner(name) {
         if is_data_descriptor(interp, &entry)
             && !(t.is_slot(name) && entry_is_member_descriptor(&Some(entry.clone())))
         {
             crate::interp::desc_raise_clear(name);
+            // gh #618 (W2): stage the zero-arg super() context for a
+            // property getter body — CPython's getter frame carries the
+            // __class__ cell (defining class), and super() inside B.x's
+            // getter died with "super(): no arguments" because the raw
+            // descr_get -> call_value route staged nothing. Same shape as
+            // the user_repr / bound-method staging.
+            if let Value::Obj(d) = &entry {
+                if matches!(
+                    d.descr_kind
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_deref(),
+                    Some("property") | Some("tuplegetter")
+                ) && matches!(
+                    &*d.self_value.lock().unwrap_or_else(|p| p.into_inner()),
+                    Some(Value::Obj(fo)) if fo.kind == ap_obj::ObjKind::Function
+                ) {
+                    interp.set_pending_super((def_owner.clone(), obj.clone(), false));
+                }
+            }
             let r = descr_get(interp, &entry, obj, &class_value_for(t));
             match r {
                 Ok(v) => return Ok(v),

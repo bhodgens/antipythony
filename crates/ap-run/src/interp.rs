@@ -27264,6 +27264,47 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     }
                                     _ => {}
                                 }
+                                // gh #618 (W2): a property found through
+                                // super() must fire its fget (CPython:
+                                // super().x runs the data-descriptor
+                                // __get__ against the subject). The fall-
+                                // through returned the raw descriptor and
+                                // super().x + "!" died with "unsupported
+                                // operand for +: 'property'". Stage the
+                                // zero-arg super() ctx for the getter body
+                                // (defining class = the MRO class holding
+                                // the entry, receiver = the super subject)
+                                // so a nested getter super() resolves.
+                                if eo
+                                    .descr_kind
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .as_deref()
+                                    == Some("property")
+                                {
+                                    let fget = eo
+                                        .self_value
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone()
+                                        .unwrap_or(Value::None);
+                                    if matches!(&fget, Value::Obj(fo)
+                                        if fo.kind == ap_obj::ObjKind::Function)
+                                    {
+                                        interp.set_pending_super((
+                                            cls.clone(),
+                                            subject.clone(),
+                                            false,
+                                        ));
+                                    }
+                                    return crate::classes::descr_get(
+                                        interp,
+                                        &entry,
+                                        &subject,
+                                        &crate::classes::class_value_for_public(cls),
+                                    )
+                                    .map(Some);
+                                }
                             }
                         }
                         // gh #497: a seeded Thread-base surface marker
@@ -28338,11 +28379,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // cached_property — a plain user class carrying
                             // __get__, NOT ObjKind::Descriptor).
                             if m.kind == ap_obj::ObjKind::Descriptor {
+                                // gh #618 (W2): descr_get stages the zero-arg
+                                // super() ctx from the DEFINING class — pass
+                                // owner_t's class value (the lookup_with_owner
+                                // defining entry), not the subject class t.
                                 return crate::classes::descr_get(
                                     interp,
                                     &cv,
                                     obj,
-                                    &crate::classes::class_value_for_public(&t),
+                                    &crate::classes::class_value_for_public(&owner_t),
                                 )
                                 .map(Some);
                             }

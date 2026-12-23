@@ -12301,6 +12301,30 @@ fn builtin_type_new(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
             }
         }
     }
+    // gh #618 (W3): a generic-alias base resolves to its ORIGIN TypeRef
+    // (base_type_ref's _GenericAlias arm), so
+    // ABCMeta.__new__(mcls, "C", (Generic[KT], MutableMapping[KT, VT])) —
+    // whose vendored _GenericAlias.__mro_entries__ already swapped the
+    // alias bases for (Iterable/MutableMapping, Generic) — can hand the
+    // 3-arg type() route bases where the ORIGIN appears twice through two
+    // DIFFERENT alias values (`Generic[KT]` keeps its Opaque wrapper and
+    // resolves to the same Generic payload the entries appended). The C3
+    // merge sees Generic on both sides and fails with an MRO error, which
+    // blocked urllib3's `class RecentlyUsedContainer(Generic[KT, VT],
+    // MutableMapping[KT, VT])` import. CPython never hits this: its
+    // Generic[KT] alias carries a real __mro_entries__ that strips the
+    // duplicate before type() runs. Dedupe by pointer identity (first
+    // occurrence wins — CPython's update_bases keeps base order).
+    {
+        let mut deduped: Vec<std::sync::Arc<crate::classes::TypeRef>> =
+            Vec::with_capacity(base_types.len());
+        for t in base_types {
+            if !deduped.iter().any(|d| std::sync::Arc::ptr_eq(d, &t)) {
+                deduped.push(t);
+            }
+        }
+        base_types = deduped;
+    }
     if base_types.is_empty() {
         base_types.push(object_class(&interp));
     }
