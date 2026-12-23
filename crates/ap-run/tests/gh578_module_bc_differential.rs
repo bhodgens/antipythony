@@ -31,7 +31,11 @@ fn run_reference(py: &str, src: &str, dir: &std::path::Path) -> (Vec<u8>, Vec<u8
     (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
 }
 
-fn run_aprun(src: &str, dir: &std::path::Path, extra_env: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>, i32) {
+fn run_aprun(
+    src: &str,
+    dir: &std::path::Path,
+    extra_env: &[(&str, &str)],
+) -> (Vec<u8>, Vec<u8>, i32) {
     let path = dir.join("case.py");
     std::fs::write(&path, src).expect("write probe case");
     let out = Command::new(common::probe_bin_path())
@@ -51,10 +55,7 @@ fn assert_module_differential(name: &str, src: &str) {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let (ref_out, ref_err, ref_rc) = run_reference(py, src, &dir);
     // Default (module bytecode lane ON) and kill-switch (tree fallback).
-    for env in [
-        Vec::<(&str, &str)>::new(),
-        vec![("APX_NO_MODULE_BC", "1")],
-    ] {
+    for env in [Vec::<(&str, &str)>::new(), vec![("APX_NO_MODULE_BC", "1")]] {
         let (out, err, rc) = run_aprun(src, &dir, &env);
         assert_eq!(
             String::from_utf8_lossy(&out),
@@ -196,10 +197,7 @@ fn gh578_module_raise_traceback_differential() {
     let dir = std::env::temp_dir().join(format!("ap_gh578_raise_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let (ref_out, ref_err, ref_rc) = run_reference(py, RAISE_PROBE, &dir);
-    for env in [
-        Vec::<(&str, &str)>::new(),
-        vec![("APX_NO_MODULE_BC", "1")],
-    ] {
+    for env in [Vec::<(&str, &str)>::new(), vec![("APX_NO_MODULE_BC", "1")]] {
         let (out, err, rc) = run_aprun(RAISE_PROBE, &dir, &env);
         assert_eq!(out, ref_out, "[raise {:?}] stdout diverges", env);
         // Traceback text: frame names + linenos must agree.

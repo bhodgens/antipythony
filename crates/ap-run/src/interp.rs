@@ -24877,13 +24877,14 @@ fn user_compare_value(
     // "absent" - real object.__ne__ delegates to __eq__ and negates, so a
     // class with only __eq__ (mock._Call) must derive != from __eq__.
     // Treat the virtual marker as None for the derivation gate.
-    let is_virtual_ne = |sl: &Option<(Value, std::sync::Arc<ap_obj::classes::TypeObject>)>| -> bool {
-        sl.as_ref().is_some_and(|(f, _)| {
-            matches!(&f, Value::Obj(po)
+    let is_virtual_ne =
+        |sl: &Option<(Value, std::sync::Arc<ap_obj::classes::TypeObject>)>| -> bool {
+            sl.as_ref().is_some_and(|(f, _)| {
+                matches!(&f, Value::Obj(po)
                 if po.kind == ap_obj::ObjKind::BuiltinFn
                     && po.name.starts_with("__object_virtual___ne_"))
-        })
-    };
+            })
+        };
     let negate = slot == "__ne__"
         && (a_slot.is_none() || is_virtual_ne(&a_slot))
         && (b_slot.is_none() || is_virtual_ne(&b_slot));

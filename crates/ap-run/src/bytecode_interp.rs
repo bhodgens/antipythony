@@ -78,8 +78,8 @@ use ap_obj::value::{PyList, PyString, Tuple, Value};
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter, Loc};
-use crate::interp::FnRegistry;
 use crate::ic::IcTable;
+use crate::interp::FnRegistry;
 use crate::iter::IterState;
 use crate::Flow;
 
@@ -1998,9 +1998,7 @@ fn run_frame(
                 // raw-value walk the tree uses; ordering ops keep the
                 // bool contract (their slots are bool by definition).
                 if matches!(op_ir, CmpOp::Eq | CmpOp::NotEq) {
-                    if let Some(rv) =
-                        crate::interp::user_compare_value_pub(interp, op_ir, &a, &b)
-                    {
+                    if let Some(rv) = crate::interp::user_compare_value_pub(interp, op_ir, &a, &b) {
                         stack.push(rv?);
                         pc += 1;
                         continue;
