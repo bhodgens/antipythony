@@ -7628,6 +7628,13 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                 }
                 return Ok(false);
             }
+            // gh #617 sibling sweep: set-derived instances contain through
+            // their __ap_set__ backing (CPython: set.__contains__ hash probe).
+            if crate::classes::is_set_derived_instance(b) {
+                if let Some(s) = crate::classes::set_backing(b) {
+                    return Ok(s.contains(a).unwrap_or(false));
+                }
+            }
             if crate::classes::is_list_derived_instance(b) {
                 let l = crate::classes::list_backing_or_new(b);
                 let items: Vec<Value> = l.items().to_vec();
@@ -19309,7 +19316,32 @@ fn assign_comp_target(frame: &Arc<Frame>, target: &Expr, v: Value) -> Result<(),
             let items = match &v {
                 Value::Tuple(t) => t.0.clone(),
                 Value::List(l) => l.items().to_vec(),
-                _ => return Err(raise("TypeError", "cannot unpack non-iterable object")),
+                // gh #617: container-derived instances unpack through their
+                // backing builtin (same face as Target::Tuple/unpack_into);
+                // other iterables drain via the iterator protocol with
+                // CPython's typed message. The old shape rejected EVERYTHING
+                // that was not a literal Tuple/List ("cannot unpack
+                // non-iterable object" — the rich genexpr wall).
+                other => {
+                    if crate::classes::is_tuple_derived_instance(other) {
+                        crate::classes::tuple_backing_or_new(other).0.to_vec()
+                    } else if crate::classes::is_list_derived_instance(other) {
+                        crate::classes::list_backing_or_new(other).items().to_vec()
+                    } else {
+                        match crate::interp::iterable_of_public(other) {
+                            Ok(it) => crate::iter::collect_result(&it)?,
+                            Err(_) => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "cannot unpack non-iterable {} object",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
             };
             if items.len() != parts.len() {
                 return Err(raise(
@@ -21075,6 +21107,13 @@ fn user_len(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<i64>, Flow> {
     // subclasses dict) size via their __ap_dict__ backing store.
     if let Some(d) = crate::classes::dict_backing(v) {
         return Ok(Some(d.len() as i64));
+    }
+    // gh #617 sibling sweep: set/frozenset-derived instances size via their
+    // __ap_set__ backing (CPython: the subclass instance IS a set).
+    if crate::classes::is_set_derived_instance(v) {
+        if let Some(s) = crate::classes::set_backing(v) {
+            return Ok(Some(s.len() as i64));
+        }
     }
     match crate::classes::special_lookup(interp, v, "__len__") {
         Some((f, _)) => {
@@ -22955,6 +22994,79 @@ fn default_instance_repr(v: &Value) -> String {
     if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
         return ap_obj::str_repr::str_repr(p.as_bytes());
     }
+    // gh #615/#617: container-derived instances repr through their backing
+    // builtin. CPython tp_repr semantics: tuple/list/dict render the PLAIN
+    // contents form (`(1, 2)` / `[1, 2]` / `{'a': 1}`); set renders the
+    // SUBCLASS-NAME form (`S({1, 2})`) — set.__repr__ spells the type name
+    // for non-exact types, the others do not.
+    if let Some(items) = crate::classes::container_derived_repr_items(v) {
+        match crate::classes::container_derived_kind(v) {
+            "tuple" => {
+                let mut out = String::from("(");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&ap_obj::ops::repr(item).unwrap_or_default());
+                }
+                if items.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+                return out;
+            }
+            "list" => {
+                let mut out = String::from("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&ap_obj::ops::repr(item).unwrap_or_default());
+                }
+                out.push(']');
+                return out;
+            }
+            "dict" => {
+                let mut out = String::from("{");
+                let mut first = true;
+                for (k, val) in crate::classes::dict_backing(v)
+                    .map(|d| d.items())
+                    .unwrap_or_default()
+                {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    out.push_str(&ap_obj::ops::repr(&k).unwrap_or_default());
+                    out.push_str(": ");
+                    out.push_str(&ap_obj::ops::repr(&val).unwrap_or_default());
+                }
+                out.push('}');
+                return out;
+            }
+            "set" => {
+                // CPython set.__repr__ spells the type's BARE name for
+                // non-exact types (repr(S([1,2])) == 'S({1, 2})' — no
+                // module qualifier).
+                let name = match v {
+                    Value::Obj(o) => o.name.clone(),
+                    _ => "set".to_string(),
+                };
+                let mut elems: Vec<String> = Vec::new();
+                if let Some(s) = crate::classes::set_backing(v) {
+                    for e in s.iter() {
+                        elems.push(ap_obj::ops::repr(&e).unwrap_or_default());
+                    }
+                }
+                elems.sort();
+                if elems.is_empty() {
+                    return format!("{}()", name);
+                }
+                return format!("{}({{{}}})", name, elems.join(", "));
+            }
+            _ => {}
+        }
+    }
     match v {
         Value::Obj(o) => format!(
             "<{} object at 0x{:x}>",
@@ -23982,6 +24094,14 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
         let t = crate::classes::tuple_backing_or_new(v);
         let items: Vec<Value> = t.0.to_vec();
         return Ok(PyIterator::new(IterState::Seq(items, 0)));
+    }
+    // gh #617 sibling sweep: set-derived instances iterate their __ap_set__
+    // backing (CPython: set.__iter__ over the live set).
+    if crate::classes::is_set_derived_instance(v) {
+        if let Some(s) = crate::classes::set_backing(v) {
+            let items: Vec<Value> = s.iter().collect();
+            return Ok(PyIterator::new(IterState::Seq(items, 0)));
+        }
     }
     if let Some((f, _)) = crate::classes::special_lookup(interp, v, "__iter__") {
         let r = call_value(
@@ -27152,6 +27272,27 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 );
                                 return Ok(Some(Value::Obj(m)));
                             }
+                            // gh #617: the tuple/list twin of the str/bytes
+                            // arm above. A tuple/list-subclass __new__ chain
+                            // ends at the synthesized container base; the
+                            // base carries NO dict __new__, so the scan used
+                            // to fall through to object.__new__ which parks
+                            // no tuple payload — the instance came back with
+                            // an EMPTY backing (unpack -> "expected 3, got
+                            // 0"; repr -> the object-default form, gh #615's
+                            // face). CPython: tuple.__new__(cls, (a,b,c))
+                            // returns an instance of cls carrying the items.
+                            // The __tuple__new__/__list__new__ dispatch arm
+                            // (BuiltinFn dispatch) builds the payload and
+                            // parks __ap_tuple__/__ap_list__ +
+                            // __ap_tuple_payload__ on the instance.
+                            if name == "__new__" && matches!(cls.name.as_str(), "tuple" | "list") {
+                                let m = ap_obj::PyObject::new(
+                                    ap_obj::ObjKind::BuiltinFn,
+                                    format!("__{}__new__", cls.name),
+                                );
+                                return Ok(Some(Value::Obj(m)));
+                            }
                             if cls.name == "object" && name == "__new__" {
                                 let f = ap_obj::PyObject::new(
                                     ap_obj::ObjKind::BuiltinFn,
@@ -27332,6 +27473,23 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // Virtual object.__new__ (c003 super().__new__(cls)).
                     let subject_is_class =
                         matches!(&subject, Value::Obj(so) if so.kind == ap_obj::ObjKind::UserClass);
+                    // gh #617: tuple/list twin of the metaclass-scan
+                    // str/bytes arm — the SUBJECT-MRO scan reaches the
+                    // synthesized tuple/list base (NO dict __new__) before
+                    // object; without this the chain fell through to
+                    // object.__new__ and the payload arg was dropped
+                    // (empty backing: unpack "expected 3, got 0", repr
+                    // object-default form = gh #615's face).
+                    if name == "__new__"
+                        && subject_is_class
+                        && matches!(cls.name.as_str(), "tuple" | "list")
+                    {
+                        let m = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            format!("__{}__new__", cls.name),
+                        );
+                        return Ok(Some(Value::Obj(m)));
+                    }
                     if cls.name == "object" && name == "__new__" && subject_is_class {
                         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new__");
                         *f.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =

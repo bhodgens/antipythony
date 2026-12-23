@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 pub use ap_obj::classes::TypeRef;
 use ap_obj::classes::{DescrKind, TypeFlags, TypeObject};
-use ap_obj::dict::PyDict;
+use ap_obj::dict::{PyDict, PySet};
 use ap_obj::int::Gc;
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
@@ -9277,6 +9277,18 @@ pub fn instantiate(
                             .unwrap_or_else(|p| p.into_inner())
                             .set(Value::Str(PyString::new("__ap_dict__")), v.clone());
                     }
+                    // gh #617 sibling sweep: set/frozenset-derived instances
+                    // park their backing under __ap_set__ so the len/contains/
+                    // iter/repr faces resolve (CPython: the subclass instance
+                    // IS a set; the old shape parked NOTHING and `len(S([1,2]))`
+                    // died "object of type 'S' has no len()").
+                    if matches!(builtin.as_str(), "set" | "frozenset") {
+                        let _ = io
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(Value::Str(PyString::new("__ap_set__")), v.clone());
+                    }
                     // W111: int-derived instances park the numeric payload
                     // under __ap_int__ — hash(member) == hash(value)
                     // (IntEnum members key dicts by numeric value).
@@ -10014,6 +10026,126 @@ pub fn tuple_backing_or_new(v: &Value) -> Gc<Tuple> {
     Gc::new(Tuple(Vec::new()))
 }
 
+/// gh #617: the backing set of a set/frozenset-derived instance (None when
+/// the instance carries no parked set payload). Stored under
+/// attrs["__ap_set__"] by the W110 synthesized-base ctor.
+pub fn set_backing(v: &Value) -> Option<Gc<PySet>> {
+    match v {
+        Value::Set(s) => Some(s.clone()),
+        Value::Obj(o) => o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Value::Str(PyString::new("__ap_set__")))
+            .and_then(|s| match s {
+                Value::Set(s) => Some(s.clone()),
+                Value::Frozen(s) => Some(s.clone()),
+                _ => None,
+            }),
+        _ => None,
+    }
+}
+
+/// Is `v` a UserInstance whose class MRO carries a synthesized `set` (or
+/// `frozenset`) base?
+pub fn is_set_derived_instance(v: &Value) -> bool {
+    match v {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => o
+            .type_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|t| {
+                t.mro
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == "set" || m.name == "frozenset")
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// gh #615/#617: does this container-derived instance carry a backing whose
+/// repr face should render through the builtin form? Returns Some(items)
+/// when the default `<T object at 0x...>` form must be replaced.
+pub fn container_derived_repr_items(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            let t = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())?;
+            let mro = t.mro.lock().unwrap();
+            let base = mro.iter().find_map(|m| {
+                const NAMES: &[&str] = &["tuple", "list", "dict", "set", "frozenset"];
+                NAMES.iter().find(|n| m.name == **n).map(|n| n.to_string())
+            });
+            drop(mro);
+            let base = base?;
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            match base.as_str() {
+                "tuple" => attrs
+                    .get(&Value::Str(PyString::new("__ap_tuple__")))
+                    .and_then(|b| match b {
+                        Value::Tuple(t) => Some(t.0.to_vec()),
+                        _ => None,
+                    }),
+                "list" => attrs
+                    .get(&Value::Str(PyString::new("__ap_list__")))
+                    .and_then(|b| match b {
+                        Value::List(l) => Some(l.items().to_vec()),
+                        _ => None,
+                    }),
+                "dict" => {
+                    // Presence marker: the renderer reads live pairs via
+                    // dict_backing().
+                    attrs
+                        .get(&Value::Str(PyString::new("__ap_dict__")))
+                        .map(|_| Vec::new())
+                }
+                "set" | "frozenset" => attrs
+                    .get(&Value::Str(PyString::new("__ap_set__")))
+                    .map(|_| Vec::new()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// gh #615/#617 companion to container_derived_repr_items: which builtin
+/// form the repr renders ("tuple" | "list" | "dict" | "set").
+pub fn container_derived_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            let t = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade());
+            if let Some(t) = t {
+                let mro = t.mro.lock().unwrap();
+                for m in mro.iter() {
+                    match m.name.as_str() {
+                        "tuple" => return "tuple",
+                        "list" => return "list",
+                        "dict" => return "dict",
+                        "set" | "frozenset" => return "set",
+                        _ => {}
+                    }
+                }
+            }
+            "object"
+        }
+        _ => "object",
+    }
+}
 /// The backing list of a list-derived instance, creating it (empty) on first
 /// use. Stored under attrs["__ap_list__"].
 pub fn list_backing_or_new(v: &Value) -> Gc<PyList> {
