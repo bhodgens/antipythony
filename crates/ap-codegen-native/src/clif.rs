@@ -415,9 +415,7 @@ fn jit_compile_module(
         // match the inner CodegenError so the fallback report names the
         // offending construct (fail-closed reporting, never silent).
         let detail = match &e {
-            cranelift_module::ModuleError::Compilation(c) => {
-                format!("{c:?}")
-            }
+            cranelift_module::ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
         return Err(CodegenError::Verify(format!("define_function: {detail}")));
@@ -567,7 +565,7 @@ pub fn emit_cfg_into_object<M: Module>(
     }
     if let Err(e) = module.define_function(func_id, &mut ctx) {
         let detail = match &e {
-            ModuleError::Compilation(c) => format!("{c:?}"),
+            ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
         return Err(CodegenError::Verify(format!("define_function: {detail}")));
@@ -605,8 +603,40 @@ pub fn slot_plan_len(func: &Func) -> usize {
     SlotPlan::assign(func).len()
 }
 
+/// gh #620: surface EVERY verifier error entry with its location — never a
+/// truncated one-liner. `CodegenError::Verifier`'s Display is literally
+/// "Verifier errors" (no entries); the raw Debug dump is complete but
+/// unreadable. This formats each `VerifierError` on its own line
+/// (`at <location>: <message>  [<context>]`) so the fail-closed build
+/// report names every offending instruction and the exact arity/shape
+/// mismatch the verifier rejected.
+fn format_codegen_error(err: &cranelift::codegen::CodegenError) -> String {
+    use std::fmt::Write as _;
+    match err {
+        cranelift::codegen::CodegenError::Verifier(list) => {
+            if list.0.is_empty() {
+                return "verifier rejected the function (no entries)".to_string();
+            }
+            let mut out = String::from("verifier rejected the function (all entries):\n");
+            for e in &list.0 {
+                let _ = writeln!(
+                    out,
+                    "  at {}: {}{}",
+                    e.location,
+                    e.message,
+                    match &e.context {
+                        Some(c) => format!("  [{c}]"),
+                        None => String::new(),
+                    }
+                );
+            }
+            out
+        }
+        other => format!("{other:?}"),
+    }
+}
+
 fn helper_sig(isa: &dyn TargetIsa, name: &'static str) -> cranelift::codegen::ir::Signature {
-    use cranelift::codegen::ir::{AbiParam, Signature};
     // 02.05c: the pure typed-arithmetic helpers take NO ctx (they operate
     // on raw i64s only) — `apjit_h_mul_smi(a, b) -> i64`.
     let mut params = if ctx_less(name) {
@@ -695,8 +725,14 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_unaryop" => &[0, 0, 0],
         "apjit_h_truthy" | "apjit_h_load_local" | "apjit_h_store_local" => &[0, 0],
         "apjit_h_load_global" => &[0, 0, 0],
-        // gh #359: global-declared store (ctx, name, v).
-        "apjit_h_store_global" => &[0, 0, 0],
+        // gh #359: global-declared store — writes the globals dict at the
+        // store point (tree store_name chain). gh #620: TWO extras (name,
+        // v_slot) matching the helper's real ABI `h_store_global(ctx,
+        // name_idx, v)` — the stale THREE-extras entry declared ctx+3 and
+        // every lowered body containing a global-declared store failed
+        // Cranelift verify ("mismatched argument count... got 3, expected
+        // 4"), fail-closed at `antipythony build` (p06/p08/p10 probes).
+        "apjit_h_store_global" => &[0, 0],
         "apjit_h_load_attr" => &[0, 0, 0, 0],
         "apjit_h_store_attr" => &[0, 0, 0],
         "apjit_h_print" | "apjit_h_push_exc" | "apjit_h_pop_exc" | "apjit_h_return" => &[0],
@@ -1161,7 +1197,7 @@ pub fn compile_baseline_with_osr(func: &Func, fn_key: u64) -> Result<JitFunc, Co
     let site_count = site_count.expect("emit_cfg always runs");
     if let Err(e) = module.define_function(func_id, &mut ctx) {
         let detail = match &e {
-            cranelift_module::ModuleError::Compilation(c) => format!("{c:?}"),
+            cranelift_module::ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
         return Err(CodegenError::Verify(format!("define_function: {detail}")));
@@ -2326,7 +2362,7 @@ fn emit_typed_fastpath(
     }
     if let Err(e) = module.define_function(func_id, &mut ctx) {
         let detail = match &e {
-            cranelift_module::ModuleError::Compilation(c) => format!("{c:?}"),
+            cranelift_module::ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
         return Err(CodegenError::Verify(format!("define fast: {detail}")));
@@ -4240,7 +4276,7 @@ pub fn compile_osr_entry_typed(
     }
     if let Err(e) = module.define_function(func_id, &mut ctx) {
         let detail = match &e {
-            cranelift_module::ModuleError::Compilation(c) => format!("{c:?}"),
+            cranelift_module::ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
         return Err(CodegenError::Verify(format!("define osr_typed: {detail}")));
@@ -5195,7 +5231,7 @@ pub fn compile_osr_entry(
     }
     if let Err(e) = module.define_function(func_id, &mut ctx) {
         let detail = match &e {
-            cranelift_module::ModuleError::Compilation(c) => format!("{c:?}"),
+            cranelift_module::ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
         return Err(CodegenError::Verify(format!("define osr: {detail}")));
