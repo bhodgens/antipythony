@@ -278,10 +278,13 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
             Some(_status) => break None,
             None => {
                 if std::time::Instant::now() >= deadline {
+                    // gh #591 diagnostic: capture the wedged child's state BEFORE the kill so the
+                    // CI log tells us spin-vs-block without a gdb attach on the runner.
+                    let diag = wedged_child_diag(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break Some(format!(
-                        "deadline: exceeded {timeout_secs}s (hang or pathological growth)"
+                        "deadline: exceeded {timeout_secs}s (hang or pathological growth){diag}"
                     ));
                 }
                 if rss_cap_bytes > 0 {
@@ -602,4 +605,38 @@ fn footprint_bytes_of(pid: u32) -> Option<u64> {
         }
     }
     None
+}
+
+/// gh #591: best-effort diagnostic for a fence-timed-out child. Linux reads
+/// /proc/<pid>/stat (utime/stime jiffies -> spin vs block) and /proc/<pid>/wchan
+/// (the kernel wait channel for a blocked task). Darwin: nothing reliable without
+/// an entitlement, so we report "no proc diagnostics". Always returns a string.
+fn wedged_child_diag(pid: u32) -> String {
+    let stat = format!("/proc/{pid}/stat");
+    let wchan = format!("/proc/{pid}/wchan");
+    let mut out = String::from(" [");
+    if let Ok(s) = std::fs::read_to_string(&stat) {
+        // fields 14/15 (1-indexed) are utime/stime after the comm field's parens
+        if let Some(rest) = s.split_once(')') {
+            let fields: Vec<&str> = rest.1.split_whitespace().collect();
+            // after ')' the next field is state (field 3); utime is field 14 ->
+            // index 11 in this slice; stime index 12.
+            if fields.len() > 12 {
+                let utime: u64 = fields[11].parse().unwrap_or(0);
+                let stime: u64 = fields[12].parse().unwrap_or(0);
+                out.push_str(&format!(" utime={utime} stime={stime} jiffies"));
+            }
+        }
+    }
+    if let Ok(w) = std::fs::read_to_string(&wchan) {
+        let w = w.trim();
+        if !w.is_empty() {
+            out.push_str(&format!(" wchan={w}"));
+        }
+    }
+    if out == " [" {
+        return String::new();
+    }
+    out.push(']');
+    out
 }
