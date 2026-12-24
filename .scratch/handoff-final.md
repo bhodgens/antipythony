@@ -164,3 +164,20 @@ Artifacts: /Volumes/tmp/bench_report_run_jit.json (64 rows),
 /Volumes/tmp/aot_bench_report.json (44 AOT rows), /Volumes/tmp/aotbins/ (built probes).
 AOT coverage gap: p06_str/p08_sort/p10_json fail codegen verifier - filing as the
 AOT-coverage follow-up (issue needed).
+
+
+## WAVE-4 CLOSEOUT (2026-12-24)
+- #620 (5229b6df): AOT coverage 9/9 primitive families - the codegen-verify failures
+  were an arity-table bug (apjit_h_store_global declared ctx+3, ABI ctx+2); verifier
+  errors now surface per-entry. Bench artifacts + AOT-coverage hole discovered and
+  closed same-day.
+- #569 remainders (b56dc77b): enum member-vs-int face (int-mixin gated payload arms;
+  plain Enum identity-correct, IntEnum unchanged - b211a273 mock guard untouched) +
+  d[E()]=1 caret anchor (membership/subscript bands before call-anchor fallback).
+- #591/#613/#617 landed by the sibling session in parallel (363d5fdb lineage).
+- Bench vs CPython tabled (JIT 44/20 PASS/FAIL vs same-host 3.14.7; AOT 9/9 coverage;
+  dict family remains the structural gap - see #579b proposal and Stage-D D2).
+FINAL BOARD: 11 open - 614 (sibling, landing), 598-600 (T3-T5, sibling active),
+601-605 (T6-T10 ladder, owner go/no-go pending: rec T6+T7 yes, T8-T10 defer),
+581/20 (bookkeeping). Owner decisions D2 (#579b JIT dict fast path - rec yes)
+and D3 (Stage-D D2 - rec defer) pending.
