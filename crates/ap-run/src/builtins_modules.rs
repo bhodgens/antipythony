@@ -1290,17 +1290,19 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // gh #483 (T4 S5): the native array module face (anyio/_backends/
         // _asyncio.py imports it at module scope; S-05-19 cext family).
         ("array", crate::array::build_array),
-        // gh #495 (T4 S5): native fcntl band. The anyio BlockingPortal
-        // (start_blocking_portal) runs an asyncio loop in a worker thread;
-        // the loop's self-pipe wakeup rides socketpair()'s _nb() ->
-        // fcntl(F_SETFL, O_NONBLOCK). The inert vendored shim returned 0
-        // without setting the flag, so _read_from_self's drain recv(4096)
-        // blocked the loop thread forever after the FIRST wakeup byte
-        // (S5 hang, .scratch/aw/p_t25-27). Real fcntl(2)/flock(2)/lockf(2)
-        // over libc; the shim file remains the fallback on platforms
-        // outside the pinned table (values are darwin sys/fcntl.h,
-        // byte-verified vs CPython 3.14.7 on this host).
-        #[cfg(target_os = "macos")]
+        // gh #495/#591 (T4 S5): the native fcntl band, darwin AND linux.
+        // The anyio BlockingPortal (start_blocking_portal) runs an asyncio
+        // loop in a worker thread; the loop's self-pipe wakeup rides
+        // socketpair()'s _nb() -> fcntl(F_SETFL, O_NONBLOCK). The inert
+        // vendored shim returned 0 without setting the flag, so
+        // _read_from_self's drain recv(4096) blocked the loop thread
+        // forever after the FIRST wakeup byte (S5 hang, .scratch/aw/
+        // p_t25-27; gh #591 showed the same wedge shape on linux via the
+        // interpreter futex park). Real fcntl(2)/flock(2)/lockf(2) over
+        // libc; the shim file remains the fallback on platforms outside
+        // this table. The constant table inside build_fcntl is split
+        // per-platform — the linux F_* values differ from darwin's.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         ("fcntl", build_fcntl),
         // gh #483 (T4 S5): the native array module face (anyio/_backends/
         // _asyncio.py imports it at module scope; S-05-19 cext family).
@@ -25855,40 +25857,84 @@ fn fcntl_fd_arg(v: &Value) -> Result<i32, Flow> {
 
 fn build_fcntl(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("fcntl");
-    // darwin sys/fcntl.h + sys/lock.h constants (oracle dir(fcntl) band,
-    // values byte-verified 2026-12-18 vs CPython 3.14.7 on this host).
+    // gh #591: the constant table is split per-platform. The truly shared
+    // core (F_DUPFD/F_GETFD/F_SETFD/F_GETFL/F_SETFL, FD_CLOEXEC, the LOCK_*
+    // family) carries identical values on darwin and linux — verified
+    // against the libc crate (unix/mod.rs, bsd/mod.rs, linux_like/mod.rs).
+    // Everything else is emitted from libc:: constants so each target gets
+    // its OWN header values (they DIVERGE: e.g. F_GETLK is 7 on darwin but
+    // 5 on linux; F_DUPFD_CLOEXEC 67 vs 1030; F_RDLCK 1 vs 0; F_OFD_* 92/
+    // 90/91 on darwin vs 36/37/38 on linux; F_GETLEASE 107/106 vs 1025/
+    // 1024). Oracle dir(fcntl) band (the CPython face) is identical shape
+    // on both platforms: 35 names, no O_* flags.
     for (k, v) in [
-        ("F_DUPFD", 0i64),
-        ("F_GETFD", 1),
-        ("F_SETFD", 2),
-        ("F_GETFL", 3),
-        ("F_SETFL", 4),
-        ("F_GETOWN", 5),
-        ("F_SETOWN", 6),
-        ("F_GETLK", 7),
-        ("F_SETLK", 8),
-        ("F_SETLKW", 9),
-        ("FASYNC", 64),
-        ("F_FULLFSYNC", 51),
-        ("F_GETPATH", 50),
-        ("F_NOCACHE", 48),
-        ("F_RDAHEAD", 45),
-        ("F_DUPFD_CLOEXEC", 67),
-        ("F_OFD_GETLK", 92),
-        ("F_OFD_SETLK", 90),
-        ("F_OFD_SETLKW", 91),
-        ("F_GETLEASE", 107),
-        ("F_SETLEASE", 106),
-        ("F_GETNOSIGPIPE", 74),
-        ("F_SETNOSIGPIPE", 73),
-        ("FD_CLOEXEC", 1),
-        ("F_RDLCK", 1),
-        ("F_WRLCK", 3),
-        ("F_UNLCK", 2),
-        ("LOCK_SH", 1),
-        ("LOCK_EX", 2),
-        ("LOCK_UN", 8),
-        ("LOCK_NB", 4),
+        // shared core (byte-identical on darwin + linux):
+        ("F_DUPFD", libc::F_DUPFD as i64),
+        ("F_GETFD", libc::F_GETFD as i64),
+        ("F_SETFD", libc::F_SETFD as i64),
+        ("F_GETFL", libc::F_GETFL as i64),
+        ("F_SETFL", libc::F_SETFL as i64),
+        ("FD_CLOEXEC", libc::FD_CLOEXEC as i64),
+        ("LOCK_SH", libc::LOCK_SH as i64),
+        ("LOCK_EX", libc::LOCK_EX as i64),
+        ("LOCK_UN", libc::LOCK_UN as i64),
+        ("LOCK_NB", libc::LOCK_NB as i64),
+        // platform-split values (libc resolves per-target):
+        ("F_GETOWN", libc::F_GETOWN as i64),
+        ("F_SETOWN", libc::F_SETOWN as i64),
+        ("F_GETLK", libc::F_GETLK as i64),
+        ("F_SETLK", libc::F_SETLK as i64),
+        ("F_SETLKW", libc::F_SETLKW as i64),
+        ("F_RDLCK", libc::F_RDLCK as i64),
+        ("F_WRLCK", libc::F_WRLCK as i64),
+        ("F_UNLCK", libc::F_UNLCK as i64),
+        ("F_DUPFD_CLOEXEC", libc::F_DUPFD_CLOEXEC as i64),
+        ("F_OFD_GETLK", libc::F_OFD_GETLK as i64),
+        ("F_OFD_SETLK", libc::F_OFD_SETLK as i64),
+        ("F_OFD_SETLKW", libc::F_OFD_SETLKW as i64),
+    ] {
+        ns_const(&ns, k, i(v));
+    }
+    // F_GETLEASE/F_SETLEASE: libc exports them for linux_like (1025/1024)
+    // but NOT for apple — darwin sys/fcntl.h carries 107/106 (the old
+    // byte-verified literals). cfg-split, no shared row possible.
+    #[cfg(target_os = "macos")]
+    {
+        ns_const(&ns, "F_GETLEASE", i(107));
+        ns_const(&ns, "F_SETLEASE", i(106));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ns_const(&ns, "F_GETLEASE", i(libc::F_GETLEASE as i64));
+        ns_const(&ns, "F_SETLEASE", i(libc::F_SETLEASE as i64));
+    }
+    // darwin-only headers (no linux analog in this face): the old literal
+    // band leaked darwin values on every platform — now cfg-gated.
+    #[cfg(target_os = "macos")]
+    for (k, v) in [
+        ("F_FULLFSYNC", libc::F_FULLFSYNC as i64),
+        ("F_GETPATH", libc::F_GETPATH as i64),
+        ("F_NOCACHE", libc::F_NOCACHE as i64),
+        ("F_RDAHEAD", libc::F_RDAHEAD as i64),
+        // F_GETNOSIGPIPE/F_SETNOSIGPIPE: not in libc (any version); darwin
+        // sys/fcntl.h values 74/73 (byte-verified vs CPython 3.14.7).
+        ("F_GETNOSIGPIPE", 74i64),
+        ("F_SETNOSIGPIPE", 73i64),
+        // FASYNC: libc does not export it for apple; darwin sys/fcntl.h
+        // value 64 (byte-verified vs CPython 3.14.7, 2026-12-18).
+        ("FASYNC", 64i64),
+    ] {
+        ns_const(&ns, k, i(v));
+    }
+    // linux-only faces CPython-linux exports that darwin does not.
+    // FASYNC: libc only carries it for linux-gnu b64 (loongarch64) — emit
+    // the kernel value (asm-generic/fcntl.h: 0o20000 = 8192) as a literal.
+    #[cfg(target_os = "linux")]
+    for (k, v) in [
+        ("F_NOTIFY", libc::F_NOTIFY as i64),
+        ("F_SETPIPE_SZ", libc::F_SETPIPE_SZ as i64),
+        ("F_GETPIPE_SZ", libc::F_GETPIPE_SZ as i64),
+        ("FASYNC", 0o20000i64),
     ] {
         ns_const(&ns, k, i(v));
     }
@@ -25961,9 +26007,14 @@ pub fn call_fcntl_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) -
                         }
                         return Ok(i(rc as i64));
                     }
-                    // CPython: F_GETLK family (10..23 & darwin 7/8/9) require an
-                    // arg; everything else passes 0 implicitly.
-                    if (10..=23).contains(&cmd) || cmd == 7 || cmd == 8 || cmd == 9 {
+                    // CPython: F_GETLK family require an arg; everything else
+                    // passes 0 implicitly. gh #591: use the libc constants —
+                    // the band is 7/8/9 on darwin but 5/6/7 on linux (plus
+                    // 12/13/14 arm, 33/34/35 mips32); the old literals
+                    // mis-gated linux once the band went live there.
+                    if (10..=23).contains(&cmd)
+                        || matches!(cmd, libc::F_GETLK | libc::F_SETLK | libc::F_SETLKW)
+                    {
                         return Err(raise("ValueError", "fcntl.ioctl requires an argument"));
                     }
                     // SAFETY: fcntl(2) no-arg query (F_GETFL/F_GETFD); rc checked.
