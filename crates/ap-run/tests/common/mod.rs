@@ -520,11 +520,14 @@ pub fn run_aprun_eval_with_env(src: &str, extra_env: &[(&str, &str)]) -> (Vec<u8
             None => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
+                    // gh #591 diagnostic: capture the wedged probe's state BEFORE the kill
+                    // (linux utime/stime jiffies + wchan) so CI logs distinguish spin vs block.
+                    let diag = wedged_child_diag(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err(format!(
                         "deadline: exceeded {timeout_secs}s (hang or pathological growth); \
-                         raise AP_PROBE_TIMEOUT_SECS only if the probe is legitimately slow"
+                         raise AP_PROBE_TIMEOUT_SECS only if the probe is legitimately slow{diag}"
                     ));
                 }
                 if rss_cap_bytes > 0 {
