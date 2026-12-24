@@ -28208,7 +28208,17 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         return Ok(None);
                     }
                 }
-                let mro = subj_t.mro.lock().unwrap();
+                // gh #630: the guard must NOT span the scan body — arms
+                // inside this loop run USER code (the gh #618 property
+                // descr_get fires fget directly; the virtual __new__/
+                // __init__ dispatch arms can too), and any attribute read
+                // in that body re-locks this same MRO via
+                // lookup_with_owner. std Mutex is non-reentrant: the
+                // second lock same-thread deadlocks forever (pip's
+                // platformdirs chain hung on exactly this — getter via
+                // super() reading an instance attr). The metaclass scan
+                // above already clones; do the same here.
+                let mro = subj_t.mro.lock().unwrap().clone();
                 let mut after = false;
                 for cls in mro.iter() {
                     if !after {
