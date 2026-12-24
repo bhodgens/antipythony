@@ -187,3 +187,12 @@ and D3 (Stage-D D2 - rec defer) pending.
   APX_NO_JIT_DICT_FAST kill switch; consumed-pull discipline replicated.
 - D1 (T6-T10 ladder) + D3 (Stage-D D2) still await the owner's call - T6/T7 gates
   staged and ready to dispatch on approval; #569 remainders + #620 fixers landed.
+
+## #579B NEGATIVE RESULT (2026-12-24)
+The JIT-lane tier-0 port of the #579 typed dict seams was implemented, gated green
+(586/0), and measured: NO material win - ON vs APX_NO_JIT_DICT_FAST OFF within noise
+(0.95-1.09x, all 8 dict rows). The JIT dict rows are not seam-bound; the remaining
+gap is the global-dict representation (same as #578's finding). Implementation
+discarded with the worktree; evidence recorded on gh #579 (issuecomment-8029908125).
+Dict-parity work should route to the representation problem if pursued. Subagent
+stopped after 2.9h silent (wedged post-implementation).
