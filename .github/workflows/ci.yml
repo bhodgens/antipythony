@@ -313,6 +313,16 @@ jobs:
         #               (crates/ap-cli/src/bin/ap_run_eval.rs:4-7).
         #   APX_CLI   - t09:158 t14:80 t15:63 t16:126 - the `antipythony`
         #               driver (build/run verbs).
+        #   APX_CLI also feeds tests/t03_hermes_chat (gh #598 t3chat
+        #               differential): the suite resolves the engine binary
+        #               APX_CLI first, then _target_dir.build_dir(). Its
+        #               S3-S5 rows are skipif(linux) per gh #574 (asyncio/
+        #               threading engine-startup hang) and ALL staged rows
+        #               skip-honestly when no offline wheel source exists on
+        #               the runner (no uv cache on runners); the committed-
+        #               staging pin + oracle version-coherence rows always
+        #               run, so the suite still gates. ANTIPYTHONY_BIN is the
+        #               local override seam (not set in CI).
         # Relative paths are safe: suites run subprocesses with
         # cwd=REPO_ROOT and pytest itself runs from the checkout root.
         env:
