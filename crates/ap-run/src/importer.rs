@@ -3384,9 +3384,12 @@ fn mmap_stub_module() -> Value {
         }
     }
     // ACCESS_* (default 0..3), PROT_* (1/2/4), MAP_* (darwin values,
-    // pinned from the darwin oracle), PAGESIZE/ALLOCATIONGRANULARITY 16384
-    // (darwin arm64 page size; linux builds differ — priced to the
-    // platform-constant band).
+    // pinned from the darwin oracle), PAGESIZE/ALLOCATIONGRANULARITY from
+    // sysconf(_SC_PAGESIZE) — darwin arm64 = 16384, x86_64 linux = 4096
+    // (gh #591 follow-up: the hardcoded 16384 broke the linux byte faces
+    // the moment suites reached them; CPython answers the real page size).
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as i64;
+    let page_size = if page_size > 0 { page_size } else { 16384 };
     for (n, v) in [
         ("ACCESS_DEFAULT", 0i64),
         ("ACCESS_READ", 1),
@@ -3411,8 +3414,8 @@ fn mmap_stub_module() -> Value {
         ("MAP_UNIX03", 0),
         ("MAP_RESILIENT_CODESIGN", 0),
         ("MAP_RESILIENT_MEDIA", 0),
-        ("PAGESIZE", 16384),
-        ("ALLOCATIONGRANULARITY", 16384),
+        ("PAGESIZE", page_size),
+        ("ALLOCATIONGRANULARITY", page_size),
         ("MADV_NORMAL", 0),
         ("MADV_RANDOM", 1),
         ("MADV_SEQUENTIAL", 2),
