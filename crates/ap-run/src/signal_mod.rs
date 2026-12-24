@@ -358,6 +358,33 @@ fn fill_siginfo(si: &libc::siginfo_t) -> Value {
     Value::Obj(obj)
 }
 
+/// The default_int_handler FUNCTION OBJECT — fetched from the LIVE
+/// _signal module ns so `getsignal(SIGINT) is default_int_handler` holds
+/// by Arc identity (CPython; the asyncio Runner.run gate depends on it).
+/// The module is always built before any probe imports signal/asyncio, so
+/// the cache hit is the ns row cfn_ext minted at build time. Fallback (no
+/// interp / uncached — a fresh marker): still a callable, identity with
+/// the ns row lost, but only reachable off the normal import path.
+fn default_int_handler_marker() -> BResult {
+    if let Some(m) = crate::builtins_modules::module_from_cache("_signal") {
+        if let Value::Obj(mo) = &m {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(v) = ns.get(&Value::Str(ap_obj::PyString::new("default_int_handler"))) {
+                    return Ok(v);
+                }
+            }
+        }
+    }
+    let m = crate::builtins_modules::marker_pub("__ap_cfn__._signal.default_int_handler");
+    if let Value::Obj(o) = &m {
+        let _ = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+            Value::Str(ap_obj::PyString::new("__module__")),
+            s("_signal"),
+        );
+    }
+    Ok(m)
+}
+
 /// The `_signal` call dispatch (the call_native arm shape: closure over
 /// BResult so `?` flows the raise).
 pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
@@ -374,7 +401,17 @@ pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
                     Some(1) => install_disposition(sig, Handler::Ignore),
                     Some(_) => Err(raise("ValueError", "invalid signal handler value")),
                     None => {
-                        if !is_callable_value(hv) {
+                        // gh #591: CPython's PyCallable_Check accepts ANY
+                        // callable — including functools.partial instances
+                        // (our engine mints them as UserInstance objects,
+                        // not BuiltinFn markers; the runners.py SIGINT
+                        // handler is `functools.partial(self._on_sigint,
+                        // main_task=task)`). is_callable_value only
+                        // accepted Function/BuiltinFn/Type faces, so the
+                        // runner's install raised TypeError and the
+                        // asyncio.run contract diverged (probe-visible:
+                        // probe_sigset_pre wedge-adjacent TypeError).
+                        if !is_callable_value(hv) && !is_userinstance_callable(hv) {
                             return Err(raise(
                                 "TypeError",
                                 format!(
@@ -391,7 +428,25 @@ pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
                 let sig = as_int_i64(required_arg(args, "getsignal")?)? as i32;
                 let h = with_state(|st| st.handlers.get(&sig).cloned());
                 match h {
-                    Some(Handler::Default) => Ok(i(0)),
+                    Some(Handler::Default) => {
+                        // gh #591: CPython's getsignal(SIGINT) at startup is
+                        // the default_int_handler FUNCTION OBJECT (not the
+                        // int 0) — signal.py's Handlers enum conversion only
+                        // maps SIG_DFL/SIG_IGN ints; the SIGINT birth
+                        // disposition surfaces as the handler callable.
+                        // asyncio.runners.Runner.run gates its SIGINT
+                        // install on `getsignal(SIGINT) is
+                        // default_int_handler`, which returned False on our
+                        // engine (int 0 vs marker fn) and skipped the
+                        // install — the runner's KeyboardInterrupt contract
+                        // diverged from CPython on EVERY platform.
+                        // SIGCONT-at-birth-SIG_IGN keeps its int answer.
+                        if sig == sig_num("SIGINT").unwrap_or(-2) {
+                            default_int_handler_marker()
+                        } else {
+                            Ok(i(0))
+                        }
+                    }
                     Some(Handler::Ignore) => Ok(i(1)),
                     Some(Handler::Python(v)) => Ok(v.clone()),
                     // Unregistered: the OS-birth disposition. CPython startup
@@ -399,11 +454,15 @@ pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
                     // is ignore-at-birth (BSD kernel births it SIG_IGN; the
                     // linux kernel births SIGCONT SIG_DFL — live-probed in
                     // the pinned container). gh #396: resolved per band.
-                    None => Ok(i(if sig == sig_num("SIGCONT").unwrap_or(-1) {
-                        1
-                    } else {
-                        0
-                    })),
+                    None => {
+                        if sig == sig_num("SIGCONT").unwrap_or(-1) {
+                            Ok(i(1))
+                        } else if sig == sig_num("SIGINT").unwrap_or(-2) {
+                            default_int_handler_marker()
+                        } else {
+                            Ok(i(0))
+                        }
+                    }
                 }
             }
             // alarm(n): CPython maps to ITIMER_REAL; returns the PREVIOUS
@@ -713,6 +772,51 @@ fn is_callable_value(v: &Value) -> bool {
         ),
         _ => false,
     }
+}
+
+/// gh #591: a UserInstance (functools.partial from the vendored Python
+/// class) is a callable when its class face resolves __call__ — the
+/// CPython PyCallable_Check gate. The vendored partial class always
+/// defines __call__; the cheap check is a __call__ attr on the INSTANCE
+/// class payload (partial.__call__ lives on the class). Objects without
+/// any __call__ anywhere keep the old rejection.
+fn is_userinstance_callable(v: &Value) -> bool {
+    let Value::Obj(o) = v else {
+        return false;
+    };
+    if o.kind != ap_obj::ObjKind::UserInstance {
+        return false;
+    }
+    // The class payload: partial instances carry their defining class via
+    // the WEAK type_ref back-pointer (object.rs UserInstance — class_ref
+    // is None on instances); a plain instance of a __call__-less class
+    // must still reject (int-like wrappers etc. are never handed to
+    // signal()).
+    let Some(cls) = o
+        .type_ref
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    else {
+        return false;
+    };
+    let name_is_partial = matches!(cls.name.as_str(), "partial" | "functools.partial") || {
+        let mro = cls.mro.lock().unwrap_or_else(|p| p.into_inner());
+        mro.iter()
+            .any(|m| matches!(m.name.as_str(), "partial" | "functools.partial"))
+    };
+    if name_is_partial {
+        return true;
+    }
+    // Generic instance-callable: does the class dict (or any MRO face)
+    // carry __call__?
+    let mro = cls.mro.lock().unwrap_or_else(|p| p.into_inner());
+    mro.iter().any(|m| {
+        m.dict
+            .get(&Value::Str(ap_obj::PyString::new("__call__")))
+            .is_some()
+    })
 }
 
 fn install_disposition(sig: i32, h: Handler) -> Result<Value, Flow> {
