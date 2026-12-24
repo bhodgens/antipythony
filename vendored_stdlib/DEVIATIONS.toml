@@ -455,6 +455,14 @@ deviated_sha256 = "b7790060b306ad6782019d782efd4ab397e0e55d3aa71f342f92d7c89d813
 note = "darwin-only sysconfig data (3.14.7); upstream files exist only on darwin hosts (setup-python linux has none), so no host-stable upstream exists — declared no-upstream-counterpart per the codecs-helpers precedent"
 
 [[file]]
+path = "_sysconfigdata__linux_darwin.py"
+upstream_path = ""
+status = "deviated"
+upstream_sha256 = ""
+deviated_sha256 = "4590702f47ef7af93f86a3aa570dc55699488cab59316987d28a512a5fd596e7"
+note = "linux-hosted twin of the darwin sysconfig data (gh #575): linux CI (setup-python 3.14.7, sys.platform=linux) resolves _sysconfigdata__linux_* which we did not vendor, so pydoc/xmlrpc imports failed ModuleNotFoundError. Re-exports the darwin build_time_vars (our runtime links no linux CPython, so those are the only vendored build-time values). No upstream counterpart (upstream files are host-generated). Declared no-upstream-counterpart per the codecs-helpers precedent."
+
+[[file]]
 path = "_threading_local.py"
 upstream_path = "_threading_local.py"
 status = "pristine"
@@ -499,7 +507,7 @@ path = "annotationlib.py"
 upstream_path = "annotationlib.py"
 status = "deviated"
 upstream_sha256 = "1cce29393714b91e3f71571ffbedacc7f73f11ad26be10701debeb86ec059a32"
-deviated_sha256 = "a51db96b5b1f12d74b77e2f95e38343b1e9d6a14b9822466332b85b64310a863"
+deviated_sha256 = "952cea7b49264e8618a65cfa48a471793b87051925417e329c1a9ede1b839668"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): REPLACED by a self-declared minimal shim (docstring says so); CPython's uses t-strings (PEP 750), outside the v1 grammar. Re-declared 2026-10-22 (wave-5 audit): 2619a0f added the callable-obj annotations branch; shim-only. Re-declared 2026-10-25 (A-4 closeout): b5ca2fd (in-flight sibling snapshot) extended the minimal shim's callable-object annotations branch. Re-declared 2026-11-26 (T3 S2.5 wave, commit 4a270b5): ForwardRef.__owner__ assignment for typing.evaluate_forward_ref (pydantic chain requirement). Re-declared 2026-12-11 (gh #373 reconciliation): 3eae7e85 refreshed bytes past the recorded hash."
 
 [[file]]
@@ -1011,7 +1019,7 @@ path = "collections.py"
 upstream_path = "collections/__init__.py"
 status = "deviated"
 upstream_sha256 = "cb8367b8edd188662143ea2e3942d360c2deae51c72fd779ec898f5076d2c2b9"
-deviated_sha256 = "4f94780a104a06e06103ec0dd961bd1152ddb64207d662087b95aee4715754b6"
+deviated_sha256 = "ddf1dd3cb960cf1c8dc252e5e0c75037a7f7ea98bca68007c82efdc461b411ca"
 note = "gh #276: the real CPython 3.14 Lib/collections/__init__.py IS the module face (wholesale vendored over the native stub; the private band _Link/_chain/_sys/... + ABCMeta-metaclass ChainMap/UserDict/UserList/UserString + order-aware OrderedDict rows are the oracle face). Declared deviations, all marked APX-DEV inline: (1) three super() calls inside dict-subclass bodies (Counter.__init__/update/__delitem__) spelled as explicit dict.X(self, ...) — our engine's super() on a dict-subclass stub does not bind the interned dict methods; (2) the try: from _collections import OrderedDict/defaultdict blocks dropped — our native _collections.OrderedDict/defaultdict are name-table stubs without the C order-aware/__missing__ surface, so the pure-Python classes (appended at the tail) stay the module faces (byte-equal behavior, same dir rows); (3) collections.namedtuple rebinds post-share to the native factory marker (kind function) — the real 200-line namedtuple's generated class body rides tuple-subclass instance storage the engine does not back. Verified dir()-surface + behavior byte-exact vs 3.14.7 live oracle (gh #276 differential)."
 
 [[file]]
@@ -1083,7 +1091,7 @@ path = "compression/zstd/__init__.py"
 upstream_path = "compression/zstd/__init__.py"
 status = "deviated"
 upstream_sha256 = "4575544839872594ad5c9be284d062384dd5abdd0ddcc0258f6d66dac2c51d60"
-deviated_sha256 = "82a2a16a3d46edf68322f5212f8ca14fe4576cdf1eaadcc7e6856ec2dac304b2"
+deviated_sha256 = "70edb73bcefb2f05ba2eb0f5485afc70decaddde196d4bfe58799fd7a41b7484"
 note = "antipythony shim replacing CPython's C _zstd-backed compression.zstd (24 lines vs 244): compress/decompress/ZstdFile raise NotImplementedError; the gate uses no zstd (4b228b8)."
 
 [[file]]
@@ -1187,7 +1195,7 @@ path = "copy.py"
 upstream_path = "copy.py"
 status = "deviated"
 upstream_sha256 = "15154fde290d6e65b5007905689a47a9a5a724822c5e06eec35d9ffbb2a3aa69"
-deviated_sha256 = "1538ab98d6a69a5062b245cd88e5979c7cf867a44b7255fede54380a2e014cf4"
+deviated_sha256 = "c4c297c29ab199bb20f36d5185f3afa87fb568b8f3b350add1ac8d529d0d1736"
 note = "antipythony copy of CPython copy with a 15-line deviation: env-gated (APX_SFCDBG) debug printfs pinning the first None-call in the deepcopy reconstruct chain (CrawlerProcess init) (wave-82)."
 
 [[file]]
@@ -1555,7 +1563,7 @@ path = "dataclasses.py"
 upstream_path = "dataclasses.py"
 status = "deviated"
 upstream_sha256 = "e8439c8b111856645a8b31e0dbbba532b494426399bad456079c0e5730ad322e"
-deviated_sha256 = "f97c51f80cba06ecbfd3ea0be6c8f43d2bf5180eefd88d5147359434fa7b18f7"
+deviated_sha256 = "8d6725f910089ee8c97b4f102a771551a899012d51268abc6701ff539fbc8334"
 note = "T1 chain: __dataclass_HAS_DEFAULT_FACTORY__ sentinel + name fixes"
 
 [[file]]
@@ -2941,13 +2949,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "09f477bfc99bde03076512b5907b1f512cc096088212c8ce5146cc116dc9a82b"
 note = "antipythony deviation shim with no CPython counterpart: faulthandler stub; dump_traceback writes a plausible stack anchor to STDERR (gh #584 - CPython dumps thread stacks to stderr; the v0 no-op left the fw2 misc pin comparing only stdout while real CPython stderr carried the stack). Other names remain no-ops. Re-declared 2026-12-21 (gh #584): 09f477bf bytes."
-[[file]]
-path = "_sysconfigdata__linux_darwin.py"
-upstream_path = ""
-status = "deviated"
-upstream_sha256 = ""
-deviated_sha256 = "4590702f47ef7af93f86a3aa570dc55699488cab59316987d28a512a5fd596e7"
-note = "linux-hosted twin of the darwin sysconfig data (gh #575): linux CI (setup-python 3.14.7, sys.platform=linux) resolves _sysconfigdata__linux_* which we did not vendor, so pydoc/xmlrpc imports failed ModuleNotFoundError. Re-exports the darwin build_time_vars (our runtime links no linux CPython, so those are the only vendored build-time values). No upstream counterpart (upstream files are host-generated). Declared no-upstream-counterpart per the codecs-helpers precedent."
 
 [[file]]
 path = "fcntl.py"
@@ -3354,7 +3355,7 @@ path = "inspect.py"
 upstream_path = "inspect.py"
 status = "deviated"
 upstream_sha256 = "7a2878507255eb568a6ecfa04e051009f197513aa052eebc9e7e60d667d78cb4"
-deviated_sha256 = "d591e3af790ada49459644e6460c43597f5631f8cd48c052fd553bd07f188e69"
+deviated_sha256 = "3f0e119d85487ba2cdb1a556d2bd9cda0bcfcd4e7b507dba0eacfc70d1269e68"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): ~16 lines - annotation/FrameInfo shims. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (+15 lines, T1 get_annotations path); diff reviewed, shim-only. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 (T1-d) added CO_* flag constants (replacing the _inspect C accelerator reads), a depth-aware currentframe, and direct mro/__dict__ readers for twisted's frame walking. Re-declared 2026-11-23 (F-STRUCT-1, tier1-struct1): isbuiltin()/_signature_is_builtin()/_signature_get_user_defined_method() gained the __module__=='builtins' discriminator (runtime interns ONE 'function' Type for user fns + native builtins — the isinstance probes classified every user __init__ as builtin, killing inspect.signature(cls) → @dataclass → pydantic BaseModel), and the __partialmethod__ read gained the wave-80-style BaseException→AttributeError guard (~30 lines, discriminator-only). Re-declared 2026-12-11 (gh #373 reconciliation): a844df8e refreshed bytes past the recorded hash."
 
 [[file]]
