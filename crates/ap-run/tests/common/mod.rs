@@ -616,7 +616,6 @@ fn footprint_bytes_of(pid: u32) -> Option<u64> {
 /// an entitlement, so we report "no proc diagnostics". Always returns a string.
 fn wedged_child_diag(pid: u32) -> String {
     let stat = format!("/proc/{pid}/stat");
-    let wchan = format!("/proc/{pid}/wchan");
     let mut out = String::from(" [");
     if let Ok(s) = std::fs::read_to_string(&stat) {
         // fields 14/15 (1-indexed) are utime/stime after the comm field's parens
@@ -631,10 +630,35 @@ fn wedged_child_diag(pid: u32) -> String {
             }
         }
     }
-    if let Ok(w) = std::fs::read_to_string(&wchan) {
-        let w = w.trim();
-        if !w.is_empty() {
-            out.push_str(&format!(" wchan={w}"));
+    // gh #591: PER-THREAD breakdown — name the tid + wchan of every task in the
+    // wedged process so the CI log shows which thread parks on the futex and
+    // which threads are running/other-blocked. /proc/<pid>/task/<tid>/wchan +
+    // /stat (fields 2/3 of the slice after ')' = state, then utime... we only
+    // need wchan + tid here).
+    let tasks = format!("/proc/{pid}/task");
+    if let Ok(entries) = std::fs::read_dir(&tasks) {
+        let mut lines: Vec<String> = Vec::new();
+        for e in entries.flatten() {
+            let tid = e.file_name().to_string_lossy().to_string();
+            let wpath = format!("/proc/{pid}/task/{tid}/wchan");
+            let w = std::fs::read_to_string(&wpath)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let spath = format!("/proc/{pid}/task/{tid}/stat");
+            let comm = std::fs::read_to_string(&spath)
+                .ok()
+                .and_then(|s| {
+                    s.split_once('(')
+                        .map(|x| x.1.split_once(')').map(|y| y.0.to_string()))
+                })
+                .flatten()
+                .unwrap_or_default();
+            lines.push(format!("{tid}:{comm}:{w}",));
+        }
+        if !lines.is_empty() {
+            lines.sort();
+            out.push_str(" threads:");
+            out.push_str(&lines.join(" | "));
         }
     }
     if out == " [" {
