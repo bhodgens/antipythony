@@ -781,6 +781,76 @@ pub fn note_dtypemeta_class(name: &str, block: usize) {
         .insert(name.to_string(), block);
 }
 
+/// T5-R53 — is `name` (a class-token display name, dotted or bare) a
+/// REGISTERED numpy scalar-family token? The registry is populated at the
+/// to_value foreign-type mint (value_conv.rs: the same registration that
+/// de-dupes np.float16/np.half to ONE Arc) under three spellings per
+/// family: numpy.dtypes.<X>DType / numpy.<X>DType / numpy.<X>. The
+/// scalar-method face consults this INSTEAD of the Arc-identity bridge
+/// (is_foreign_type_class_value): the descr-singleton round-trip path
+/// (from_value answering the singleton descr for a registered DType
+/// class) replaces block_class_values entries, so the reverse bridge
+/// misses for exactly the scalar tokens this face needs.
+pub fn is_scalar_family_token(name: &str) -> bool {
+    let m = dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if m.contains_key(name) {
+        return true;
+    }
+    let last = name.rsplit('.').next().unwrap_or(name);
+    m.keys().any(|k| {
+        let kseg = k.rsplit('.').next().unwrap_or(k);
+        kseg == last || k.ends_with(name) || name.ends_with(kseg)
+    })
+}
+
+/// T5-R53 — the REVERSE bridge: the scalar-family spelling a given block
+/// was seeded under (the scalar_seed registry the SetAttr/ns-store face
+/// populates). None for unseeded blocks.
+pub fn scalar_family_name_for_block(block: usize) -> Option<String> {
+    scalar_family_seeds()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&block)
+        .cloned()
+}
+
+/// T5-R53 — the STATIC-BLOCK reverse bridge: the block whose cached class
+/// Value is exactly this object, covering the value_conv foreign-type
+/// static mints (block_class_values keyed by block address) — the
+/// heaptype-only bridge misses these (the scalar tokens are static
+/// PyTypeObject blocks, NOT FromSpec heaptype mints).
+pub fn static_block_for_class_value(o: &std::sync::Arc<ap_obj::object::PyObject>) -> Option<usize> {
+    let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
+    block_class_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find_map(|(&block, v)| match v {
+            ap_obj::value::Value::Obj(io) => {
+                (std::sync::Arc::as_ptr(io) as *const u8 as usize == me).then_some(block)
+            }
+            _ => None,
+        })
+}
+
+/// The (block address -> dotted spelling) seed registry.
+pub fn scalar_family_seeds() -> &'static std::sync::Mutex<std::collections::HashMap<usize, String>>
+{
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, String>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// T5-R54 — THE RENAME-ON-SEED FACE is RETIRED: block_class_values stores
+/// Arc<PyObject> and the name field cannot be mutated through the shared
+/// Arc (E0594), and swapping the cached entry would fork the identity the
+/// ns row holds. The actual miss was the fetch arm's PLACEMENT (see
+/// classes.rs attr_get_opt): the R53 arm sat in the None-class_ref branch
+/// while the tokens carry a populated class_ref by fetch time. The
+/// class_ref-agnostic arm answers without needing the rename.
+
 /// t5-scalar r11 — face (a), incremental: numpy's init REWIRES the static
 /// legacy descrs in place under real CPython ([static+0x3a8] = heap
 /// canonical singleton, [static+0x3c8] = heap dt_slots AFTER import;

@@ -10092,6 +10092,61 @@ fn call_value_inner_impl(
                         }
                         return Ok(Value::Dict(PyDict::new()));
                     }
+                    // T5-R53 — THE NUMERICTYPES SCALAR-METHOD MARKER CALL
+                    // FACE. The attr_get_opt None-class_ref face answered
+                    // `numpy.float16.as_integer_ratio` with a BuiltinFn
+                    // marker named `numpy.scalarmethod.<name>`; the call
+                    // lands here. Shapes: UNBOUND through the class
+                    // (numpy.float16.as_integer_ratio(scalar_instance) —
+                    // args[0] is the scalar) and the plain-add_newdoc
+                    // fetch (existence only — _add_docstring gates on
+                    // EXISTENCE, never calls). The VALUE rows route to
+                    // the gh #215 pyfloat/pyint surfaces via the same
+                    // native_attr dispatch a primitive receiver uses
+                    // (as_integer_ratio/is_integer on floats,
+                    // bit_count/is_integer on ints); a NON-scalar arg
+                    // (e.g. a plain float) takes the same face — CPython
+                    // unbinds and rebinds per-instance, the arithmetic is
+                    // identical.
+                    if let Some(rest) = o.name.strip_prefix("numpy.scalarmethod.") {
+                        let recv = args
+                            .first()
+                            .cloned()
+                            .or_else(|| {
+                                o.self_value
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone()
+                            })
+                            .unwrap_or(Value::None);
+                        // Route the VALUE row through the gh #215 pyfloat/
+                        // pyint method dispatcher (call_builtin_values — the
+                        // same face a primitive float/int receiver uses).
+                        let mod_tag = match &recv {
+                            Value::Float(_) => "pyfloat",
+                            Value::Int(_) | Value::Bool(_) => "pyint",
+                            _ => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "descriptor '{rest}' requires a numpy scalar and was attempted with an invalid object"
+                                    ),
+                                ));
+                            }
+                        };
+                        return match crate::builtins_modules::call_builtin_values(
+                            mod_tag,
+                            rest,
+                            std::slice::from_ref(&recv),
+                            &[],
+                        ) {
+                            Some(r) => r,
+                            None => Err(raise(
+                                "TypeError",
+                                format!("'{rest}' object is not callable"),
+                            )),
+                        };
+                    }
                     // T5-R50 — THE SLOT-WRAPPER MARKER CALL FACE. The
                     // class_attr_get face answered `numpy.dtype.__ge__` with
                     // a BuiltinFn marker named `numpy.slotwrapper.<name>`;

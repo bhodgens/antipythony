@@ -4985,6 +4985,30 @@ pub fn attr_get_opt(
             instance_attr(interp, obj, o, &t, name).map(Some)
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            // T5-R54 — THE NUMERICTYPES SCALAR-METHOD FACE, CLASS_REF-AGNOSTIC.
+            // The R53 arm sat in the None-class_ref early-return branch, but
+            // the scalar tokens carry a POPULATED class_ref by fetch time (the
+            // type_of/R49 faces synthesize it on the first __name__ read), so
+            // the read routed to class_attr_get and the arm never ran. Gate
+            // HERE, before the class_ref dispatch, on the same three-way gate:
+            // family spelling + registered token + oracle-slot-backed row.
+            // BuiltinFn-kind marker; NO TypeRef synthesis (the R48B lesson).
+            if name == "as_integer_ratio" || name == "bit_count" {
+                let r54_hit = match name {
+                    "as_integer_ratio" => scalar_float_family(&o.name),
+                    "bit_count" => scalar_int_family(&o.name),
+                    _ => false,
+                } && ap_ce::state::is_scalar_family_token(&o.name);
+                if r54_hit {
+                    if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                        eprintln!("[r53] SCALARMETHOD-FETCH-54 t={} name={}", o.name, name);
+                    }
+                    return Ok(Some(Value::Obj(ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("numpy.scalarmethod.{name}"),
+                    ))));
+                }
+            }
             // 02.09b P7: RwLock read — reentrant-safe for recursive attr
             // probes on the same class (the pre-flip shared RefCell borrow
             // semantics); the enum/unittest import path self-deadlocked on
@@ -5080,6 +5104,50 @@ pub fn attr_get_opt(
                             );
                         }
                         return Ok(Some(Value::Str(PyString::new(answer.as_str()))));
+                    }
+                    // T5-R53 — THE NUMERICTYPES SCALAR-METHOD FACE (the
+                    // as_integer_ratio wall, gh #600). numpy's
+                    // _add_newdocs_scalars.py float band (line 320:
+                    // half/single/double/longdouble x as_integer_ratio +
+                    // is_integer) and int band (line 360: the twelve
+                    // int/uint spellings x bit_count) fetch the rows via
+                    // add_newdoc's tuple branch:
+                    //   _add_docstring(getattr(new, attr), docstring)
+                    // — the getattr is OUTSIDE numpy's try/except (the try
+                    // wraps only the add_docstring C call), so the miss
+                    // stops the import parent-exactly. The consumer is the
+                    // None-class_ref early-return arm (this arm): the
+                    // scalar class tokens never get a TypeRef (numpy never
+                    // calls type_of on them), so class_attr_get's R47/R50
+                    // image faces never run. THE R46 LESSON, respected: no
+                    // NAME-TABLE answer without the image — the gate here
+                    // is the dtypemeta registry (note_dtypemeta_class —
+                    // populated at the to_value foreign-type mint, the SAME
+                    // registration that de-dupes np.float16/np.half to one
+                    // Arc) PLUS the token's own tp_name text being a numpy
+                    // scalar-family spelling AND the row restricted to the
+                    // oracle-slot-backed set. BuiltinFn-kind marker (the
+                    // R46 Descriptor-kind SIGBUS lesson); NO TypeRef
+                    // synthesis (the R48B signal-exit landmine — this arm
+                    // returns the marker directly, the token stays
+                    // class-less). The marker dispatch (interp.rs
+                    // numpy.scalarmethod.* face) answers the VALUE rows
+                    // through the gh #215 pyfloat/pyint faces.
+                    if name == "as_integer_ratio" || name == "bit_count" {
+                        let r53_hit = match name {
+                            "as_integer_ratio" => scalar_float_family(&o.name),
+                            "bit_count" => scalar_int_family(&o.name),
+                            _ => false,
+                        } && ap_ce::state::is_scalar_family_token(&o.name);
+                        if r53_hit {
+                            if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                                eprintln!("[r53] SCALARMETHOD-FETCH t={} name={}", o.name, name);
+                            }
+                            return Ok(Some(Value::Obj(ap_obj::PyObject::new(
+                                ap_obj::ObjKind::BuiltinFn,
+                                format!("numpy.scalarmethod.{name}"),
+                            ))));
+                        }
                     }
                     let _ = interp;
                     return Ok(None);
@@ -6277,6 +6345,70 @@ pub fn object_virtual_marker_cached(name: &str) -> Value {
     let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, name.to_string());
     guard.insert(name.to_string(), Value::Obj(f.clone()));
     Value::Obj(f)
+}
+
+/// T5-R53 — the numpy SCALAR-FAMILY spelling matcher (the tp_name text
+/// family): the .so's static scalar type names. `numpy.float16`,
+/// `numpy.half`, ... — the CPython abstract-number slot band backs
+/// as_integer_ratio/is_integer on exactly the float spellings and
+/// bit_count/is_integer on exactly the int spellings (oracle 3.14.7,
+/// numpy 2.4.6: `np.floating` itself carries NEITHER row).
+pub fn scalar_tail(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or(name).to_string()
+}
+
+pub fn scalar_float_family(name: &str) -> bool {
+    matches!(
+        scalar_tail(name).as_str(),
+        "float16"
+            | "half"
+            | "float32"
+            | "single"
+            | "float64"
+            | "double"
+            | "float128"
+            | "longdouble"
+    )
+}
+
+pub fn scalar_int_family(name: &str) -> bool {
+    matches!(
+        scalar_tail(name).as_str(),
+        "int8"
+            | "byte"
+            | "uint8"
+            | "ubyte"
+            | "int16"
+            | "short"
+            | "uint16"
+            | "ushort"
+            | "int32"
+            | "intc"
+            | "uint32"
+            | "uintc"
+            | "int64"
+            | "long"
+            | "ulong"
+            | "int_"
+            | "uint64"
+            | "uint_"
+            | "longlong"
+            | "ulonglong"
+            | "intp"
+            | "uintp"
+    )
+}
+
+pub fn scalar_family_spelling(name: &str) -> bool {
+    scalar_float_family(name) || scalar_int_family(name)
+}
+
+/// T5-R53 — the ns-row-spelling gate for the PYTHON module-ns store face
+/// (numerictypes.py:606's `globals()[key] = ...` walk). Same family set
+/// as scalar_float_family/scalar_int_family, keyed on the BARE row name
+/// (the ns spelling: `float16`, `int8`, ...).
+pub fn scalar_family_row(name: &str) -> bool {
+    scalar_family_spelling(name)
 }
 
 fn class_attr_get(
@@ -7885,6 +8017,34 @@ pub fn attr_set_protocol(
             // (3.14 oracle: `AttributeError: readonly attribute`).
             if name == "__dict__" {
                 return Err(raise("AttributeError", "readonly attribute".to_string()));
+            }
+            // T5-R53 — THE SCALAR-FAMILY REGISTRY SEED (the PYTHON ns
+            // store face): numerictypes.py:606 fills its module ns with
+            // `globals()[key] = allTypes[key]` — a PYTHON-level module
+            // attr write. The scalar tokens' mint-time tp_name is
+            // unreadable (name=<???> mint rows), so the registry never
+            // sees them; seed HERE keyed on the ns row spelling. The
+            // value is the token's own class Value (the ns identity).
+            if scalar_family_row(name) {
+                if let Value::Obj(vo) = &v {
+                    if let Some(block) = ap_ce::state::heaptype_block_for_class_value(vo) {
+                        ap_ce::state::note_dtypemeta_class(
+                            &format!("numpy.{name}"),
+                            block as usize,
+                        );
+                        ap_ce::state::note_dtypemeta_class(name, block as usize);
+                        ap_ce::state::scalar_family_seeds()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(block as usize, format!("numpy.{name}"));
+                        if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                            eprintln!(
+                                "[r53] SCALAR-NSSTORE-SEED name={} block={:#x}",
+                                name, block as usize
+                            );
+                        }
+                    }
+                }
             }
             let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ns) = &*ns {

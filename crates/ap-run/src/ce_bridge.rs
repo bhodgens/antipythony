@@ -3031,6 +3031,24 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     // function_base._add_docstring try/except makes a skipped attach
     // parent-exact: it catches Exception and continues).
     if fname == "add_docstring" && args.len() == 2 {
+        // T5-R53 — the SCALAR-CLASS doc-attach receiver. The add_newdoc
+        // tuple-branch receiver is the numpy.scalarmethod.<name> BuiltinFn
+        // marker the None-class_ref fetch face answered (classes.rs). The
+        // C arr_add_docstring arm walks Py_TYPE on the marker (the R46
+        // Descriptor-kind lesson — a marker round-trip mints a junk block)
+        // and numpy's _add_docstring try/except makes a skipped attach
+        // parent-exact: answer None without the C call.
+        if let Value::Obj(o) = &args[0] {
+            if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("numpy.scalarmethod.") {
+                if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                    eprintln!(
+                        "[r53] add_docstring SKIPPED (scalarmethod receiver {})",
+                        o.name
+                    );
+                }
+                return Some(Ok(Value::None));
+            }
+        }
         // T5-R48 — the DTypeMeta doc-attach family. The receiver of the
         // crash is a numpy.dtypes.<X>DType class (or its singleton descr
         // — from_value answers the descr for a registered DType class).

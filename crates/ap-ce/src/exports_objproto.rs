@@ -423,6 +423,30 @@ pub unsafe extern "C" fn PyObject_SetAttr(o: PyObjPtr, name: PyObjPtr, v: PyObjP
         && !crate::state::is_minted(v as CeHandle)
     {
         crate::exports_containers::foreign_module_attr_note(o as usize, &attr, v as usize);
+        // T5-R53 — THE SCALAR-FAMILY REGISTRY SEED: a numpy scalar-family
+        // attr store (numerictypes' `float16`/`half`/`int8`/... ns rows
+        // setattr'd by numpy's dtypes C band) parks the scalar class
+        // token's block under its NS ROW SPELLING — the registry the
+        // scalar-method face gates on (the mint-time tp_name is
+        // unreadable on this image, so the to_value-mint-time
+        // registration never fires for these tokens).
+        if crate::exports::exports_scalar_ns_row_is_family(&attr) {
+            let vh = v as CeHandle;
+            if crate::exports_pyfunc::apx_foreign_type_probe(vh) {
+                crate::state::note_dtypemeta_class(&format!("numpy.{attr}"), vh as usize);
+                crate::state::note_dtypemeta_class(&attr, vh as usize);
+                crate::state::scalar_family_seeds()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(vh as usize, format!("numpy.{attr}"));
+                if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                    eprintln!(
+                        "[r53] SCALAR-SETATTR-SEED module={:#x} name={} block={:#x}",
+                        o as usize, attr, vh as usize
+                    );
+                }
+            }
+        }
     }
     // T5-CPPFN round-2: the HEAPTYPE-BLOCK face (pybind's
     // make_static_property_type output — setattr "__module__" lands here

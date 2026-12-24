@@ -2010,6 +2010,39 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
             let existed = d.contains_hashed(key, h as u64);
             d.set_hashed(key.clone(), v.clone(), h as u64);
             crate::weakrefs::fire_dict_watch(obj, Some(key), Some(&v), if existed { 1 } else { 0 });
+            // T5-R53 — THE SCALAR-FAMILY REGISTRY SEED (the ns-dict
+            // subscript store face): numerictypes.py:606 fills its module
+            // ns with `globals()[key] = allTypes[key]` — a SUBSCRIPT store
+            // on the module frame's globals dict, never an attr write or a
+            // plain STORE_GLOBAL arm. The scalar tokens' mint-time tp_name
+            // is unreadable (name=<???> mint rows), so the registry never
+            // sees them; seed HERE keyed on the ns row spelling.
+            if let (Value::Str(sk), Value::Obj(vo)) = (key, &v) {
+                if crate::classes::scalar_family_row(sk.as_str()) {
+                    if let Some(block) =
+                        ap_ce::state::static_block_for_class_value(vo).or_else(|| {
+                            ap_ce::state::heaptype_block_for_class_value(vo).map(|h2| h2 as usize)
+                        })
+                    {
+                        ap_ce::state::note_dtypemeta_class(
+                            &format!("numpy.{}", sk.as_str()),
+                            block,
+                        );
+                        ap_ce::state::note_dtypemeta_class(sk.as_str(), block);
+                        ap_ce::state::scalar_family_seeds()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(block, format!("numpy.{}", sk.as_str()));
+                        if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                            eprintln!(
+                                "[r53] SCALAR-SUBSCRIPT-SEED name={} block={:#x}",
+                                sk.as_str(),
+                                block
+                            );
+                        }
+                    }
+                }
+            }
             Ok(())
         }
         Value::Str(_) => Err(raise(

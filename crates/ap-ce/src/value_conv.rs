@@ -528,6 +528,15 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 Some("PyUFunc_Type") => Some("numpy.ufunc".to_string()),
                 _ => None,
             })
+            // T5-R53 — THE SCALAR-FAMILY NS-ROW NAME BRIDGE: the scalar
+            // blocks' tp_name is unreadable on this image (name=<???>
+            // mint rows), so the token would synthesize as <???> and every
+            // registry/identity gate would miss. Resolve the spelling from
+            // the scalar-family registry the SetAttrString/ns-store seed
+            // face populates (block address -> the ns row spelling that
+            // crossed it), CPython's ns-guarantee posture: the ns row
+            // name IS the type's name.
+            .or_else(|| crate::state::scalar_family_name_for_block(h as usize))
             .unwrap_or_else(|| "<???>".to_string());
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] foreign_type h={:#x} name={:?}", h as usize, name);

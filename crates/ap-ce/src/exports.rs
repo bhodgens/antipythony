@@ -844,13 +844,57 @@ pub unsafe extern "C" fn PyDict_New() -> PyObjPtr {
     crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new()) as PyObjPtr
 }
 
+/// T5-R53 — is this numerictypes ns row name a numpy scalar-family
+/// spelling (the float16/half/int8/... set _add_newdocs_scalars.py
+/// documents rows on)? Kept next to the SetItemString park site; the
+/// same family sets the ap-run face gates on (classes.rs scalar_float_
+/// /scalar_int_family — kept textually in sync, single source would
+/// need an ap-ce↔ap-run fn export this layer does not have).
+pub fn exports_scalar_ns_row_is_family(key: &str) -> bool {
+    matches!(
+        key,
+        "float16"
+            | "half"
+            | "float32"
+            | "single"
+            | "float64"
+            | "double"
+            | "float128"
+            | "longdouble"
+            | "int8"
+            | "byte"
+            | "uint8"
+            | "ubyte"
+            | "int16"
+            | "short"
+            | "uint16"
+            | "ushort"
+            | "int32"
+            | "intc"
+            | "uint32"
+            | "uintc"
+            | "int64"
+            | "long"
+            | "ulong"
+            | "int_"
+            | "uint64"
+            | "uint"
+            | "uint_"
+            | "longlong"
+            | "ulonglong"
+            | "intp"
+            | "uintp"
+    )
+}
+
+/// PyDict_SetItemString: owned-set, str key.
 ///
 /// # Safety
 ///
 /// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_SetItemString`
 /// must uphold the CPython contract this symbol implements.
 /// o, v: live ce handle(s) this layer minted (Box::into_raw'd,
-/// never freed) or null — null/foreign shapes are routed through type_name_of, never an unvalidated deref.
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 /// k: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
@@ -1075,6 +1119,31 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
         if let Some(modh) = crate::exports_containers::foreign_module_for_ns(h as usize) {
             if modh != h as usize {
                 crate::exports_containers::foreign_module_attr_note(modh, &key, v as usize);
+                // T5-R53 — THE SCALAR-FAMILY REGISTRY SEED. When the parked
+                // (module ns, name) row IS a numpy scalar-family spelling
+                // (numerictypes' `float16`/`half`/`int8`/... ns rows), the
+                // VALUE behind it is the scalar class token whose mint-time
+                // tp_name is unreadable on this image (name=<???>) — the
+                // dtypemeta registry never sees it and every identity/
+                // registry gate on the token misses. Seed the registry HERE
+                // (probe-before-deref: the value block is probed first).
+                if exports_scalar_ns_row_is_family(&key) {
+                    let vh = v as CeHandle;
+                    if vh as usize > 0x1000 && crate::exports_pyfunc::apx_foreign_type_probe(vh) {
+                        crate::state::note_dtypemeta_class(&format!("numpy.{key}"), vh as usize);
+                        crate::state::note_dtypemeta_class(&key, vh as usize);
+                        crate::state::scalar_family_seeds()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(vh as usize, format!("numpy.{key}"));
+                        if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                            eprintln!(
+                                "[r53] SCALAR-NS-SEED module={:#x} name={} block={:#x}",
+                                modh, key, vh as usize
+                            );
+                        }
+                    }
+                }
             }
         }
         if std::env::var_os("APX_CE_R41_TRACE").is_some() && v.is_null() {

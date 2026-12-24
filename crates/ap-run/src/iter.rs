@@ -703,13 +703,23 @@ impl PyIterator {
                 // the plain Option pull sites see exhaustion-shaped
                 // silence; the pull sites (pull_iter_inner / ForNext /
                 // next_registered) consult take_dict_error() and raise.
-                match d.next_key(cur) {
+                let pulled = match d.next_key(cur) {
                     Ok(v) => v,
                     Err(_) => {
                         self.dict_error.set(true);
                         None
                     }
-                }
+                };
+                // T5-R53 — THE SCALAR-FAMILY REGISTRY SEED (the ns-dict
+                // ITERATION face): numerictypes.py:606 fills its module ns
+                // with `for key in allTypes: globals()[key] = ...` — the
+                // key crosses HERE as the loop variable, one pull per
+                // family spelling. The loop body then stores the token
+                // under this spelling; the STORE arm (frame.rs
+                // store_global / classes.rs module-ns set) owns the seed.
+                // NOTHING to do at the pull itself (the token Value is not
+                // visible here).
+                pulled
             }
             IterState::DictValuesCursor(d, cur) => {
                 // gh #196: same protocol as the DictCursor arm, over the

@@ -94,6 +94,38 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     let Some(interp) = crate::builtins_modules::current_interp() else {
         return op_err("RuntimeError", "no interpreter on this thread");
     };
+    // T5-R53 — THE NUMERICTYPES SCALAR-METHOD FACE (the as_integer_ratio
+    // wall, gh #600). numpy's _add_newdocs_scalars.py bands fetch the rows
+    // via add_newdoc's tuple branch:
+    //   _add_docstring(getattr(new, attr), docstring)
+    // where new = the SCALAR CLASS TOKEN (numpy.float16 et al) — the
+    // getattr is OUTSIDE numpy's try/except, so the miss stops the import
+    // parent-exactly. The C face lands HERE (before the runtime walk):
+    // the token is the value_conv foreign-type mint, and the gate is the
+    // Arc-identity foreign-token registry PLUS the tp_name spelling being
+    // a numpy scalar family PLUS the row restricted to the oracle-slot-
+    // backed set. BuiltinFn-kind marker (the R46 Descriptor-kind SIGBUS
+    // lesson); NO TypeRef synthesis (the R48B signal-exit landmine).
+    // numpy.scalarmethod.<name> dispatches in interp.rs's marker call face
+    // through the gh #215 pyfloat/pyint value surfaces.
+    if name == "as_integer_ratio" || name == "bit_count" {
+        if let Value::Obj(o) = obj {
+            let r53_hit = match name {
+                "as_integer_ratio" => crate::classes::scalar_float_family(&o.name),
+                "bit_count" => crate::classes::scalar_int_family(&o.name),
+                _ => false,
+            } && ap_ce::state::is_scalar_family_token(&o.name);
+            if r53_hit {
+                if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                    eprintln!("[r53] C-FACE SCALARMETHOD-FETCH t={} name={}", o.name, name);
+                }
+                return ap_ce::exports_objproto::OpRes::val(Value::Obj(ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("numpy.scalarmethod.{name}"),
+                )));
+            }
+        }
+    }
     // t5-detach (gh #188): a foreign-static-type class token (the
     // value_conv mint: one UserClass per foreign type-image address,
     // name = the dotted tp_name) answers its METHOD-REGISTRY face first:
@@ -227,6 +259,32 @@ fn objproto_attr_set(obj: &Value, name: &str, v: Value) -> ap_ce::exports_objpro
     let Some(interp) = crate::builtins_modules::current_interp() else {
         return op_err("RuntimeError", "no interpreter on this thread");
     };
+    // T5-R53 — THE SCALAR-FAMILY REGISTRY SEED (the runtime-side store
+    // face): numpy's dtypes C band setattr's the scalar class tokens into
+    // the numerictypes module ns under their ROW spellings
+    // (`float16`/`half`/`int8`/...). The token's mint-time tp_name is
+    // unreadable on this image, so the to_value-mint-time registration
+    // never fires for these tokens — seed the registry HERE, keyed on the
+    // ns row spelling (probe-before-deref through the vtable Value, which
+    // IS the token's class Value).
+    if ap_ce::exports::exports_scalar_ns_row_is_family(name) {
+        if let Value::Obj(vo) = &v {
+            if let Some(block) = ap_ce::state::heaptype_block_for_class_value(vo) {
+                ap_ce::state::note_dtypemeta_class(&format!("numpy.{name}"), block as usize);
+                ap_ce::state::note_dtypemeta_class(name, block as usize);
+                ap_ce::state::scalar_family_seeds()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(block as usize, format!("numpy.{name}"));
+                if std::env::var_os("APX_CE_R53_TRACE").is_some() {
+                    eprintln!(
+                        "[r53] SCALAR-RUNTIME-SEED name={} block={:#x}",
+                        name, block as usize
+                    );
+                }
+            }
+        }
+    }
     // CPython setattr on a builtin no-__dict__ receiver RAISES (probed
     // 3.14.7: "'int' object has no attribute 'q' and no __dict__ for
     // setting new attributes"); the runtime's attr_set_protocol treats
