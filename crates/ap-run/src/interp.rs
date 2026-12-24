@@ -147,6 +147,19 @@ pub fn run_module(
     // 02.04 stage 1: wire the cycle collector (roots + bridges) BEFORE any
     // module body allocates.
     crate::gcsupport::install(&interp);
+    // gh #591: force the scheduler pool to spawn NOW (worker_count() ->
+    // pool() -> OnceLock init -> all P worker threads started) instead of
+    // letting the run body's first GC collect race the pool spawn. On 2-core
+    // linux runners the 7000-threshold auto-collect can land mid-spawn and
+    // its drain_worker_registrations contends with the spawn path on the
+    // worker-regs Mutex, wedging a worker in futex_do_wait (probe hits the
+    // 240s fence with wchan=futex_do_wait). Linux-only gate: the deadlock has
+    // only ever reproduced there, and keeping darwin cold preserves the
+    // zero-startup-cost path for the sync-only majority of local probes.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = crate::scheduler::worker_count();
+    }
     // gh #429: install the bytes-%-format dunder dispatch hooks (PEP 461
     // %b/%s __bytes__ + %r/%a ascii() + %d/%x/%o __index__). First-install
     // wins, same OnceLock discipline as the gc hook; a pure value-layer
