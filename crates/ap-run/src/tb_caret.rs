@@ -1384,20 +1384,26 @@ pub(crate) fn caret_band_for_frame(
                 // anchor machinery below cannot express the inner span, so
                 // derive it here: the FIRST `X in Y` segment inside the
                 // line's parens (the failing token is the left operand).
+                // gh #569 remainder (store-subscript anchor): a subscript STORE
+                // anchors the WHOLE subscript expression (CPython's store anchor
+                // — `d[E()] = 1` -> `~^^^^^`, `~` over the base, `^` from `[`
+                // through `]`). The call shape below must not hijack the `(...)`
+                // INSIDE the brackets, so the subscript arm runs FIRST when the
+                // line carries a subscript.
                 if exc_msg.contains("as a dict key") && !ded.contains('=') {
                     if let Some(in_col) = find_membership_span(ded, &mask) {
                         return Some(in_col);
                     }
+                }
+                // Subscript store/contains face: band the first subscript.
+                if let Some(occ) = subscript_occurrences(ded, &mask).first() {
+                    return Some(subscript_band(occ));
                 }
                 // set.add(x) / other call shapes: outer-call band (~ over
                 // callee, ^ over the args — the call_anchor face, dotted
                 // callee allowed).
                 if let Some(b) = dotted_call_band(ded) {
                     return Some(b);
-                }
-                // Bare subscript store: band the first subscript.
-                if let Some(occ) = subscript_occurrences(ded, &mask).first() {
-                    return Some(subscript_band(occ));
                 }
                 return None;
             }

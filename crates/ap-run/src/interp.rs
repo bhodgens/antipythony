@@ -24679,6 +24679,32 @@ pub fn user_compare_value_pub(
     user_compare_value(interp, op, a, b)
 }
 
+/// gh #569 remainder (plain-Enum face): does this value carry an INT-MIXIN
+/// enum/int-payload class (IntEnum/IntFlag member or int.__new__ payload
+/// instance)? The member-vs-primitive payload compare is CPython int-mixin
+/// semantics; a PLAIN Enum member keeps object identity (C.A == 1 False).
+pub(crate) fn int_mixin_member_pub(interp: &Arc<Interpreter>, v: &Value) -> bool {
+    let _ = interp;
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            return o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|t| {
+                    t.mro
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .any(|m| m.name == "int")
+                })
+                .unwrap_or(false);
+        }
+    }
+    false
+}
+
 fn user_compare_value(
     interp: &Arc<Interpreter>,
     op: CmpOp,
@@ -24791,7 +24817,8 @@ fn user_compare_value(
                     Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::Str(_),
                     Value::Obj(_)
                 )
-            ) {
+            ) && (int_mixin_member_pub(interp, a) || int_mixin_member_pub(interp, b))
+            {
                 let eq = ap_obj::ops::eq(av, bv);
                 return Some(Ok(Value::Bool(if want { eq } else { !eq })));
             }
@@ -24830,13 +24857,20 @@ fn user_compare_value(
             }
             None
         };
-        if primitive_side(a) {
+        // gh #569 remainder (plain-Enum member-vs-int face): the payload
+        // arms below are INT-MIXIN semantics — CPython gates them on the
+        // member's class deriving from int (IntEnum members ARE ints).
+        // A PLAIN Enum member keeps object.__eq__/__ne__ identity semantics
+        // (C.A == 1 -> False, C.A != 1 -> True), exactly like the
+        // hash/ordering int-mixin gates (gh #312/#569 family 3/7).
+        let int_mixin_member = |v: &Value| -> bool { int_mixin_member_pub(interp, v) };
+        if primitive_side(a) && int_mixin_member(b) {
             if let Some(pv) = member_payload(b) {
                 let eq = ap_obj::ops::eq(a, &pv);
                 return Some(Ok(Value::Bool(if want { eq } else { !eq })));
             }
         }
-        if primitive_side(b) {
+        if primitive_side(b) && int_mixin_member(a) {
             if let Some(pv) = member_payload(a) {
                 let eq = ap_obj::ops::eq(&pv, b);
                 return Some(Ok(Value::Bool(if want { eq } else { !eq })));
