@@ -205,3 +205,23 @@ stopped after 2.9h silent (wedged post-implementation).
   runtime-JIT tricks. Time-boxed, honest-negative allowed; decision doc to gh #579.
 - D3: Stage-D D2 DEFERRED (per rec).
 - #581 CLOSED (fix verified landed; conformance legs run independently of rust job).
+
+## D2 INVESTIGATION RESULT (2026-12-24, 2782ac6e pushed)
+Decision doc .scratch/dict-invest-decision.md + prototype .scratch/dict_probe_proto/
+(posted to gh #579, issuecomment-8046314573). Measured findings:
+- JIT tree lane: global-dict re-resolution NOT the cost (#66 glob_cache absorbed it;
+  hoist moved 98.8->98.0 ns = noise). Remaining ~100ns = dict-probe machinery + boxing.
+- AOT lane: name re-resolution IS ~80ns/op of the 185ns getitem row - loop-invariant
+  name hoisting at the EMIT stage drops it to 104ns (1.8x) with ZERO codegen changes.
+  This is the cheap 1-session companion win the investigation recommends FIRST.
+- D2 open question ANSWERED: inline descriptor probe = 1.5ns/access vs seam-shaped
+  call+try_lock floor 7.3ns (2.2ns with enter/exit gate) = ~3.3x per access; G5's
+  30-60ns target reachable. Wasm: WasmGC struct/array loads express the probe 1:1
+  (the design docs' NOT-VERIFIED guess was pessimistic); single-threaded wasm needs
+  no reader gate.
+- NOT-DOABLE verdicts: compile-time hidden-class/type-feedback for AOT (no feedback
+  exists at build time; PGO is a separate architecture); slot-based module locals as
+  specified (breaks global visibility; gh #578 stands) - replaced by the
+  semantics-preserving emit-stage hoist.
+ROADMAP: (1) loop-invariant name hoist at emit stage (1 session, 1.8x AOT dict);
+(2) D2 published-descriptor inline probe (the big one, wasm-compatible).
