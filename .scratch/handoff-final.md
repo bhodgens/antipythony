@@ -181,3 +181,9 @@ FINAL BOARD: 11 open - 614 (sibling, landing), 598-600 (T3-T5, sibling active),
 601-605 (T6-T10 ladder, owner go/no-go pending: rec T6+T7 yes, T8-T10 defer),
 581/20 (bookkeeping). Owner decisions D2 (#579b JIT dict fast path - rec yes)
 and D3 (Stage-D D2 - rec defer) pending.
+
+## #579B DISPATCHED (2026-12-24, per D2 default recommendation)
+- JIT/tier-0 lane gets the #579 typed dict seams (port of the proven AOT pattern);
+  APX_NO_JIT_DICT_FAST kill switch; consumed-pull discipline replicated.
+- D1 (T6-T10 ladder) + D3 (Stage-D D2) still await the owner's call - T6/T7 gates
+  staged and ready to dispatch on approval; #569 remainders + #620 fixers landed.
