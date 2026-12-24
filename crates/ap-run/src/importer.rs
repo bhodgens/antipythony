@@ -1753,6 +1753,16 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         sys_modules_insert("_typing", &m);
         return Ok(m);
     }
+    // gh #602 (rich progress.py:12 `from mmap import mmap`): mmap module
+    // face. rich uses the NAME only as a type annotation in
+    // ProgressReader.readinto — the v0 face is the CPython surface shape:
+    // the mmap TYPE (callable, constructor-backed in native builds) plus the
+    // ACCESS_* constants and MADV_* constants the stdlib ecosystem probes.
+    if name == "mmap" {
+        let m = mmap_stub_module();
+        sys_modules_insert("mmap", &m);
+        return Ok(m);
+    }
     // 3. Registered C-extension .so (build-ext product) — the dlopen seam
     // answers before the file finder (whose probe knows only .py).
     if let Some(r) = crate::ce_bridge::native_ce_module(interp, name) {
@@ -3332,6 +3342,87 @@ fn weakref_stub_module() -> Value {
     // the oracle dir() kind row. Same ObjKind::Type shape as the `ref` row.
     for t in ["CallableProxyType", "ProxyType", "ReferenceType"] {
         let _ = ns.set(s(t), Value::Obj(PyObject::new(ap_obj::ObjKind::Type, t)));
+    }
+    *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(std::sync::Arc::new((*ns).clone()));
+    Value::Obj(m)
+}
+
+/// gh #602: `mmap` module face (rich/progress.py:12 `from mmap import mmap`;
+/// rich uses the name only as a type annotation, but the stdlib ecosystem
+/// probes the constants + the mmap type + `mmap.error`). v0: real constants
+/// from the darwin oracle (/opt/homebrew/bin/python3.14 3.14.7), the mmap
+/// TYPE as an interned type-token, and `error` riding the EXC_TREE
+/// OSError-derived class. Constructing real mmaps is NOT wired (a call
+/// raises the OSError face like an invalid fd would); priced as the
+/// documented v0 gap in the t7walls report.
+fn mmap_stub_module() -> Value {
+    let m = PyObject::new(ap_obj::ObjKind::Module, "mmap");
+    let ns = PyDict::new();
+    let _ = ns.set(s("__name__"), s("mmap"));
+    let _ = ns.set(s("__doc__"), Value::None);
+    finalize_module_face(&ns, "mmap", None, LoaderPick::Extension, false, false, None);
+    if let Some(li) = crate::builtins_modules::current_interp() {
+        let _ = ns.set(
+            s("__loader__"),
+            crate::builtins::interned_type(&li, "BuiltinImporter"),
+        );
+    }
+    let _ = ns.set(s("__package__"), s(""));
+    // CPython: __doc__ is None on the darwin build (probe: mmap.__doc__ None).
+    let _ = ns.set(s("__doc__"), Value::None);
+    // the mmap type (type(mmap.mmap) is 'type'; instances answer .read/.seek/
+    // .size/.close/.tell in CPython — v0 face is the class token only).
+    let _ = ns.set(
+        s("mmap"),
+        crate::builtins_modules::interned_type_pub("mmap.mmap"),
+    );
+    // error ⊂ OSError (identity via the EXC_TREE class; rename display face).
+    if let Some(li) = crate::builtins_modules::current_interp() {
+        if let Some(ev) = crate::classes::exc_class_value(&li, "mmap_error") {
+            let _ = ns.set(s("error"), ev);
+        }
+    }
+    // ACCESS_* (default 0..3), PROT_* (1/2/4), MAP_* (darwin values,
+    // pinned from the darwin oracle), PAGESIZE/ALLOCATIONGRANULARITY 16384
+    // (darwin arm64 page size; linux builds differ — priced to the
+    // platform-constant band).
+    for (n, v) in [
+        ("ACCESS_DEFAULT", 0i64),
+        ("ACCESS_READ", 1),
+        ("ACCESS_WRITE", 2),
+        ("ACCESS_COPY", 3),
+        ("PROT_READ", 1),
+        ("PROT_WRITE", 2),
+        ("PROT_EXEC", 4),
+        ("MAP_SHARED", 1),
+        ("MAP_PRIVATE", 2),
+        ("MAP_ANON", 4096),
+        ("MAP_ANONYMOUS", 4096),
+        ("MAP_FIXED", 16),
+        ("MAP_HASSEMAPHORE", 512),
+        ("MAP_JIT", 2048),
+        ("MAP_NOCACHE", 1024),
+        ("MAP_NOEXTEND", 0),
+        ("MAP_NORESERVE", 64),
+        ("MAP_32BIT", 0),
+        ("MAP_TPRO", 0),
+        ("MAP_TRANSLATED_ALLOW_EXECUTE", 0),
+        ("MAP_UNIX03", 0),
+        ("MAP_RESILIENT_CODESIGN", 0),
+        ("MAP_RESILIENT_MEDIA", 0),
+        ("PAGESIZE", 16384),
+        ("ALLOCATIONGRANULARITY", 16384),
+        ("MADV_NORMAL", 0),
+        ("MADV_RANDOM", 1),
+        ("MADV_SEQUENTIAL", 2),
+        ("MADV_WILLNEED", 3),
+        ("MADV_DONTNEED", 4),
+        ("MADV_FREE", 5),
+        ("MADV_FREE_REUSABLE", 0),
+        ("MADV_FREE_REUSE", 0),
+    ] {
+        let _ = ns.set(s(n), Value::Int(ap_obj::Int::from_i64(v)));
     }
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));

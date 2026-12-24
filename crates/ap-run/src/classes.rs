@@ -895,6 +895,9 @@ pub const EXC_TREE: &[(&str, Option<&str>)] = &[
     // UserClass path and this row agree on the MRO. Rows sit AFTER the
     // OSError parent (install_exception_classes requires parents first).
     ("herror", Some("OSError")),
+    // gh #602: mmap.error ⊂ OSError (rich/progress imports mmap; the
+    // stdlib ecosystem probes `except mmap.error`).
+    ("mmap_error", Some("OSError")),
     ("gaierror", Some("OSError")),
     ("timeout", Some("OSError")),
     // 02.04 completion: the OSError family (unittest/gettext chain).
@@ -997,6 +1000,7 @@ pub fn install_exception_classes(interp: &Arc<Interpreter>) {
         let exc_module = match *name {
             "PatternError" => "re",
             "JSONDecodeError" => "json",
+            "mmap_error" => "mmap",
             _ => "builtins",
         };
         let _ = t.dict.set(
@@ -3059,6 +3063,20 @@ pub fn type_class(interp: &Interpreter) -> Arc<TypeRef> {
         Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::BuiltinFn,
             "type.__instancecheck__",
+        )),
+    );
+    // gh #602 (pygments RegexLexerMeta.__call__ executes an EXPLICIT
+    // `type.__call__(cls, *args, **kwds)`): the type-class dict must carry a
+    // `__call__` marker so the attribute READ answers. Dispatch lives in
+    // interp.rs call_value_inner_impl (`o.name == "type.__call__"`); with no
+    // parked slice_parts the subject class arrives as args[0] and the
+    // remainder are the constructor args (CPython slot semantics:
+    // type.__call__(cls, ...) == cls(...)).
+    let _ = dict.set(
+        Value::Str(PyString::new("__call__")),
+        Value::Obj(ap_obj::PyObject::new(
+            ap_obj::ObjKind::BuiltinFn,
+            "type.__call__",
         )),
     );
     let _ = dict.set(
@@ -6105,6 +6123,22 @@ fn instance_attr(
     if name == "__doc__" {
         return Ok(Value::None);
     }
+    // gh #602 (rich Style._add runs `self.__new__(Style)`): an instance-side
+    // `__new__` READ inherits object.__new__ / the class's allocation slot in
+    // CPython — never an AttributeError. Answer the same cached object-new
+    // virtual the CLASS-side miss arms hand back; the call site passes the
+    // target class explicitly (`self.__new__(Style)` -> args[0] = Style), so
+    // parking nothing is correct (matches the enum _find_new_ posture).
+    if name == "__new__"
+        && !t
+            .mro
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.dict.get(&Value::Str(PyString::new("__new__"))).is_some())
+    {
+        return Ok(object_virtual_marker_cached("__object_new2__"));
+    }
     // gh #469(b): the generic instance miss carries .name/.obj (bare
     // tp_name in the message per the oracle's generic-miss row).
     Err(raise_attr_full(
@@ -8406,20 +8440,22 @@ pub fn instantiate(
             .clone()
         {
             if let Some((call, _)) = meta.lookup_with_owner("__call__") {
-                if is_user_function(&call) {
+                // gh #602: the type-class dict now seeds a `type.__call__`
+                // BuiltinFn marker (the pygments attr-face fix). When `type`
+                // ITSELF is the resolved metaclass, that marker IS the lookup
+                // hit — it must NOT route here (the static-builtin arm would
+                // call it with the bare constructor args, where args[0] is
+                // not a class → SystemError). CPython: type.__call__ in this
+                // position IS the default allocation path — fall through.
+                if matches!(&call, Value::Obj(mo)
+                    if mo.kind == ap_obj::ObjKind::BuiltinFn && mo.name == "type.__call__")
+                {
+                    // fall through to normal instantiation
+                } else if is_user_function(&call) {
                     let mut full = vec![cls.clone()];
                     full.extend_from_slice(args);
                     return call_value(interp, &module_frame(interp), &call, &full, kwargs);
-                }
-                // F-STRUCT-1 chain (gate-1c): a metaclass __call__ that is
-                // NOT a user function is called like CPython type.__call__
-                // calls the override — typing_extensions' _TypedDictMeta
-                // sets `__call__ = dict` (a static builtin), so TD(a=1)
-                // must route to dict(a=1) (CPython: the metaclass __call__
-                // descriptor binds cls as the first arg; for a plain
-                // builtin like dict the binding is the no-op static form
-                // and the CLASS-CALL args ride through unchanged).
-                if !matches!(call, Value::None) {
+                } else if !matches!(call, Value::None) {
                     let is_static_builtin = matches!(&call, Value::Obj(bo)
                         if bo.kind == ap_obj::ObjKind::Type
                             || bo.kind == ap_obj::ObjKind::BuiltinFn

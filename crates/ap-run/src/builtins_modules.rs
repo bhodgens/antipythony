@@ -40272,11 +40272,101 @@ pub fn call_builtin_values(
                             match kwargs.iter().find(|(k, _)| *k == name_str) {
                                 Some((_, v)) => v.clone(),
                                 None => {
-                                    // CPython raises KeyError(key): the RAW
-                                    // field name (KeyError.__str__ adds the
-                                    // repr quotes itself — pre-quoting here
-                                    // double-quoted the message).
-                                    return Err(raise("KeyError", name_str.clone()));
+                                    // PEP 3101 attribute/index path (gh #602,
+                                    // rich TaskProgressColumn: "{task.percentage:
+                                    // 3.0f}%".format(task=task)): the field name
+                                    // is a dotted/indexed PATH from the kwarg
+                                    // root — walk .attr reads and [idx] getitems.
+                                    // A plain name miss still raises KeyError(key)
+                                    // with the RAW name (KeyError.__str__ adds
+                                    // the repr quotes itself).
+                                    let has_path = name_str.contains('.') || name_str.contains('[');
+                                    if has_path {
+                                        if let Some(interp) = current_interp() {
+                                            let base = name_str
+                                                .split(|c| c == '.' || c == '[')
+                                                .next()
+                                                .unwrap_or("");
+                                            let base_v = kwargs
+                                                .iter()
+                                                .find(|(k, _)| *k == base)
+                                                .map(|(_, v)| v.clone());
+                                            if let Some(mut cur) = base_v {
+                                                let mut rest = &name_str[base.len()..];
+                                                let mut path_failed = false;
+                                                while !rest.is_empty() {
+                                                    if let Some(stripped) = rest.strip_prefix('.') {
+                                                        // attribute component:
+                                                        // read until next '.'/'['
+                                                        let end = stripped
+                                                            .find(|c| c == '.' || c == '[')
+                                                            .unwrap_or(stripped.len());
+                                                        let attr = &stripped[..end];
+                                                        let got = crate::interp::attr_get_public(
+                                                            &interp, &cur, attr,
+                                                        );
+                                                        match got {
+                                                            Ok(Some(v)) => cur = v,
+                                                            _ => {
+                                                                path_failed = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                        rest = &stripped[end..];
+                                                    } else if let Some(stripped) =
+                                                        rest.strip_prefix('[')
+                                                    {
+                                                        // index component: read
+                                                        // until ']'; int if it
+                                                        // parses, else str key
+                                                        let end = stripped
+                                                            .find(']')
+                                                            .unwrap_or(stripped.len());
+                                                        let key_s = &stripped[..end];
+                                                        let key = if let Ok(iv) =
+                                                            key_s.parse::<i64>()
+                                                        {
+                                                            Value::Int(ap_obj::Int::from_i64(iv))
+                                                        } else {
+                                                            Value::Str(PyString::new(key_s))
+                                                        };
+                                                        match crate::methods::subscript_get(
+                                                            &cur, &key,
+                                                        ) {
+                                                            Ok(v) => cur = v,
+                                                            Err(_) => {
+                                                                path_failed = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                        rest = &stripped
+                                                            [end + 1.min(stripped.len())..];
+                                                    } else {
+                                                        path_failed = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if !path_failed {
+                                                    cur
+                                                } else {
+                                                    return Err(raise(
+                                                        "KeyError",
+                                                        name_str.clone(),
+                                                    ));
+                                                }
+                                            } else {
+                                                return Err(raise("KeyError", name_str.clone()));
+                                            }
+                                        } else {
+                                            return Err(raise("KeyError", name_str.clone()));
+                                        }
+                                    } else {
+                                        // CPython raises KeyError(key): the RAW
+                                        // field name (KeyError.__str__ adds the
+                                        // repr quotes itself — pre-quoting here
+                                        // double-quoted the message).
+                                        return Err(raise("KeyError", name_str.clone()));
+                                    }
                                 }
                             }
                         };

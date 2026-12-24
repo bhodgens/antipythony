@@ -13003,17 +13003,56 @@ fn call_value_inner_impl(
                         if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::SuperDbg) {
                             eprintln!("[SUPERDBG] type.__call__ virtual fired");
                         }
-                        crate::interp::supercall_flag_set();
+                        // gh #602 (pygments RegexLexerMeta.__call__ runs
+                        // `type.__call__(cls, *args, **kwds)`): the marker is
+                        // ALSO seeded in the type-class dict (classes.rs
+                        // type_class), so a plain `type.__call__` attribute
+                        // read hands back an UNPARKED marker — the subject
+                        // class arrives as args[0], NOT in slice_parts.
+                        // super() context keeps slice_parts priority.
+                        let parked = !o
+                            .slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .is_empty();
+                        // ONLY the parked (super()) route marks the flag up
+                        // front; the dict-seeded route sets it JUST BEFORE
+                        // instantiate (below) so a failure path never leaves
+                        // a stale flag behind (a leftover flag here silently
+                        // disabled metaclass __call__ for every later class
+                        // call — the os-augment AUGFAIL regression).
+                        if parked {
+                            crate::interp::supercall_flag_set();
+                        }
                         let cls_v = o
                             .slice_parts
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .first()
                             .cloned()
+                            .or_else(|| args.first().cloned())
                             .unwrap_or(Value::None);
                         let t = crate::classes::type_of(interp, &cls_v)
                             .ok_or_else(|| raise("SystemError", "class without payload"))?;
-                        return crate::classes::instantiate(interp, &cls_v, &t, args, kwargs);
+                        // dict-seeded face: CPython type.__call__(cls, *args)
+                        // instantiates cls with the REMAINDER of the args
+                        // (args[0] is the class itself); the super()-virtual
+                        // face parks the class in slice_parts and passes ALL
+                        // args through.
+                        let call_args: &[Value] = if parked {
+                            args
+                        } else {
+                            &args[1.min(args.len())..]
+                        };
+                        if !parked {
+                            // mark AFTER every fallible step: instantiate's
+                            // supercall_flag_take() consumes this and skips
+                            // the metaclass-__call__ re-entry (CPython:
+                            // type.__call__ inside Meta.__call__ allocates
+                            // directly — Meta.__call__ must NOT re-fire).
+                            crate::interp::supercall_flag_set();
+                        }
+                        return crate::classes::instantiate(interp, &cls_v, &t, call_args, kwargs);
                     }
                     // Issue #20 (T3 S2.5): type.__instancecheck__ /
                     // type.__subclasscheck__ slot-wrapper calls (the dict
