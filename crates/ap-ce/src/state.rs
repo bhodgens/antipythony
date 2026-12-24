@@ -2515,6 +2515,98 @@ pub fn foreign_tp_getsets(
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// T5-R50 — THE SLOT-WRAPPER RICH-COMPARE REGISTRY (block address -> the
+/// oracle-slot-backed dunder family). Parked by the R42 SetItemString park
+/// route when the block's tp_richcompare slot (+0xc8, a raw fn pointer with
+/// NO tp_methods/tp_getset/tp_members row — the R49 ground truth) is
+/// NON-NULL: CPython's slot-wrapper faces live only there. Read by the
+/// ap-run class_attr_get answering face (`numpy.slotwrapper.<name>`),
+/// identity-gated like foreign_tp_getsets (the R46 name-table derailment
+/// lesson). NOTE this registry carries SLOT presence, not per-name table
+/// rows: a non-NULL tp_richcompare means the FULL slot family on the type
+/// is backed (dtype's richcompare/hash/repr/str all answer on the oracle).
+pub fn foreign_slotwrappers(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<String>>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, Vec<String>>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// T5-R50: does the foreign type-image block behind this class Value carry
+/// a NON-NULL tp_richcompare (the slot-wrapper face discriminator — the
+/// family names are restricted to the oracle-slot-backed set by the
+/// caller)? Same block recovery as foreign_class_has_getset: the heaptype
+/// reverse bridge first, then the block_class_values keyspace.
+pub fn foreign_class_has_slotwrap(
+    o: &std::sync::Arc<ap_obj::object::PyObject>,
+    name: &str,
+) -> Option<bool> {
+    let mut blocks: Vec<usize> = Vec::new();
+    if let Some(b) = heaptype_block_for_class_value(o) {
+        blocks.push(b as usize);
+    }
+    let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
+    for (blk, v) in block_class_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+    {
+        if let ap_obj::value::Value::Obj(io) = v {
+            if std::sync::Arc::as_ptr(io) as *const u8 as usize == me {
+                blocks.push(*blk);
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let reg = foreign_slotwrappers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hit = blocks.iter().any(|b| {
+        reg.get(b)
+            .map(|ns| ns.iter().any(|n| n == name))
+            .unwrap_or(false)
+    });
+    if std::env::var_os("APX_CE_R50_TRACE").is_some() {
+        eprintln!(
+            "[r50] has_slotwrap blocks={:?} name={} hit={}",
+            blocks, name, hit
+        );
+    }
+    Some(hit)
+}
+
+/// T5-R50: does ANY parked slotwrap block carry tp_name `type_name`? The
+/// instance-level face's gate: a dtype() product's class link goes to the
+/// INTERNED ctor class, not the parked foreign token, so the Arc-identity
+/// bridge can't see the registry row. The gate still keys on the IMAGE
+/// (a block parks only when its own tp_richcompare is non-NULL) plus the
+/// block's tp_name — the per-NAME restriction lives in the caller's family
+/// match. (The R46 derailment was a NAME-TABLE face answering names the
+/// image did not carry; this face answers only names in the oracle-slot
+/// family for a type whose image provably carries the slot.)
+pub fn foreign_slotwrap_type_named(type_name: &str) -> bool {
+    let reg = foreign_slotwrappers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    reg.keys().any(|&block| {
+        // SAFETY: parked blocks passed apx_foreign_type_probe at park time
+        // (fault-free mapped image); tp_name@0x18 is the ABI offset the
+        // R47 walks read.
+        let raw = unsafe { std::ptr::read_unaligned((block + 0x18) as *const u64) };
+        if raw < 0x1000 {
+            return false;
+        }
+        // SAFETY: tp_name points into the image's static strings (CPython ABI).
+        let full = unsafe { std::ffi::CStr::from_ptr(raw as *const std::ffi::c_char) }
+            .to_string_lossy()
+            .into_owned();
+        let simple = full.rsplit('.').next().unwrap_or(&full);
+        simple == type_name || full == type_name
+    })
+}
+
 /// T5-R47: does the foreign type-image block behind this class Value carry
 /// a tp_getset row named `name`? The block is recovered through the
 /// heaptype reverse bridge FIRST (heaptype blocks) and then through the

@@ -4448,6 +4448,26 @@ pub fn special_lookup(
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
                 .and_then(|w| w.upgrade())?;
+            // T5-R50 — the slot-wrapper dispatch PRE-ARM: object's virtual
+            // __eq__/__ne__/__hash__ rows shadow the MRO lookup (the interned
+            // numpy.dtype type inherits them), and the object-virtual face
+            // answers identity — wrong for dtype instances whose real faces
+            // are the image SLOT wrappers. The slotwrap family (identity-
+            // gated on the registry) must WIN over the object row.
+            if t.name == "numpy.dtype"
+                && matches!(
+                    name,
+                    "__ge__" | "__le__" | "__gt__" | "__lt__" | "__ne__" | "__eq__" | "__hash__"
+                )
+                && ap_ce::state::foreign_slotwrap_type_named("numpy.dtype")
+            {
+                let marker = ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("numpy.slotwrapper.{name}"),
+                );
+                // UNBOUND posture: user_compare calls f(self, other).
+                return Some((Value::Obj(marker), t));
+            }
             // gh #569 family 6 (Mock magic-method faces): a class-dict row
             // that is a DESCRIPTOR (unittest.mock MagicProxy carries
             // __get__ and creates the child mock on access) binds through
@@ -4483,6 +4503,41 @@ pub fn special_lookup(
                     }
                 }
                 return Some((f, owner));
+            }
+            // T5-R50 — the slot-wrapper INSTANCE dispatch face: the dtype
+            // instance's class dict is empty (the real faces live in the
+            // foreign type image's SLOT wrappers), so the ordering/eq
+            // operator path (user_compare's special_lookup) must serve the
+            // family marker here or `d1 >= d2` falls to the generic
+            // rejection. Identity-gated on the slotwrap registry (the R46
+            // name-table derailment lesson).
+            if matches!(
+                name,
+                "__ge__" | "__le__" | "__gt__" | "__lt__" | "__ne__" | "__eq__" | "__hash__"
+            ) {
+                let owner_v = class_value_for_public(&t);
+                let hit = match &owner_v {
+                    Value::Obj(cvo) => ap_ce::state::foreign_class_has_slotwrap(cvo, name),
+                    _ => None,
+                };
+                let hit = if hit == Some(true) {
+                    hit
+                } else if t.name == "numpy.dtype"
+                    && ap_ce::state::foreign_slotwrap_type_named("numpy.dtype")
+                {
+                    Some(true)
+                } else {
+                    None
+                };
+                if hit == Some(true) {
+                    let marker = ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("numpy.slotwrapper.{name}"),
+                    );
+                    // UNBOUND posture: user_compare calls f(self, other);
+                    // the marker call face handles the 2-arg shape.
+                    return Some((Value::Obj(marker), t));
+                }
             }
             return None;
         }
@@ -6139,6 +6194,44 @@ fn instance_attr(
     {
         return Ok(object_virtual_marker_cached("__object_new2__"));
     }
+    // T5-R50 — the slot-wrapper INSTANCE face (the bound-call shape):
+    // d1.__ge__ / d1 == d2 reach instance_attr; the dtype instance's class
+    // dict is empty (the real faces live in the foreign image's SLOT
+    // wrappers), so serve the family marker bound to the instance here —
+    // identity-gated on the slotwrap registry (the R46 name-table
+    // derailment lesson; the dtypes band's meta classes carry no slot
+    // and keep the parent-exact AttributeError). The gate resolves the
+    // FOREIGN class token through the interned numpy.dtype type (the
+    // dtype() product's own class value is the interned ctor class, NOT
+    // the parked foreign token — the two objects share the name only).
+    if o.kind == ap_obj::ObjKind::UserInstance
+        && t.name == "numpy.dtype"
+        && matches!(
+            name,
+            "__ge__" | "__le__" | "__gt__" | "__lt__" | "__ne__" | "__eq__" | "__hash__"
+        )
+    {
+        let owner_v = class_value_for_public(t);
+        let hit = match &owner_v {
+            Value::Obj(cvo) => ap_ce::state::foreign_class_has_slotwrap(cvo, name),
+            _ => None,
+        };
+        let hit = if hit == Some(true) {
+            hit
+        } else if ap_ce::state::foreign_slotwrap_type_named("numpy.dtype") {
+            Some(true)
+        } else {
+            None
+        };
+        if hit == Some(true) {
+            let m = ap_obj::PyObject::with_self(
+                ap_obj::ObjKind::BuiltinFn,
+                format!("numpy.slotwrapper.{name}"),
+                obj.clone(),
+            );
+            return Ok(Value::Obj(m));
+        }
+    }
     // gh #469(b): the generic instance miss carries .name/.obj (bare
     // tp_name in the message per the oracle's generic-miss row).
     Err(raise_attr_full(
@@ -7013,6 +7106,48 @@ fn class_attr_get(
                     format!("numpy.getset.{name}"),
                 );
                 return Ok(Value::Obj(w));
+            }
+        }
+    }
+    // T5-R50 — THE FOREIGN-CLASS SLOT-WRAPPER FACE (the __ge__ wall). The
+    // slot dunders live in NO tp_methods/tp_getset/tp_members table (R49
+    // ground truth: tp_richcompare is a raw fn pointer @0xc8 in the type
+    // image), so the R47 image-getset face above can never answer them.
+    // The face keys on tp_richcompare being NON-NULL in the block image
+    // (parked at SetItemString time into state::foreign_slotwrappers) AND
+    // the identity gate holding — the dtypes band's foreign meta classes
+    // (richcompare NULL) keep the parent-exact AttributeError, which
+    // numpy's try/except swallows registration-preservingly (the R46
+    // derailment mechanism stays priced). BuiltinFn-kind marker (the R46
+    // segv lesson — Descriptor-kind markers crash add_docstring's Py_TYPE
+    // dispatch). NO TypeRef synthesis (the R48B debug-binary landmine).
+    let slotwrap_face_on = std::env::var_os("APX_CE_R50_SLOTWRAP_OFF").is_none();
+    if slotwrap_face_on {
+        if let Value::Obj(cvo) = cls_v {
+            let family = matches!(
+                name,
+                "__ge__"
+                    | "__le__"
+                    | "__gt__"
+                    | "__lt__"
+                    | "__ne__"
+                    | "__eq__"
+                    | "__hash__"
+                    | "__repr__"
+                    | "__str__"
+            );
+            if family {
+                let has = ap_ce::state::foreign_class_has_slotwrap(cvo, name);
+                if let Some(true) = has {
+                    if std::env::var_os("APX_CE_R50_TRACE").is_some() {
+                        eprintln!("[r50] class_attr_get SLOTWRAP t={} name={}", t.name, name);
+                    }
+                    let w = ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("numpy.slotwrapper.{name}"),
+                    );
+                    return Ok(Value::Obj(w));
+                }
             }
         }
     }

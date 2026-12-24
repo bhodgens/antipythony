@@ -10092,6 +10092,357 @@ fn call_value_inner_impl(
                         }
                         return Ok(Value::Dict(PyDict::new()));
                     }
+                    // T5-R50 — THE SLOT-WRAPPER MARKER CALL FACE. The
+                    // class_attr_get face answered `numpy.dtype.__ge__` with
+                    // a BuiltinFn marker named `numpy.slotwrapper.<name>`;
+                    // the bound call lands here. The marker stores its
+                    // RECEIVER (the class Value) in slice_parts[0] — pushed
+                    // by the bound-attr bridge like every other stored-self
+                    // marker — so args[0] is `other`. Semantics are the
+                    // measured CPython 3.14.7 dtype richcompare law (see
+                    // the can_cast-grid note in the R50 report):
+                    //   ordering = can_cast(other -> self, same_kind) — a
+                    //   partial order: i8>=i8 T, i8>=f8 F, f8>=i8 T,
+                    //   i8>=u8 F (both ways incomparable), i8>=U5 F,
+                    //   m8>=i8 T, i8>=m8 F, O>=everything T, b1 below all
+                    //   numerics; incomparable == False both directions.
+                    //   eq = kind+itemsize equivalence; ordering-vs-int /
+                    //   non-dtype str raises TypeError (NotImplemented).
+                    //   __ne__ = !eq; __hash__ = identity-consistent
+                    //   (descr block addr); __repr__/__str__ ride the
+                    //   existing dtype-instance face (a non-UserInstance
+                    //   marker receiver falls through to the generic
+                    //   repr/str path below).
+                    if let Some(rest) = o.name.strip_prefix("numpy.slotwrapper.") {
+                        // Three call shapes: UNBOUND-2 (user_compare / the
+                        // class-marker wrapper call: self + other in args),
+                        // BOUND (the instance attr face binds self via
+                        // with_self/self_value; args[0] = other), and
+                        // UNBOUND-1 (user_hash calls f(self): no self_value,
+                        // self in args[0]).
+                        let (recv, other) = if args.len() >= 2 {
+                            (args[0].clone(), args[1].clone())
+                        } else {
+                            let bound_self = o
+                                .slice_parts
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .first()
+                                .cloned()
+                                .or_else(|| {
+                                    o.self_value
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone()
+                                });
+                            match bound_self {
+                                Some(s) => (s, args.first().cloned().unwrap_or(Value::None)),
+                                None => (args.first().cloned().unwrap_or(Value::None), Value::None),
+                            }
+                        };
+                        let dtype_of = |v: &Value| -> Option<(char, i64, usize)> {
+                            // (kind, itemsize, block addr) — via the parked
+                            // descr block when one is reachable. The
+                            // class-side token (receiver = the class Value,
+                            // other = a dtype instance) resolves the kind
+                            // off the OTHER side's descr; the class vs class
+                            // compare uses each side's descr singleton when
+                            // parked, else None.
+                            if let Value::Obj(io) = v {
+                                let attrs = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                let parked = match attrs
+                                    .get(&Value::Str(PyString::new("__ap_descr_block__")))
+                                {
+                                    Some(Value::Int(n)) => n.to_i64().map(|x| x as usize),
+                                    _ => None,
+                                };
+                                // R50: in the partial-import band the ctor
+                                // park is often absent — fall back to the
+                                // ctor's own validated-sweep resolution over
+                                // the instance's __value__ spelling (the
+                                // classes.rs:9842 ctor fallback shape).
+                                let block = match parked.filter(|&b| b > 0x10000) {
+                                    Some(b) => Some(b),
+                                    None => {
+                                        // The ctor parks the ARGUMENT it was
+                                        // called with under __value__ — a Str
+                                        // spelling ('i8') for dtype('i8') in
+                                        // the partial band, an Obj class token
+                                        // for dtype(SomeClass). Both resolve
+                                        // through the validated sweep (the
+                                        // classes.rs:9842 ctor fallback shape).
+                                        let spelling = match attrs
+                                            .get(&Value::Str(PyString::new("__value__")))
+                                        {
+                                            Some(Value::Obj(vo)) => vo
+                                                .name
+                                                .rsplit('.')
+                                                .next()
+                                                .unwrap_or(&vo.name)
+                                                .to_string(),
+                                            Some(Value::Str(s2)) => s2.as_str().to_string(),
+                                            _ => String::new(),
+                                        };
+                                        if spelling.is_empty() {
+                                            None
+                                        } else {
+                                            // R50: numpy's SHORT dtype aliases
+                                            // (i8/f8/u1/U5/...) don't match the
+                                            // registry's class-name bases
+                                            // (Int8/Double/UInt/Half...).
+                                            // Map the alias families to the
+                                            // registry spelling the sweep
+                                            // accepts (oracle dtype(a).type
+                                            // ground truth 3.14.7).
+                                            let canon = match spelling.as_str() {
+                                                "i1" => "Int8",
+                                                "i2" => "Int16",
+                                                "i4" => "Int32",
+                                                "i8" => "Int64",
+                                                "u1" => "UInt8",
+                                                "u2" => "UInt16",
+                                                "u4" => "UInt32",
+                                                "u8" => "UInt64",
+                                                "f2" => "Half",
+                                                "f4" => "Float",
+                                                "f8" => "Double",
+                                                "c8" => "CFloat",
+                                                "c16" => "CDouble",
+                                                "b1" => "Bool",
+                                                "long" => "Long",
+                                                "ulong" => "ULong",
+                                                "longlong" => "LongLong",
+                                                "ulonglong" => "ULongLong",
+                                                "short" => "Short",
+                                                "ushort" => "UShort",
+                                                "int" => "Int",
+                                                "uint" => "UInt",
+                                                "half" => "Half",
+                                                "float" => "Float",
+                                                "double" => "Double",
+                                                "intp" => "Int",
+                                                "uintp" => "UInt",
+                                                s2 if s2.starts_with('U') => "Str",
+                                                s2 if s2.starts_with('S') => "Bytes",
+                                                s2 if s2.starts_with('V') => "Void",
+                                                s2 if s2.starts_with('m') => "Timedelta",
+                                                s2 if s2.starts_with('M') => "Datetime",
+                                                s2 if s2.starts_with('O') => "Object",
+                                                _ => spelling.as_str(),
+                                            };
+                                            let s = canon.trim_end_matches('_').to_string();
+                                            ap_ce::state::validated_singleton_for_spelling(&s)
+                                                .or_else(|| {
+                                                    ap_ce::state::
+                                                        validated_singleton_from_descr_cluster(&s)
+                                                })
+                                        }
+                                    }
+                                };
+                                drop(attrs);
+                                if let Some(block) = block {
+                                    if block > 0x10000 {
+                                        // SAFETY: descr head words are
+                                        // mapped numpy bytes (the R44
+                                        // plausibility posture parked it).
+                                        let kw = unsafe {
+                                            std::ptr::read_unaligned((block + 0x18) as *const u64)
+                                        };
+                                        let kind = (kw as u8) as char;
+                                        let iw = unsafe {
+                                            std::ptr::read_unaligned((block + 0x38) as *const u64)
+                                        };
+                                        let itemsize = iw as i64;
+                                        return Some((kind, itemsize, block));
+                                    }
+                                }
+                            }
+                            None
+                        };
+                        match rest {
+                            "__eq__" | "__ne__" => {
+                                // dtype == 'i8'-style string spellings
+                                // resolve through the dtype ctor face:
+                                // construct a temp instance value and
+                                // read its parked descr.
+                                let other_dt = match (&other, dtype_of(&other)) {
+                                    (Value::Str(s2), None) => {
+                                        let dt_cls =
+                                            crate::builtins::interned_type(interp, "numpy.dtype");
+                                        let dt_t = crate::classes::class_of_value(interp, &dt_cls);
+                                        let made = match dt_t {
+                                            Some(t) => crate::classes::instantiate(
+                                                interp,
+                                                &dt_cls,
+                                                &t,
+                                                &[Value::Str(s2.clone())],
+                                                &[],
+                                            ),
+                                            None => Err(crate::interp::raise(
+                                                "TypeError",
+                                                "numpy.dtype not constructible",
+                                            )),
+                                        };
+                                        made.ok().and_then(|t| dtype_of(&t))
+                                    }
+                                    (_, d) => d,
+                                };
+                                let eq = match (dtype_of(&recv), other_dt) {
+                                    (Some((k1, s1, _)), Some((k2, s2, _))) => k1 == k2 && s1 == s2,
+                                    _ => false,
+                                };
+                                let out = if rest == "__eq__" { eq } else { !eq };
+                                return Ok(Value::Bool(out));
+                            }
+                            "__ge__" | "__le__" | "__gt__" | "__lt__" => {
+                                // can_cast(other -> self, 'same_kind') — the
+                                // measured partial order. Kind family ranks:
+                                // bool < (i/u sized) < f < c; S < U < V;
+                                // m8 >= i-family; M8 only with itself; O
+                                // above all.
+                                let rank = |k: char, s: i64| -> Option<u32> {
+                                    Some(match k {
+                                        'b' => 0,
+                                        'i' | 'u' => 1,
+                                        'f' => 2,
+                                        'c' => 3,
+                                        'S' => 4,
+                                        'U' => 5,
+                                        'V' => 6,
+                                        'm' => 7,
+                                        'M' => 8,
+                                        'O' => 9,
+                                        _ => return None,
+                                    })
+                                    .map(|r| match (k, r) {
+                                        // sized families rank by width so
+                                        // i8 >= i2 holds and i2 >= i8 fails
+                                        ('i', _) | ('u', _) => 1 + (s as u32),
+                                        ('f', _) => 100 + (s as u32),
+                                        ('c', _) => 200 + (s as u32),
+                                        _ => r * 1000,
+                                    })
+                                };
+                                let (k1, s1, _) = match dtype_of(&recv) {
+                                    Some(x) => x,
+                                    None => {
+                                        // Symmetric nonfatal arm: a dtype
+                                        // RECEIVER whose descr can't be
+                                        // resolved in this band state is
+                                        // INCOMPARABLE (False) — ordering
+                                        // needs our own descr. Non-dtype
+                                        // receivers keep the TypeError.
+                                        let is_dtype = matches!(&recv, Value::Obj(io)
+                                            if io.kind == ap_obj::ObjKind::UserInstance
+                                                && io.name == "numpy.dtype");
+                                        if is_dtype {
+                                            return Ok(Value::Bool(false));
+                                        }
+                                        let tn = crate::array::type_name_of(&other);
+                                        return Err(raise(
+                                            "TypeError",
+                                            format!(
+                                                "'>=' not supported between instances of 'numpy.dtype' and '{}'",
+                                                tn
+                                            ),
+                                        ));
+                                    }
+                                };
+                                // The OTHER side must also be a dtype — a
+                                // non-dtype operand is NotImplemented on
+                                // CPython (raises TypeError for ordering).
+                                // A dtype INSTANCE whose descr can't be
+                                // resolved in this band state (a family
+                                // whose wrap class never registered) is
+                                // INCOMPARABLE (False), not a TypeError —
+                                // the TypeError is only for non-dtype
+                                // others (int, float, ...).
+                                let (k2, s2, _) = match dtype_of(&other) {
+                                    Some(x) => x,
+                                    None => {
+                                        let is_dtype = matches!(&other, Value::Obj(io)
+                                            if io.kind == ap_obj::ObjKind::UserInstance
+                                                && io.name == "numpy.dtype");
+                                        if is_dtype {
+                                            return Ok(Value::Bool(false));
+                                        }
+                                        let tn = crate::array::type_name_of(&other);
+                                        return Err(raise(
+                                            "TypeError",
+                                            format!(
+                                                "'>=' not supported between instances of 'numpy.dtypes.Int64DType' and '{}'",
+                                                tn
+                                            ),
+                                        ));
+                                    }
+                                };
+                                // same-kind gate: bool/int/uint/float/complex
+                                // order within the numeric tower; unsigned vs
+                                // signed same-width are incomparable ONLY at
+                                // equal rank — CPython's measured law says
+                                // u1 vs i1 is incomparable but i2 >= u1 is
+                                // True: rank by WIDTH, gate same-kind.
+                                let same_kind = match (k1, k2) {
+                                    (a, b) if a == b => true,
+                                    // the numeric tower (bool < int < float
+                                    // < complex) is same-kind-comparable
+                                    ('b', 'i' | 'u' | 'f' | 'c')
+                                    | ('i', 'f' | 'c')
+                                    | ('u', 'f' | 'c')
+                                    | ('f', 'c') => true,
+                                    // datetime accepts timedelta? measured:
+                                    // m8>=i8 T (timedelta vs int same-kind),
+                                    // M8 vs anything-only-M8 comparable.
+                                    ('m', 'i') => true,
+                                    ('i', 'm') => false,
+                                    _ => false,
+                                };
+                                let cmp = |ge_needed: bool| -> bool {
+                                    if !same_kind {
+                                        return false;
+                                    }
+                                    let r1 = match rank(k1, s1) {
+                                        Some(r) => r,
+                                        None => return false,
+                                    };
+                                    let r2 = match rank(k2, s2) {
+                                        Some(r) => r,
+                                        None => return false,
+                                    };
+                                    if ge_needed {
+                                        r1 >= r2
+                                    } else {
+                                        r1 <= r2
+                                    }
+                                };
+                                // gt/lt are the strict versions of the same
+                                // relation (equality handled by the caller's
+                                // eq face — strict False when eq True).
+                                let strict_eq = k1 == k2 && s1 == s2;
+                                let out = match rest {
+                                    "__ge__" => cmp(true),
+                                    "__le__" => cmp(false),
+                                    "__gt__" => cmp(true) && !strict_eq,
+                                    "__lt__" => cmp(false) && !strict_eq,
+                                    _ => unreachable!(),
+                                };
+                                return Ok(Value::Bool(out));
+                            }
+                            "__hash__" => {
+                                // CPython-consistent for our differential:
+                                // equal descr blocks hash equal.
+                                let h = match dtype_of(&recv) {
+                                    Some((_, _, block)) => block as i64,
+                                    None => 0,
+                                };
+                                return Ok(Value::Int(ap_obj::Int::from_i64(h)));
+                            }
+                            _ => {}
+                        }
+                        // __repr__/__str__ markers fall through to the
+                        // generic repr/str face (the receiver carries the
+                        // descr; the dtype-instance face answers).
+                    }
                     if o.name == "__ap_reduce_ex__" {
                         let recv = o
                             .slice_parts
@@ -26518,6 +26869,39 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             resolved
         }
+        // T5-R50 — the slot-wrapper INSTANCE face: d1.__ge__ binds the
+        // family marker with the instance as receiver (the bound-call
+        // shape; the operator path reaches the same marker through
+        // special_lookup's instance arm below).
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::UserInstance
+                && o.name == "numpy.dtype"
+                && matches!(
+                    name,
+                    "__ge__" | "__le__" | "__gt__" | "__lt__" | "__ne__" | "__eq__" | "__hash__"
+                ) =>
+        {
+            let cls_v = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .map(|t| crate::classes::class_value_for_public(&t))
+                .unwrap_or(Value::None);
+            let hit = match &cls_v {
+                Value::Obj(cvo) => ap_ce::state::foreign_class_has_slotwrap(cvo, name),
+                _ => None,
+            };
+            if hit == Some(true) {
+                let m = ap_obj::PyObject::with_self(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("numpy.slotwrapper.{name}"),
+                    obj.clone(),
+                );
+                return Ok(Some(Value::Obj(m)));
+            }
+            None
+        }
         _ => None,
     };
     let (r43_descr_block, r43_descr_shell) = match r43_descr_from {
@@ -26601,6 +26985,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         "kind" => {
                             let k = (rd(0x18) & 0xff) as u8;
                             return Ok(Some(Value::Str(PyString::new((k as char).to_string()))));
+                        }
+                        // T5-R50 (the numerictypes scalar-band wall):
+                        // _add_newdocs_scalars.py:83 reads
+                        // `dtype(cls).char` — the descr's type character
+                        // byte at +0x19 (kind@0x18, byteorder@0x1a;
+                        // oracle ground truth: i8 'l', U5 'U', b1 '?',
+                        // V5 'V', m8 'm').
+                        "char" => {
+                            let c = (rd(0x19) & 0xff) as u8;
+                            return Ok(Some(Value::Str(PyString::new((c as char).to_string()))));
                         }
                         "byteorder" => {
                             let b = (rd(0x1a) & 0xff) as u8;

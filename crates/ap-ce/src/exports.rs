@@ -915,6 +915,43 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                         )
                     };
                 }
+                // T5-R50 (the slot-wrapper rich-comparison face, the __ge__
+                // wall): the slot dunders live in NO tp_methods/tp_getset/
+                // tp_members table (R49 ground truth: tp_richcompare is a
+                // raw fn pointer @0xc8). Probe-before-deref (the R52 rule 1
+                // posture): the +0xc8 word is loaded only after
+                // apx_foreign_type_probe passed above; a NON-NULL word parks
+                // the oracle-slot-backed family — BuiltinFn-kind markers
+                // (the R46 lesson: Descriptor-kind markers SIGBUS in
+                // add_docstring's Py_TYPE dispatch). tp_hash@0xb0,
+                // tp_repr@0x68, tp_str@0x90 come along: CPython's slot
+                // wrappers for the whole family answer on the same type.
+                let richcmp =
+                    unsafe { std::ptr::read_unaligned((vh as usize + 0xc8) as *const u64) };
+                if richcmp >= 0x1000 {
+                    let fam: Vec<String> = [
+                        "__ge__", "__le__", "__gt__", "__lt__", "__ne__", "__eq__", "__hash__",
+                        "__repr__", "__str__",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    let mut reg = crate::state::foreign_slotwrappers()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let entry = reg.entry(vh as usize).or_default();
+                    for n in &fam {
+                        if !entry.iter().any(|e| e == n) {
+                            entry.push(n.clone());
+                        }
+                    }
+                    if std::env::var_os("APX_CE_R50_TRACE").is_some() {
+                        eprintln!(
+                            "[r50] SLOTWRAP-PARK type={:#x} richcmp={:#x} names={:?}",
+                            vh as usize, richcmp, fam
+                        );
+                    }
+                }
                 // T5-R47 (the flatiter/generic class-getset band, the .base
                 // wall): ALSO walk the block's tp_getset table (+0xf8,
                 // cross-validated against the R42 tp_methods@0xe8 /
@@ -1029,6 +1066,8 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                 }
             }
         }
+        // T5-R50 (the slot-wrapper rich-comparison face): parked INSIDE the
+        // apx_foreign_type_probe arm above (probe-before-deref posture).
         // t5-scalar R41: ALSO park under the OWNING module handle when the
         // receiver is a module ns (the store keyed on the ns dict handle
         // only reaches the GetItem face; numpy's final PyObject_GetAttr(
