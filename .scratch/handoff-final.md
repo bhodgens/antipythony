@@ -196,3 +196,12 @@ gap is the global-dict representation (same as #578's finding). Implementation
 discarded with the worktree; evidence recorded on gh #579 (issuecomment-8029908125).
 Dict-parity work should route to the representation problem if pursued. Subagent
 stopped after 2.9h silent (wedged post-implementation).
+
+## OWNER DECISIONS (2026-12-24)
+- D1: ladder option A - T6 pip + T7 rich gates DISPATCHED (gate-setup + wall-surfacing
+  sessions); T8 httpx / T9 PyNum / T10 Django DEFERRED until T5/T6/T7 are green.
+- D2: APPROVED - dict-parity investigation dispatched with the owner constraint that
+  mechanisms must fit the COMPILER endgame (AOT native + wasm; JIT temporary), NOT
+  runtime-JIT tricks. Time-boxed, honest-negative allowed; decision doc to gh #579.
+- D3: Stage-D D2 DEFERRED (per rec).
+- #581 CLOSED (fix verified landed; conformance legs run independently of rust job).
