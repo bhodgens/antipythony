@@ -5542,6 +5542,38 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("builtin_module_names")),
         Value::Tuple(Gc::new(Tuple(Vec::new()))),
     );
+    // gh #631 (T6 pip wall W5): sys.stdlib_module_names — pip/_internal/
+    // commands/install.py builds _STDLIB_MODULE_NAMES from it at import
+    // time (frozenset(sys.stdlib_module_names) | ...); a missing attr
+    // AttributeError'd pip's install command before it ever dispatched.
+    // CPython 3.14.7: a frozenset of str names. Derived from the vendored
+    // stdlib surface directory listing (top-level .py packages/modules),
+    // so it covers exactly the surface this engine ships.
+    {
+        let mut items: Vec<Value> = Vec::new();
+        let vendored = crate::embedded_stdlib::build_time_vendored_dir();
+        if let Ok(rd) = std::fs::read_dir(vendored) {
+            for e in rd.flatten() {
+                let fname = e.file_name();
+                let name = fname.to_string_lossy();
+                if name.ends_with(".py") {
+                    items.push(Value::Str(PyString::new(
+                        name.trim_end_matches(".py").to_string(),
+                    )));
+                } else if e.path().is_dir() && !name.starts_with('.') {
+                    items.push(Value::Str(PyString::new(name.to_string())));
+                }
+            }
+        }
+        let fs = {
+            let s = PySet::new();
+            for it in items {
+                let _ = add_with_element_text(&s, it);
+            }
+            Value::Frozen(s)
+        };
+        let _ = ns.set(Value::Str(PyString::new("stdlib_module_names")), fs);
+    }
     // T1 (vendored dataclasses): sys._clear_type_descriptors — 3.14 C-API
     // surface; our class model keeps no separate descriptor caches, so an
     // inert callable is semantically exact.

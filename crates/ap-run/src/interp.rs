@@ -18613,7 +18613,45 @@ fn start_generator(
     // call_value; a GENERATOR function returns here without the sentinel
     // path ever consuming it. Take it for the fiber (zero-arg super()
     // inside a sync generator method, e.g. DepthMiddleware).
-    let super_ctx = interp.take_pending_super();
+    let mut super_ctx = interp.take_pending_super();
+    // gh #631 (T6 pip wall W6): a generator function called as a PLAIN
+    // function (contextmanager's `func(*args)` where func is the bare
+    // `outer` captured by @contextmanager; B.outer(b, 1) direct calls)
+    // has NO staged ctx — the zero-arg super() in the body then died with
+    // "super(): no arguments" on first resume (pip's
+    // InstallCommand.pip_version_check chains super() through three
+    // @contextlib.contextmanager methods). CPython resolves via the
+    // __class__ closure cell, which the plain call carries. Derive the
+    // same (defining class, receiver) here: the qualname root is the
+    // defining class ("B.outer"; <locals> chains strip to the enclosing
+    // function — those have no class), the receiver is the first
+    // positional arg (self/cls methods only).
+    if super_ctx.is_none()
+        && entry
+            .def
+            .params
+            .first()
+            .is_some_and(|p| matches!(p.name.as_str(), "self" | "cls"))
+    {
+        let q = &entry.qualname;
+        let root = q.split('.').next().unwrap_or("").to_string();
+        if !root.is_empty() {
+            let cls_v = entry.globals.get(&Value::Str(PyString::new(root.as_str())));
+            if let Some(cls_v) = cls_v {
+                let start_t = crate::classes::base_type_ref(interp, &cls_v)
+                    .ok()
+                    .flatten()
+                    .filter(|t| t.name == root);
+                if let Some(start_t) = start_t {
+                    if let Some(recv) = args.first() {
+                        let is_cls =
+                            matches!(recv, Value::Obj(ro) if ro.kind == ap_obj::ObjKind::UserClass);
+                        super_ctx = Some((start_t, recv.clone(), is_cls));
+                    }
+                }
+            }
+        }
+    }
     interp
         .generators
         .lock()
@@ -24875,7 +24913,16 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
             return Ok(PyIterator::new(IterState::Seq(items, 0)));
         }
     }
-    if let Some((f, _)) = crate::classes::special_lookup(interp, v, "__iter__") {
+    if let Some((f, owner)) = crate::classes::special_lookup(interp, v, "__iter__") {
+        // gh #631 (W7): a user __iter__ called through the SLOT dispatch
+        // (iter(obj) / list(obj)) is a raw call_value of the class-dict
+        // function — no BoundMethod staging — so zero-arg super() inside
+        // the body died "super(): no arguments" (requests'
+        // RequestsCookieJar.__iter__ -> super().__iter__()). Stage
+        // (defining class, receiver) exactly like the method-call path.
+        if matches!(&f, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
+            interp.set_pending_super((owner, v.clone(), false));
+        }
         let r = call_value(
             interp,
             &module_frame_pub(),
