@@ -231,7 +231,7 @@ def _reconstruct(x, memo, func, args,
     # antipythony (wave-82, env-gated): pin the first None-call
     # in the deepcopy reconstruct chain (CrawlerProcess init).
     import os as _os_rc
-    _rc = _os_rc.environ.get("APX_SFCDBG")
+    _rc = _ap_env_flag("APX_SFCDBG")
     if _rc:
         import sys as _sys_rc
         _sys_rc.stderr.write("[RC] enter func=%s x=%s\n" % (getattr(func, "__name__", type(func).__name__), type(x).__name__))
@@ -299,3 +299,23 @@ def replace(obj, /, **changes):
     if func is None:
         raise TypeError(f"replace() does not support {cls.__name__} objects")
     return func(obj, **changes)
+
+
+# antipythony (gh #602 T7): the APX_* probes below are instrumentation this
+# runtime ADDS — they must stay semantically invisible. CPython's
+# os.environ.get never raises; a KeyError escaping a probe inside deep walks
+# (the dataclass signature path) latches phantom __context__ state that
+# corrupts later traceback renders. Non-raising read, same contract.
+def _ap_env_flag(name):
+    # gh #602 T7: engine face — a KeyError raised inside a try/except during
+    # the dataclass exec'd-fn signature walk can escape the handler, so the
+    # probe avoids raising at all: read the _Environ backing dict directly
+    # (never raises; the encode/decode round-trip is str-identity on posix).
+    try:
+        import os as _os_probe
+        env = _os_probe.environ
+        key = env.encodekey(name) if hasattr(env, "encodekey") else name
+        val = env._data.get(key)
+        return env.decodevalue(val) if val is not None else None
+    except Exception:
+        return None

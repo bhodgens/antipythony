@@ -928,6 +928,24 @@ impl PyObject {
             // (classes.rs exec_class_def), so no new field is needed; a
             // nested def (no qualname attr) keeps the bare name — the
             // remaining code-object-qualname gap reported on #55.
+            //
+            // 02RESID-B / gh #602 T7 face: the vendored functools lru wrapper
+            // is a plain Python def carrying the ___ap_lru_wrapper__ marker
+            // attr (the same stamp the type() arms consult to answer
+            // _lru_cache_wrapper). CPython's wrapper is a C closure whose
+            // repr is `<functools._lru_cache_wrapper object at 0x...>` —
+            // the module-qualified TYPE name in default-obj repr form.
+            // Matches the type-name gate exactly (same attr, same answer).
+            ObjKind::Function
+                if self
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_str("___ap_lru_wrapper__")
+                    .is_some() =>
+            {
+                format!("<functools._lru_cache_wrapper object at 0x{:x}>", ptr)
+            }
             ObjKind::Function => {
                 format!("<function {} at 0x{:x}>", self.repr_qualname(), ptr)
             }

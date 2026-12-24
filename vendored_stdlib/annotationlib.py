@@ -104,7 +104,7 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False,
     non-class objects (modules/functions).
     """
     import os as _os_ga
-    _ga = _os_ga.environ.get("APX_SFCDBG")
+    _ga = _ap_env_flag("APX_SFCDBG")
     if _ga:
         import sys as _sys_ga
         _sys_ga.stderr.write("[GA] enter %s\n" % type(obj).__name__)
@@ -344,3 +344,23 @@ def type_repr(value):
     if value is Ellipsis:
         return "..."
     return repr(value)
+
+
+# antipythony (gh #602 T7): the APX_* probes below are instrumentation this
+# runtime ADDS — they must stay semantically invisible. CPython's
+# os.environ.get never raises; a KeyError escaping a probe inside deep walks
+# (the dataclass signature path) latches phantom __context__ state that
+# corrupts later traceback renders. Non-raising read, same contract.
+def _ap_env_flag(name):
+    # gh #602 T7: engine face — a KeyError raised inside a try/except during
+    # the dataclass exec'd-fn signature walk can escape the handler, so the
+    # probe avoids raising at all: read the _Environ backing dict directly
+    # (never raises; the encode/decode round-trip is str-identity on posix).
+    try:
+        import os as _os_probe
+        env = _os_probe.environ
+        key = env.encodekey(name) if hasattr(env, "encodekey") else name
+        val = env._data.get(key)
+        return env.decodevalue(val) if val is not None else None
+    except Exception:
+        return None

@@ -2441,7 +2441,7 @@ def _signature_from_function(cls, func, skip_bound_arg=True,
     # antipythony (wave-80, env-gated): entry marker before
     # ANY attribute machinery runs.
         import os as _os_sff0
-        if _os_sff0.environ.get("APX_SFCDBG"):
+        if _ap_env_flag("APX_SFCDBG"):
             import sys as _sys_sff0
             _sys_sff0.stderr.write("[SFF0] %s enter mod=%s\n" % (getattr(func, "__qualname__", "?"), getattr(func, "__module__", "?")))
         is_duck_function = False
@@ -2453,21 +2453,21 @@ def _signature_from_function(cls, func, skip_bound_arg=True,
                 # of pure function:
                 raise TypeError('{!r} is not a Python function'.format(func))
 
-        if _os_sff0.environ.get("APX_SFCDBG"):
+        if _ap_env_flag("APX_SFCDBG"):
             _sys_sff0.stderr.write("[SFF0] %s pre-textsig\n" % getattr(func, "__qualname__", "?"))
         s = getattr(func, "__text_signature__", None)
-        if _os_sff0.environ.get("APX_SFCDBG"):
+        if _ap_env_flag("APX_SFCDBG"):
             _sys_sff0.stderr.write("[SFF0] %s textsig=%r\n" % (getattr(func, "__qualname__", "?"), s))
         if s:
             return _signature_fromstr(cls, func, s, skip_bound_arg)
 
         Parameter = cls._parameter_cls
-        if _os_sff0.environ.get("APX_SFCDBG"):
+        if _ap_env_flag("APX_SFCDBG"):
             _sys_sff0.stderr.write("[SFF0] %s Pcls=%r\n" % (getattr(func, "__qualname__", "?"), Parameter))
 
         # Parameter information.
         func_code = func.__code__
-        if _os_sff0.environ.get("APX_SFCDBG"):
+        if _ap_env_flag("APX_SFCDBG"):
             _sys_sff0.stderr.write("[SFF0] %s code-ok\n" % getattr(func, "__qualname__", "?"))
         pos_count = func_code.co_argcount
         arg_names = func_code.co_varnames
@@ -2478,7 +2478,7 @@ def _signature_from_function(cls, func, skip_bound_arg=True,
         # antipythony (wave-80, env-gated): marker before each
         # potentially-failing step of the function-signature build.
         import os as _os_sff
-        _sff = _os_sff.environ.get("APX_SFCDBG")
+        _sff = _ap_env_flag("APX_SFCDBG")
         if _sff:
             import sys as _sys_sff
             _sys_sff.stderr.write("[SFF] %s enter\n" % getattr(func, "__qualname__", "?"))
@@ -2620,7 +2620,7 @@ def _signature_from_function(cls, func, skip_bound_arg=True,
                 'no signature found for builtin function {!r}'.format(func))
 
     import os as _os_w102
-    if _os_w102.environ.get("APX_NOSIGDEGRADE") != "1":
+    if _ap_env_flag("APX_NOSIGDEGRADE") != "1":
         try:
             return _signature_from_function_inner(cls, func, skip_bound_arg,
                                                   globals, locals, eval_str,
@@ -2631,7 +2631,7 @@ def _signature_from_function(cls, func, skip_bound_arg=True,
             _is_nonecall = (isinstance(_e_w102, TypeError)
                             and "NoneType' object is not callable" in str(_e_w102))
             if _mod.startswith("typing") or _is_nonecall or isinstance(_e_w102, (NameError, AttributeError)):
-                if _os_w102.environ.get("APX_SFCDBG"):
+                if _ap_env_flag("APX_SFCDBG"):
                     _sys_w102.stderr.write("[W102] degrade %s (%s: %s)\n" % (
                         getattr(func, "__qualname__", "?"), type(_e_w102).__name__, _e_w102))
                 return cls((), return_annotation=cls.empty,
@@ -2676,7 +2676,7 @@ def _signature_from_callable(obj, *,
     # _signature_from_callable entry so a dying walk names its
     # last object. SFC = signature-from-callable.
     import os as _os_sfc
-    if _os_sfc.environ.get("APX_SFCDBG"):
+    if _ap_env_flag("APX_SFCDBG"):
         import sys as _sys_sfc
         try:
             _mod = getattr(obj, "__module__", None)
@@ -2717,7 +2717,7 @@ def _signature_from_callable(obj, *,
             return sig
 
     # Was this function wrapped by a decorator?
-    if _os_sfc.environ.get("APX_SFCDBG"):
+    if _ap_env_flag("APX_SFCDBG"):
         import sys as _sys_s3
         _sys_s3.stderr.write("[SFC] pre-unwrap %s\n" % type(obj).__name__)
     if follow_wrapper_chains:
@@ -2739,7 +2739,7 @@ def _signature_from_callable(obj, *,
         # antipythony (wave-80, env-gated): our runtime's
         # attr-get on some objects raises non-AttributeError
         # (None-callable) where CPython raises AttributeError.
-        if _os_sfc.environ.get("APX_SFCDBG"):
+        if _ap_env_flag("APX_SFCDBG"):
             import sys as _sys_s2
             _sys_s2.stderr.write("[SFC] __signature__ read raised %r on %s\n" % (_e_sig, type(obj).__name__))
             _sys_s2.stderr.write("[SFC] obj-mod=%r\n" % (getattr(obj, '__module__', None),))
@@ -2760,7 +2760,7 @@ def _signature_from_callable(obj, *,
         # antipythony (F-STRUCT-1): attr-get on some runtime-internal
         # markers raises non-AttributeError where CPython raises
         # AttributeError (mirror of the wave-80 __signature__ guard).
-        if _os_sfc.environ.get("APX_SFCDBG"):
+        if _ap_env_flag("APX_SFCDBG"):
             import sys as _sys_s4
             _sys_s4.stderr.write("[SFC] __partialmethod__ read raised %r on %s\n" % (_e_pmd, type(obj).__name__))
         raise AttributeError("__partialmethod__")
@@ -2797,11 +2797,11 @@ def _signature_from_callable(obj, *,
         wrapped_sig = _get_signature_of(obj.func)
         return _signature_get_partial(wrapped_sig, obj)
 
-    if _os_sfc.environ.get("APX_SFCDBG"):
+    if _ap_env_flag("APX_SFCDBG"):
         import sys as _sys_s4
         _sys_s4.stderr.write("[SFC] pre-branch %s\n" % type(obj).__name__)
     _isfn = isfunction(obj)
-    if _os_sfc.environ.get("APX_SFCDBG"):
+    if _ap_env_flag("APX_SFCDBG"):
         import sys as _sys_s5
         _sys_s5.stderr.write("[SFC] isfunction=%s\n" % _isfn)
     if _isfn or _signature_is_functionlike(obj):
@@ -3752,3 +3752,23 @@ def _main():
 
 if __name__ == "__main__":
     _main()
+
+
+# antipythony (gh #602 T7): the APX_* probes below are instrumentation this
+# runtime ADDS — they must stay semantically invisible. CPython's
+# os.environ.get never raises; a KeyError escaping a probe inside deep walks
+# (the dataclass signature path) latches phantom __context__ state that
+# corrupts later traceback renders. Non-raising read, same contract.
+def _ap_env_flag(name):
+    # gh #602 T7: engine face — a KeyError raised inside a try/except during
+    # the dataclass exec'd-fn signature walk can escape the handler, so the
+    # probe avoids raising at all: read the _Environ backing dict directly
+    # (never raises; the encode/decode round-trip is str-identity on posix).
+    try:
+        import os as _os_probe
+        env = _os_probe.environ
+        key = env.encodekey(name) if hasattr(env, "encodekey") else name
+        val = env._data.get(key)
+        return env.decodevalue(val) if val is not None else None
+    except Exception:
+        return None
