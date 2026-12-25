@@ -19626,7 +19626,75 @@ fn eval_await(interp: &Arc<Interpreter>, v: Value) -> EResult {
                         if let Some(cell) = line_cell {
                             frame_stack_push_pub(interp, cell);
                         }
-                        sent = relay?;
+                        // gh #627: a throw()/close() into the OUTER
+                        // coroutine while it is suspended INSIDE this
+                        // await delegation arrives here as Err(Flow::Raise)
+                        // from the resumed gen_yield (PEP-492: the
+                        // delegation is transparent — the exception must be
+                        // observed at the INNERMOST suspended frame, the
+                        // same contract Expr::YieldFrom implements for
+                        // PEP-380). Forward it into the awaitable's fiber
+                        // so ITS try/except/finally and async-with
+                        // __aexit__ blocks run before anything unwinds the
+                        // outer frames; the inner outcome stands: another
+                        // yield -> relay it out, completion -> the await
+                        // expression's value, an uncaught raise -> that
+                        // exception propagates from THIS await (the Task's
+                        // CancelledError conversion — asyncio.timeout's
+                        // __aexit__ — then sees it at the right frame).
+                        // Without the forward the outer frames unwind with
+                        // the awaitable's fiber still suspended (its
+                        // cleanup never runs) — the async-with
+                        // differential's cancel/timeout faces wedged the
+                        // linux loop exactly there.
+                        sent = match relay {
+                            Ok(v) => v,
+                            Err(Flow::Raise(ev)) => {
+                                match crate::generators::resume_live(
+                                    interp,
+                                    id,
+                                    crate::generators::GenInput::Throw(ev),
+                                ) {
+                                    Ok(Some(next_y)) => {
+                                        // The awaitable CAUGHT the exception
+                                        // and yielded again: re-suspend and
+                                        // keep driving. A throw arriving
+                                        // DURING this re-suspension
+                                        // propagates — the resumer re-throws
+                                        // and the next loop pass forwards
+                                        // again.
+                                        let line_cell = frame_stack_pop_pub(interp);
+                                        let relay2 = crate::generators::gen_yield(next_y);
+                                        if let Some(cell) = line_cell {
+                                            frame_stack_push_pub(interp, cell);
+                                        }
+                                        relay2?
+                                    }
+                                    Ok(None) => {
+                                        // The awaitable handled it and
+                                        // COMPLETED: its return value is the
+                                        // await expression's value (PEP 492:
+                                        // StopIteration(value) at the
+                                        // delegation point).
+                                        return Ok(interp
+                                            .si_value
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .take()
+                                            .unwrap_or(Value::None));
+                                    }
+                                    Err(f) => {
+                                        // Uncaught by the awaitable: the
+                                        // exception unwinds from THIS await
+                                        // expression — but the inner fiber
+                                        // has now RUN its cleanup blocks,
+                                        // which is the whole point.
+                                        return Err(f);
+                                    }
+                                }
+                            }
+                            Err(other) => return Err(other),
+                        };
                     }
                     Ok(None) => {
                         if is_agen_drive {
