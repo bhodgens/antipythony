@@ -499,7 +499,7 @@ path = "annotationlib.py"
 upstream_path = "annotationlib.py"
 status = "deviated"
 upstream_sha256 = "1cce29393714b91e3f71571ffbedacc7f73f11ad26be10701debeb86ec059a32"
-deviated_sha256 = "a51db96b5b1f12d74b77e2f95e38343b1e9d6a14b9822466332b85b64310a863"
+deviated_sha256 = "0a6aa79d81805b659504577cff8f5a29c363de68c96cc7efdb2c434223698429"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): REPLACED by a self-declared minimal shim (docstring says so); CPython's uses t-strings (PEP 750), outside the v1 grammar. Re-declared 2026-10-22 (wave-5 audit): 2619a0f added the callable-obj annotations branch; shim-only. Re-declared 2026-10-25 (A-4 closeout): b5ca2fd (in-flight sibling snapshot) extended the minimal shim's callable-object annotations branch. Re-declared 2026-11-26 (T3 S2.5 wave, commit 4a270b5): ForwardRef.__owner__ assignment for typing.evaluate_forward_ref (pydantic chain requirement). Re-declared 2026-12-11 (gh #373 reconciliation): 3eae7e85 refreshed bytes past the recorded hash."
 
 [[file]]
@@ -1083,7 +1083,7 @@ path = "compression/zstd/__init__.py"
 upstream_path = "compression/zstd/__init__.py"
 status = "deviated"
 upstream_sha256 = "4575544839872594ad5c9be284d062384dd5abdd0ddcc0258f6d66dac2c51d60"
-deviated_sha256 = "82a2a16a3d46edf68322f5212f8ca14fe4576cdf1eaadcc7e6856ec2dac304b2"
+deviated_sha256 = "70edb73bcefb2f05ba2eb0f5485afc70decaddde196d4bfe58799fd7a41b7484"
 note = "antipythony shim replacing CPython's C _zstd-backed compression.zstd (24 lines vs 244): compress/decompress/ZstdFile raise NotImplementedError; the gate uses no zstd (4b228b8)."
 
 [[file]]
@@ -1187,7 +1187,7 @@ path = "copy.py"
 upstream_path = "copy.py"
 status = "deviated"
 upstream_sha256 = "15154fde290d6e65b5007905689a47a9a5a724822c5e06eec35d9ffbb2a3aa69"
-deviated_sha256 = "1538ab98d6a69a5062b245cd88e5979c7cf867a44b7255fede54380a2e014cf4"
+deviated_sha256 = "c4c297c29ab199bb20f36d5185f3afa87fb568b8f3b350add1ac8d529d0d1736"
 note = "antipythony copy of CPython copy with a 15-line deviation: env-gated (APX_SFCDBG) debug printfs pinning the first None-call in the deepcopy reconstruct chain (CrawlerProcess init) (wave-82)."
 
 [[file]]
@@ -3354,7 +3354,7 @@ path = "inspect.py"
 upstream_path = "inspect.py"
 status = "deviated"
 upstream_sha256 = "7a2878507255eb568a6ecfa04e051009f197513aa052eebc9e7e60d667d78cb4"
-deviated_sha256 = "d591e3af790ada49459644e6460c43597f5631f8cd48c052fd553bd07f188e69"
+deviated_sha256 = "3f0e119d85487ba2cdb1a556d2bd9cda0bcfcd4e7b507dba0eacfc70d1269e68"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): ~16 lines - annotation/FrameInfo shims. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (+15 lines, T1 get_annotations path); diff reviewed, shim-only. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 (T1-d) added CO_* flag constants (replacing the _inspect C accelerator reads), a depth-aware currentframe, and direct mro/__dict__ readers for twisted's frame walking. Re-declared 2026-11-23 (F-STRUCT-1, tier1-struct1): isbuiltin()/_signature_is_builtin()/_signature_get_user_defined_method() gained the __module__=='builtins' discriminator (runtime interns ONE 'function' Type for user fns + native builtins — the isinstance probes classified every user __init__ as builtin, killing inspect.signature(cls) → @dataclass → pydantic BaseModel), and the __partialmethod__ read gained the wave-80-style BaseException→AttributeError guard (~30 lines, discriminator-only). Re-declared 2026-12-11 (gh #373 reconciliation): a844df8e refreshed bytes past the recorded hash."
 
 [[file]]
