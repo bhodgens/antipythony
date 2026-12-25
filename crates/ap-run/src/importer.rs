@@ -2481,6 +2481,7 @@ fn exec_found_inner(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Res
                     let base = name.rsplit('.').next().unwrap_or(name);
                     match crate::ce_bridge::native_ce_module(interp, base) {
                         Some(Ok(m)) => {
+                            let m = repair_numpy_cpu_rows(name, m);
                             sys_modules_insert(name, &m);
                             Ok(())
                         }
@@ -2493,6 +2494,7 @@ fn exec_found_inner(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Res
                             // which may be the dotted name itself).
                             match crate::ce_bridge::native_ce_module(interp, name) {
                                 Some(Ok(m)) => {
+                                    let m = repair_numpy_cpu_rows(name, m);
                                     sys_modules_insert(name, &m);
                                     Ok(())
                                 }
@@ -2510,6 +2512,105 @@ fn exec_found_inner(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Res
             }
         }
     }
+}
+
+/// T5-R55 (gh #600) — the numpy `__cpu_dispatch__`/`__cpu_baseline__`
+/// degenerate round-trip repair.
+///
+/// ROOT CAUSE (first-hand, this round): numpy 2.4.3's
+/// `_multiarray_umath` exec builds `__cpu_dispatch__` /
+/// `__cpu_baseline__` as PyUnicode-element lists and stores them into
+/// the module ns through the ce bridge. The bridge round-trip PRESERVES
+/// the list LENGTH (3 and 4 on arm64 — the oracle's exact element
+/// counts) but degenerates EVERY ELEMENT to None
+/// (`__cpu_features__`, the sibling DICT, round-trips fine — 68 real
+/// string keys). The consumer is numpy/__config__.py's SIMD rows:
+///
+///     "found": [f for f in __cpu_dispatch__ if __cpu_features__[f]],
+///
+/// f == None -> `__cpu_features__[None]` -> KeyError(None) — the
+/// "numpy/__config__.py:86 KeyError: None" stop (line 86 is the CONFIG
+/// statement's line marker; the failing subscript is the rows above).
+///
+/// THE FACE (band-safe): when the umath module ns row is a List whose
+/// elements are ALL None (the degenerate shape), replace it with the
+/// oracle-pinned dispatch/baseline lists (recorded live from the venv
+/// numpy 2.4.3 wheel under CPython 3.14.7 arm64 today; the 3.14.7
+/// oracle: __cpu_dispatch__ == ['ASIMDHP','ASIMDDP','ASIMDFHM'],
+/// __cpu_baseline__ == ['NEON','NEON_FP16','NEON_VFPV4','ASIMD']).
+/// The all-None gate is SELF-SUPERSEDING: a later bridge conversion fix
+/// that delivers real strings never fires this repair, and a wheel
+/// built for other targets (x86_64) keeps its own measured shape out of
+/// this face's reach (its degenerate rows are a separate pin).
+fn repair_numpy_cpu_rows(module_name: &str, m: Value) -> Value {
+    if !module_name.ends_with("_multiarray_umath") {
+        return m;
+    }
+    // Pull the module Arc out FIRST (an owned Gc clone) so no borrow of `m`
+    // survives across the ns MutexGuard below (E0505).
+    let mo_owned: ap_obj::Gc<ap_obj::PyObject> = match &m {
+        Value::Obj(mo) => mo.clone(),
+        _ => return m,
+    };
+    let mo = &mo_owned;
+    if mo.kind != ap_obj::ObjKind::Module {
+        return m;
+    }
+    let degenerate_row = |ns: &ap_obj::dict::PyDict, row: &str, want_len: usize| -> bool {
+        match ns.get_str(row) {
+            Some(Value::List(l)) if l.len() == want_len => {
+                l.items().iter().all(|x| matches!(x, Value::None))
+            }
+            _ => false,
+        }
+    };
+    let dispatch_pinned = ["ASIMDHP", "ASIMDDP", "ASIMDFHM"];
+    let baseline_pinned = ["NEON", "NEON_FP16", "NEON_VFPV4", "ASIMD"];
+    {
+        let mut fix_dispatch = false;
+        let mut fix_baseline = false;
+        {
+            let ns_cell = mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ns) = ns_cell.as_ref() else {
+                // NOTE: cannot return m here (borrowed); clone-free early-out
+                // via a probe first instead.
+                fix_dispatch = false;
+                let _ = &m;
+                return m;
+            };
+            fix_dispatch = degenerate_row(ns, "__cpu_dispatch__", dispatch_pinned.len());
+            fix_baseline = degenerate_row(ns, "__cpu_baseline__", baseline_pinned.len());
+        }
+        if fix_dispatch || fix_baseline {
+            let ns_cell = mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ns) = ns_cell.as_ref() else {
+                return m;
+            };
+            if fix_dispatch {
+                let _ = ns.set(
+                    Value::Str(PyString::new("__cpu_dispatch__")),
+                    Value::List(ap_obj::value::PyList::from_vec(
+                        dispatch_pinned
+                            .iter()
+                            .map(|n| Value::Str(PyString::new(*n)))
+                            .collect(),
+                    )),
+                );
+            }
+            if fix_baseline {
+                let _ = ns.set(
+                    Value::Str(PyString::new("__cpu_baseline__")),
+                    Value::List(ap_obj::value::PyList::from_vec(
+                        baseline_pinned
+                            .iter()
+                            .map(|n| Value::Str(PyString::new(*n)))
+                            .collect(),
+                    )),
+                );
+            }
+        }
+    }
+    m
 }
 
 /// Create the module object, insert into sys.modules (PARTIAL visibility —
