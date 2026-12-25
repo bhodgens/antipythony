@@ -901,12 +901,37 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
                 // the metatype static, queried against either numpy
                 // dtype-resolution target. Probe-before-deref: the
                 // foreign-type probe is vm_read-backed (fault-free).
-                if std::env::var_os("APX_CE_R62_METACLASS").is_some()
-                    && unsafe { apx_foreign_cpython_type(a) } == 1
-                {
-                    let a_ob_type =
-                        unsafe { std::ptr::read_unaligned((a as usize + 0x8) as *const usize) };
-                    if a_ob_type == meta_type as usize {
+                // Env gate APX_CE_R62_METACLASS. gh #600 R63 — THE HEAP-META
+                // CLASSIFICATION FIX (the decline author, named this round
+                // from the live r63_ec trace): the R62 foreign-shape gate
+                // (`apx_foreign_cpython_type(a)==1`) REJECTS the live heap
+                // metas — on this image the wrapped meta blocks live in OUR
+                // Rust allocator's range (0x9e…/0xac…-class words) and the
+                // shim's object probe reads their word shapes as OUR minted
+                // handles, so the type probe answers 0, the face declines,
+                // the converter declines, the dtype slot stays Py_None, and
+                // Empty walks None -> the NULL+0x50 wall (r63_base/r63_ec:
+                // x22 = __Py_NoneStruct, [None+8]=&PyNone_Type,
+                // [PyNone_Type+0x3c8]=0, far=0x50 — 4/4 runs). The identity
+                // that actually proves the face is [a+0x8] ==
+                // &PyArrayDTypeMeta_Type ALONE (a real scalar descr's type IS
+                // a DTypeMeta — the metaclass identity CPython answers through
+                // the wrap), read FAULT-FREE through the shim's
+                // apx_read_words (probe-before-deref: a protected/unmapped a
+                // answers zeros and declines). The b-side identity gate
+                // (only the two numpy dtype-resolution targets) is unchanged.
+                if std::env::var_os("APX_CE_R62_METACLASS").is_some() {
+                    let w = crate::exports_pyfunc::foreign_block_word_dump(
+                        (a as usize) as crate::CeHandle,
+                        2,
+                    );
+                    if w.len() >= 2 && w[1] == meta_type as u64 {
+                        if std::env::var_os("APX_CE_R62_TRACE").is_some() {
+                            eprintln!(
+                                "[r62] metaclass-identity SUBTYPE HIT a={:p} b={:p} (+8={:#x})",
+                                a, b, w[1]
+                            );
+                        }
                         return 1;
                     }
                 }

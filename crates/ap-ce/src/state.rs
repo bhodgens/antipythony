@@ -2649,6 +2649,44 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
                 eprintln!("[r61] singleton-answer seed META-REJECT s={s:#x} meta={meta:#x}");
             }
         }
+        if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_some() {
+            // The answer identity: the FAMILY's band static (the same block
+            // the staticfb arm resolves) — the copy face keys on it.
+            let band_last = name.rsplit('.').next().unwrap_or(name);
+            let band_off: usize = match band_last {
+                "bool" | "bool_" => 0x000,
+                "int8" => 0x078,
+                "uint8" => 0x0f0,
+                "int16" => 0x168,
+                "uint16" => 0x1e0,
+                "int32" => 0x258,
+                "uint32" => 0x2d0,
+                "int64" | "long" | "longlong" => 0x348,
+                "uint64" | "ulong" | "ulonglong" => 0x3c0,
+                "float16" | "half" => 0x528,
+                "float32" | "single" => 0x5a0,
+                "float64" | "double" => 0x618,
+                "float128" | "longdouble" => 0x690,
+                "complex64" | "csingle" => 0x708,
+                "complex128" | "cdouble" => 0x780,
+                "complex256" | "clongdouble" => 0x7f8,
+                _ => 0xffff,
+            };
+            if band_off != 0xffff {
+                let base = numpy_image_base();
+                if base > 0x10000 {
+                    let stat = base + 0x2f4ed0 + band_off;
+                    if let Some(copy) = writable_descr_copy_for(stat) {
+                        if std::env::var_os("APX_CE_R63_TRACE").is_some() {
+                            eprintln!(
+                                "[r63] singleton-answer WRITABLE COPY name={name:?} stat={stat:#x} copy={copy:#x}"
+                            );
+                        }
+                        return Some(copy);
+                    }
+                }
+            }
+        }
         return Some(s);
     }
     if s > 0x1000 && std::env::var_os("APX_CE_R61_TRACE").is_some() {
@@ -2736,6 +2774,35 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
     // family).
     let cur = unsafe { std::ptr::read_unaligned((stat + 0x3c8) as *const usize) };
     if cur > 0x10000 && cur & 0x7 == 0 {
+        // gh #600 R63 — THE WRITABLE-DESCR-COPY FACE (the wrap-corruption
+        // author fix, named from live bytes this round). The static answer
+        // flows to numpy, its wrap (`dtypemeta_wrap_legacy_descriptor`,
+        // .so 0x108608) executes `str x20,[x21,#0x8]` @0x1088cc with x21 =
+        // THE STATIC — a WRITE into the static descr band. On a real
+        // loader that band is writable __DATA; under ours the store lands
+        // wherever the next mapped page puts it (the R61/R62 RwLock
+        // queue-word corruption; the 0xffffffffb0000000 word). THE FACE:
+        // answer a WRITABLE per-family COPY of the static instead — a
+        // 0x4d8-byte alloc_zeroed block (the wrap memcpy's and tail
+        // stores stay inside it), word0 = the same static-immortal tag,
+        // +0x8 = the static's live ob_type (the heap meta — identity
+        // preserved for the converter), +0x3a8 = the static's live word
+        // (probe-first via the SAME never-clobber posture), +0x3c8 = the
+        // static's live walk tail. The copy is registered with the mint
+        // registry (pin-for-process-lifetime) so is_minted posture stays
+        // exact, and the family->copy mapping memoized (one copy per
+        // family per process; numpy's wrap expects ONE descr identity per
+        // family — every answer hands the SAME block).
+        if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_some() {
+            if let Some(copy) = writable_descr_copy_for(stat) {
+                if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+                    eprintln!(
+                        "[r63] writable-descr COPY answer name={name} stat={stat:#x} copy={copy:#x}"
+                    );
+                }
+                return Some(copy);
+            }
+        }
         if std::env::var_os("APX_CE_R58_TRACE").is_some() {
             eprintln!(
                 "[r58] static-descr fallback ANSWER: name={name} stat={stat:#x} tail={cur:#x}"
@@ -2838,6 +2905,82 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
         eprintln!("[r58] static-descr fallback DECLINED: name={name} stat={stat:#x} tail={cur:#x}");
     }
     None
+}
+
+/// gh #600 R63 — THE WRITABLE-DESCR-COPY FACE (see the answer-site comment
+/// in dtypemeta_singleton_for_class). One writable 0x4d8-byte CPython-layout
+/// copy of a band static descr, per family, per process. The wrap machinery
+/// (`dtypemeta_wrap_legacy_descriptor`, .so 0x108608) writes through the
+/// answered descr pointer (`str x20,[x21,#0x8]` @0x1088cc and the
+/// [x20+0x3a8]/[x20+0x3c8] tail stores); handing it the READ-ONLY static
+/// band block is the R61/R62 corruption author. The copy:
+///   [0x000] = the static's word0 (the static-immortal tag — every shape
+///             gate in the chain keys on it),
+///   [0x008] = the static's live ob_type (the heap wrapped meta — identity
+///             preserved so IsSubtype/converter faces answer unchanged),
+///   [0x3a8] = the static's live +0x3a8 (the singleton tail the wrap
+///             overwrites on a real loader),
+///   [0x3c8] = the static's live walk tail (the dt_slots wire),
+///   everything else = the static's words verbatim (a 0x4d8 byte copy —
+///             the wrap's memcpy spans stay inside the block).
+/// Registered in the mint registry (pin-for-process-lifetime posture) so
+/// is_minted never misclassifies it, and memoized per static so every
+/// answer for a family hands THE SAME block (numpy's wrap expects one
+/// descr identity per family).
+fn writable_descr_copy_for(stat: usize) -> Option<usize> {
+    static COPIES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    let map = COPIES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(&c) = guard.get(&stat) {
+            return Some(c);
+        }
+    }
+    if stat <= 0x1000 || stat & 0x7 != 0 || stat >= 0x1000000000000 {
+        return None;
+    }
+    // The wrap's spans: memcpy(x22+0x70, x23, 0x178) on the META block and
+    // the [x20+0x3c8] store — the descr-side writes touch up to +0x3c8+8.
+    // 0x4d8 covers it with margin (PADTMeta file basicsize = 0x3e8; the
+    // descr band stride is 0x78 — a copy smaller than the wrap's span
+    // would re-create the neighbor-corruption class this face exists to
+    // kill).
+    const COPY_BYTES: usize = 0x4d8;
+    // SAFETY: stat passed the pointer-shape gate; the source words are
+    // numpy's mapped image (read via read_unaligned, the posture every
+    // descr walk uses). The destination is OUR zeroed allocation.
+    let layout = std::alloc::Layout::from_size_align(COPY_BYTES, 0x10).ok()?;
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return None;
+    }
+    let dst = raw as usize;
+    unsafe {
+        // Word-copy the static's live bytes (up to COPY_BYTES; the band
+        // statics are contiguous so the read stays in-image — probe the
+        // first word first to refuse a declined source).
+        let w0 = std::ptr::read_unaligned(stat as *const usize);
+        if (w0 >> 56) != 0x5 && w0 == 0 {
+            std::alloc::dealloc(raw, layout);
+            return None;
+        }
+        for i in 0..COPY_BYTES / 8 {
+            let w = std::ptr::read_unaligned((stat + i * 8) as *const usize);
+            std::ptr::write_unaligned((dst + i * 8) as *mut u64, w as u64);
+        }
+    }
+    note_minted_tag(dst, "r63_writable_descr");
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(stat, dst);
+    }
+    if std::env::var_os("APX_CE_R63_TRACE").is_some() {
+        let w0 = unsafe { std::ptr::read_unaligned(dst as *const usize) };
+        let w8 = unsafe { std::ptr::read_unaligned((dst + 0x8) as *const usize) };
+        eprintln!(
+            "[r63] writable-descr copy minted stat={stat:#x} copy={dst:#x} w0={w0:#x} ob_type={w8:#x}"
+        );
+    }
+    Some(dst)
 }
 
 /// t5-scalar R44 — THE SINGLETON VALIDATOR. The registry can carry BOTH
