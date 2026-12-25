@@ -227,11 +227,16 @@ import json
 import tempfile as _tf
 _TEMPFILE_PATCH_ADDS = {"_nofollow_mode", "_resetflags", "_resetperms_at",
                         "_resetperms_fd", "_rmtree_use_dir_fd", "_stat"}
+# gh #602 T7: _ap_env_flag is antipythony's own env-probe instrumentation
+# (vendored inspect.py/annotationlib.py) — present on EVERY platform, absent
+# in every CPython oracle. Same skip discipline as the tempfile patch-adds.
+_AP_INSTRUMENTATION = {"_ap_env_flag"}
 mods = ["tokenize", "timeit", "tempfile", "queue", "zipfile", "inspect"]
 out = {}
 for mn in mods:
     m = __import__(mn, fromlist=["*"])
     skip = _TEMPFILE_PATCH_ADDS if mn == "tempfile" else set()
+    skip = skip | _AP_INSTRUMENTATION
     out[mn] = {n: type(getattr(m, n)).__name__ for n in dir(m)
                if not n.startswith("__") and n not in skip}
 import importlib.metadata as md

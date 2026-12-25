@@ -222,6 +222,23 @@ fn ic_attr_fill(ic: &IcTable, site: u32, obj: &Value, name: &str, v: &Value) {
     }
     let is_inst = matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance);
     let is_cls = matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass);
+    // gh #319: the TYPE-SLOT names (`__name__`/`__qualname__`) are NOT
+    // class-dict-member reads on a class receiver — class_attr_get's
+    // special slot arms answer them (gh #486 dict-rename seam, then the
+    // gh #526 live slot; classes.rs "__name__" => eff_name) and NEVER the
+    // raw MRO row. Any interned type whose dict CARRIES a `__name__` row
+    // (the s016 `function` Type seeds a BuiltinFn marker named
+    // `__function_name__` there — builtins.rs's interned_type "function"
+    // arm) exposes that marker through this fill: iteration 0 walks
+    // (correct str), the ClassValue record caches the marker row, and every
+    // warm hit serves it as the ANSWER (`type(f).__name__` flips to
+    // <built-in function __function_name__> on loop iteration 2+ — the
+    // linux facenames divergence face). CPython's own type slots are
+    // getset descriptors anyway (never plain dict members), so a
+    // record-nothing here is the conservative exact subset.
+    if is_cls && matches!(name, "__name__" | "__qualname__") {
+        return;
+    }
     // Instance dict probe ONCE (step 2 below + the shadow guard for the
     // class-member plans). A ClassValue/BindFunc plan asserts the class
     // supplies the name AND the instance dict does NOT shadow it: an
