@@ -2331,17 +2331,58 @@ pub fn rewire_dtypemeta_singleton_tails() -> usize {
         // +0x50 = 0 → the walk's cbz handles it) — heap words only, never
         // a band static (the H3 rule). Probe-first: only when the live
         // word is 0 (numpy wired it = leave it).
+        // THE DT_SLOTS SEED (R59 crash-report ground truth .ips 014827, R60
+        // FAULTPC re-confirmation): PyArray_NewFromDescr_int+0xa4 walks
+        //   ldr x8,[descr+0x8]; ldr x8,[x8,#0x3c8]; ldr x8,[x8,#0x50]; cbz
+        // — the descr's ob_type (= the registered block, numpy's wrapped
+        // heap scalar TYPE) must carry a READABLE dt_slots block at +0x3c8.
+        // R60 NAMING (FAULTPC pc/far + the descr dump): the residual SEGV is
+        // EXACTLY this walk — far=0x50, pc=NewFromDescr_int+164 — with
+        // [meta+0x3c8] ZERO at consume time (the wrap memcpy'd proto+0x3c8
+        // = file 0; the R59 gate seeded only Bool because the OTHERS' live
+        // words at rewire time carried pre-import GARBAGE — unaligned
+        // 0x…77bc-class words — and the `cur_c8 == 0` gate skipped them).
+        // THE FIX: seed whenever the live word is NOT already one of our
+        // shells and NOT a plausible dt_slots (word0 a code pointer, the
+        // R13 slots0 gate). Heap words only, never a band static (H3).
         let cur_c8 = unsafe { std::ptr::read_unaligned((block + 0x3c8) as *const usize) };
-        if cur_c8 == 0 {
+        let cur_is_ours = cur_c8 == walk_slots_cached() || cur_c8 == walk_meta_cached();
+        let cur_is_dtslots = cur_c8 > 0x10000
+            && cur_c8 & 0x7 == 0
+            && (cur_c8 >> 56) != 0x5
+            && cur_c8 < 0x1000000000000
+            && unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } > 0x10000
+            && unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } < 0x1000000000000
+            && unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } & 0x7 == 0
+            && (unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } >> 56) != 0x5;
+        if !cur_is_ours && !cur_is_dtslots {
             let (_, walk_slots) = numpy_walk_shells();
             if walk_slots > 0x10000 {
                 unsafe {
                     std::ptr::write_unaligned((block + 0x3c8) as *mut u64, walk_slots as u64);
                 }
                 if trace {
-                    eprintln!("[r59] {k}: dt_slots seed block={block:#x} slots={walk_slots:#x}");
+                    eprintln!(
+                        "[r59] {k}: dt_slots seed block={block:#x} slots={walk_slots:#x} (replaced {cur_c8:#x})"
+                    );
                 }
             }
+        } else if trace {
+            // R60 DIAGNOSTIC: the seed-skip bytes. PyArray_NewFromDescr_int
+            // walks [descr+8] -> [+0x3c8] -> [+0x50]; name every word of that
+            // chain so a residual 0x50 fault names its consumer exactly.
+            let ob_type = unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
+            let (ot_c8, ot_c8_w0) = if ob_type > 0x10000 {
+                (
+                    unsafe { std::ptr::read_unaligned((ob_type + 0x3c8) as *const usize) },
+                    unsafe { std::ptr::read_unaligned(ob_type as *const usize) },
+                )
+            } else {
+                (0, 0)
+            };
+            eprintln!(
+                "[r59] {k}: seed SKIP block={block:#x} cur_c8={cur_c8:#x} ob_type={ob_type:#x} ot+3c8={ot_c8:#x} ot_c8_w0={ot_c8_w0:#x}"
+            );
         }
         n += 1;
         if trace {
@@ -2352,6 +2393,36 @@ pub fn rewire_dtypemeta_singleton_tails() -> usize {
         eprintln!("[r59] singleton-tail rewire: {n} families");
     }
     n
+}
+
+/// The walk-shell identity helpers for the R60 seed gate: cached shell
+/// addresses (0 before allocation — the gate treats 0 as "not ours").
+fn walk_slots_cached() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| numpy_walk_shells().1)
+}
+
+fn walk_meta_cached() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| numpy_walk_shells().0)
+}
+
+/// R60 — registry identity for a numpy dtypemeta block address (probe-first:
+/// a pure table lookup, no deref). Consumers: the PyType_IsSubtype face's
+/// `IsSubtype(wrapped_meta, &PyArrayDTypeMeta_Type)` query — numpy's
+/// PyArray_DTypeOrDescrConverterRequired gates the dtype-TYPE branch on it,
+/// and the half-applied wrap on our image (base/mro words 0 in the heap
+/// meta copies) made the walk answer 0, the converter decline, the dtype
+/// slot stay Py_None, and PyArray_NewFromDescr_int+164 fault NULL+0x50.
+pub fn is_registered_dtypemeta_block(h: usize) -> bool {
+    if h <= 0x1000 {
+        return false;
+    }
+    dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .any(|&b| b == h)
 }
 
 pub fn dtypemeta_class_block(name: &str) -> Option<usize> {

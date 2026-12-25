@@ -1053,6 +1053,45 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
                     return 1;
                 }
             }
+            // gh #600 R60 — THE CONVERTER-GATE FACE (the intermittent
+            // downstream SEGV, FAULTPC-named this round). numpy's
+            // PyArray_DTypeOrDescrConverterRequired gates its dtype-TYPE
+            // branch on `Py_TYPE(obj) == &PyArrayDTypeMeta_Type ||
+            // IsSubtype(Py_TYPE(obj), &PyArrayDTypeMeta_Type)`. The band
+            // static's Py_TYPE is numpy's WRAPPED HEAP META, whose +0x100/
+            // +0x158 base/mro words are ZERO on this image (proto+0x100 = 0
+            // file — the wrap memcpy never wires them), so both walks above
+            // answer 0, the converter declines the float32 static, the dtype
+            // slot stays Py_None, and PyArray_NewFromDescr_int+164 walks
+            // [None+8] -> [+0x3c8] -> far=NULL+0x50 (the .ips/FAULTPC crash
+            // bytes). CPython-faithful answer: the wrapped meta IS an
+            // instance of the DTypeMeta metaclass (real numpy passes this
+            // query by ob_type IDENTITY — ours differs only because the
+            // wrap is half-applied). Registry identity, probe-first: no
+            // deref of a beyond the shim probes that already ran.
+            if b as usize
+                == crate::state::numpy_image_base() + crate::numpy_image::dtype_meta_type()
+                && crate::state::is_registered_dtypemeta_block(a as usize)
+            {
+                if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+                    eprintln!(
+                        "[r60] converter-gate HIT: a={:p} b={:p} registered dtypemeta",
+                        a, b
+                    );
+                }
+                return 1;
+            }
+            if std::env::var_os("APX_CE_R60_ARGS").is_some()
+                && b as usize
+                    == crate::state::numpy_image_base() + crate::numpy_image::dtype_meta_type()
+            {
+                eprintln!(
+                    "[r60] converter-gate MISS: a={:p} b={:p} registered={}",
+                    a,
+                    b,
+                    crate::state::is_registered_dtypemeta_block(a as usize)
+                );
+            }
         }
         // t5-addloop (the AddLoop tuple wall's IsSubtype stop, ground-truthed
         // via crash frame PyUFunc_AddLoop+288 + far=0x9): after the pack fix

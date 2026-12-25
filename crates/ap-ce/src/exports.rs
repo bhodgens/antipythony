@@ -735,6 +735,12 @@ pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
                     (h as usize + crate::exports_pyfunc::PYTUPLE_ITEM0_OFFSET + (i as usize) * 8)
                         as *const usize,
                 ) as CeHandle;
+                if std::env::var_os("APX_CE_R60_ARGS").is_some() {
+                    eprintln!(
+                        "[r60] PyTuple_GetItem block={:#x} i={i} sz={sz} -> {:#x}",
+                        h as usize, r as usize
+                    );
+                }
                 ce_newref(r); // borrowed -> new ref
                 return r as PyObjPtr;
             }

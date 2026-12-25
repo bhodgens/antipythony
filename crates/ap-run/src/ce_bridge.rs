@@ -1459,6 +1459,47 @@ fn seed_cast_info_loop_slot(trace: bool) {
                             buf.push_str(&format!("w{i}={v:#x} "));
                         }
                         buf.push('\n');
+                        // R60: dump [x1] word0/+8 (the NewFromDescr_int descr chain head) —
+                        // via the fault-free apx_read_words shim (dlsym-resolved, the same
+                        // posture the R31b pc-window dump uses).
+                        unsafe {
+                            static APX_READ_WORDS_F: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            let x1 = std::ptr::read_unaligned(m.add(0x10 + 1 * 8) as *const u64);
+                            let sym = APX_READ_WORDS_F.load(Ordering::SeqCst);
+                            type ReadWordsFn2 =
+                                unsafe extern "C" fn(u64, *mut u64, *mut u64, *mut i32);
+                            let read_words2: Option<ReadWordsFn2> = if sym != 0 {
+                                Some(std::mem::transmute(sym))
+                            } else {
+                                let name = b"apx_read_words\0";
+                                let h = libc::dlsym(
+                                    libc::RTLD_DEFAULT,
+                                    name.as_ptr() as *const libc::c_char,
+                                );
+                                if h.is_null() {
+                                    None
+                                } else {
+                                    APX_READ_WORDS_F.store(h as usize, Ordering::SeqCst);
+                                    Some(std::mem::transmute(h))
+                                }
+                            };
+                            if let Some(rw) = read_words2 {
+                                let mut w = [0u64; 4];
+                                let mut got = 0u64;
+                                let mut ok = 0i32;
+                                rw(x1, w.as_mut_ptr(), &mut got, &mut ok);
+                                let buf2 = if ok == 1 && got >= 2 {
+                                    format!(
+                                        "[t5scalar] R60 descr x1={x1:#x} [x1]={:#x} [x1+8]={:#x}\n",
+                                        w[0], w[1]
+                                    )
+                                } else {
+                                    format!("[t5scalar] R60 descr x1={x1:#x} UNREADABLE\n")
+                                };
+                                libc::write(2, buf2.as_ptr() as *const libc::c_void, buf2.len());
+                            }
+                        }
                         unsafe {
                             libc::write(2, buf.as_ptr() as *const libc::c_void, buf.len());
                         }
@@ -2660,6 +2701,22 @@ fn flow_to_err(f: &Flow) {
 /// borrowed-arg convention so DECREF imbalance cannot free).
 fn args_to_handle(args: &[Value]) -> CeHandle {
     let items: Vec<CeHandle> = args.iter().map(from_value).collect();
+    // gh #600 R60 — the MACRO-PARITY tuple face. numpy's __npy_parse_arguments
+    // reads the args tuple through the COMPILE-TIME PyTuple_GET_SIZE/
+    // PyTuple_GET_ITEM macros (inline struct reads: ob_size@0x10, ob_item@0x20
+    // — there is no call boundary a shim export can intercept), so the plain
+    // CeKind::Tuple CeObject mint (PayloadSlot@0x10, Vec words@0x18) reads as
+    // garbage: ob_size = the payload discriminant word, item0 = the Vec's raw
+    // pointer. The dtype argument then decodes to a junk/None word inside
+    // numpy's parse, the dtype slot stays Py_None, and PyArray_NewFromDescr_int
+    // walks [None+8] -> [+0x3c8] -> far = NULL+0x50 (the R60 SEGV bytes).
+    // Mint the REAL CPython-layout tuple block instead (macro-parity; the
+    // same shape mint_pytuple_block already publishes for the tuple-object
+    // faces). The CePayload::Tuple twin stays for our own Rust-side readers.
+    let block = ap_ce::exports_pyfunc::mint_pytuple_block(&items);
+    if (block as usize) > 0x1000 {
+        return block;
+    }
     let t = ap_ce::state::new_handle(CeKind::Tuple, CePayload::Tuple(items));
     ce_newref(t);
     t
@@ -3108,6 +3165,24 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     if std::env::var_os("APX_CE_TRACE").is_some() {
         eprintln!("[ap-ce] module_fn {module}.{fname} nargs={}", args.len());
     }
+    // R60 DIAGNOSTIC (env-gated): the per-arg handle words at the C boundary.
+    // The intermittent downstream SEGV (gh #600 R59/R60) dies inside numpy's
+    // array_empty->PyArray_Empty_int->PyArray_NewFromDescr_int with a
+    // descr that reads as Py_None at the C layer; name every handle here.
+    if fname == "empty" && std::env::var_os("APX_CE_R60_ARGS").is_some() {
+        for (i, a) in args.iter().enumerate() {
+            let h = from_value(a) as usize;
+            eprintln!(
+                "[r60] empty arg{i} kind={:?} name={:?} handle={:#x}",
+                a,
+                match a {
+                    Value::Obj(o) => Some(o.name.clone()),
+                    _ => None,
+                },
+                h
+            );
+        }
+    }
     // gh #106 (CE-07): a `__pycmethod__.<name>#<idx>` marker carries the
     // minted block's method-registry ROW identity through the conversion
     // (the old name-only marker dispatched EVERY equal-named PyCMethod to
@@ -3296,6 +3371,22 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             from_value(&self_v)
         };
         let args_h = args_to_handle(args);
+        // R60 DIAGNOSTIC: the actual tuple payload handed to the C row call.
+        if fname == "empty" && std::env::var_os("APX_CE_R60_ARGS").is_some() {
+            if let Some(ap_ce::state::CePayload::Tuple(items)) =
+                unsafe { (&*args_h).payload.borrow().as_ref() }
+            {
+                for (i, h) in items.iter().enumerate() {
+                    let hv = *h as usize;
+                    let w0 = if hv > 0x1000 {
+                        unsafe { std::ptr::read_unaligned(hv as *const u64) }
+                    } else {
+                        0
+                    };
+                    eprintln!("[r60] tuple item{i} handle={hv:#x} w0={w0:#x}");
+                }
+            }
+        }
         // T5 descfunc (gh #75) + AUDIT LOW-14: a METH_FASTCALL (0x80) def —
         // the pybind dispatcher ABI — is called through the FLAGS-SELECTED
         // prototype. FASTCALL|KEYWORDS → _PyCFunctionFastWithKeywords
