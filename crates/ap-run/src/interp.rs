@@ -6335,29 +6335,85 @@ pub(crate) fn eval_expr(
                 } else {
                     let k = eval_expr(interp, frame, &item.key, reg)?;
                     let v = eval_expr(interp, frame, &item.value, reg)?;
-                    if ap_obj::ops::hash(&k).is_err() {
-                        // V043 exact: outer = the key's own type (A-4
-                        // bytearray face via key_type_name), inner = the
-                        // FIRST unhashable member for tuple/list keys —
-                        // the same scan the subscript_get Dict arm runs.
-                        // (This display minted outer twice: a
-                        // tuple-with-list display key read
-                        // `unhashable type: 'tuple'`; caught by the
-                        // tier-route leaf's byte-exact probe battery.)
-                        let ktn = crate::methods::key_type_name(&k);
-                        let inner = crate::methods::first_unhashable_type(&k)
-                            .unwrap_or_else(|| ktn.clone());
-                        return Err(raise(
-                            "TypeError",
-                            format!(
-                                "cannot use '{}' as a dict key (unhashable type: '{}')",
-                                ktn, inner
-                            ),
-                        ));
-                    }
+                    // gh #635: display keys hash through the product
+                    // __hash__ consult (the same face every lookup route
+                    // uses) BEFORE the py_hash unhashable check — a
+                    // UserInstance key whose product hash differs from its
+                    // identity fallback must land in the slot a lookup
+                    // probes. Unhashable: V043 exact (outer = the key's own
+                    // type (A-4 bytearray face via key_type_name), inner =
+                    // the FIRST unhashable member for tuple/list keys —
+                    // the same scan the subscript_get Dict arm runs).
+                    let k_hash = match crate::builtins_modules::current_interp() {
+                        Some(iv) => crate::bytecode_interp::bc_display_key_hash(&iv, &k)
+                            .map_err(Flow::Raise),
+                        None => ap_obj::ops::hash(&k).map_err(Flow::from_py),
+                    };
+                    // gh #636 follow-up (a4_bytearray regression): the raw
+                    // consult error may NOT short-circuit the wrap below —
+                    // py_hash's own face is the bare
+                    // "unhashable type: 'bytearray'" (the hash() builtin's
+                    // wording) while a dict display raises CPython's
+                    // dictobject.c wrap "cannot use '<keytype>' as a dict
+                    // key (<original message>)". Byte-exact on the darwin
+                    // 3.14.7 AND linux CI oracles — the CI failure text
+                    // proves the linux oracle expects the SAME face, the
+                    // wording is NOT platform-conditional. The unified
+                    // rule (probed on 3.14.7): ANY TypeError from the hash
+                    // face is wrapped with its original message as the
+                    // inner text — for a natively-unhashable key the
+                    // message is already "unhashable type: 'X'" so this
+                    // reproduces the V043 text byte-exactly, and a user
+                    // __hash__ raising TypeError('boom') wraps as
+                    // "cannot use 'C' as a dict key (boom)" (never
+                    // "unhashable type: 'C'"). Non-TypeError hash failures
+                    // (user __hash__ raising ValueError) propagate raw.
+                    let k_hash_ok = match k_hash {
+                        Ok(h) => Some(h),
+                        Err(Flow::Raise(e)) => {
+                            if e.class != "TypeError" {
+                                return Err(Flow::Raise(e));
+                            }
+                            let raw_msg = e.py_str().unwrap_or_default();
+                            let ktn = match k {
+                                // CPython wraps with the key's RUNTIME class
+                                // name (probed 3.14.7: class C with a
+                                // __hash__ raising TypeError('boom') in a
+                                // display -> "cannot use 'C' as a dict key
+                                // (boom)"), not the static object face
+                                // key_type_name's UserInstance arm reports.
+                                Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                                    o.name.clone()
+                                }
+                                _ => crate::methods::key_type_name(&k),
+                            };
+                            // The raw hash-face message IS the oracle inner
+                            // text verbatim: a natively-unhashable key's
+                            // py_hash answer is already "unhashable type:
+                            // 'X'" (tuple-with-list names the FIRST
+                            // unhashable member, oracle-verified), and a
+                            // user __hash__'s message rides as-is.
+                            return Err(raise(
+                                "TypeError",
+                                format!("cannot use '{}' as a dict key ({})", ktn, raw_msg),
+                            ));
+                        }
+                        Err(flow) => return Err(flow),
+                    };
                     // gh #392: NaN-anchored store (binds the anchor
                     // before the probe; see PyDict::set_nan_anchored).
-                    d.set_nan_anchored(k, v).map_err(Flow::from_py)?;
+                    // gh #635: a UserInstance key whose product hash came
+                    // from the consult stores PRE-HASHED on that hash (the
+                    // same slot a lookup probes); every other key keeps the
+                    // NaN-anchored set verbatim.
+                    if matches!(k, Value::Obj(ref o) if o.kind == ap_obj::ObjKind::UserInstance)
+                        && crate::builtins_modules::current_interp().is_some()
+                    {
+                        let h = k_hash_ok.unwrap_or(0) as u64;
+                        d.set_hashed(k, v, h);
+                    } else {
+                        d.set_nan_anchored(k, v).map_err(Flow::from_py)?;
+                    }
                 }
             }
             Ok(Value::Dict(d))
@@ -23915,7 +23971,35 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
                 std::slice::from_ref(v),
                 &[],
             ) {
-                Ok(Value::Int(n)) => Some(Ok(crate::hash_public_int(&n))),
+                // gh #635: this arm's callable is the __object_virtual_hash__
+                // marker (object.__hash__/Enum.__hash__ are always the
+                // native marker here) — a NATIVE hash face whose Int answer
+                // is ALREADY a Py_hash_t (ops::hash of the subject, or the
+                // enum payload hash). Returning it through hash_public_int
+                // re-hashed the hash: a str-subclass instance (S(str))
+                // resolved its inherited __hash__ to the marker, which
+                // answered py_hash(S) == the wrapped-str hash, and the
+                // second hash_int folded it to a DIFFERENT slot than the
+                // display-build store (which hashes via py_hash directly) —
+                // d.get(S("k")) missed the entry stored under S("k").
+                // CPython mirrors this: hash(S(k)) == hash("k") because
+                // str.__hash__ IS the native tp_hash, never re-folded.
+                // A USER __hash__ override lands in the branch below and
+                // KEEPS hash_public_int (CPython folds a user-returned int
+                // through the same 2^61-1 modulo — hash(C) == hash(n)).
+                Ok(Value::Int(n)) => Some(Ok(match n.to_i64() {
+                    Some(x) => {
+                        if x == -1 {
+                            -2
+                        } else {
+                            x
+                        }
+                    }
+                    // A non-i64 int from the native marker is not a
+                    // Py_hash_t shape; the modulo fold is the CPython
+                    // answer for it either way.
+                    None => crate::hash_public_int(&n),
+                })),
                 Ok(Value::Bool(b)) => Some(Ok(if b { 1 } else { 0 })),
                 Ok(other) => Some(Err(raise(
                     "TypeError",
