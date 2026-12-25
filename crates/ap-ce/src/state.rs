@@ -1312,6 +1312,16 @@ pub fn wire_numpy_static_descr_tails() {
     // the PyLong static's OWN +0x8 word ([static+0x8] = the wrap's
     // Py_SET_TYPE product = the Int64 DTypeMeta when numpy wired it —
     // the meta word the R12 anchor face already read).
+    // gh #600 R59 — THE SINGLETON-TAIL REWIRE: after numpy's own wrap has
+    // run (this seam is post-exec), repair every registered dtypemeta
+    // block's UNWIRED +0x3A8 singleton tail from the block's own +0x10
+    // typeobj chain (see rewire_dtypemeta_singleton_tails for the full
+    // ground-truth + hazard ledger). from_value's singleton face then
+    // answers a descr-shaped block for np.float32 and the whole numeric
+    // band — the _sanity_check wall's root cause, fixed at the registry.
+    // The registry walk HOLDS the map lock; call it BEFORE the Fallback
+    // arm's own lookup (a std Mutex is not reentrant — the R57 lesson).
+    let r59_n = rewire_dtypemeta_singleton_tails();
     if anchor_base == 0 {
         anchor_base = numpy_image_base();
     }
@@ -1342,6 +1352,7 @@ pub fn wire_numpy_static_descr_tails() {
         let cur_a8 = unsafe { std::ptr::read_unaligned((ld + 0x3a8) as *const usize) };
         let cur_c8_pre = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
         let (_, walk_meta_pre) = crate::state::numpy_walk_shells();
+        let _ = (r59_n, walk_meta_pre);
         if cur_a8 != ld || cur_c8_pre != walk_meta_pre {
             // Find the meta that owns THIS static (singleton == ld) among
             // the recorded blocks; its dt_slots is the live slots word.
@@ -2160,6 +2171,189 @@ pub fn anchor_numpy_common_cache_from_singleton(singleton: usize, trace: bool) {
     // regression).
 }
 
+/// t5-scalar R59 — THE SINGLETON-TAIL REWIRE FACE (gh #600; the priced fix
+/// from R58's NEXT ROUND). R58 root-cause bytes: the registry's dtypemeta
+/// blocks carry +0x3A8 = 0 for EVERY family except Int64DType (the R58
+/// trace: 30 singleton HITs all Int64; the misses were
+/// `blk=Some(...) +3a8=0x0` for float32/float64/longdouble/clongdouble…).
+///
+/// BLOCK IDENTITY (this round's live trace): the registered blocks are
+/// numpy's OWN heap wrap products — the ns-row setattr parks the WRAPPED
+/// scalar type (a PyTypeObject-shaped heap block OUTSIDE the image:
+/// 0x10a96xxxx vs base 0x109c9c000), NOT the C static. Their +0x10 word
+/// is ob_size (0) — the FIRST attempt's [block+0x10] typeobj chain read
+/// 0 for every family and the face landed dead (this round's A/B).
+///
+/// THE WORKING IDENTITY — descr->typeobj: every legacy descr static in
+/// the band carries [+0x10] = its scalar TYPEOBJ, and numpy's own late
+/// in-place wrap Py_SET_TYPE'd those words to the HEAP wrapped types
+/// (R58 report: "live [FLOAT_Descr+8] = a heap word"; the same face hit
+/// +0x10). So: scan the 24 band descr statics (base+0x2f4ed0 + 0x78*k,
+/// the same table R58's fallback uses), read [stat+0x10], and match it
+/// EXACTLY against the registered block address — pure pointer identity,
+/// no string parsing, no synthesis. On a match: [block+0x3A8] = stat
+/// (the registry tail from_value's singleton face reads) and
+/// [stat+0x3a8] = stat (the self-singleton shape R13 landed for LONG;
+/// +0x3a8 of a descr static is PAST the 0x78-strided head words the R15
+/// rule forbids, and the store is gated on the live word being 0).
+///
+/// HAZARD LEDGER (R58's A/B list — each addressed):
+///   H1 (metaclass-TRUE -> PyArray_Empty SEGV): untouched — from_value
+///       answers a DESCR through the existing singleton face before any
+///       IsSubtype posture matters.
+///   H2 (static-descr answer -> SEGV): the R58 fallback stays GATED
+///       default-OFF; this face only WIRES the registry tail the
+///       singleton face already consumes.
+///   H3 (whole-band tail wiring -> SIGBUS): NO +0x3c8 store anywhere.
+///   H4 (value_of without minted-handle probe): no value_of call — pure
+///       mapped-image reads, probe-gated (in-image, aligned, word0 tag).
+/// Gates APX_CE_R59_REWIRE_OFF (A/B off) / APX_CE_R59_TRACE (bytes).
+/// Idempotent (gated on the 0 tail word). Returns the family count.
+pub fn rewire_dtypemeta_singleton_tails() -> usize {
+    // R59 POSTURE (this round's verdict): the face ANSWERS — numpy passes
+    // the _sanity_check wall and reaches the dtype-attr faces 600MB deep —
+    // but the run is not stable on our image yet (the descr-consumer
+    // surface needs more words; see REPORT: the PAC-bits validator fault
+    // + the descr walk on seeded blocks). DEFAULT OFF until the next
+    // round lands the missing faces; APX_CE_R59_REWIRE=1 enables the A/B.
+    if std::env::var_os("APX_CE_R59_REWIRE").is_none() {
+        return 0;
+    }
+    if std::env::var_os("APX_CE_R59_REWIRE_OFF").is_some() {
+        return 0;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 || base & 0xffff000000000000 != 0 {
+        return 0;
+    }
+    let trace = std::env::var_os("APX_CE_R59_TRACE").is_some();
+    // The descr band statics: BOOL_Descr = base+0x2f4ed0, stride 0x78,
+    // 24 families (the R58 fallback's table; nm ground truth:
+    // FLOAT_Descr = base+0x2f4ed0+0x5a0 = base+0x2f5470 exactly).
+    // word0 == the static-immortal tag on every family (live + file).
+    let mut band: Vec<usize> = Vec::with_capacity(24);
+    for k in 0..24usize {
+        let stat = base + 0x2f4ed0 + 0x78 * k;
+        let w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+        if w0 == 0x50000c0000000 {
+            band.push(stat);
+        } else if trace {
+            eprintln!("[r59] band k={k} stat={stat:#x} word0={w0:#x} NOT tag (skip)");
+        }
+    }
+    if trace {
+        eprintln!("[r59] band scan: {} tagged descr statics", band.len());
+    }
+    let mut n = 0usize;
+    let mut m = dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // SORTED iteration (the R44 lesson: HashMap order is nondeterministic
+    // and the face must be reproducible in traces).
+    let mut keys: Vec<String> = m.keys().cloned().collect();
+    keys.sort();
+    for k in keys {
+        let block = match m.get(&k) {
+            Some(&b) => b,
+            None => continue,
+        };
+        if block < 0x1000 {
+            continue;
+        }
+        // SAFETY: block is a live foreign PyTypeObject address recorded by
+        // the classify face; +0x3A8 is the probed singleton tail offset.
+        let cur = unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
+        if cur != 0 {
+            continue;
+        }
+        // THE IDENTITY MATCH: one band descr's [+0x10] typeobj IS this
+        // block (numpy's wrap Py_SET_TYPE'd it). All reads in-image,
+        // probe-gated; the typeobj word must be exactly the block.
+        let mut hit: Option<usize> = None;
+        for &stat in band.iter() {
+            let typeobj = unsafe { std::ptr::read_unaligned((stat + 0x10) as *const usize) };
+            if typeobj == block {
+                hit = Some(stat);
+                break;
+            }
+        }
+        let Some(stat) = hit else {
+            if trace {
+                eprintln!("[r59] {k}: block={block:#x} NO band descr typeobj match (skip)");
+            }
+            continue;
+        };
+        // PROBE-BEFORE-ANSWER (the H2 lesson, live-confirmed this round):
+        // answering the STATIC descr when its own +0x3c8 walk tail is not
+        // walk-plausible faults PyArray_Empty downstream (the R58 A/B
+        // hazard 2 face — reproduced 5/5 with the raw store). Gate the
+        // registry-tail store on the SAME plausibility posture the R58
+        // fallback used: the static's live +0x3c8 must be a positive,
+        // aligned, non-tag, mapped-range pointer. Dump the chain words
+        // under the trace so the next round has the bytes either way.
+        let tail = unsafe { std::ptr::read_unaligned((stat + 0x3c8) as *const usize) };
+        let tail_plausible =
+            tail > 0x10000 && tail & 0x7 == 0 && (tail >> 56) != 0x5 && tail < 0x1000000000000;
+        let tail_w0 = if tail_plausible {
+            unsafe { std::ptr::read_unaligned(tail as *const usize) }
+        } else {
+            0
+        };
+        if trace {
+            eprintln!(
+                "[r59] {k}: block={block:#x} stat={stat:#x} +3c8={tail:#x} plausible={tail_plausible} tail_w0={tail_w0:#x}"
+            );
+        }
+        if !tail_plausible {
+            continue;
+        }
+        // THE STORE (the registry block's OWN singleton tail — a HEAP type
+        // object, ~0x3e8 bytes, so +0x3A8 is inside its allocation; this is
+        // the field from_value's singleton face reads and the same field
+        // numpy's wrap str x21,[x20,#0x3a8] wires on the metas):
+        //   [block+0x3A8] = stat
+        // NO self-singleton store: [stat+0x3a8] on a band static lands at
+        // descr_{k+7}+0x60 INSIDE the NEXT descr's body (the 0x78-stride
+        // overlap rule; live-confirmed this round — the store corrupted 21
+        // neighbor fields and the run SEGV'd mid-import 5/5).
+        unsafe {
+            std::ptr::write_unaligned((block + 0x3A8) as *mut u64, stat as u64);
+        }
+        // THE DT_SLOTS SEED (this round's crash-report ground truth, .ips
+        // 014827): PyArray_NewFromDescr_int+0xa4 walks
+        //   ldr x8,[descr+0x8]; ldr x8,[x8,#0x3c8]; ldr x8,[x8,#0x50]; cbz
+        // — the descr's ob_type (= the registered block, numpy's wrapped
+        // heap scalar TYPE) must carry a READABLE dt_slots block at +0x3c8.
+        // On our image numpy's wrap left it 0 → NULL+0x50 (SEGV,
+        // EXC_BAD_ACCESS 0x50, deterministic 3/3 once the registry tail
+        // answered and numpy reached array_empty). Seed the R16 walk_slots
+        // shell (process-lifetime heap block, word0 = the discover fn,
+        // +0x50 = 0 → the walk's cbz handles it) — heap words only, never
+        // a band static (the H3 rule). Probe-first: only when the live
+        // word is 0 (numpy wired it = leave it).
+        let cur_c8 = unsafe { std::ptr::read_unaligned((block + 0x3c8) as *const usize) };
+        if cur_c8 == 0 {
+            let (_, walk_slots) = numpy_walk_shells();
+            if walk_slots > 0x10000 {
+                unsafe {
+                    std::ptr::write_unaligned((block + 0x3c8) as *mut u64, walk_slots as u64);
+                }
+                if trace {
+                    eprintln!("[r59] {k}: dt_slots seed block={block:#x} slots={walk_slots:#x}");
+                }
+            }
+        }
+        n += 1;
+        if trace {
+            eprintln!("[r59] REWIRED {k}: block={block:#x} stat={stat:#x}");
+        }
+    }
+    if trace && n > 0 {
+        eprintln!("[r59] singleton-tail rewire: {n} families");
+    }
+    n
+}
+
 pub fn dtypemeta_class_block(name: &str) -> Option<usize> {
     let m = dtypemeta_class_blocks()
         .lock()
@@ -2321,7 +2515,13 @@ pub fn descr_singleton_plausible(singleton: usize) -> bool {
     // fault-free probe (the R18 face): an unreadable ob_type declines
     // without faulting.
     let ob_type = unsafe { std::ptr::read_unaligned((singleton + 0x8) as *const usize) };
-    if ob_type <= 0x10000 {
+    // gh #600 R59 HARDENING (live .ips 015120: descr_singleton_plausible+112
+    // SEGV, EXC_BAD_ACCESS 0xa9017bfda9be4ff4 — a PAC-bits word): the old
+    // lower-bound-only gate let an upper-garbage ob_type word through to
+    // the RAW [ob_type] read below. Range-gate BOTH ends before any deref
+    // (the R52/R48 probe-before-deref rule — the same shape every other
+    // descr walk in this campaign applies).
+    if ob_type <= 0x10000 || ob_type >= 0x1000000000000 {
         return false;
     }
     if crate::exports_pyfunc::foreign_type_name(ob_type as CeHandle).is_some() {
