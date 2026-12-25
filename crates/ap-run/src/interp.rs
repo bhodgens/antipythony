@@ -25499,6 +25499,30 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
     None
 }
 
+/// gh #630: super-scan walk-start resolution — the MRO index of the start
+/// class, matched by Arc IDENTITY first (CPython: super() resumes strictly
+/// after the start class OBJECT). The bare-name fallback fires only when the
+/// start payload is not in this MRO at all (T2 pytest NodeMeta: class values
+/// cache independently, so a same-named metaclass start can be a different
+/// payload than the chain entry). The old per-entry
+/// `ptr_eq(cls, start) || cls.name == start.name` test let a same-named
+/// EARLIER chain entry trigger the "after" flip at the wrong position (pip's
+/// PipSession MRO carries session.HTTPAdapter at index 1 AND
+/// requests.HTTPAdapter at index 3): the walk resumed above the real start
+/// and every requests.HTTPAdapter.__init__ super().__init__ re-resolved to
+/// _SSLContextAdapterMixin.__init__ — a 2-frame infinite loop
+/// (RecursionError at session.py:245 <-> adapters.py:215) with NO standalone
+/// repro for shapes whose MRO carries each name once.
+fn super_scan_start_pos(
+    mro: &[std::sync::Arc<ap_obj::classes::TypeRef>],
+    start_t: &std::sync::Arc<ap_obj::classes::TypeRef>,
+) -> Option<usize> {
+    if let Some(pos) = mro.iter().position(|c| std::sync::Arc::ptr_eq(c, start_t)) {
+        return Some(pos);
+    }
+    mro.iter().position(|c| c.name == start_t.name)
+}
+
 fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option<Value>, Flow> {
     // gh #580: LAZY _warnings fill — the FIRST attribute read of the
     // `_warnings` module face imports _py_warnings and fills the face
@@ -28175,11 +28199,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         borrowed = scan_mro;
                         // fall through to the shared scan below using `borrowed`
                         let mro = &borrowed;
+                        // gh #630: identity-first walk start (see the
+                        // subject-MRO scan below for the full comment) — the
+                        // name fallback only when the start payload is absent
+                        // from this chain entirely.
+                        let start_pos = super_scan_start_pos(mro, &start_t);
                         let mut after = false;
-                        for cls in mro.iter() {
+                        for (idx, cls) in mro.iter().enumerate() {
                             if !after {
-                                if std::sync::Arc::ptr_eq(cls, &start_t) || cls.name == start_t.name
-                                {
+                                if Some(idx) == start_pos {
                                     after = true;
                                 }
                                 continue;
@@ -28321,10 +28349,23 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // super() reading an instance attr). The metaclass scan
                 // above already clones; do the same here.
                 let mro = subj_t.mro.lock().unwrap().clone();
+                // gh #630: the walk start is matched by IDENTITY first
+                // (CPython resumes strictly after the start class object);
+                // the name-equality fallback fires ONLY when the start
+                // payload is not in this MRO at all (T2 pytest NodeMeta:
+                // class values cache independently, same-named metaclass).
+                // The old per-entry `ptr_eq || name ==` let a same-named
+                // EARLIER class trigger `after` at the wrong position (pip:
+                // session.HTTPAdapter and requests.HTTPAdapter share the
+                // bare name in one MRO) — the walk restarted above the real
+                // base and re-entered the mixin forever (2-frame
+                // _SSLContextAdapterMixin.__init__ <-> HTTPAdapter.__init__
+                // RecursionError).
+                let start_pos = super_scan_start_pos(&mro, &start_t);
                 let mut after = false;
-                for cls in mro.iter() {
+                for (idx, cls) in mro.iter().enumerate() {
                     if !after {
-                        if std::sync::Arc::ptr_eq(cls, &start_t) || cls.name == start_t.name {
+                        if Some(idx) == start_pos {
                             after = true;
                         }
                         continue;
