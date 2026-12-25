@@ -1131,6 +1131,121 @@ pub fn wire_numpy_static_descr_tails() {
                 // (repair_numpy_long_descr_block, below) rewrites the heap
                 // block's word0 to the aligned entry at the seams.
                 let _ = (proto80, cur80, slots_ptr);
+                // gh #600 R66 — THE WRAP-COPY SOURCE tp_base/tp_mro REPAIR
+                // (the priced R60/R65 blocking defect; disasm ground truth
+                // this round, stock .so): dtypemeta_wrap_legacy_descriptor
+                // memcpy's its 0x3e8-byte META block from proto+0x80
+                // (0x108724-34), so dst+0x100 (tp_base) <- proto+0x180 and
+                // dst+0x158 (tp_mro) <- proto+0x1d8 — both FILE-ZERO on
+                // this image (verified from the .so bytes), which is why
+                // every wrapped scalar meta carries ZERO base/mro and every
+                // downstream face (converter gates, IsSubtype walks, seed
+                // posture) compensates for the gap. (The +0x100/+0x158
+                // figures in the R60/landing notes are the DESTINATION
+                // offsets; the SOURCE words are proto+0x180/0x1d8. NOTE the
+                // wrap ALSO stores tp_base live from its x2 arg @0x10873c —
+                // numpy passes the abstract-family type, which is UNBUILT
+                // on our image, so the store lands 0/unbuilt regardless;
+                // PyType_Ready's mro pass then no-ops without a usable
+                // base. Repairing the SOURCE covers the memcpy half.)
+                // THE FACE (env-gated APX_CE_R66_WRAPPROTO_BASEMRO,
+                // probe-first, the R14 prototype-word0 posture — mapped
+                // writable __DATA, the same page class that store writes):
+                //  (1) proto+0x180 (-> tp_base): the rebased
+                //      PyLongArrType_Type static — the ONE real in-image
+                //      legacy scalar type; the CPython-faithful-for-this-
+                //      image base (the per-family abstract types are
+                //      unbuilt here and minting 21 type objects would
+                //      violate the R58 hazard list). The R65 metaclass
+                //      faces stay compatible: the base chain still walks
+                //      to type->object.
+                //  (2) proto+0x1d8 (-> tp_mro): a leaked REAL CPython
+                //      PyTupleObject-layout BLOCK (ob_size@0x10, ob_item@
+                //      0x20 — the R61 macro-parity lesson: foreign readers
+                //      deref tuple fields INLINE, a CeKind::Tuple token
+                //      reads as garbage) = (PyLongArrType_Type,
+                //      PyArrayDescr_TypeFull, PyType_Type-cell, object-
+                //      cell) shape... CONSERVATIVE FIRST CUT: the single-
+                //      item tuple (base,) — the only entries this image
+                //      can GUARANTEE are walkable; mro consumers that
+                //      need dtype/object in the chain hit the registry
+                //      faces instead. NEVER wire entries that are not
+                //      proven walkable on THIS image (the R58 hazard
+                //      list).
+                //  Gates: each word only when the live word is EXACTLY 0
+                //  (never clobber a wired word); each target pointer
+                //  shape-gated (aligned, in-image, mapped-range) before
+                //  the store; trace under APX_CE_R66_TRACE.
+                if std::env::var_os("APX_CE_R66_WRAPPROTO_BASEMRO").is_some() {
+                    let proto_base_src = base + (numpy_image::wrap_proto()) + 0x180;
+                    let proto_mro_src = base + (numpy_image::wrap_proto()) + 0x1d8;
+                    let cur_base_src =
+                        unsafe { std::ptr::read_unaligned(proto_base_src as *const usize) };
+                    let cur_mro_src =
+                        unsafe { std::ptr::read_unaligned(proto_mro_src as *const usize) };
+                    let base_static = base + (numpy_image::pylong_arrtype());
+                    // shape gate on the base static (the words numpy's walk
+                    // will deref): aligned, in-image, word0 the static
+                    // immortal tag, tp_name a readable cstr.
+                    let bs_w0 = unsafe { std::ptr::read_unaligned(base_static as *const usize) };
+                    let bs_name =
+                        unsafe { std::ptr::read_unaligned((base_static + 0x18) as *const usize) };
+                    let base_static_ok = base_static > 0x10000
+                        && base_static & 0x7 == 0
+                        && bs_w0 == 0x50000c0000000
+                        && bs_name > 0x10000
+                        && (bs_name >> 56) != 0x5
+                        && bs_name < 0x1000000000000
+                        && crate::exports_pyfunc::foreign_cstr_plausible(bs_name);
+                    if std::env::var_os("APX_CE_R66_TRACE").is_some() {
+                        eprintln!(
+                            "[r66] wrapproto src words: base_src={proto_base_src:#x} cur={cur_base_src:#x} mro_src={proto_mro_src:#x} cur={cur_mro_src:#x} base_static={base_static:#x} ok={base_static_ok}"
+                        );
+                    }
+                    if cur_base_src == 0 && base_static_ok {
+                        unsafe {
+                            std::ptr::write_unaligned(
+                                proto_base_src as *mut u64,
+                                base_static as u64,
+                            );
+                        }
+                        if std::env::var_os("APX_CE_R66_TRACE").is_some() {
+                            eprintln!(
+                                "[r66] proto+0x180 (tp_base source) repaired -> PyLongArrType_Type {base_static:#x}"
+                            );
+                        }
+                    }
+                    if cur_mro_src == 0 && base_static_ok {
+                        // mint the leaked (base,) tuple block. Layout
+                        // ground truth (CPython 3.14 PyTupleObject):
+                        // +0x0 ob_refcnt, +0x8 ob_type, +0x10 ob_size,
+                        // +0x18 ob_item[0] — NO padding word on 3.14's
+                        // compact tuple; numpy's inline macro reads use
+                        // ob_size@0x10 / ob_item@0x20 on the R61 tuple
+                        // face (PyTuple_GET_ITEM = +0x20 there). THE
+                        // IMAGE POSTURE SETTLES IT: probe a REAL host
+                        // tuple block at probe time; here use the R61
+                        // mint_pytuple_block face (the macro-parity tuple
+                        // mint proven against numpy's own parse band)
+                        // and leak its product.
+                        if let Some(tb) = {
+                            let t = crate::exports_pyfunc::mint_pytuple_block(&[
+                                base_static as CeHandle
+                            ]);
+                            (t as usize != 0).then_some(t as usize)
+                        } {
+                            unsafe {
+                                std::ptr::write_unaligned(proto_mro_src as *mut u64, tb as u64);
+                            }
+                            note_minted_tag(tb, "r66_wrap_mro_tuple");
+                            if std::env::var_os("APX_CE_R66_TRACE").is_some() {
+                                eprintln!(
+                                    "[r66] proto+0x1d8 (tp_mro source) repaired -> tuple {tb:#x}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1224,6 +1339,57 @@ pub fn wire_numpy_static_descr_tails() {
         let singleton = unsafe { std::ptr::read_unaligned((int64_meta + 0x3A8) as *const usize) };
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[descr-wire] R12 lookup meta={int64_meta:#x} singleton={singleton:#x}");
+        }
+        // gh #600 R66 — THE WRAP-PRODUCT A/B DUMP (env-gated
+        // APX_CE_R66_TRACE; reads only, fault-free pointer-shape gates
+        // before every name walk): EVERY registered wrapped meta's
+        // tp_base (+0x100) / tp_mro (+0x158) as numpy's own wrap + our
+        // SOURCE repair left them. ONCE per process (first pass with a
+        // populated registry). OFF-face expectation: zero/unwired words
+        // on the half-applied-wrap families; ON-face: real pointers.
+        if std::env::var_os("APX_CE_R66_TRACE").is_some() {
+            static AB_DUMPED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if AB_DUMPED.set(()).is_ok() {
+                let mut pairs: Vec<(String, usize)> = dtypemeta_class_blocks()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                pairs.sort();
+                pairs.dedup_by(|a, b| a.1 == b.1);
+                for (name, block) in pairs.iter() {
+                    if *block < 0x10000 {
+                        continue;
+                    }
+                    let wb = unsafe { std::ptr::read_unaligned((*block + 0x100) as *const usize) };
+                    let wm = unsafe { std::ptr::read_unaligned((*block + 0x158) as *const usize) };
+                    let bn = if wb > 0x10000 && (wb >> 56) != 0x5 && wb < 0x1000000000000 {
+                        crate::exports_pyfunc::foreign_type_name(wb as CeHandle)
+                    } else {
+                        None
+                    };
+                    let (mro_size, mro0_name) = if wm > 0x10000
+                        && (wm >> 56) != 0x5
+                        && wm < 0x1000000000000
+                    {
+                        let sz = unsafe { std::ptr::read_unaligned((wm + 0x10) as *const usize) };
+                        let it0 = unsafe { std::ptr::read_unaligned((wm + 0x20) as *const usize) };
+                        let n0 = if it0 > 0x10000 && (it0 >> 56) != 0x5 && it0 < 0x1000000000000 {
+                            crate::exports_pyfunc::foreign_type_name(it0 as CeHandle)
+                        } else {
+                            None
+                        };
+                        (sz, n0)
+                    } else {
+                        (0usize, None)
+                    };
+                    let is_mint_tuple = crate::state::is_minted(wm as CeHandle);
+                    eprintln!(
+                        "[r66] A/B name={name} meta={block:#x} tp_base={wb:#x} base_name={bn:?} tp_mro={wm:#x} mro_size={mro_size} mro0={mro0_name:?} mro_minted={is_mint_tuple}"
+                    );
+                }
+            }
         }
         if singleton > 0x10000 && singleton & 0x7 == 0 && singleton & 0xffff000000000000 == 0 {
             let base = singleton - (numpy_image::long_descr());
