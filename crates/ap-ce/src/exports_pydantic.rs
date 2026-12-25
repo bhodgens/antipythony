@@ -844,6 +844,20 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
             "[r58all] a={:p} b={:p} fa={fa} fb={fb} descr={da:#x} meta={ma:#x} lr={lr:#x}",
             a, b
         );
+        // gh #600 R64 — the decline-site word dump: when b is NEITHER of
+        // the two dtype-resolution targets (the b-side gate will decline
+        // whatever follows), dump b's first words fault-free so the
+        // unknown third query target gets NAMED (R64 probe: the last
+        // query before the TypeError carries b = a per-run-moving heap
+        // word — the wrap products' identity question).
+        if std::env::var_os("APX_CE_R64_TRACE").is_some()
+            && (b as usize) != da
+            && (b as usize) != ma
+        {
+            let bw = crate::exports_pyfunc::foreign_block_word_dump(b as crate::CeHandle, 3);
+            let aw = crate::exports_pyfunc::foreign_block_word_dump(a as crate::CeHandle, 3);
+            eprintln!("[r64] query a_words={aw:?} b_words={bw:?}");
+        }
     }
     if a == b {
         return 1;
@@ -933,6 +947,23 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
                             );
                         }
                         return 1;
+                    }
+                    // gh #600 R64 — THE DECLINE-SITE DUMP: when the
+                    // metaclass identity PROVES a (a IS a DTypeMeta
+                    // instance) but the b-side gate declines (b is not
+                    // one of the two dtype-resolution targets), dump the
+                    // query pair — the R64 probe stopped exactly here
+                    // (last [r58all] before the TypeError: a = the int8
+                    // heap META, b = 0x106b60418, fa=0 fb=0 — an
+                    // unknown third target numpy's scalar-conversion
+                    // band queries). Naming b is the continuation.
+                    if w.len() >= 2 && w[1] != 0 && std::env::var_os("APX_CE_R64_TRACE").is_some() {
+                        let bw =
+                            crate::exports_pyfunc::foreign_block_word_dump(b as crate::CeHandle, 2);
+                        eprintln!(
+                            "[r64] metaclass-face DECLINE a={:p} (+8={:#x}) b={:p} b_words={bw:?} descr={descr_type:#x} meta={meta_type:#x}",
+                            a, w[1], b
+                        );
                     }
                 }
                 // PROBE-BEFORE-DEREF (the R52 rule): a minted CeObject's

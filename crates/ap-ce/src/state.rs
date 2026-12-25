@@ -2939,13 +2939,30 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
     if stat <= 0x1000 || stat & 0x7 != 0 || stat >= 0x1000000000000 {
         return None;
     }
-    // The wrap's spans: memcpy(x22+0x70, x23, 0x178) on the META block and
-    // the [x20+0x3c8] store — the descr-side writes touch up to +0x3c8+8.
-    // 0x4d8 covers it with margin (PADTMeta file basicsize = 0x3e8; the
-    // descr band stride is 0x78 — a copy smaller than the wrap's span
-    // would re-create the neighbor-corruption class this face exists to
-    // kill).
+    // gh #600 R64 — THE MEASURED WRAP-WRITE EXTENT (disasm ground truth,
+    // dtypemeta_wrap_legacy_descriptor @.so 0x108608): the wrap writes
+    // exactly ONE word through the descr pointer — `str x20,[x21,#0x8]`
+    // @0x1088cc (Py_SET_TYPE descr→meta). Every other store targets the
+    // wrap's own malloc'd dt_slots (0x1f8) and meta (0x3e8, memcpy'd from
+    // the prototype) blocks; [descr+0x10] is only READ (rc++ through the
+    // meta), [descr+0x1c] is only read. The full-extent guarantee is
+    // therefore: ANY store through the answered descr pointer must land in
+    // our writable block — a 0x4d8 block covers every plausible descr
+    // store with margin. But the COPY must not carry the band's
+    // beyond-struct words: PyArray_Descr is 0x78 bytes (the band stride —
+    // FLOAT_Descr 0x2f5470 → DOUBLE_Descr 0x2f54e8 = +0x78, nm ground
+    // truth), so the R63 raw 0x4d8 word-copy included the NEXT NINE
+    // static descrs' tag words (0x50000c0000000) and
+    // dyld-chained-fixup-ENCODED words (un-patched file shape — not
+    // pointers on any loader until dyld fixups patch the REAL band).
+    // numpy's wrap walks through copy fields hitting those words → the
+    // R63 fix8 memcpy-loop fault far=0x1. R64: copy ONLY the measured
+    // 0x78-byte struct verbatim from the live patched static, ZERO the
+    // rest — over-walks past the struct hit NULL (clean declines) instead
+    // of fixup-garbage (faults). NEVER wire whole-band tails blindly
+    // (R58 hazard list): the zeroed tail is intentionally inert.
     const COPY_BYTES: usize = 0x4d8;
+    const DESCR_STRUCT_BYTES: usize = 0x78;
     // SAFETY: stat passed the pointer-shape gate; the source words are
     // numpy's mapped image (read via read_unaligned, the posture every
     // descr walk uses). The destination is OUR zeroed allocation.
@@ -2956,15 +2973,16 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
     }
     let dst = raw as usize;
     unsafe {
-        // Word-copy the static's live bytes (up to COPY_BYTES; the band
-        // statics are contiguous so the read stays in-image — probe the
-        // first word first to refuse a declined source).
+        // Word-copy the static's live bytes — ONLY the measured 0x78-byte
+        // PyArray_Descr struct (the block beyond stays zeroed: see the
+        // R64 extent comment above). Probe the first word first to refuse
+        // a declined source.
         let w0 = std::ptr::read_unaligned(stat as *const usize);
         if (w0 >> 56) != 0x5 && w0 == 0 {
             std::alloc::dealloc(raw, layout);
             return None;
         }
-        for i in 0..COPY_BYTES / 8 {
+        for i in 0..DESCR_STRUCT_BYTES / 8 {
             let w = std::ptr::read_unaligned((stat + i * 8) as *const usize);
             std::ptr::write_unaligned((dst + i * 8) as *mut u64, w as u64);
         }
