@@ -711,6 +711,33 @@ fn raise_flow(class: &str, msg: impl Into<String>) -> Flow {
     Flow::Raise(ExceptionValue::msg(class, msg))
 }
 
+/// gh #635: the dict-display build routes (BuildDict bulk face here and the
+/// tree-tier Expr::Dict mint in interp.rs) must hash keys through the SAME
+/// face every lookup route uses. gh #569 family 7 routed get/set/contains
+/// for a UserInstance key through the product __hash__ consult
+/// (`user_hash_pub`) but left the DISPLAY builds on `PyDict::hash_key`
+/// (py_hash) — a stored key whose product hash differs from its py_hash
+/// (the object-identity fallback: a user __hash__ override, or a
+/// builtin-base instance whose virtual-hash marker answers the wrapped
+/// payload hash) landed in a probe slot no lookup could ever reach, so even
+/// `d.get(k)` with the SAME object missed. The consult mirrors
+/// subscript_set's Dict arm verbatim: product hash first, native unhashable
+/// falls to py_hash with the V043 wording owned by the caller.
+pub(crate) fn bc_display_key_hash(
+    interp: &std::sync::Arc<Interpreter>,
+    key: &Value,
+) -> Result<i64, ExceptionValue> {
+    if matches!(key, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+        if let Some(h) = crate::interp::user_hash_pub(interp, key) {
+            return h.map_err(|f| match f {
+                Flow::Raise(e) => e,
+                _ => ExceptionValue::msg("SystemError", "hash control flow out of __hash__"),
+            });
+        }
+    }
+    ap_obj::ops::hash(key).map_err(ExceptionValue::from_py)
+}
+
 // ===========================================================================
 // fp-exceptions: the in-flight exception machinery (bytecode-mode mirror of
 // exec_try's handler protocol). ONE parked-exception slot per thread — the
@@ -2769,7 +2796,15 @@ fn run_frame(
                     let mut pairs: Vec<(Value, Value, i64)> = Vec::with_capacity(count as usize);
                     let mut hash_err: Option<ExceptionValue> = None;
                     for pair in items.chunks(2) {
-                        match ap_obj::dict::PyDict::hash_key(&pair[0]) {
+                        // gh #635: display keys hash through the product
+                        // consult (see bc_display_key_hash) — the same face
+                        // every lookup route uses.
+                        match crate::builtins_modules::current_interp()
+                            .map(|iv| bc_display_key_hash(&iv, &pair[0]))
+                            .unwrap_or_else(|| {
+                                ap_obj::dict::PyDict::hash_key(&pair[0])
+                                    .map_err(ExceptionValue::from_py)
+                            }) {
                             Ok(h) => pairs.push((pair[0].clone(), pair[1].clone(), h)),
                             Err(_) => {
                                 // V043 text owned here, identical to the
@@ -2809,9 +2844,49 @@ fn run_frame(
                 let dict = ap_obj::dict::PyDict::new();
                 // Items are in push order: key, value, key, value, ...
                 for pair in items.chunks(2) {
-                    hop!(dict
-                        .set(pair[0].clone(), pair[1].clone())
-                        .map_err(Flow::from_py));
+                    // gh #635: the per-pair fallback keeps the same
+                    // product-consult face as the bulk route above.
+                    let h = match crate::builtins_modules::current_interp() {
+                        Some(iv) => bc_display_key_hash(&iv, &pair[0]),
+                        None => ap_obj::dict::PyDict::hash_key(&pair[0])
+                            .map_err(ExceptionValue::from_py),
+                    };
+                    match h {
+                        Ok(h) => dict.set_hashed(pair[0].clone(), pair[1].clone(), h as u64),
+                        Err(e) => {
+                            // gh #636 follow-up (a4_bytearray regression,
+                            // same unified dictobject.c rule as the
+                            // tree-tier mint in interp.rs): ANY TypeError
+                            // from the hash face wraps as
+                            // "cannot use '<keytype>' as a dict key
+                            // (<original message>)" — a natively
+                            // unhashable key's message is already
+                            // "unhashable type: 'X'" so the wrap reproduces
+                            // the V043 text byte-exactly, and a user
+                            // __hash__ raising TypeError('boom') wraps as
+                            // "(boom)". Non-TypeError propagates raw.
+                            let k = &pair[0];
+                            let raw_msg = e.py_str().unwrap_or_default();
+                            if e.class != "TypeError" {
+                                hop!(Err(Flow::Raise(e)));
+                            }
+                            let ktn = match k {
+                                // CPython wraps with the key's RUNTIME class
+                                // name (same oracle rule as the tree-tier
+                                // mint in interp.rs).
+                                Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                                    o.name.clone()
+                                }
+                                _ => crate::methods::key_type_name(k),
+                            };
+                            // The raw hash-face message IS the oracle inner
+                            // text verbatim (see interp.rs dict mint).
+                            hop!(Err(Flow::Raise(ExceptionValue::msg(
+                                "TypeError",
+                                format!("cannot use '{}' as a dict key ({})", ktn, raw_msg),
+                            ))));
+                        }
+                    }
                 }
                 stack.push(Value::Dict(dict));
                 pc += 1;
