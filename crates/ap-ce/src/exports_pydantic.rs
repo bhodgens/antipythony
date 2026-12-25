@@ -816,8 +816,17 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
     // type itself) — the layout-backed module/type faces' ob_type IS the
     // cell, so PyModule_Check-style PyObject_TypeCheck walks land here.
     if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+        // gh #637: `lr` is an aarch64 register name — the asm read does not
+        // assemble on x86_64 linux and broke the whole linux link. The trace
+        // block is diagnostic-only; report lr as 0 on non-aarch64 targets.
+        #[cfg(target_arch = "aarch64")]
         let lr: usize;
-        unsafe { std::arch::asm!("mov {}, lr", out(reg) lr, options(nomem, nostack)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::asm!("mov {}, lr", out(reg) lr, options(nomem, nostack))
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let lr: usize = 0;
         let base = crate::state::numpy_image_base();
         let da = if base > 0x10000 {
             base + crate::numpy_image::descr_type_full()
