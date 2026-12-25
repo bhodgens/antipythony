@@ -1,0 +1,43 @@
+RC=139 PEAK_RSS_KB=7904
+--- stdout
+--- stderr
+  add_newdoc('numpy._core.numerictypes', "integer", ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:321: UserWarning: add_newdoc was used on a pure-python object <built-in function as_integer_ratio>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('as_integer_ratio',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:340: UserWarning: add_newdoc was used on a pure-python object <built-in function is_integer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:365: UserWarning: add_newdoc was used on a pure-python object <built-in function bit_count>. Prefer to attach it directly to the source.
+  f"""
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10c091470 copy=0xb0564ed00
+[r58fv] singleton HIT name="numpy.float32" s=0xb0564ed00
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10c091470 copy=0xb0564ed00
+[r58fv] singleton HIT name="numpy.float32" s=0xb0564ed00
+[r58all] a=0x104b93288 b=0x10c093e10 fa=0 fb=0 descr=0x10c09d510 meta=0x10c09e468 lr=0x10220e5a4
+[r58all] a=0xb07400800 b=0x10c09e468 fa=0 fb=0 descr=0x10c09d510 meta=0x10c09e468 lr=0x10220e5a4
+[t5scalar] R30 FAULT: signum=11 [t5scalar] R30 MC: pc=0x10be89e8c far=0x50 esr=0x92000006 x0=0x10c09c408 sp=0x17dc56670 lr=0x10be8defc fp=0x17dc56b10
+[t5scalar] R68 VICTIM victim=0x10c09c3f8 mint=UNREGISTERED origin=None words[0..6]: 10be6dc4c 10be6dc58 50000c0000000 0 0 0
+[t5scalar] R31 PCWIN pc_window=0x10be89e80 words: f94006c8b50002e5 f9402908f941e508 aa1603e0b4000268 aa0003f7d63f0100 prev: 140001ecaa1603e0 aa0603f9aa0703f3 aa0403fbaa0503f8 aa0003f4aa0303f5
+[t5scalar] R31 FARPAGE pc_page=0x10be89000 words: 910103ffa94157f6 94066882d65f03c0 f0001008b4000180 f9400100f9405d08
+ pc_class=UNREGISTERED far_class=UNREGISTERED[t5scalar] R31 CHAIN_AT_CRASH [x0+0x3c8] unreadable (ok=1 v=0x0)
+
+[t5scalar] R33 SLOTSCAN x0 tail (hits only):
+[t5scalar] R33 SLOTSCAN w21=0xaf3c6dd30 tail:
+[t5scalar] R33 SLOTSCAN w22=0x104b849d8 tail:
+[t5scalar] R33 STACKSCAN sp frame (hits only):
+[t5scalar] R34 FRAMECHAIN (numpy-image code words in [sp..sp+0x2000]):
+  sp+0xe0 0x10c03d21f image+0x2a121f
+  sp+0xe0 0x10c047aaa image+0x2abaaa
+  sp+0xe0 0x10c0c5510 image+0x329510
+  sp+0x100 0x10c0c5fd9 image+0x329fd9
+  sp+0x120 0x10be88748 image+0xec748
+  sp+0x120 0x10c03d21f image+0x2a121f
+  sp+0x1a0 0x10be88748 image+0xec748
+  sp+0x1a0 0x10c03fc28 image+0x2a3c28
+  (26 image words total)
+[t5scalar] R36 PROVENANCE pc=0x10be89e8c
+  above: block 0xb074fb6c0 (b-pc=0x9fb671834, ce=0xb074fb6e0)
+  mint-neighborhood: below=0x0 (pc-b=0x10be89e8c) above=0x0 (b-pc=0x0)
+[t5scalar] R37 SLOTWALK (pc-holding slots in [sp..sp+0x2000]):
+  (0 pc-holding slots)
+[t5scalar] R60 descr x1=0x104b849d8 [x1]=0x7fffffffffffffff [x1+8]=0x104b90f60
+[t5scalar] R30 GPR w0=0x10c09c408 w1=0x104b849d8 w2=0x1 w3=0xaf3c6dd30 w4=0x0 w5=0x0 w6=0x0 w7=0x0 w8=0x0 w9=0x3 w10=0x10c0272dc w11=0x10be8879c w12=0x7 w13=0x43 w14=0xb07710540 w15=0x4 w16=0x952d000b036f4660 w17=0x1db03da863 w18=0x0 w19=0x0 w20=0x10c09c408 w21=0xaf3c6dd30 w22=0x104b849d8 w23=0x17dc56c90 w24=0x0 w25=0x0 w26=0x1 w27=0x0 w28=0x82 

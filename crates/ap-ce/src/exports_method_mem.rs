@@ -398,16 +398,24 @@ unsafe fn method_part(m: PyObjPtr, func: bool) -> PyObjPtr {
         }
     }
     let o = &*h;
-    let payload_borrow = o.payload.borrow();
-    let Some(CePayload::Opaque(v)) = payload_borrow.as_ref() else {
+    // gh #600 R68 — COPY-OUT: the payload guard must NOT stay held across
+    // from_value (the re-entrant bridge call below can convert values whose
+    // conversions touch THIS same slot — the R67/R68 RwLock self-contention
+    // family). Clone the needed data out, drop the guard (explicit inner
+    // block), then mint.
+    let cloned_val: Option<ap_obj::value::Value> = {
+        let payload_borrow = o.payload.borrow();
+        let Some(CePayload::Opaque(v)) = payload_borrow.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let slot = if func { &v.func } else { &v.self_value };
+        let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().cloned()
+    };
+    let Some(val) = cloned_val else {
         return std::ptr::null_mut();
     };
-    let slot = if func { &v.func } else { &v.self_value };
-    let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(val) = guard.as_ref() else {
-        return std::ptr::null_mut();
-    };
-    let h2 = crate::state::from_value(val);
+    let h2 = crate::state::from_value(&val);
     ce_newref(h2);
     h2 as PyObjPtr
 }

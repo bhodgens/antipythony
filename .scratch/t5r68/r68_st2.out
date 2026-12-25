@@ -1,0 +1,43 @@
+RC=139 PEAK_RSS_KB=8048
+--- stdout
+--- stderr
+[SLOT] WRITE-acquired tid=ThreadId(3) addr=0x9934b3e90
+[SLOT] read  tid=ThreadId(3) addr=0x9934b3e90
+[SLOT] read  tid=ThreadId(3) addr=0x9934b3e90
+[SLOT] read  tid=ThreadId(3) addr=0x994c08740
+[SLOT] read  tid=ThreadId(3) addr=0x994c08740
+[SLOT] read  tid=ThreadId(3) addr=0x994c0a7a0
+[SLOT] read  tid=ThreadId(3) addr=0x106beca40
+[SLOT] read  tid=ThreadId(3) addr=0x106beca40
+[SLOT] WRITE tid=ThreadId(3) addr=0x9934b3e90
+[SLOT] WRITE-acquired tid=ThreadId(3) addr=0x9934b3e90
+[SLOT] read  tid=ThreadId(3) addr=0x994c0a7a0
+[SLOT] read  tid=ThreadId(3) addr=0x994c0a7a0
+[r60] empty arg0 kind=Int(Smi(2)) name=None handle=0x98df12080
+[r60] empty arg1 kind=Obj(PyObject(UserClass, numpy.float32)) name=Some("numpy.float32") handle=0x998075e00
+[r60] empty arg2 kind=Str(PyString("C")) name=None handle=0x9939c42a0
+[SLOT] read  tid=ThreadId(3) addr=0x994c08740
+[SLOT] read  tid=ThreadId(3) addr=0x97a369550
+[SLOT] read-CONTENDED tid=ThreadId(3) addr=0x97a369550
+[t5scalar] R30 FAULT: signum=11 [t5scalar] R30 MC: pc=0x10512f65c far=0x8 esr=0x92000046 x0=0x97a369550 sp=0x17bbeeb20 lr=0x1058aac38 fp=0x17bbeeb50
+[t5scalar] R68 VICTIM victim=0x97a369540 mint=UNREGISTERED origin=Some("pytuple_block_pack") words[0..6]: 1 106bfc2c8 17bbeeb67 ffffffffffffffff 0 0
+[t5scalar] R31 PCWIN pc_window=0x10512f640 words: 927cec2aaa0b03e1 b50000e8f9400948 aa0b03e8927cec2b f9000568f940016b prev: 528001299100c3fd 927cf42814000007 c8ebfc08aa0103eb 54000b40eb01017f
+[t5scalar] R31 FARPAGE pc_page=0x10512f000 words: d100054af9429d29 b4ffff4d794a652d 9113612ed280000c aa0903ebd37df1af
+ pc_class=UNREGISTERED far_class=UNREGISTERED[t5scalar] R31 CHAIN_AT_CRASH [x0+0x3c8]=0x336e6f687479702f class=unregistered w0..3: UNREADABLE 0 0 0 0
+
+[t5scalar] R33 SLOTSCAN x0 tail (hits only):
+[t5scalar] R33 SLOTSCAN w21=0x17bbeeb60 tail:
+[t5scalar] R33 SLOTSCAN w22=0x105146310 tail:
+[t5scalar] R33 STACKSCAN sp frame (hits only):
+[t5scalar] R35 ANSWORD [x0+0x3c8]=0x336e6f687479702f class=unregistered word0=UNREADABLE (-) | pc_block word1=unregistered
+[t5scalar] R34 FRAMECHAIN (numpy-image code words in [sp..sp+0x2000]):
+  sp+0x80 0x10e10b1ac image+0x1371ac
+  sp+0x100 0x10e10b1ac image+0x1371ac
+  (2 image words total)
+[t5scalar] R36 PROVENANCE pc=0x10512f65c
+  above: block 0x994e0a400 (b-pc=0x88fcdada4, ce=0x994e0a420)
+  mint-neighborhood: below=0x0 (pc-b=0x10512f65c) above=0x0 (b-pc=0x0)
+[t5scalar] R37 SLOTWALK (pc-holding slots in [sp..sp+0x2000]):
+  (0 pc-holding slots)
+[t5scalar] R60 descr x1=0x17bbeeb67 [x1]=0x0 [x1+8]=0x0
+[t5scalar] R30 GPR w0=0x97a369550 w1=0x17bbeeb67 w2=0x1058e413c w3=0x105148d44 w4=0x2 w5=0x9 w6=0x31 w7=0xfffff0003ffff800 w8=0x17bbeeb60 w9=0x9 w10=0x17bbeeb60 w11=0x0 w12=0x39 w13=0x17bbeea98 w14=0x0 w15=0x4 w16=0x9c8 w17=0x995009000 w18=0x0 w19=0x97a369550 w20=0x3 w21=0x17bbeeb60 w22=0x105146310 w23=0x9 w24=0xffffffff w25=0x0 w26=0x0 w27=0x17bbeeea0 w28=0x3 

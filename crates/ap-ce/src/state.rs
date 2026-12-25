@@ -48,6 +48,11 @@ pub enum CeKind {
 }
 
 /// The heap payload for reference-valued kinds.
+// R68 copy-out: Clone so to_value can clone the payload out under the
+// PayloadSlot read guard and drop the guard BEFORE any re-entrant
+// conversion (the gh #600 R67 self-contention fix shape). Every variant is
+// cheap-clone (Arc/Gc bumps, Vec of raw handles).
+#[derive(Clone)]
 pub enum CePayload {
     Int(Int),
     Float(f64),
@@ -164,12 +169,26 @@ impl PayloadSlot {
         // gh #572: label the CONTENTION point itself - try_read first, so the
         // trace shows which read blocked and against which slot, instead of
         // only the reads that succeeded before it.
+        // gh #600 R68: on contention, capture ONE backtrace (trace-gated)
+        // naming the borrow site — the R67/R68 self-contention holder needs
+        // the Rust frame, not just the slot address.
         if slot_trace() && self.0.try_read().is_err() {
             eprintln!(
                 "[SLOT] read-CONTENDED tid={:?} addr={:p}",
                 std::thread::current().id(),
                 self
             );
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            // gh #600 R68: frames filtered to our crates + capped (the fence
+            // keeps the LAST 40 stderr lines; full bt pushed the CONTENDED
+            // line itself out of the window in st3).
+            let mut n = 0;
+            for l in bt.lines() {
+                if (l.contains("ap_ce::") || l.contains("ap_run::")) && n < 8 {
+                    eprintln!("[SLOT]   {l}");
+                    n += 1;
+                }
+            }
         }
         PayloadRead(self.0.read().unwrap_or_else(|p| p.into_inner()))
     }

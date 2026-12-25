@@ -582,12 +582,26 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     }
     // SAFETY: the faces above (heaptype blocks/instances, str/module/pyfunc
     // blocks) returned early — reaching here means h is a live minted CeObject
-    // (non-null: to_value checked); the payload borrow is short (serialization
-    // protocol, the markers.rs claim).
-    unsafe {
+    // (non-null: to_value checked).
+    //
+    // gh #600 R68 — THE COPY-OUT INNER BLOCK (lock discipline): the guard is
+    // held ONLY across the payload COPY-OUT, inside this explicit inner
+    // block, so its drop point is structural (release-safe: the optimizer
+    // cannot sink it past the conversion below). The old shape matched on
+    // `p.as_ref()` for the WHOLE conversion — for Tuple/List items the
+    // re-entrant `to_value(*item)` ran while THIS handle's payload RwLock
+    // read guard was alive; numpy's empty() parse re-entered the bridge on
+    // the descr-copy item, and the nested payload access self-contended the
+    // SAME slot (RwLock::lock_contended queued the stack node; the
+    // one-node-queue eager-backlink walk faulted — the R67 named holder).
+    // Every arm below clones out of the payload, so the copy-out is the
+    // full conversion data: no alias into the guard escapes the block.
+    let payload: Option<CePayload> = unsafe {
         let o = &*h;
-        let p = o.payload.borrow();
-        match p.as_ref()? {
+        o.payload.borrow().clone()
+    };
+    {
+        match payload.as_ref()? {
             CePayload::Int(i) => Some(Value::Int(i.clone())),
             CePayload::Float(x) => Some(Value::Float(*x)),
             CePayload::Bool(b) => {
@@ -614,6 +628,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 // aborts on a NULL vector/tuple slot — recorded divergence);
                 // a resolvable slot always survives, so the callee's argc is
                 // the one C marshalled.
+                // R68: the read guard is already DROPPED here — the nested
+                // to_value may re-enter this fn (even on this same handle)
+                // without self-contention.
                 let vals: Vec<Value> = items.iter().filter_map(|h| to_value(*h)).collect();
                 Some(Value::Tuple(Gc::new(Tuple(vals))))
             }

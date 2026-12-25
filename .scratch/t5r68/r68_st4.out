@@ -1,0 +1,43 @@
+RC=139 PEAK_RSS_KB=545504
+--- stdout
+--- stderr
+[SLOT] read  tid=ThreadId(3) addr=0x104fa0a40
+[SLOT] read  tid=ThreadId(3) addr=0x104fa0a40
+[SLOT] WRITE tid=ThreadId(3) addr=0x9338d05b0
+[SLOT] WRITE-acquired tid=ThreadId(3) addr=0x9338d05b0
+[SLOT] read  tid=ThreadId(3) addr=0x92fe37bc0
+[SLOT] read  tid=ThreadId(3) addr=0x92fe37bc0
+[r60] empty arg0 kind=Int(Smi(2)) name=None handle=0x9406e2b20
+[r60] empty arg1 kind=Obj(PyObject(UserClass, numpy.float32)) name=Some("numpy.float32") handle=0x92d957700
+[r60] empty arg2 kind=Str(PyString("C")) name=None handle=0x91f2002a0
+[SLOT] read  tid=ThreadId(3) addr=0x930e084a0
+[SLOT] read  tid=ThreadId(3) addr=0x9407e2ae0
+[SLOT] read-CONTENDED tid=ThreadId(3) addr=0x9407e2ae0
+[SLOT]      1: <ap_ce::state::PayloadSlot>::borrow
+[SLOT]      2: ap_run::ce_bridge::call_ce_module_fn
+[SLOT]      3: ap_run::builtins_modules::call_native
+[SLOT]      4: ap_run::builtins::call_builtin
+[SLOT]      5: ap_run::interp::call_value_inner_impl
+[SLOT]      6: ap_run::interp::call_value
+[SLOT]      7: ap_run::interp::eval_expr
+[SLOT]      8: ap_run::interp::exec_stmt
+[t5scalar] R30 FAULT: signum=11 [t5scalar] R30 MC: pc=0x1034e399c far=0x8 esr=0x92000046 x0=0x9407e2ae0 sp=0x17d83aab0 lr=0x103c5ef78 fp=0x17d83aae0
+[t5scalar] R68 VICTIM victim=0x9407e2ad0 mint=UNREGISTERED origin=Some("pytuple_block_pack") words[0..6]: 1 104fb02c8 17d83aaf7 ffffffffffffffff 0 0
+[t5scalar] R31 PCWIN pc_window=0x1034e3980 words: 927cec2aaa0b03e1 b50000e8f9400948 aa0b03e8927cec2b f9000568f940016b prev: 528001299100c3fd 927cf42814000007 c8ebfc08aa0103eb 54000b40eb01017f
+[t5scalar] R31 FARPAGE pc_page=0x1034e3000 words: 93ca2129aa0aa16a b9007fff14000012 14000012f94033e8 b90047e852800028
+ pc_class=UNREGISTERED far_class=UNREGISTERED[t5scalar] R31 CHAIN_AT_CRASH [x0+0x3c8] unreadable (ok=1 v=0x0)
+
+[t5scalar] R33 SLOTSCAN x0 tail (hits only):
+[t5scalar] R33 SLOTSCAN w21=0x17d83aaf0 tail:
+[t5scalar] R33 SLOTSCAN w22=0x1034fa650 tail:
+[t5scalar] R33 STACKSCAN sp frame (hits only):
+[t5scalar] R34 FRAMECHAIN (numpy-image code words in [sp..sp+0x2000]):
+  sp+0x160 0x10c3471ac image+0x1371ac
+  (1 image words total)
+[t5scalar] R36 PROVENANCE pc=0x1034e399c
+  above: block 0x92fd8c000 (b-pc=0x82c8a8664, ce=0x92fd8c020)
+  mint-neighborhood: below=0x0 (pc-b=0x1034e399c) above=0x0 (b-pc=0x0)
+[t5scalar] R37 SLOTWALK (pc-holding slots in [sp..sp+0x2000]):
+  (0 pc-holding slots)
+[t5scalar] R60 descr x1=0x17d83aaf7 [x1]=0x0 [x1+8]=0x0
+[t5scalar] R30 GPR w0=0x9407e2ae0 w1=0x17d83aaf7 w2=0x60 w3=0xfffff0007fc00000 w4=0x17d83ab3f w5=0x2 w6=0xa w7=0x0 w8=0x17d83aaf0 w9=0x9 w10=0x17d83aaf0 w11=0x0 w12=0x200080401300 w13=0x100000400c00 w14=0x1000 w15=0x90 w16=0x9c8 w17=0x930c09000 w18=0x0 w19=0x9407e2ae0 w20=0x3 w21=0x17d83aaf0 w22=0x1034fa650 w23=0x9 w24=0xffffffff w25=0x0 w26=0xa0a0a0a0a0a0a0a w27=0x101010101010100 w28=0x634 

@@ -528,6 +528,59 @@ fn seed_cast_info_loop_slot(trace: bool) {
                         unsafe {
                             libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
                         }
+                        // gh #600 R68 — THE VICTIM-OBJECT MINT-TAG
+                        // CLASSIFICATION (the R67 priced one-word fix): x0
+                        // at the RwLock-band fault is the PayloadSlot INSIDE
+                        // the victim CeObject (offset +0x10 by the CeObject
+                        // layout), so x0-0x10 is the victim block base.
+                        // Classify it against the mint registry (origin tag =
+                        // WHICH producer minted the outer holder's victim)
+                        // and dump the victim words [-0x8..+0x30] (refcnt,
+                        // ob_type cell, the RwLock state word at +0x10, the
+                        // payload words = the R67-named arg handles). All
+                        // reads fault-free (apx_read_words); the registry
+                        // lookups go through the published snapshot (no
+                        // locks in the handler). One run names the outer
+                        // lock holder.
+                        if x0 > 0x10000 + 0x10 {
+                            let victim = (x0 - 0x10) as u64;
+                            let vtag = ap_ce::state::mint_snapshot_classify(victim as usize);
+                            let vorigin = ap_ce::state::mint_origin_of(victim as usize);
+                            let mut vw = [0u64; 6];
+                            let mut vgot: u64 = 0;
+                            let mut vok: i32 = 0;
+                            unsafe extern "C" {
+                                fn apx_read_words_r68(
+                                    addr: u64,
+                                    out: *mut u64,
+                                    got: *mut u64,
+                                    ok: *mut i32,
+                                );
+                            }
+                            // Same shim symbol the R31 arm resolves (dlsym
+                            // RTLD_DEFAULT); declared locally so the extern
+                            // block stays out of the non-crash path.
+                            let sym = unsafe {
+                                libc::dlsym(
+                                    libc::RTLD_DEFAULT,
+                                    b"apx_read_words\0".as_ptr() as *const libc::c_char,
+                                )
+                            };
+                            if !sym.is_null() {
+                                let rw: unsafe extern "C" fn(u64, *mut u64, *mut u64, *mut i32) =
+                                    unsafe { std::mem::transmute(sym) };
+                                unsafe { rw(victim, vw.as_mut_ptr(), &mut vgot, &mut vok) };
+                            }
+                            let line = format!(
+                                "[t5scalar] R68 VICTIM victim={victim:#x} mint={} origin={vorigin:?} words[0..6]: {}{:x} {:x} {:x} {:x} {:x} {:x}\n",
+                                vtag.unwrap_or("UNREGISTERED"),
+                                if vok == 1 { "" } else { "UNREADABLE " },
+                                vw[0], vw[1], vw[2], vw[3], vw[4], vw[5]
+                            );
+                            unsafe {
+                                libc::write(2, line.as_ptr() as *const libc::c_void, line.len());
+                            }
+                        }
                         // t5-scalar R31 — THE READ-GATED FAR-PAGE WORD DUMP
                         // + THE MINT-REGISTRY CLASSIFICATION. pc==far==heap
                         // (the R30 ground truth) means the blr target WORD
@@ -859,26 +912,23 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                 // dies with the true signal (rc unchanged).
                                 if x0 > 0x10000 {
                                     let base33 = ap_ce::state::numpy_image_base();
-                                    let mut scan =
-                                        String::from("[t5scalar] R33 SLOTSCAN x0 tail:\n");
+                                    let mut scan = String::from(
+                                        "[t5scalar] R33 SLOTSCAN x0 tail (hits only):\n",
+                                    );
                                     let mut win = [0u64; 4];
                                     let mut wgot: u64 = 0;
                                     let mut wok: i32 = 0;
                                     let mut unreadable = 0usize;
+                                    // gh #600 R68: HITS-ONLY (same fence-40-line
+                                    // reason as the STACKSCAN below). The scan
+                                    // still names every pc-holding slot.
                                     for off in (0usize..0x3e8).step_by(32) {
                                         let addr = (x0 as u64).wrapping_add(off as u64);
                                         unsafe {
                                             read_words(addr, win.as_mut_ptr(), &mut wgot, &mut wok)
                                         };
                                         if wok != 1 {
-                                            for k in 0..4 {
-                                                let o = off + k * 8;
-                                                if o >= 0x3e8 {
-                                                    break;
-                                                }
-                                                scan.push_str(&format!("  +{o:#05x} UNREADABLE\n"));
-                                                unreadable += 1;
-                                            }
+                                            unreadable += 4;
                                             continue;
                                         }
                                         for k in 0..4usize {
@@ -887,46 +937,14 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                                 break;
                                             }
                                             let w = win[k];
-                                            let holder = if w as u64 == pc {
-                                                " <== BLR-SOURCE (== pc)"
-                                            } else {
-                                                ""
-                                            };
-                                            let cls33 = if holder.is_empty() {
-                                                if let Some(t) =
-                                                    ap_ce::state::mint_snapshot_classify(w as usize)
-                                                {
-                                                    format!("mint:{t}")
-                                                } else if base33 > 0x10000
-                                                    && (w as usize) >= base33
-                                                    && (w as usize) < base33 + 0x400000
-                                                {
-                                                    let d = w as usize - base33;
-                                                    let sym = match d {
-                                                        0x2f5218 => "LONG_Descr",
-                                                        0x2f9828 => "PyLongArrType_Type",
-                                                        0x302468 => "PyArrayDTypeMeta_Type",
-                                                        0x301510 => "ArrayDescr_TypeFull",
-                                                        0xd8448 => "fromspec_default_guard",
-                                                        _ => "in-image",
-                                                    };
-                                                    format!("image+{d:#x}({sym})")
-                                                } else if w >> 52 == 0x5 {
-                                                    "immortal-tag".to_string()
-                                                } else if w < 0x1000 {
-                                                    "small-int".to_string()
-                                                } else if w == 0 {
-                                                    "zero".to_string()
-                                                } else {
-                                                    "foreign".to_string()
-                                                }
-                                            } else {
-                                                // The holder: its class is the pc's
-                                                // class (already in the cls line).
-                                                String::new()
-                                            };
+                                            // gh #600 R68: HITS-ONLY (fence
+                                            // 40-line window; the scan still
+                                            // names every pc-holding slot).
+                                            if w as u64 != pc {
+                                                continue;
+                                            }
                                             scan.push_str(&format!(
-                                                "  +{o:#05x} {w:#018x} {cls33}{holder}\n"
+                                                "  +{o:#05x} {w:#018x} <== BLR-SOURCE (== pc)\n"
                                             ));
                                         }
                                     }
@@ -991,35 +1009,14 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                                     break;
                                                 }
                                                 let w = win[k];
-                                                let holder = if w == pc {
-                                                    " <== BLR-SOURCE (== pc)"
-                                                } else {
-                                                    ""
-                                                };
-                                                let cls33 = if holder.is_empty() {
-                                                    if let Some(t) =
-                                                        ap_ce::state::mint_snapshot_classify(
-                                                            w as usize,
-                                                        )
-                                                    {
-                                                        format!("mint:{t}")
-                                                    } else if base33 > 0x10000
-                                                        && (w as usize) >= base33
-                                                        && (w as usize) < base33 + 0x400000
-                                                    {
-                                                        format!("image+{:#x}", w as usize - base33)
-                                                    } else if w < 0x1000 {
-                                                        "small-int".to_string()
-                                                    } else if w == 0 {
-                                                        "zero".to_string()
-                                                    } else {
-                                                        "foreign".to_string()
-                                                    }
-                                                } else {
-                                                    String::new()
-                                                };
+                                                // gh #600 R68: HITS-ONLY (fence
+                                                // 40-line window; the scan still
+                                                // names every pc-holding slot).
+                                                if w != pc {
+                                                    continue;
+                                                }
                                                 s2.push_str(&format!(
-                                                    "  +{o:#05x} {w:#018x} {cls33}{holder}\n"
+                                                    "  +{o:#05x} {w:#018x} <== BLR-SOURCE (== pc)\n"
                                                 ));
                                             }
                                         }
@@ -1043,8 +1040,17 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                     // the restore pair to wire.
                                     let sp33 = sp;
                                     if sp33 > 0x10000 && (sp33 & 0xf) == 0 {
-                                        let mut s3 =
-                                            String::from("[t5scalar] R33 STACKSCAN sp frame:\n");
+                                        // gh #600 R68: HITS-ONLY (the fence's
+                                        // crash-report window keeps the LAST 40
+                                        // stderr lines; the full per-word scan
+                                        // (~34 lines) pushed the R30 MC / R68
+                                        // VICTIM lines out of every captured
+                                        // run). Non-holding slots are dropped;
+                                        // the scan still names every
+                                        // pc-holding slot + the frame offsets.
+                                        let mut s3 = String::from(
+                                            "[t5scalar] R33 STACKSCAN sp frame (hits only):\n",
+                                        );
                                         let lo: u64 = sp33.wrapping_sub(0x40);
                                         let hi: u64 = sp33.wrapping_add(0x400);
                                         for off in ((lo..hi).step_by(32)) {
@@ -1065,42 +1071,16 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                                     break;
                                                 }
                                                 let w = win[k];
-                                                let holder = if w == pc {
-                                                    " <== SAVED-X30 SLOT (== pc)"
-                                                } else {
-                                                    ""
-                                                };
-                                                let cls33 = if holder.is_empty() {
-                                                    if let Some(t) =
-                                                        ap_ce::state::mint_snapshot_classify(
-                                                            w as usize,
-                                                        )
-                                                    {
-                                                        format!("mint:{t}")
-                                                    } else if base33 > 0x10000
-                                                        && (w as usize) >= base33
-                                                        && (w as usize) < base33 + 0x400000
-                                                    {
-                                                        format!("image+{:#x}", w as usize - base33)
-                                                    } else if (w as usize) == (x0 as usize) {
-                                                        "x0(LONG_Descr)".to_string()
-                                                    } else if w < 0x1000 {
-                                                        "small-int".to_string()
-                                                    } else if w == 0 {
-                                                        "zero".to_string()
-                                                    } else {
-                                                        "foreign".to_string()
-                                                    }
-                                                } else {
-                                                    String::new()
-                                                };
+                                                if w != pc {
+                                                    continue;
+                                                }
                                                 let rel = if a >= sp33 {
                                                     format!("sp+{:#x}", a - sp33)
                                                 } else {
                                                     format!("sp-{:#x}", sp33 - a)
                                                 };
                                                 s3.push_str(&format!(
-                                                    "  {rel} {w:#018x} {cls33}{holder}\n"
+                                                    "  {rel} {w:#018x} <== SAVED-X30 SLOT (== pc)\n"
                                                 ));
                                             }
                                         }
@@ -1357,10 +1337,17 @@ fn seed_cast_info_loop_slot(trace: bool) {
                                             let wa = w as usize;
                                             if wa >= base34 && wa < base34 + 0x400000 {
                                                 nimg += 1;
-                                                fc.push_str(&format!(
-                                                    "  sp+{off:#x} {w:#x} image+{:#x}\n",
-                                                    wa - base34
-                                                ));
+                                                // gh #600 R68: bounded to the
+                                                // first 8 hits (fence 40-line
+                                                // window; the total count line
+                                                // below still reports the full
+                                                // extent).
+                                                if nimg <= 8 {
+                                                    fc.push_str(&format!(
+                                                        "  sp+{off:#x} {w:#x} image+{:#x}\n",
+                                                        wa - base34
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
@@ -3372,10 +3359,18 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
         };
         let args_h = args_to_handle(args);
         // R60 DIAGNOSTIC: the actual tuple payload handed to the C row call.
+        // gh #600 R68 — BLOCK-GATE FIRST (crash-author fix): args_to_handle
+        // mints the macro-parity RAW pytuple block (its +0x10 word is
+        // ob_size, NOT a PayloadSlot RwLock state — but ob_size=2 decodes
+        // as std's WRITE-LOCKED futex state). The old direct
+        // `payload.borrow()` on args_h locked that foreign "state", the
+        // try_read failed, lock_contended queued this thread's stack node,
+        // and unlock_queue's one-node backlink walk faulted (far=0x8) —
+        // exactly the R67 STOP-B bytes, reproduced only in R60_ARGS runs.
+        // Route the read through the block-gated accessor (the same
+        // gh #100 descfunc-hang lesson).
         if fname == "empty" && std::env::var_os("APX_CE_R60_ARGS").is_some() {
-            if let Some(ap_ce::state::CePayload::Tuple(items)) =
-                unsafe { (&*args_h).payload.borrow().as_ref() }
-            {
+            if let Some(items) = ap_ce::exports_pyfunc::tuple_payload_handles(args_h) {
                 for (i, h) in items.iter().enumerate() {
                     let hv = *h as usize;
                     let w0 = if hv > 0x1000 {
