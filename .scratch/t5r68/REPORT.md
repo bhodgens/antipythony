@@ -3,7 +3,8 @@
 STATUS: **HOLDER NAMED + STOP-B AUTHOR FIXED (A/B-proven) — PROGRESS STOP**.
 0 consecutive clean all-faces-ON probes; **GATE NOT FLIPPED**; **NUMPY-OK
 NOT REACHED**; all faces stay default-OFF. Committed on **fix/t5-r68**
-@ **facffd1c** (parent origin/main 40d540c3 verified); nothing to main.
+@ **2151dc36** (round commit; tip cf5ee49e carries the report-sha
+correction; parent origin/main 40d540c3 verified); nothing to main.
 
 - Worktree: /Volumes/tmp/apwt/t5r68 (origin/main @ 40d540c3, tip verified)
 - CARGO_TARGET_DIR=/Volumes/tmp/aptarget/t5r68 (fresh, absolute; 21G free)
