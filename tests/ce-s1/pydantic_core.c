@@ -1334,6 +1334,22 @@ for (unsigned long i = 0; i < sizeof(cs_type_names) / sizeof(cs_type_names[0]);
          i++) {
         snprintf(cs_full, sizeof cs_full, "pydantic_core.core_schema.%s",
                  cs_type_names[i]);
+        /* gh #613: names pydantic SUBCLASSES under Protocol
+           (functional_validators.py:527 `class ModelWrapValidatorHandler(
+           core_schema.ValidatorFunctionWrapHandler, Protocol[_ModelTypeCo])`)
+           must be Protocol-rooted, or typing._ProtocolMeta rejects the
+           subclass with "Protocols can only inherit from other protocols".
+           Handler-suffix + WhenUsed names are minted through typing.Protocol
+           (the same mint the lazy __getattr__ path uses); everything else
+           stays a plain FromSpec type (CPython rejects plain non-protocol
+           bases too). */
+        const char *nm = cs_type_names[i];
+        if (strstr(nm, "Handler") || strcmp(nm, "WhenUsed") == 0) {
+            PyObject *pt = cs_protocol_type(nm);
+            if (!pt) return 0;
+            Py_DECREF(pt);
+            continue;
+        }
         if (add_type(cs_full, plain_empty_slots) < 0) return 0;
     }
 #endif
