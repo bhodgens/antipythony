@@ -873,6 +873,15 @@ fn note_str_block(addr: usize) {
         .insert(addr);
 }
 
+/// R65 diagnostic: exact str-block registry membership for an address
+/// (the mint_layout_str product set). Pure table lookup, fault-free.
+pub fn is_str_block_addr(addr: usize) -> bool {
+    str_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&addr)
+}
+
 /// gh #108 (CE-09): block base -> EXACT utf-8 byte length (excluding the
 /// NUL). The CPython header's length@0x10 is the CODE-POINT count, so the
 /// byte length is not derivable from the visible layout once the data may

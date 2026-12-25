@@ -2986,6 +2986,29 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             let w = std::ptr::read_unaligned((stat + i * 8) as *const usize);
             std::ptr::write_unaligned((dst + i * 8) as *mut u64, w as u64);
         }
+        // gh #600 R65 — THE READ-TAIL WIRING FIX (the zeroed-tail read-face
+        // bug, priced from the live leak_f trace): the R64 re-shape copied
+        // ONLY the 0x78-byte struct and ZEROED the rest. The wrap's WRITE
+        // extent is exactly [descr+0x8] (R64 disasm ground truth), but numpy
+        // also READS [descr+0x3a8] (the singleton descr the wrap's meta
+        // carries — PyArray_InitializeCasts walks [x+0x3a8] then [x+0x28])
+        // and [descr+0x3c8] (the per-family dt_slots wire the walk reads).
+        // On the live statics both words are numpy's own wired heap/static
+        // pointers; the zeroed copy handed numpy NULL at both — the
+        // NULL+0x28/NULL+0x50 fault class one band after the float32
+        // answers (leak_f: SEGV right after the IsSubtype(float32-meta,
+        // PADTMeta)=1 hit). WIRE BOTH WORDS from the live static verbatim
+        // (probe-first: each word must be pointer-plausible; the never-
+        // clobber-a-wired-word rule — these are READ faces, the wrap never
+        // stores through them, and the write-extent guarantee is
+        // unaffected: any store through the answered descr pointer still
+        // lands inside our 0x4d8 block).
+        for tail_off in [0x3a8usize, 0x3c8usize] {
+            let tw = std::ptr::read_unaligned((stat + tail_off) as *const usize);
+            if tw > 0x10000 && tw & 0x7 == 0 && tw < 0x1000000000000 {
+                std::ptr::write_unaligned((dst + tail_off) as *mut u64, tw as u64);
+            }
+        }
     }
     note_minted_tag(dst, "r63_writable_descr");
     if let Ok(mut guard) = map.lock() {

@@ -727,8 +727,12 @@ fn static_type_name() -> *const std::ffi::c_char {
 
 /// Pub shim over the private cell_address lookup (the allocator needs the
 /// PyType_Type cell address; exports_alias owns the table).
-fn cell_address_pub(name: &str) -> usize {
+pub fn layout_cell_address(name: &str) -> usize {
     crate::exports_alias::cell_address(name).unwrap_or(0)
+}
+
+fn cell_address_pub(name: &str) -> usize {
+    layout_cell_address(name)
 }
 
 /// Populate the EXPORTED static TypeLayoutCells IN PLACE. `cells` aliases

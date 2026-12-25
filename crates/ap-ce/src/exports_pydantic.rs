@@ -854,13 +854,126 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
             && (b as usize) != da
             && (b as usize) != ma
         {
-            let bw = crate::exports_pyfunc::foreign_block_word_dump(b as crate::CeHandle, 3);
-            let aw = crate::exports_pyfunc::foreign_block_word_dump(a as crate::CeHandle, 3);
-            eprintln!("[r64] query a_words={aw:?} b_words={bw:?}");
+            let bw = crate::exports_pyfunc::foreign_block_word_dump(b as crate::CeHandle, 8);
+            let aw = crate::exports_pyfunc::foreign_block_word_dump(a as crate::CeHandle, 8);
+            // R65 — NAME the blocks: the mint-origin tag per address (the
+            // note_minted_tag registry), the is_minted verdict, the
+            // str-block registry membership (mint_layout_str products), and
+            // the PyType_Type layout-cell identity (the b-side query target
+            // this round's trace NAMED).
+            let oa = crate::state::mint_origin_of(a as usize);
+            let ob = crate::state::mint_origin_of(b as usize);
+            let ma_ = crate::state::is_minted(a as crate::CeHandle);
+            let mb_ = crate::state::is_minted(b as crate::CeHandle);
+            let sa = crate::exports_pyfunc::is_str_block_addr(a as usize);
+            let sb = crate::exports_pyfunc::is_str_block_addr(b as usize);
+            let tcell = crate::exports_typelayout::layout_cell_address("PyType_Type");
+            let na = crate::exports_pyfunc::foreign_type_name(a as crate::CeHandle);
+            let nb = crate::exports_pyfunc::foreign_type_name(b as crate::CeHandle);
+            eprintln!(
+                "[r64] query a_words={aw:?} b_words={bw:?} origin_a={oa:?} origin_b={ob:?} minted_a={ma_} minted_b={mb_} strblk_a={sa} strblk_b={sb} b_is_pytype_cell={} cell={tcell:#x} a_tp_name={na:?} b_tp_name={nb:?}",
+                b as usize == tcell
+            );
         }
     }
     if a == b {
         return 1;
+    }
+    // gh #600 R65 — THE METACLASS-IS-TYPE SUBTYPE FACE (the leak-NAMED fix).
+    // The R65 traced probe NAMED the failing runs' last query before the
+    // SEGV: a = numpy's LIVE wrapped scalar META (tp_name
+    // "numpy.dtypes.Int8DType", tp_basicsize 0x78, ob_type = the PADTMeta
+    // static — a real metaclass instance, NOT a mint product) and b = OUR
+    // OWN PyType_Type LAYOUT CELL (the TypeLayoutCell suite block in the
+    // binary image: word0 = u32::MAX immortal, +0x8 = itself,
+    // tp_basicsize 416, +0x38 = -1 vectorcall — byte-matched against
+    // exports_typelayout::populate). numpy's dlopen rebinds ITS PyType_Type
+    // to the host's export — queries with b = this cell are metaclass
+    // queries, CPython-faithful. Ground truth: the R64 report's "w0=
+    // 0xffffffff immortal-class mint product" reading was WRONG — the
+    // w0=0xffffffff word0 is the u32::MAX immortal refcnt the cell face
+    // writes (populate(): words[w(OFF_OB_REFCNT)] = AtomicU64::new(u32::
+    // MAX)); the +0x8 self word is the cell's ob_type = itself. No mint
+    // leaks into the type-pointer position at THIS site; the query is
+    // CPython-faithful and its real answer is TRUE: a DTypeMeta instance
+    // (the Int8 meta) IS a subclass of `type` (its metaclass MRO is
+    // PADTMeta → type → object). Answering it 0 sent numpy's scalar-
+    // conversion band down a walk that SEGVs (the all-faces-ON
+    // instability). FACE: b == the PyType_Type layout cell AND a's
+    // [+0x8] ob_type == the PADTMeta static (numpy_image dtype_meta_type)
+    // → 1. Also a == the PADTMeta static itself → 1 (the metaclass's own
+    // MRO contains type). Probe-before-deref: both reads fault-free
+    // (foreign_block_word_dump / shape-gated), the b-side identity is a
+    // pure cell-table compare. Env gate APX_CE_R65_METACLASS_TYPE for A/B.
+    if std::env::var_os("APX_CE_R65_METACLASS_TYPE").is_some() {
+        let tcell = crate::exports_typelayout::layout_cell_address("PyType_Type");
+        if tcell > 0x10000 && b as usize == tcell {
+            let meta_type =
+                crate::state::numpy_image_base() + crate::numpy_image::dtype_meta_type();
+            if a as usize == meta_type {
+                if std::env::var_os("APX_CE_R65_TRACE").is_some() {
+                    eprintln!(
+                        "[r65] metaclass-is-type HIT (a == PADTMeta) a={:p} b={:p}",
+                        a, b
+                    );
+                }
+                return 1;
+            }
+            let w = crate::exports_pyfunc::foreign_block_word_dump(a as crate::CeHandle, 2);
+            // CPython-faithful semantics for IsSubtype(x, type): 1 iff x's
+            // MRO contains `type` iff x IS a metaclass.
+            // (a) a == the PADTMeta static (numpy's metaclass itself) → 1.
+            // (b) a's [+0x8] ob_type == PADTMeta (a DTypeMeta instance —
+            //     a numpy scalar META; its metaclass MRO is
+            //     PADTMeta → type → object) → 1.
+            // (c) a is one of OUR layout cells (is_cell_word) → 0: none of
+            //     the builtin cells is a metaclass, and WITHOUT this arm
+            //     the generic foreign tp_base walk below answers 1
+            //     WRONGLY for every cell (the cells' tp_base face points
+            //     at the PyType_Type cell by construction — populate():
+            //     OFF_TP_BASE = type_cell_ptr for every non-PyType_Type
+            //     cell — so the chain walk int→object→type fires). The
+            //     R65 live trace NAMED this wrong-TRUE: the last query of
+            //     the pre-SEGV run was IsSubtype(object-cell, type-cell)
+            //     (a tp_name "object", basicsize 16), CPython answer 0.
+            //     Identity a == b already returned 1 above.
+            // (d) anything else → decline (the generic foreign arms then
+            //     apply only to genuinely foreign blocks).
+            if a as usize == meta_type {
+                if std::env::var_os("APX_CE_R65_TRACE").is_some() {
+                    eprintln!(
+                        "[r65] metaclass-is-type HIT (a == PADTMeta) a={:p} b={:p}",
+                        a, b
+                    );
+                }
+                return 1;
+            }
+            if w.len() >= 2 && w[1] == meta_type as u64 {
+                if std::env::var_os("APX_CE_R65_TRACE").is_some() {
+                    eprintln!(
+                        "[r65] metaclass-is-type HIT (a ob_type == PADTMeta) a={:p} b={:p} +8={:#x}",
+                        a, b, w[1]
+                    );
+                }
+                return 1;
+            }
+            if crate::exports_alias::is_cell_word(a as u64) {
+                if std::env::var_os("APX_CE_R65_TRACE").is_some() {
+                    let nm = crate::exports_alias::name_for_cell(a as usize);
+                    eprintln!(
+                        "[r65] metaclass-is-type CELL-ANSWER-0 a={:p} ({nm:?}) b={:p}",
+                        a, b
+                    );
+                }
+                return 0;
+            }
+            if std::env::var_os("APX_CE_R65_TRACE").is_some() {
+                eprintln!(
+                    "[r65] metaclass-is-type DECLINE a={:p} a_words={w:?} b={:p}",
+                    a, b
+                );
+            }
+        }
     }
     // gh #600 R58 — THE SCALAR-CLASS SUBTYPE FACE (the _sanity_check
     // dtype-resolution wall). Ground truth (objdump on the venv numpy
