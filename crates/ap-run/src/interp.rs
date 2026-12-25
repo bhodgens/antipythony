@@ -32052,12 +32052,21 @@ fn exec_try_unwind(
             // IS the arrival chain (the frame-exit hook will re-stamp the
             // same entry, deduped by the tb head check).
             let mut exc_inflight = exc.clone();
-            // gh #610: exc_tb_at_catch was cloned BEFORE the catching-frame
-            // stamp (30205) — using it here handed sys.exc_info() an arrival
-            // chain missing the <module>@call-line entry (e016-e020 probe
-            // rows: a-frames [36,28] vs CPython [42,36,28]). The stamped
-            // `exc` (the handler-arm clone) carries the complete chain.
-            exc_inflight.tb = exc.tb.clone();
+            // gh #596: the FROZEN chain must INCLUDE this frame's catch
+            // stamp. exc_tb_at_catch was snapshotted BEFORE the catch
+            // insert (the W112 raise-line line-choice read it pre-stamp by
+            // design), so installing it here dropped the catching frame
+            // from every handler-body sys.exc_info()/__traceback__ walk —
+            // the oracle walks the FULL arrival chain (try frame + raisee)
+            // inside the handler. Use the STAMPED clone's chain instead
+            // (the same freeze discipline: captured at catch time, before
+            // the body runs). The bare re-raise render path below serves
+            // the rr5/rec-ladder shapes off stamped_exc — same source.
+            if let Some(st) = &stamped_exc {
+                exc_inflight.tb = st.tb.clone();
+            } else {
+                exc_inflight.tb = exc_tb_at_catch.clone();
+            }
             if exc_inflight.tb.len() >= 2 {
                 *interp
                     .current_exception
