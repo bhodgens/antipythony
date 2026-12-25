@@ -1,0 +1,20 @@
+=== t5_numpyexec_differential
+[01;31m[Ktest result[m[K: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s
+=== t5_strdtype_differential
+[01;31m[Ktest result[m[K: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.53s
+=== t5_addtype_differential
+[01;31m[Ktest result[m[K: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s
+=== t5_npband_differential
+[01;31m[Ktest result[m[K: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.79s
+=== t5_r50_slotwrap_differential
+[01;31m[Ktest result[m[K: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.51s
+=== t5_r53_scalarmethod_differential
+[01;31m[Ktest result[m[K: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.41s
+=== t5_r55_cpudispatch_differential
+[01;31m[Ktest result[m[K: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.30s
+=== t5_r56_unionsub_differential
+[01;31m[Ktest result[m[K: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s
+=== t5_r58_issubtype_differential
+[01;31m[Ktest result[m[K: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.22s
+=== t5_r59_rewire_differential
+[01;31m[Ktest result[m[K: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.43s

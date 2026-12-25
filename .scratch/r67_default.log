@@ -1,0 +1,43 @@
+RC=1 PEAK_RSS_KB=13424
+--- stdout
+--- stderr
+[t5on] ATTR-MISS kind=Function obj_name=_dispatcher attr=__signature__
+[t5on] ATTR-MISS kind=Function obj_name=_dispatcher attr=__partialmethod__
+[ap-ce] descr_get property fget name=name
+[ap-ce] descr_get property fget name=name
+[ap-ce] descr_get property fget name=_filters
+[ap-ce] descr_get property fget name=_filters
+[ap-ce] descr_get property fget name=_filters
+[ap-ce] descr_get property fget name=_filters
+[ap-ce] module_fn _multiarray_umath.empty nargs=3
+[r57] PyImport_ImportModule(numpy._core._internal) entered
+[r57] PyImport_ImportModule(numpy._core._internal) ok=true val=true err=:
+[descr-wire] base=0x10a734000 __common cache=0xc046100c0 readable=true
+[descr-wire] R12 lookup meta=0xc0521b400 singleton=0x10aa29218
+[descr-wire] __common cache already a dict block (0xc046100c0)
+[descr-wire] LONG_Descr self-singleton re-stored: static=0x10aa29218
+[descr-wire] LONG repair probe: base=0x10a734000 ld+3c8->blk=0xc05219400 plausible=false w0=0x10a80507e
+[descr-wire] LONG-tail heap block word0 repaired: blk=0xc05219400 0x10a80507e -> discover entry 0x10a805038 setitem=0x0
+[descr-wire] FALLBACK LONG_Descr tail wired: ld=0x10aa29218 tail=0xc05219400 cur_c8=0xc05219400
+[t5scalar] GATE0 callable=0xbf363bac0 minted=true ob_type=0x103544fd8
+[t5scalar] GATE1 ob_type=0x103544fd8 minted=true
+[t5scalar] DTMETA-GATE callable=0xbf363bac0 minted=true is_dtypemeta=false name=None
+[t5on] ATTR-MISS kind=UserClass obj_name=type attr=__mro__
+Traceback (most recent call last):
+  File "/Volumes/tmp/apwt/t5r67/vendored_stdlib/os.py", line 32, in _Environ.__getitem__
+    value = self._data[self.encodekey(key)]
+KeyError: b'ENSUREPIP_OPTIONS'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Volumes/tmp/apwt/t5r67/.scratch/probe_r67.py", line 3, in <module>
+    import numpy as np
+  File "/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/__init__.py", line 832, in <module>
+    _sanity_check()
+    ~~~~~~~~~~~~~^^
+  File "/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/__init__.py", line 821, in _sanity_check
+    x = ones(2, dtype=float32)
+  File "/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/numeric.py", line 232, in ones
+    a = empty(shape, dtype, order, device=device)
+TypeError: Cannot interpret '<class '__main__.numpy.float32'>' as a data type
