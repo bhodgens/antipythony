@@ -41350,6 +41350,199 @@ fn call_source_file_loader_method(meth: &str, args: &[Value]) -> BResult {
     }
 }
 
+/// gh #536: derive the CPython find_spec answer for an already-materialized
+/// module face — the sys.modules/cache path of find_spec (importlib/util.py
+/// lines 97-100): module.__spec__ when it carries one, else a spec built from
+/// the module's own dunders (CPython's `spec_from_loader(mod.__name__,
+/// mod.__loader__, origin=mod.__file__)` fallback). Our native faces seed
+/// __spec__ = None, so the fallback must consult __loader__/__file__ or the
+/// answer would still be None for `import os; find_spec('os')`.
+///
+/// Returns None when the value isn't a module object or carries no
+/// spec-derivable dunders (caller falls through to the finder paths).
+fn module_face_spec(m: &Value, mod_name: &str) -> Option<Value> {
+    let Value::Obj(mo) = m else {
+        return None;
+    };
+    if mo.kind != ap_obj::ObjKind::Module {
+        return None;
+    }
+    let ns = mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+    let ns = ns.as_ref()?;
+    // 1. A real ModuleSpec in the namespace wins verbatim (source-exec faces
+    //    carry the full pre-exec seed; identity-preserving for code that
+    //    grabbed module.__spec__ earlier). A name-only stub (some native
+    //    faces mint exactly {name}) is ENRICHED in place from the module's
+    //    own dunders — same posture as attach_module_spec's idempotent
+    //    enrichment; never clobbers fields the spec already carries.
+    if let Some(Value::Obj(sp)) = ns.get(&s("__spec__")) {
+        if sp.kind == ap_obj::ObjKind::Namespace && sp.name == "ModuleSpec" {
+            {
+                let a = sp.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if a.get(&Value::Str(PyString::new("origin"))).is_none() {
+                    drop(a);
+                    let loader = ns.get(&s("__loader__"));
+                    let file = ns.get(&s("__file__"));
+                    let a = sp.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    match loader {
+                        Some(Value::Obj(lo)) if lo.kind == ap_obj::ObjKind::Type => {
+                            let _ = a.set(s("loader"), Value::Obj(lo.clone()));
+                            let _ = a.set(
+                                s("origin"),
+                                if lo.name == "BuiltinImporter" {
+                                    s("built-in")
+                                } else {
+                                    s("frozen")
+                                },
+                            );
+                        }
+                        Some(l @ Value::Obj(_)) => {
+                            let _ = a.set(s("loader"), l.clone());
+                            if let Some(Value::Str(f)) = file {
+                                let _ = a.set(s("origin"), s(f.as_str().to_string()));
+                                let _ = a.set(s("has_location"), Value::Bool(true));
+                                let _ = a.set(s("cached"), s(cache_from_source_path(f.as_str())));
+                            }
+                        }
+                        _ => {
+                            if let Some(Value::Str(f)) = file {
+                                let _ = a.set(s("origin"), s(f.as_str().to_string()));
+                                let _ = a.set(s("has_location"), Value::Bool(true));
+                                let _ = a.set(s("cached"), s(cache_from_source_path(f.as_str())));
+                            }
+                        }
+                    }
+                }
+            }
+            // Class-object loader faces (Frozen/Builtin importer interned
+            // types): pin the CPython ModuleSpec repr — the oracle's
+            // `ModuleSpec(name='sys', loader=<class
+            // '_frozen_importlib.BuiltinImporter'>, origin='built-in')`
+            // shape. Other loader shapes keep the generic spec repr.
+            let is_class_loader = {
+                let a = sp.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                a.get(&Value::Str(PyString::new("loader")))
+                    .map(|v| matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type))
+                    .unwrap_or(false)
+            };
+            if is_class_loader {
+                let (loader_txt, origin_txt) = {
+                    let a = sp.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let lt = a
+                        .get(&Value::Str(PyString::new("loader")))
+                        .map(|v| match v {
+                            Value::Obj(o) => {
+                                format!("<class '{}'>", spec_repr_loader_name(&o.name))
+                            }
+                            _ => "None".to_string(),
+                        })
+                        .unwrap_or_else(|| "None".to_string());
+                    let ot = a
+                        .get(&Value::Str(PyString::new("origin")))
+                        .map(|v| match v {
+                            Value::Str(st) => format!("'{}'", st.as_str()),
+                            _ => "None".to_string(),
+                        })
+                        .unwrap_or_else(|| "None".to_string());
+                    (lt, ot)
+                };
+                *sp.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                    "ModuleSpec(name='{mod_name}', loader={loader_txt}, origin={origin_txt})"
+                ));
+            }
+            return Some(Value::Obj(sp.clone()));
+        }
+    }
+    // 2. CPython fallback: spec_from_loader(name, loader, origin=file).
+    let loader = ns
+        .get(&s("__loader__"))
+        .filter(|v| !matches!(v, Value::None));
+    let file = ns.get(&s("__file__")).filter(|v| !matches!(v, Value::None));
+    let (loader, file) = match (loader, file) {
+        (Some(l), f) => (Some(l), f),
+        (None, Some(f)) => (None, Some(f)),
+        _ => return None,
+    };
+    let spec = PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
+    {
+        let a = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = a.set(s("name"), s(mod_name.to_string()));
+        match &loader {
+            Some(l) => {
+                let _ = a.set(s("loader"), l.clone());
+                // CPython FrozenImporter/BuiltinImporter specs: origin is the
+                // literal 'frozen' / 'built-in'; a real loader instance keeps
+                // the file origin (has_location).
+                let lname = match l {
+                    Value::Obj(o) => o.name.clone(),
+                    _ => String::new(),
+                };
+                if lname == "FrozenImporter" {
+                    let _ = a.set(s("origin"), s("frozen"));
+                } else if lname == "BuiltinImporter" {
+                    let _ = a.set(s("origin"), s("built-in"));
+                } else {
+                    if let Some(Value::Str(f)) = &file {
+                        let _ = a.set(s("origin"), s(f.as_str().to_string()));
+                        let _ = a.set(s("has_location"), Value::Bool(true));
+                        let _ = a.set(s("cached"), s(cache_from_source_path(f.as_str())));
+                    }
+                }
+            }
+            None => {
+                if let Some(Value::Str(f)) = &file {
+                    let _ = a.set(s("origin"), s(f.as_str().to_string()));
+                    let _ = a.set(s("has_location"), Value::Bool(true));
+                    let _ = a.set(s("cached"), s(cache_from_source_path(f.as_str())));
+                }
+            }
+        }
+        // Package faces carry the search locations (mirrors __path__).
+        if let Some(Value::List(pl)) = ns.get(&s("__path__")) {
+            let dirs: Vec<Value> = pl.items().to_vec();
+            let _ = a.set(s("submodule_search_locations"), list(dirs));
+        }
+    }
+    // CPython ModuleSpec __repr__ for the frozen/builtin faces:
+    // ModuleSpec(name='os', loader=<class '_frozen_importlib.FrozenImporter'>, origin='frozen').
+    // Only the deterministic frozen/builtin shape gets explicit repr text
+    // (self-consistent with the engine's own class-repr convention); other
+    // loader shapes keep the generic spec repr.
+    let is_class_loader = matches!(&loader, Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Type);
+    if is_class_loader {
+        let loader_txt = match loader.as_ref().unwrap() {
+            Value::Obj(o) => format!("<class '{}'>", spec_repr_loader_name(&o.name)),
+            _ => unreachable!(),
+        };
+        let origin_txt = {
+            let a = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            a.get(&Value::Str(PyString::new("origin")))
+                .map(|v| match v {
+                    Value::Str(st) => format!("'{}'", st.as_str()),
+                    _ => "None".to_string(),
+                })
+                .unwrap_or_else(|| "None".to_string())
+        };
+        *spec.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+            "ModuleSpec(name='{mod_name}', loader={loader_txt}, origin={origin_txt})"
+        ));
+    }
+    Some(Value::Obj(spec))
+}
+
+/// gh #536: whether a module face carries __path__ (the CPython package
+/// contract find_spec's parent walk relies on). Non-module values: false.
+fn module_has_path(m: &Value) -> bool {
+    if let Value::Obj(mo) = m {
+        if mo.kind == ap_obj::ObjKind::Module {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                return ns.get(&s("__path__")).is_some();
+            }
+        }
+    }
+    false
+}
+
 fn call_importlib_util(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = (|| -> BResult {
         match name {
@@ -41360,100 +41553,164 @@ fn call_importlib_util(name: &str, args: &[Value], _kwargs: &[(String, Value)]) 
                         .ok_or_else(|| raise("TypeError", "find_spec expected a module name"))?,
                     "find_spec",
                 )?;
-                // Imported modules return sys.modules[name].__spec__ (CPython
-                // contract); s047 pin: unknown names are None.
+                // gh #536: CPython's find_spec (importlib/util.py) answers an
+                // ALREADY-IMPORTED module from sys.modules[name] — module.__spec__
+                // when set, else a spec derived from the module's own
+                // __name__/__loader__/__file__ dunders — WITHOUT consulting the
+                // filesystem finders. The old arm read the raw ns.__spec__ slot
+                // and returned the None SEED every native face carries
+                // (find_spec('os') -> None right after `import os`), so
+                // ecosystem conditional-feature probes took the not-found path.
                 if let Some(m) = crate::importer::sys_modules_get(&mod_name) {
-                    let spec = match &m {
-                        Value::Obj(mo) => {
-                            let ns = mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
-                            ns.as_ref()
-                                .and_then(|d| d.get(&s("__spec__")))
-                                .map(|v| v.clone())
-                        }
-                        _ => None,
-                    };
-                    if let Some(sp) = spec {
+                    if let Some(sp) = module_face_spec(&m, &mod_name) {
                         return Ok(sp);
                     }
                 }
-                // T5 wall-2 F1: resolve DIRECTORY PACKAGES on the live
-                // sys.path (site-packages first — torch/comfyui staging
-                // inserts it at [0]). The old arm answered None for any
-                // module outside the vendored tree, so find_spec("torch")
-                // missed what a plain `import torch` finds through the
-                // importer's file finder.
-                let native = is_native_module(&mod_name);
-                let vendored =
+                // The engine's sys.modules only carries IMPORT-executed faces;
+                // a native face materialized by another surface (attr probe,
+                // importlib's own build) lives in the module cache. Cache-ONLY
+                // read (gh #487 discipline): never triggers a build here.
+                if let Some(m) = module_from_cache(&mod_name) {
+                    if let Some(sp) = module_face_spec(&m, &mod_name) {
+                        return Ok(sp);
+                    }
+                }
+                // CPython: sys.modules['__main__'] with an unset __spec__
+                // raises ValueError (the running-script face has no spec).
+                if mod_name == "__main__" {
+                    return Err(raise("ValueError", "__main__.__spec__ is None"));
+                }
+                // Native registry face: the build is a Rust face constructor —
+                // NO user code runs (CPython's finders never exec the module
+                // while finding), so the spec answers from the face dunders
+                // exactly as if the module were imported.
+                if is_native_module(&mod_name) {
+                    if let Some(interp) = current_interp() {
+                        let interp = std::sync::Arc::new(interp);
+                        if let Some(m) = get_or_make_module(&interp, &mod_name) {
+                            if let Some(sp) = module_face_spec(&m, &mod_name) {
+                                return Ok(sp);
+                            }
+                        }
+                    }
+                }
+                // Vendored-tree faces: finder-equivalent stat — a package dir
+                // or flat module file mints a FULL SourceFileLoader spec. The
+                // old arm only reached make_module_spec through the live
+                // sys.path scan; a vendored_stdlib hit fell through to the
+                // name-only spec (origin=None, no loader attr) — the
+                // find_spec('csv') face divergence.
+                let vendored_file =
                     std::path::Path::new("vendored_stdlib").join(format!("{mod_name}.py"));
-                let pkg = std::path::Path::new("vendored_stdlib")
+                let vendored_pkg = std::path::Path::new("vendored_stdlib")
                     .join(&mod_name)
                     .join("__init__.py");
-                if !native && !vendored.exists() && !pkg.exists() {
-                    // Live sys.path scan: directory package (dir/__init__.py)
-                    // wins over the sibling module file, per entry order
-                    // (CPython FileFinder). CPython parent contract: a
-                    // dotted name auto-imports the parent first; the parent
-                    // import failing here raises ModuleNotFoundError with
-                    // the __path__ message shape.
-                    let parent = mod_name.rsplit_once('.').map(|(p, _)| p);
-                    if let Some(p) = parent {
-                        let pv = crate::importer::sys_modules_get(p);
-                        if pv.is_none() {
+                if vendored_pkg.is_file() {
+                    let dir = vendored_pkg
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let loader = make_source_file_loader_instance(
+                        &mod_name,
+                        &vendored_pkg.to_string_lossy(),
+                    );
+                    let spec =
+                        make_module_spec(&mod_name, &vendored_pkg.to_string_lossy(), loader, true);
+                    if let Value::Obj(so) = &spec {
+                        let _ = so
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("submodule_search_locations"), list(vec![s(dir)]));
+                    }
+                    return Ok(spec);
+                }
+                if vendored_file.is_file() {
+                    let loader = make_source_file_loader_instance(
+                        &mod_name,
+                        &vendored_file.to_string_lossy(),
+                    );
+                    return Ok(make_module_spec(
+                        &mod_name,
+                        &vendored_file.to_string_lossy(),
+                        loader,
+                        false,
+                    ));
+                }
+                // CPython parent contract for dotted names: the parent is
+                // auto-imported first; an unimportable parent propagates its
+                // ModuleNotFoundError ("No module named 'zzz'"), a parent that
+                // imports but has no __path__ raises the __path__ wording
+                // (find_spec('os.nothing') vs the old None).
+                if mod_name.contains('.') {
+                    let parent = mod_name
+                        .rsplit_once('.')
+                        .map(|(p, _)| p)
+                        .unwrap_or_default();
+                    let pv = match crate::importer::sys_modules_get(parent) {
+                        Some(v) => Some(v),
+                        None => {
                             let interp = current_interp()
                                 .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
                             let interp = std::sync::Arc::new(interp);
-                            crate::importer::import_module(&interp, p).map_err(|f| match f {
-                                Flow::Raise(e) => Flow::Raise(e),
-                                other => other,
-                            })?;
+                            crate::importer::import_module(&interp, parent).map_err(
+                                |f| match f {
+                                    Flow::Raise(e) => Flow::Raise(e),
+                                    other => other,
+                                },
+                            )?;
+                            crate::importer::sys_modules_get(parent)
                         }
+                    };
+                    let parent_has_path = pv.as_ref().map(|v| module_has_path(v)).unwrap_or(false);
+                    if !parent_has_path {
+                        return Err(raise(
+                            "ModuleNotFoundError",
+                            format!(
+                                "__path__ attribute not found on '{parent}' while trying to find '{mod_name}'"
+                            ),
+                        ));
                     }
-                    for base in crate::importer::sys_path_entries() {
-                        let bp = std::path::Path::new(&base);
-                        // Directory package with __init__.py.
-                        let init = bp.join(&mod_name).join("__init__.py");
-                        if init.is_file() {
-                            let dir = bp.join(&mod_name);
-                            let loader = make_source_file_loader_instance(
-                                &mod_name,
-                                &init.to_string_lossy(),
+                }
+                // Live sys.path scan: directory package (dir/__init__.py)
+                // wins over the sibling module file, per entry order
+                // (CPython FileFinder). T5 wall-2 F1 contract preserved:
+                // site-packages staging (torch/comfyui) inserts at [0] and
+                // must win over the vendored tree for third-party names.
+                for base in crate::importer::sys_path_entries() {
+                    let bp = std::path::Path::new(&base);
+                    // Directory package with __init__.py.
+                    let init = bp.join(&mod_name).join("__init__.py");
+                    if init.is_file() {
+                        let dir = bp.join(&mod_name);
+                        let loader =
+                            make_source_file_loader_instance(&mod_name, &init.to_string_lossy());
+                        let spec =
+                            make_module_spec(&mod_name, &init.to_string_lossy(), loader, true);
+                        if let Value::Obj(so) = &spec {
+                            let _ = so.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                s("submodule_search_locations"),
+                                list(vec![s(dir.to_string_lossy().into_owned())]),
                             );
-                            let spec =
-                                make_module_spec(&mod_name, &init.to_string_lossy(), loader, true);
-                            if let Value::Obj(so) = &spec {
-                                let _ = so.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                                    s("submodule_search_locations"),
-                                    list(vec![s(dir.to_string_lossy().into_owned())]),
-                                );
-                            }
-                            return Ok(spec);
                         }
-                        // Flat module file.
-                        let file = bp.join(format!("{mod_name}.py"));
-                        if file.is_file() {
-                            let loader = make_source_file_loader_instance(
-                                &mod_name,
-                                &file.to_string_lossy(),
-                            );
-                            return Ok(make_module_spec(
-                                &mod_name,
-                                &file.to_string_lossy(),
-                                loader,
-                                false,
-                            ));
-                        }
+                        return Ok(spec);
                     }
-                    return Ok(Value::None);
+                    // Flat module file.
+                    let file = bp.join(format!("{mod_name}.py"));
+                    if file.is_file() {
+                        let loader =
+                            make_source_file_loader_instance(&mod_name, &file.to_string_lossy());
+                        return Ok(make_module_spec(
+                            &mod_name,
+                            &file.to_string_lossy(),
+                            loader,
+                            false,
+                        ));
+                    }
                 }
-                // Native/vendored face: name-only spec (pre-existing v0
-                // contract — attach surfaces fill richer shapes post-import).
-                let spec = PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
-                {
-                    let attrs = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("name"), s(mod_name));
-                    let _ = attrs.set(s("origin"), Value::None);
-                }
-                Ok(Value::Obj(spec))
+                // Not found anywhere: CPython's find_spec returns None (the
+                // s047 pin: unknown names are None — NOT an exception).
+                Ok(Value::None)
             }
             // 02.08-c: spec_from_file_location/module_from_spec power
             // dynamic third-party loads (parsel shim _load_real). T5 wall-2:
@@ -41707,6 +41964,23 @@ fn make_module_spec(mod_name: &str, origin: &str, loader: Value, is_package: boo
     Value::Obj(spec)
 }
 
+/// gh #536: the loader type-name the oracle's spec repr reports. CPython's
+/// ModuleSpec __repr__ renders the loader with its FULL module path
+/// (`_frozen_importlib.FrozenImporter` for the frozen/builtin importer
+/// CLASS objects, `_frozen_importlib_external.SourceFileLoader` /
+/// `ExtensionFileLoader` for file-backed faces) while the engine's interned
+/// types carry the bare name — qualify at repr time only (the type object
+/// identity/`type(x).__name__` faces stay bare, those are pinned elsewhere).
+fn spec_repr_loader_name(bare: &str) -> String {
+    match bare {
+        "FrozenImporter" | "BuiltinImporter" => format!("_frozen_importlib.{bare}"),
+        "SourceFileLoader" | "SourcelessFileLoader" | "ExtensionFileLoader" | "FileFinder" => {
+            format!("_frozen_importlib_external.{bare}")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// CPython cache_from_source: `<dir>/__pycache__/<stem>.cpython-314.pyc`.
 fn cache_from_source_path(origin: &str) -> String {
     let p = std::path::Path::new(origin);
@@ -41722,7 +41996,11 @@ fn cache_from_source_path(origin: &str) -> String {
 }
 
 /// CPython ModuleSpec.__repr__: ModuleSpec(name=.., loader=.., origin=..)
-/// plus `, submodule_search_locations=[...]` for packages.
+/// plus `, submodule_search_locations=[...]` for packages. gh #536: the
+/// loader renders with the oracle's qualified module path
+/// (`_frozen_importlib_external.SourceFileLoader object at 0x…`) —
+/// normalize gotcha: the 0x address is the CPython convention, callers
+/// comparing bytes mask it on both sides (gh228 normalize).
 fn module_spec_repr(mod_name: &str, origin: &str, is_package: bool) -> String {
     let tail = if is_package {
         format!(
@@ -41736,7 +42014,8 @@ fn module_spec_repr(mod_name: &str, origin: &str, is_package: bool) -> String {
         String::new()
     };
     format!(
-        "ModuleSpec(name='{mod_name}', loader=<SourceFileLoader object>, origin='{origin}'{tail})"
+        "ModuleSpec(name='{mod_name}', loader=<_frozen_importlib_external.SourceFileLoader object at 0x{:x}>, origin='{origin}'{tail})",
+        ap_obj::value::addr_of_value(&ap_obj::value::Value::None)
     )
 }
 
