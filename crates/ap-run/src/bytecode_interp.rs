@@ -493,12 +493,34 @@ pub fn call_body_bytecode(
 /// for the gh #578 merge gate). Read once per process (the APX_NO_FUSED_
 /// FORLOOP OnceLock precedent — env reads are not free on the hot path and
 /// the knob is an A/B gate, not a runtime control).
+///
+/// gh #639: `APX_AUTO_PROMOTE=0` ALSO disables the lane. The gh358
+/// zero-footprint contract ("kill-switch OFF routes NO bytecode — no
+/// [BC-STATS] line at all") predates the module lane; the lane's
+/// unconditional default-on left `compiles=1 execs=1` on a run the pin
+/// promises is bytecode-silent. Sensitivity note: this was NOT a hash-VALUE
+/// effect — the gh #635 user_hash_pub change never feeds the module lane;
+/// the pin simply never re-armed after gh #578 landed (both the branch and
+/// its parent reproduce identically). One env read, cached in the same
+/// OnceLock — the hot path pays nothing when the switch is unset.
 pub(crate) fn module_bc_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("APX_NO_MODULE_BC")
-            .map(|v| v != "1")
-            .unwrap_or(true)
+        if std::env::var("APX_NO_MODULE_BC")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        // APX_AUTO_PROMOTE=0 => zero bytecode footprint (gh #639). A loud
+        // tier1 rejection cannot happen here in practice (init_tier aborted
+        // the run before the module body), but an embedder that drives
+        // exec_module without the init seam must not crash on a probe —
+        // treat Err as ON (historical behavior, matches PROMO_PROC unset).
+        match crate::jit_hook::auto_promote_killswitch_value() {
+            Ok(on) => on,
+            Err(_) => true,
+        }
     })
 }
 
