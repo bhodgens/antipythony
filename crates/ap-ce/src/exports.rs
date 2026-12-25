@@ -1422,6 +1422,114 @@ pub unsafe extern "C" fn PyType_Ready(t: PyObjPtr) -> c_int {
                 }
             }
         }
+        // gh #600 R66 — THE PROPER tp_mro BUILD (env-gated
+        // APX_CE_R66_PROPER_MRO, probe-first): the donor/object-tuple
+        // inheritance above leaves a DEGENERATE size-1 mro on every
+        // foreign type whose own mro was never built (A/B ground truth
+        // this round, stock numpy 2.4.3: every registered wrapped scalar
+        // class carries mro_size=1 [type] or [object]; the CPython host
+        // answers size 4-6 real MROs — e.g. np.int64 =
+        // (np.int64, signedinteger, integer, number, generic, object),
+        // the DType metas = (meta, abstract, dtype, object)). The IsSubtype
+        // base-walks and numpy's converter gates consume the mro.
+        // THE FACE: when tp_mro is still degenerate (the word is 0, or
+        // equals the donor's inherited tuple, or the object-bases 1-tuple
+        // — i.e. a tuple WE produced, never a foreign-wired one), build
+        // the single-inheritance MRO by the tp_base chain walk
+        // [t, base, ..., object] into a leaked REAL CPython-layout tuple
+        // block (mint_pytuple_block — the macro-parity face) and store it
+        // at +0x158. NEVER clobber a mro that differs from every face we
+        // write (a real CPython-built mro, or numpy's own wired tuple).
+        if std::env::var_os("APX_CE_R66_PROPER_MRO").is_some() {
+            let cur_mro =
+                unsafe { std::ptr::read_unaligned((t as usize + 0x158) as *const u64) as usize };
+            let donor_mro =
+                unsafe { std::ptr::read_unaligned((donor + 0x158) as *const u64) as usize };
+            let object_tuple = crate::exports_typelayout::object_bases_tuple_pub()
+                .map(|p| p as usize)
+                .unwrap_or(0);
+            let ours_wrote = cur_mro == 0
+                || cur_mro == donor_mro
+                || (object_tuple != 0 && cur_mro == object_tuple)
+                || {
+                    // DEGENERATE 1-TUPLE GATE (the A/B ground truth: the
+                    // heap dtypemeta mint face wires its own (object,)
+                    // 1-tuple, unregistered — the A/B dump named it
+                    // mro_size=1 mro0='object' mro_minted=false). Treat
+                    // ANY size-1 tuple whose single item is the object
+                    // cell as ours-to-rebuild: real CPython never mints
+                    // a size-1 mro (every type's mro ends at object and
+                    // carries at least [self, ..., object] — size >= 2).
+                    cur_mro > 0x10000
+                        && (cur_mro >> 56) != 0x5
+                        && {
+                            let sz = unsafe {
+                                std::ptr::read_unaligned((cur_mro + 0x10) as *const usize)
+                            };
+                            sz == 1
+                        }
+                        && {
+                            let it0 = unsafe {
+                                std::ptr::read_unaligned((cur_mro + 0x20) as *const usize)
+                            };
+                            crate::exports_alias::cell_address("PyBaseObject_Type")
+                                .map(|cell| it0 == cell)
+                                .unwrap_or(false)
+                                || crate::exports_alias::cell_address("object")
+                                    .map(|cell| it0 == cell)
+                                    .unwrap_or(false)
+                        }
+                };
+            if ours_wrote {
+                // Walk the tp_base chain (probe-first, bounded; the chain
+                // on this band is <= 8 deep — CPython types are shallow).
+                let mut chain: Vec<usize> = Vec::with_capacity(8);
+                let mut cur = t as usize;
+                for _ in 0..8 {
+                    if cur == 0 || cur < 0x1000 {
+                        break;
+                    }
+                    if chain.iter().any(|&c| c == cur) {
+                        break; // cycle guard
+                    }
+                    chain.push(cur);
+                    let nb = unsafe { std::ptr::read_unaligned((cur + 0x100) as *const usize) };
+                    if nb <= 0x1000 || nb >= 0x1000000000000 {
+                        break;
+                    }
+                    cur = nb;
+                }
+                // CPython's MRO always terminates at object; append the
+                // object cell when the walk did not reach it (the object
+                // CELL here = the PyBaseObject_Type layout cell — the same
+                // identity every mro's tail carries in our exports).
+                if let Some(obj_cell) = crate::exports_alias::cell_address("PyBaseObject_Type") {
+                    if !chain.iter().any(|&c| c == obj_cell) {
+                        chain.push(obj_cell);
+                    }
+                }
+                if chain.len() >= 2 {
+                    let items: Vec<CeHandle> = chain.iter().map(|&c| c as CeHandle).collect();
+                    let tup = crate::exports_pyfunc::mint_pytuple_block(&items);
+                    if !tup.is_null() {
+                        crate::state::note_minted_tag(tup as usize, "r66_proper_mro");
+                        // SAFETY: t is a mapped writable type object (the
+                        // Ready contract); +0x158 is the tp_mro slot.
+                        unsafe {
+                            std::ptr::write_unaligned((t as usize + 0x158) as *mut u64, tup as u64);
+                        }
+                        if std::env::var_os("APX_CE_R66_TRACE").is_some() {
+                            eprintln!(
+                                "[r66] proper mro built type={:#x} chain={:?} tuple={:#x}",
+                                t as usize,
+                                chain.iter().map(|c| format!("{c:#x}")).collect::<Vec<_>>(),
+                                tup as usize
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
     // T5 HEAPTYPE: even WITHOUT a donor, a heaptype block with NULL tp_bases
     // must get the object tuple (the PyBaseObject_Type cell's tp_bases is
