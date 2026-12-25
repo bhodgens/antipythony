@@ -503,6 +503,20 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
             _ => {}
         }
     }
+    // gh #600 R69 — THE POST-EXEC CONVERTER-BAND WARM (the Stop-A fix).
+    // This line runs after EVERY Py_mod_exec slot of this module has
+    // completed: numpy's own legacy wrap (the writer whose stores the R63
+    // writable per-family copy exists to absorb) has fully run, and every
+    // later converter query / IsSubtype gate / descr walk happens AFTER
+    // module init returns. Warm the memoized writable per-family descr
+    // copies for the whole numeric band HERE so the fresh-process FIRST
+    // crossing (`_sanity_check`'s empty(dtype=float32)) finds the memo
+    // hot — the cold memo is exactly the named Stop-A author (the dtype
+    // slot keeps Py_None, NewFromDescr_int walks NULL+0x50). Idempotent,
+    // probe-first (band tag gate), env-gated with the face set.
+    if name.contains("multiarray_umath") {
+        crate::state::warm_all_family_descr_copies();
+    }
     Ok(())
 }
 
@@ -787,6 +801,20 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                     );
                 }
             }
+        }
+        // gh #600 R69 — THE POST-EXEC CONVERTER-BAND WARM (the Stop-A fix,
+        // second seam). The exec slot has now FULLY completed: numpy's own
+        // legacy wrap (the writer whose stores the R63 writable per-family
+        // copy exists to absorb) has run to completion, and every later
+        // converter query / IsSubtype gate / descr walk happens AFTER this
+        // line. Warm the memoized writable per-family descr copies for the
+        // whole numeric band HERE so the fresh-process FIRST crossing
+        // (`_sanity_check`'s empty(dtype=float32)) finds the memo hot —
+        // the cold memo is exactly the named Stop-A author (the dtype slot
+        // keeps Py_None, NewFromDescr_int walks NULL+0x50). Idempotent,
+        // probe-first (band tag gate), env-gated with the face set.
+        if ret != 0 && module_name.contains("multiarray_umath") {
+            crate::state::warm_all_family_descr_copies();
         }
 
         if ret == 0 {

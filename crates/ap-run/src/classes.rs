@@ -10161,6 +10161,33 @@ pub fn instantiate(
         return Ok(obj);
     }
     let mut obj = alloc_instance(t);
+    // gh #600 R69 - THE _ArrayFunctionDispatcher CTOR FACE (the copyto
+    // array_function band; the post-Stop-A wall, named live this round:
+    // _sanity_check's ones() -> multiarray.copyto died "'numpy.
+    // _ArrayFunctionDispatcher' object is not callable"). CPython:
+    // numpy._core.overrides constructs _ArrayFunctionDispatcher(dispatcher,
+    // implementation) - the C tp_init stores arg1 as the instance's
+    // _implementation attr and the C tp_call dispatches the call to it after
+    // the (empty on our runtime) __array_function__ override walk.
+    // Face (a): at construction, park args[1] (the implementation) under the
+    // CPython-real attr name _implementation on the instance attrs.
+    if t.name == "numpy._ArrayFunctionDispatcher" && matches!(cls, Value::Obj(_)) {
+        if std::env::var_os("APX_CE_R69_TRACE").is_some() {
+            eprintln!(
+                "[r69] dispatcher CTOR FACE t.name={:?} nargs={}",
+                t.name,
+                args.len()
+            );
+        }
+        if args.len() >= 2 {
+            if let Value::Obj(io) = &obj {
+                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                    Value::Str(PyString::new("_implementation")),
+                    args[1].clone(),
+                );
+            }
+        }
+    }
     // t5-scalar R43 — THE DTYPE() CTOR FACE (the _dtype.py `__str__`
     // successor wall): numpy's import band calls `dtype(<class token>)`
     // dozens of times (_type_aliases: `dtype(longdouble_type).itemsize`,

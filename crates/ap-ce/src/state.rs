@@ -1279,6 +1279,44 @@ pub fn wire_numpy_static_descr_tails() {
             wire_dtypemeta_static_tail(*block);
         }
     }
+    // gh #600 R69 — THE CONVERTER-BAND WARM. Ground truth (the R68 A/B):
+    // Stop A's cold crossing reaches numpy's array_empty converter BEFORE
+    // any registry answer face fires — the class token round-trips OPAQUE,
+    // the memoized writable per-family descr copy is never minted, the
+    // dtype slot keeps its pre-filled Py_None and NewFromDescr_int walks
+    // NULL+0x50 (far=0x50, deterministic on every fresh process). Warm the
+    // memo at THE SEAM: right here, _multiarray_umath's exec slot has
+    // fully completed — numpy's own wrap machinery (the only writer of the
+    // wrap words the copy answers) has run; every later converter query,
+    // IsSubtype gate and descr walk lands AFTER this, so the memoized
+    // copy answers from the very first crossing. Idempotent: one copy per
+    // family per process (writable_descr_copy_for memoizes). Env-gated
+    // with the whole face set (APX_CE_R63_WRITABLE_DESCR owns the
+    // posture). Probe-first: each band static must carry the
+    // static-immortal tag before a copy is minted over it.
+    if bulk_allowed && std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_some() {
+        let base = numpy_image_base();
+        if base > 0x10000 && base & 0xfff == 0 {
+            const BAND_OFFS: [usize; 17] = [
+                0x000, 0x078, 0x0f0, 0x168, 0x1e0, 0x258, 0x2d0, 0x348, 0x3c0, 0x528, 0x5a0, 0x618,
+                0x690, 0x708, 0x780, 0x7f8, 0x870,
+            ];
+            let mut warmed = 0usize;
+            for off in BAND_OFFS {
+                let stat = base + 0x2f4ed0 + off;
+                let w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+                if w0 != 0x50000c0000000 {
+                    continue;
+                }
+                if writable_descr_copy_for(stat).is_some() {
+                    warmed += 1;
+                }
+            }
+            if std::env::var_os("APX_CE_R63_TRACE").is_some() {
+                eprintln!("[r69] converter-band warm: {warmed} family copies memoized");
+            }
+        }
+    }
     // The stale __common registry probe (R7/R10 ground truth: numpy's
     // scalar-type cache at so+0x32c9c8): LONG_Descr static (0x2f5218) gives
     // the image base; dump the cache word after the wraps.
@@ -2746,6 +2784,100 @@ pub fn dtypemeta_class_block(name: &str) -> Option<usize> {
 /// from_value UserClass face consumes this: answering the singleton keeps
 /// numpy's descriptor caches clean (a token stored as descriptors[0]
 /// crashed PyArray_Pack+100 — `ldr x8,[x23+0x3C8]` read 0 on the token).
+/// gh #600 R69 — THE MEMOIZER (the OPAQUE-token warm face). Returns the
+/// memoized writable per-family descr copy for a registered numpy DType
+/// scalar family, MINTING (and memoizing) it on first call. Idempotent per
+/// process: every later call hands the SAME block (numpy's wrap expects one
+/// descr identity per family). None when the family has no band static or
+/// the image base is unknown — the caller keeps its own fallback posture.
+///
+/// Consumers (R69): (1) the OPAQUE-token arm of from_value — a fresh
+/// process's FIRST crossing of a family rides the faithful-opaque arm (the
+/// token mint) because the registry singleton face can miss on a cold
+/// crossing; warming the memo HERE makes every later converter query — the
+/// IsSubtype gate band, the parse, the descr walk — see the warmed copy
+/// before numpy's converter runs. (2) the from_value UserClass singleton
+/// arm already answers through dtypemeta_singleton_for_class's R63 branch
+/// (the same memo). The face is env-gated OFF with every other chain face
+/// (APX_CE_R63_WRITABLE_DESCR owns the posture) so the default posture is
+/// byte-identical to landed main.
+pub fn warm_writable_descr_copy_for_family(name: &str) -> Option<usize> {
+    if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_none() {
+        return None;
+    } // The same family table the two answer sites use (the R63 band offsets;
+      // one table, kept in sync by construction — the answer sites spell it
+      // out at their match arms).
+    let band_last = name.rsplit('.').next().unwrap_or(name);
+    let band_off: usize = match band_last {
+        "bool" | "bool_" => 0x000,
+        "int8" => 0x078,
+        "uint8" => 0x0f0,
+        "int16" => 0x168,
+        "uint16" => 0x1e0,
+        "int32" => 0x258,
+        "uint32" => 0x2d0,
+        "int64" | "long" | "longlong" => 0x348,
+        "uint64" | "ulong" | "ulonglong" => 0x3c0,
+        "float16" | "half" => 0x528,
+        "float32" | "single" => 0x5a0,
+        "float64" | "double" => 0x618,
+        "float128" | "longdouble" => 0x690,
+        "complex64" | "csingle" => 0x708,
+        "complex128" | "cdouble" => 0x780,
+        "complex256" | "clongdouble" => 0x7f8,
+        _ => return None,
+    };
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        return None;
+    }
+    let stat = base + 0x2f4ed0 + band_off;
+    // PROBE-BEFORE-DEREF (the R52 rule, same as every band consumer): the
+    // static must carry the static-immortal tag — a wrong offset must
+    // never mint a copy over foreign memory.
+    let w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+    if w0 != 0x50000c0000000 {
+        return None;
+    }
+    writable_descr_copy_for(stat)
+}
+
+/// gh #600 R69 — THE CONVERTER-BAND WARM ENTRY. Warm the memoized writable
+/// per-family descr copy for EVERY numeric band family (the same offset
+/// table + tag gate as the two answer sites). Called at the post-exec seam
+/// (exports_dlopen) — after numpy's own legacy wrap has fully completed,
+/// before any converter query. Env-gated with the face set
+/// (APX_CE_R63_WRITABLE_DESCR owns the posture); a no-op otherwise.
+pub fn warm_all_family_descr_copies() {
+    if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_none() {
+        return;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return;
+    }
+    const BAND_OFFS: [usize; 17] = [
+        0x000, 0x078, 0x0f0, 0x168, 0x1e0, 0x258, 0x2d0, 0x348, 0x3c0, 0x528, 0x5a0, 0x618, 0x690,
+        0x708, 0x780, 0x7f8, 0x870,
+    ];
+    let mut warmed = 0usize;
+    for off in BAND_OFFS {
+        let stat = base + 0x2f4ed0 + off;
+        // PROBE-BEFORE-DEREF (the R52 rule): the static must carry the
+        // static-immortal tag — a wrong offset never mints a copy.
+        let w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        if writable_descr_copy_for(stat).is_some() {
+            warmed += 1;
+        }
+    }
+    if std::env::var_os("APX_CE_R63_TRACE").is_some() {
+        eprintln!("[r69] post-exec converter-band warm: {warmed} family copies memoized");
+    }
+}
+
 pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
     let block = dtypemeta_class_block(name)?;
     // SAFETY: block is a live dtypemeta static recorded at classify time;
@@ -3192,6 +3324,40 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             let tw = std::ptr::read_unaligned((stat + tail_off) as *const usize);
             if tw > 0x10000 && tw & 0x7 == 0 && tw < 0x1000000000000 {
                 std::ptr::write_unaligned((dst + tail_off) as *mut u64, tw as u64);
+            }
+        }
+        // gh #600 R69 — THE SINGLETON-TAIL WIRE (the Stop-A fix, named from
+        // the w5 crash bytes). Ground truth (fence.err.LCb7, FAULTPC): the
+        // first _sanity_check empty() call REACHED numpy's
+        // PyArray_Empty_int with this copy as the descr (the cold-memo Stop
+        // A is gone) and died pc=0 at Empty_int+0x78 (0xf1eac, atos/nm
+        // first-hand) — the walk
+        //   [descr+0x3a8] == 0 -> cbz 0xf1e9c -> x8=[descr+0x3c8];
+        //   x8=[x8+0x10] == 0 -> blr NULL.
+        // Real numpy survives because [descr+0x3a8] is the family's WIRED
+        // singleton descr (live oracle read: +0x3a8 = 0x...a68, nonzero);
+        // on OUR image the static's +0x3a8 is unwired (the R58 root) so the
+        // plausibility gate above left the copy's +0x3a8 = 0, and the copy's
+        // +0x3c8 block (numpy's own wrap dt_slots) carries +0x10 = 0 (the
+        // proto file word is 0 — same half-applied-wrap family as the R66
+        // base/mro zeros). THE WIRE: when the static's singleton tail is
+        // not plausible, answer the copy ITSELF as the family singleton
+        // ([dst+0x3a8] = dst — CPython-faithful economy: the family's
+        // singleton descr IS the descr numpy holds; Empty_int then takes
+        // the singleton path, its refcnt probe decodes the tag word as
+        // skip, and NewFromDescr_int receives the copy exactly as the
+        // already-proven faces do). Probe-first: only when the live word is
+        // 0 — never clobber a wired word.
+        {
+            let s_a8 = std::ptr::read_unaligned((stat + 0x3a8) as *const usize);
+            let d_a8 = std::ptr::read_unaligned((dst + 0x3a8) as *const usize);
+            if s_a8 <= 0x10000 && d_a8 == 0 {
+                std::ptr::write_unaligned((dst + 0x3a8) as *mut u64, dst as u64);
+                if std::env::var_os("APX_CE_R63_TRACE").is_some() {
+                    eprintln!(
+                        "[r69] writable-descr copy singleton-tail SELF-WIRE copy={dst:#x} (static +0x3a8={s_a8:#x} unwired)"
+                    );
+                }
             }
         }
     }
@@ -4110,6 +4276,28 @@ pub fn from_value(v: &Value) -> CeHandle {
                         eprintln!("[r43] from_value descr-instance token -> block {:#x}", b);
                     }
                     return b as CeHandle;
+                }
+            }
+            // gh #600 R69 — THE OPAQUE-TOKEN WARM (the Stop-A fix, priced in
+            // landed-r68): on a FRESH process the FIRST crossing of a scalar
+            // family can ride THIS faithful-opaque arm (the registry
+            // singleton face misses before numpy's own wrap has recorded the
+            // family) — the token mint leaves the family's memoized
+            // writable-descr copy COLD, numpy's converter later queries an
+            // unwired band, the dtype slot keeps its pre-filled Py_None and
+            // NewFromDescr_int walks NULL+0x50 (the deterministic Stop A).
+            // Warm the memo HERE: the family->copy map is consulted (and
+            // minted on first use) before the token mint, so every later
+            // converter query sees the warmed copy. The minted copy is
+            // pinned for process lifetime (the R63 registry posture) — the
+            // token mint below stays byte-identical.
+            if o.name.starts_with("numpy.") {
+                if let Some(_copy) =
+                    crate::state::warm_writable_descr_copy_for_family(&o.name.clone())
+                {
+                    if std::env::var_os("APX_CE_R63_TRACE").is_some() {
+                        eprintln!("[r69] opaque-token WARM name={:?} copy={_copy:#x}", o.name);
+                    }
                 }
             }
             new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))

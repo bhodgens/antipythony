@@ -15885,6 +15885,39 @@ fn call_value_inner_impl(
                     // `app=super().__call__` at applications.py:1230 died
                     // with 'object' has no attribute '__call__' because the
                     // raw-function route here left super() contextless).
+                    // gh #600 R69 - THE _ArrayFunctionDispatcher CALL FACE
+                    // (face (b) of the ctor face in classes.rs): the NEP-18
+                    // wrapper instance's class dict is empty on this runtime
+                    // (the C __call__ lives in numpy's image), so the
+                    // generic __call__ lookup misses and every
+                    // multiarray.copyto/ones band dies "'numpy.
+                    // _ArrayFunctionDispatcher' object is not callable".
+                    // CPython semantics: the C tp_call dispatches the call to
+                    // the instance's _implementation (the override walk is
+                    // empty when no __array_function__ overrides exist - on
+                    // this runtime none can register). Delegate directly.
+                    if o.name == "numpy._ArrayFunctionDispatcher" {
+                        if std::env::var_os("APX_CE_R69_TRACE").is_some() {
+                            let has = o
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get_str("_implementation")
+                                .is_some();
+                            eprintln!(
+                                "[r69] dispatcher CALL FACE o.name={:?} has_impl={has}",
+                                o.name
+                            );
+                        }
+                        if let Some(imp) = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_str("_implementation")
+                        {
+                            return call_value(interp, caller, &imp, args, kwargs);
+                        }
+                    }
                     if let Some((cf, cowner)) =
                         crate::classes::special_lookup(interp, f, "__call__")
                     {
