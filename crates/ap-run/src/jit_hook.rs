@@ -2288,6 +2288,19 @@ thread_local! {
 /// Unset (never-init embedder) resolves to 1 = historical behavior.
 static PROMO_PROC: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
 
+/// gh #639: the kill-switch policy VALUE (not the thread gate) for seams
+/// outside the tier dispatch that must honor the same contract. Public
+/// read-only face of `auto_promote_killswitch`: `Ok(true)` = the switch is
+/// ON (auto-promotion allowed / unset), `Ok(false)` = `APX_AUTO_PROMOTE=0`
+/// pinned a zero-footprint run, `Err(msg)` = the loud tier1 rejection.
+/// The gh #578 module-bytecode lane consults this in `module_bc_enabled`
+/// (bytecode_interp.rs): the gh358 zero-footprint contract predates the
+/// module lane — "kill-switch OFF" must route NO bytecode anywhere,
+/// module bodies included, or [BC-STATS] leaks a compile the pin forbids.
+pub fn auto_promote_killswitch_value() -> Result<bool, String> {
+    auto_promote_killswitch()
+}
+
 /// Set once the FIRST promotion pins anywhere (one relaxed load in
 /// `effective_tier`; a run that never promotes never touches the map).
 static PROMO_ANY: AtomicU64 = AtomicU64::new(0);
