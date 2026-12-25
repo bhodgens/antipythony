@@ -16458,7 +16458,9 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     .max(0) as usize;
                 let mut buf = vec![0u8; n];
                 // SAFETY: read(2) into a live Vec buffer of exactly n bytes via as_mut_ptr; n is clamped to >= 0 and the return is checked before truncating.
+                eprintln!("[WEDGE] os.read fd={}", fd);
                 let got = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, n) };
+                eprintln!("[WEDGE] os.read -> got={}", got);
                 if got < 0 {
                     return Err(io_flow(std::io::Error::last_os_error()));
                 }
@@ -27384,7 +27386,9 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                 vec![unsafe { std::mem::zeroed() }; maxevents as usize];
             let nfds = loop {
                 // SAFETY: epoll_wait(2) with evs.as_mut_ptr() and maxevents bounded by the Vec length allocated just above; the kernel writes at most maxevents entries; rc checked.
+                eprintln!("[WEDGE] epoll_wait epfd={} ms={}", epfd, ms);
                 let rc = unsafe { libc::epoll_wait(epfd, evs.as_mut_ptr(), maxevents, ms) };
+                eprintln!("[WEDGE] epoll_wait -> rc={}", rc);
                 if rc >= 0 {
                     break rc;
                 }
