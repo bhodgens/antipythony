@@ -414,7 +414,206 @@ pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value 
     Value::Obj(ga)
 }
 
+/// R56: CPython `_type_repr(origin)` — builtin/Type origins strip the
+/// module; UserClass keeps the class display face. Mirrors the PEP 585
+/// mint's origin rendering (park_generic_alias_repr would default a
+/// module-less builtin Type to `__main__.list`).
+fn r56_origin_repr(origin: &Value) -> String {
+    match origin {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => o.name.clone(),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => o.class_display_name_pub(),
+        other => ap_obj::ops::repr(other).unwrap_or_else(|_| "object".to_string()),
+    }
+}
+
+/// R56: re-park the substituted alias repr (`origin[arg, ...]`) with the
+/// fresh-args rendering (CPython copy_with re-renders; the source repr
+/// still names the TypeVars).
+fn r56_repark_alias_repr(g: &ap_obj::PyObject, origin: &Value, new_args: &[Value]) {
+    let args_txt = new_args
+        .iter()
+        .map(arg_type_repr)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default()
+        .join(", ");
+    *g.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(format!("{}[{}]", r56_origin_repr(origin), args_txt));
+}
+
 /// obj[key] read.
+/// R56 (gh #600): is this value the engine's `__ap_typevar__` marker?
+fn r56_is_typevar(v: &Value) -> bool {
+    matches!(v, Value::Obj(o) if {
+        o.slice_parts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .first()
+            .map(|p| matches!(p, Value::Str(ps) if ps.as_str() == "__ap_typevar__"))
+            .unwrap_or(false)
+    })
+}
+
+/// R56: collect the DISTINCT free TypeVars inside one arm in encounter
+/// order (identity via the heap-stable payload address — the same
+/// `typing.TypeVar` object recurs across arms, CPython __parameters__
+/// counts it ONCE).
+fn r56_collect_tvs(v: &Value, out: &mut Vec<usize>) {
+    if r56_is_typevar(v) {
+        let id = ap_obj::value::addr_of_value(v);
+        if !out.contains(&id) {
+            out.push(id);
+        }
+        return;
+    }
+    if let Value::Obj(o) = v {
+        let is_alias = (o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias")
+            || (o.kind == ap_obj::ObjKind::Namespace
+                && (o.name == "_GenericAlias" || o.name == "GenericAlias"));
+        if is_alias {
+            let args: Vec<Value> = {
+                if o.kind == ap_obj::ObjKind::Opaque {
+                    let sp = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                    match sp.get(1) {
+                        Some(Value::Tuple(t)) => t.0.clone(),
+                        Some(other) => vec![other.clone()],
+                        None => Vec::new(),
+                    }
+                } else {
+                    match o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__args__")))
+                    {
+                        Some(Value::Tuple(t)) => t.0.clone(),
+                        _ => Vec::new(),
+                    }
+                }
+            };
+            for a in &args {
+                r56_collect_tvs(a, out);
+            }
+        }
+    }
+}
+
+/// R56: substitute TypeVar occurrences in one union arm through the
+/// IDENTITY BINDING map (CPython binds by TypeVar identity: the same
+/// TypeVar at several arm positions takes the SAME param value), with a
+/// shared positional cursor for first-encounter binding. Non-alias,
+/// non-TypeVar arms pass through unchanged.
+fn r56_substitute_arm(
+    v: &Value,
+    kv: &[Value],
+    ki: &mut usize,
+    binding: &mut Vec<(usize, Value)>,
+) -> Value {
+    if r56_is_typevar(v) {
+        let id = ap_obj::value::addr_of_value(v);
+        if let Some((_, bound)) = binding.iter().find(|(bid, _)| *bid == id) {
+            return bound.clone();
+        }
+        if *ki < kv.len() {
+            let out = kv[*ki].clone();
+            *ki += 1;
+            binding.push((id, out.clone()));
+            return out;
+        }
+        return v.clone();
+    }
+    if let Value::Obj(o) = v {
+        let is_alias = (o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias")
+            || (o.kind == ap_obj::ObjKind::Namespace
+                && (o.name == "_GenericAlias" || o.name == "GenericAlias"));
+        if is_alias {
+            if o.kind == ap_obj::ObjKind::Opaque {
+                let (origin, new_args) = {
+                    let sp = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                    let origin = sp.first().cloned().unwrap_or(Value::None);
+                    let old = match sp.get(1) {
+                        Some(Value::Tuple(t)) => t.0.clone(),
+                        Some(other) => vec![other.clone()],
+                        None => Vec::new(),
+                    };
+                    let new_args: Vec<Value> = old
+                        .iter()
+                        .map(|a| r56_substitute_arm(a, kv, ki, binding))
+                        .collect();
+                    (origin, new_args)
+                };
+                let g = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing._GenericAlias");
+                *g.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![
+                    origin.clone(),
+                    Value::Tuple(Gc::new(Tuple(new_args.clone()))),
+                ];
+                {
+                    let mut at = g.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = at.set(
+                        Value::Str(PyString::new("__args__")),
+                        Value::Tuple(Gc::new(Tuple(new_args.clone()))),
+                    );
+                }
+                // The substituted alias reprs like a fresh mint (CPython
+                // copy_with re-renders): re-park from origin + new args.
+                r56_repark_alias_repr(&g, &origin, &new_args);
+                return Value::Obj(g);
+            }
+            // Namespace mint: fresh alias carrying substituted __args__.
+            let origin = match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__origin__")))
+            {
+                Some(v) => Some(v.clone()),
+                None => None,
+            };
+            let old = match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__args__")))
+            {
+                Some(Value::Tuple(t)) => t.0.clone(),
+                _ => Vec::new(),
+            };
+            let new_args: Vec<Value> = old
+                .iter()
+                .map(|a| r56_substitute_arm(a, kv, ki, binding))
+                .collect();
+            let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, &o.name);
+            {
+                let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ov) = &origin {
+                    let _ = attrs.set(Value::Str(PyString::new("__origin__")), ov.clone());
+                }
+                let _ = attrs.set(
+                    Value::Str(PyString::new("__args__")),
+                    Value::Tuple(Gc::new(Tuple(new_args.clone()))),
+                );
+                let _ = attrs.set(
+                    Value::Str(PyString::new("__parameters__")),
+                    Value::Tuple(Gc::new(Tuple(Vec::new()))),
+                );
+            }
+            // The substituted alias reprs like a fresh mint — re-park from
+            // origin + new args (the source repr still names the TypeVars).
+            if let Some(ov) = &origin {
+                r56_repark_alias_repr(&ga, ov, &new_args);
+            } else if let Some(txt) = o
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(txt);
+            }
+            return Value::Obj(ga);
+        }
+    }
+    v.clone()
+}
+
 pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
     let k = subscript_key(key)?;
     match (obj, &k) {
@@ -1221,6 +1420,83 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     "'struct_time' object is not subscriptable",
                 )),
             }
+        }
+        // R56 (gh #600): the union-subscription face — a PEP 604 union
+        // carrying TypeVar-bearing arms (numpy _typing._DualArrayLike)
+        // SUBSCRIBES like CPython types.UnionType.__getitem__: the params
+        // map over the arms with ONE shared positional cursor (alias
+        // TypeVar positions consume recursively; bare __ap_typevar__ arms
+        // consume directly), and the product re-canonicalizes through
+        // make_union_pub (dedup + single-arm collapse). Zero free
+        // TypeVars -> the CPython rejection bytes
+        // `'{repr} is not a generic class'. WITHOUT this arm the
+        // structseq catch-all below subscripted the arms tuple ->
+        // TypeError "'tuple' object is not subscriptable" (the
+        // numpy/_typing/_array_like.py:80 stop).
+        (Value::Obj(o), _k)
+            if (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__")
+                || (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union") =>
+        {
+            let arms: Vec<Value> = o
+                .slice_parts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let union_repr = o
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .unwrap_or_default();
+            let kv: Vec<Value> = match key {
+                Value::Tuple(tt) => tt.0.clone(),
+                other => vec![other.clone()],
+            };
+            let mut tvs: Vec<usize> = Vec::new();
+            for arm in &arms {
+                r56_collect_tvs(arm, &mut tvs);
+            }
+            let total_tvs = tvs.len();
+            if total_tvs == 0 {
+                // CPython: a fully-concrete union rejects any subscription.
+                return Err(raise(
+                    "TypeError",
+                    format!("{} is not a generic class", union_repr),
+                ));
+            }
+            if kv.len() < total_tvs {
+                return Err(raise(
+                    "TypeError",
+                    format!(
+                        "Too few arguments for {}; actual {}, expected at least {}",
+                        union_repr,
+                        kv.len(),
+                        total_tvs
+                    ),
+                ));
+            }
+            if kv.len() > total_tvs {
+                return Err(raise(
+                    "TypeError",
+                    format!(
+                        "Too many arguments for {}; actual {}, expected {}",
+                        union_repr,
+                        kv.len(),
+                        total_tvs
+                    ),
+                ));
+            }
+            let mut ki = 0usize;
+            let mut binding: Vec<(usize, Value)> = Vec::new();
+            let out: Vec<Value> = arms
+                .iter()
+                .map(|arm| r56_substitute_arm(arm, &kv, &mut ki, &mut binding))
+                .collect();
+            // Re-canonicalize through the shared union ctor (dedup,
+            // None->NoneType, single-arm collapse); keep the marker kind.
+            let kind = o.kind;
+            let name = o.name.clone();
+            return crate::interp::make_union_pub(kind, &name, out);
         }
         // T3-S2 (issue #20): re-subscription of the Opaque `typing._GenericAlias`
         // alias placeholder (`Callable[[T, X], T][T]` — pydantic.functional_validators
