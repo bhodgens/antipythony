@@ -338,6 +338,63 @@ pub fn apx_foreign_type_probe(h: CeHandle) -> bool {
 /// `const char *tp_name` at +0x10; live static/heap memory per the foreign
 /// type registration contract). Answers None when implausible — the caller
 /// falls back to the CeKind-free opaque face.
+/// gh #600 R62 — THE FAULT-FREE WORD DUMP. Reads `words` 8-byte words
+/// starting at the foreign block `h` through the shim's
+/// apx_read_words (vm_read_overwrite, 32-byte windows, fault-free —
+/// a half-minted or protected block answers zeros instead of
+/// faulting). Consumers: the R61 seed's SHAPE-REJECT trace line, so a
+/// rejected meta's REAL word posture (word0 refcnt/tag, +0x8 metatype,
+/// +0x18 tp_name) is named in bytes, not guessed.
+/// gh #600 R62 — the fault-free C-string probe for arbitrary foreign
+/// addresses (the R18 vm_read_overwrite posture, exposed for the shape
+/// gates): true when `addr` holds a readable printable NUL-terminated
+/// C string. Never faults (a syscall wrapper); the shape gates use it
+/// INSTEAD of an alignment clause on the tp_name word — numpy's
+/// string-pool C strings sit at byte-granular addresses (0x...813,
+/// 0x...4dc: 3 and 4 mod 8) and the old `& 7 == 0` clause rejected
+/// every real tp_name in the band.
+pub fn foreign_cstr_plausible(addr: usize) -> bool {
+    if addr < 0x1000 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn apx_cstr_plausible(addr: usize) -> i32;
+    }
+    unsafe { apx_cstr_plausible(addr) == 1 }
+}
+
+pub fn foreign_block_word_dump(h: CeHandle, words: usize) -> Vec<u64> {
+    if (h as usize) < 0x1000 || words == 0 || words > 0x100 {
+        return Vec::new();
+    }
+    unsafe extern "C" {
+        fn apx_read_words(addr: u64, out: *mut u64, got: *mut u64, ok: *mut i32);
+    }
+    let mut out = vec![0u64; words];
+    let mut done = 0usize;
+    while done < words {
+        let n = (words - done).min(4);
+        let mut buf = [0u64; 4];
+        let mut got = 0u64;
+        let mut ok = 0i32;
+        unsafe {
+            apx_read_words(
+                (h as usize + done * 8) as u64,
+                buf.as_mut_ptr(),
+                &mut got,
+                &mut ok,
+            );
+        }
+        if ok != 1 {
+            break;
+        }
+        out[done..done + n].copy_from_slice(&buf[..n]);
+        done += n;
+    }
+    out.truncate(done);
+    out
+}
+
 pub fn foreign_type_name(h: CeHandle) -> Option<String> {
     // T5-CPPFN round-3: tp_name is at +0x18 in the 3.14 PyTypeObject
     // (offsetof-probed: PyObject_VAR_HEAD is 24 bytes). The old +0x10

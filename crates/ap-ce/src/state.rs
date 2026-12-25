@@ -2292,17 +2292,58 @@ pub fn rewire_dtypemeta_singleton_tails() -> usize {
         let ob_type = unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
         let ob_size = unsafe { std::ptr::read_unaligned((block + 0x10) as *const usize) };
         let tp_name = unsafe { std::ptr::read_unaligned((block + 0x18) as *const usize) };
-        let ob_type_sane = ob_type > 0x10000
-            && ob_type & 0x7 == 0
-            && (ob_type >> 56) != 0x5
-            && ob_type < 0x1000000000000
-            && unsafe { std::ptr::read_unaligned((ob_type + 0x8) as *const usize) } > 0x10000;
+        // gh #600 R62 — THE OB_TYPE REFcnt-PROBE FIX (second named
+        // author): the registered blocks are numpy's band STATIC scalar
+        // types (live: word0 = the static-immortal tag, tp_name = an
+        // in-image string-pool cstr), whose ob_type word is 0 on this
+        // image (the half-applied wrap never wired the statics'
+        // ob_type; the FILE carries +0x8 = 0 too). The old
+        // `[ob_type+0x8] > 0x10000` refcnt clause therefore rejected
+        // every real static alongside the minted cells. New posture:
+        //   ob_type = 0 ACCEPTED only with the static-immortal word0 +
+        //   a plausible tp_name cstr (the band-static identity);
+        //   ob_type != 0 keeps the plausibility walk but probes
+        //   tp_basicsize [+0x20] (0 < v < 0x10000 — every real type
+        //   carries one; PADTMeta file basicsize = 0x3e8) instead of
+        //   the refcnt word, which is 0 on this image even for the
+        //   metatype itself.
+        let word0 = unsafe { std::ptr::read_unaligned(block as *const usize) };
+        let ob_type_sane = if ob_type == 0 {
+            word0 == 0x50000c0000000 && {
+                let tn = unsafe { std::ptr::read_unaligned((block + 0x18) as *const usize) };
+                tn > 0x10000
+                    && (tn >> 56) != 0x5
+                    && tn < 0x1000000000000
+                    && crate::exports_pyfunc::foreign_cstr_plausible(tn)
+            }
+        } else {
+            ob_type > 0x10000
+                && ob_type & 0x7 == 0
+                && (ob_type >> 56) != 0x5
+                && ob_type < 0x1000000000000
+                && {
+                    let bs = unsafe { std::ptr::read_unaligned((ob_type + 0x20) as *const usize) };
+                    bs > 0 && bs < 0x10000
+                }
+        };
+        // gh #600 R62 — THE TP_NAME ALIGNMENT FIX (the seed/rewire
+        // SHAPE-REJECT author, named this round with the fault-free word
+        // dump): numpy's tp_name words point INTO the .so's merged
+        // string pool at BYTE-granular addresses (live ground truth:
+        // Bool 0x…813 (&7=3), Int8 0x…4dc (&7=4), Float32 0x…6ab (&7=3)
+        // — every real tp_name in the band is misaligned because C
+        // strings carry no alignment). The old `tp_name & 7 == 0`
+        // clause therefore rejected EVERY real entry (the R61 trace:
+        // all 40 registry rows + every ob_type-chain seed), and the
+        // rewire never stored a single tail. Replace the alignment
+        // clause with the R18 fault-free cstr probe: the word must be a
+        // READABLE PRINTABLE NUL-TERMINATED string (vm_read_overwrite,
+        // never faults) — stricter in semantics than the alignment
+        // guess, and the actual CPython contract for a tp_name.
         let tp_name_sane = tp_name > 0x10000
-            && tp_name & 0x7 == 0
             && (tp_name >> 56) != 0x5
             && tp_name < 0x1000000000000
-            && (unsafe { std::ptr::read_unaligned(tp_name as *const u8) } as char)
-                .is_ascii_graphic();
+            && crate::exports_pyfunc::foreign_cstr_plausible(tp_name);
         if !ob_type_sane || ob_size != 0 || !tp_name_sane {
             if trace {
                 eprintln!(
@@ -2398,14 +2439,26 @@ pub fn rewire_dtypemeta_singleton_tails() -> usize {
         // R13 slots0 gate). Heap words only, never a band static (H3).
         let cur_c8 = unsafe { std::ptr::read_unaligned((block + 0x3c8) as *const usize) };
         let cur_is_ours = cur_c8 == walk_slots_cached() || cur_c8 == walk_meta_cached();
-        let cur_is_dtslots = cur_c8 > 0x10000
-            && cur_c8 & 0x7 == 0
-            && (cur_c8 >> 56) != 0x5
-            && cur_c8 < 0x1000000000000
-            && unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } > 0x10000
-            && unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } < 0x1000000000000
-            && unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } & 0x7 == 0
-            && (unsafe { std::ptr::read_unaligned(cur_c8 as *const usize) } >> 56) != 0x5;
+        // gh #600 R62 — THE DT_SLOTS LIVE-WORD FIX (third named author, same
+        // root): numpy's OWN wired +0x3c8 tail on this image is a CODE
+        // pointer (live: [Int8 type +0x3c8] = genint_type_str+0 — an
+        // in-image, 4-mod-8 UNALIGNED mid-function address; real numpy's
+        // dt_slots word0 is the discover fn). The old gate demanded
+        // &7 == 0 on BOTH the tail word and its word0, so numpy's real
+        // wired tail FAILED cur_is_dtslots and the seed OVERWROTE it
+        // with our shell — corrupting numpy's own type objects (the
+        // post-seed run: descr=Py_None at Empty again, the converter
+        // declining because the type's tail no longer reads as numpy's).
+        // NEW POSTURE (probe-first, never clobber a wired word): the
+        // live word is "wired" when it is ANY plausible pointer —
+        // in-image (numpy_image_base..+0x800000, ANY alignment: code
+        // labels are byte-granular) or mapped-range heap — replacing
+        // only 0 / tag-class / non-pointer garbage.
+        let base = numpy_image_base();
+        let cur_in_image = base > 0x10000 && cur_c8 >= base && cur_c8 < base + 0x800000;
+        let cur_mapped_plausible =
+            cur_c8 > 0x10000 && (cur_c8 >> 56) != 0x5 && cur_c8 < 0x1000000000000;
+        let cur_is_dtslots = cur_in_image || cur_mapped_plausible;
         if !cur_is_ours && !cur_is_dtslots {
             let (_, walk_slots) = numpy_walk_shells();
             if walk_slots > 0x10000 {
@@ -2551,6 +2604,51 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
         if std::env::var_os("APX_CE_R61_TRACE").is_some() {
             eprintln!("[r61] singleton answer name={name:?} s={s:#x} shape=OK");
         }
+        // gh #600 R62 — SEED AT THE REWIRE-TAIL ANSWER TOO. R61 put the
+        // ob_type-chain dt_slots seed ONLY in the STATICFB band-static
+        // arm; with the R62 gate fixes the rewire tail now answers
+        // FIRST (the early return below), and the walk
+        //   [descr+8] -> [+0x3c8] -> [+0x50]
+        // still died NULL+0x50 because [descr+8]'s +0x3c8 was 0 at
+        // consume time (the half-applied wrap left the heap meta's
+        // dt_slots word 0; live t8: descr=stat carried, walk NULL+0x50).
+        // Seed the SAME ob_type-chain here: meta = [s+0x8]; probe-first
+        // (cur == 0 only — never overwrite a wired tail; the R62
+        // live-word rule); walk_slots shell (word0 = the discover fn,
+        // +0x50 = 0 -> the walk's cbz handles it).
+        if std::env::var_os("APX_CE_R59_REWIRE").is_some() {
+            let meta = unsafe { std::ptr::read_unaligned((s + 0x8) as *const usize) };
+            let meta_ok = meta > 0x10000
+                && meta & 0x7 == 0
+                && (meta >> 56) != 0x5
+                && meta < 0x1000000000000
+                && !crate::state::is_minted(meta as CeHandle);
+            if meta_ok {
+                let cur_c8 = unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
+                if cur_c8 == 0 {
+                    let (_, walk_slots) = crate::state::numpy_walk_shells();
+                    if walk_slots > 0x10000 {
+                        unsafe {
+                            std::ptr::write_unaligned(
+                                (meta + 0x3c8) as *mut u64,
+                                walk_slots as u64,
+                            );
+                        }
+                        if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                            eprintln!(
+                                "[r61] singleton-answer ob_type-chain dt_slots seed s={s:#x} meta={meta:#x} slots={walk_slots:#x}"
+                            );
+                        }
+                    }
+                } else if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                    eprintln!(
+                        "[r61] singleton-answer seed SKIP s={s:#x} meta={meta:#x} cur_c8={cur_c8:#x}"
+                    );
+                }
+            } else if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                eprintln!("[r61] singleton-answer seed META-REJECT s={s:#x} meta={meta:#x}");
+            }
+        }
         return Some(s);
     }
     if s > 0x1000 && std::env::var_os("APX_CE_R61_TRACE").is_some() {
@@ -2671,18 +2769,30 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
                 let mob_type = unsafe { std::ptr::read_unaligned((meta + 0x8) as *const usize) };
                 let mob_size = unsafe { std::ptr::read_unaligned((meta + 0x10) as *const usize) };
                 let mtp_name = unsafe { std::ptr::read_unaligned((meta + 0x18) as *const usize) };
+                // gh #600 R62 — THE OB_TYPE REFcnt-PROBE FIX (seed face):
+                // the metatype's own refcnt word is 0 on this image
+                // (PADTMeta file +0x8 = 0; live mob+8 = 0x0, the R62
+                // dump), so the refcnt clause rejected every seed. Probe
+                // tp_basicsize [+0x20] instead (PADTMeta file basicsize
+                // = 0x3e8; every real type carries a sane one).
                 let mob_type_sane = mob_type > 0x10000
                     && mob_type & 0x7 == 0
                     && (mob_type >> 56) != 0x5
                     && mob_type < 0x1000000000000
-                    && unsafe { std::ptr::read_unaligned((mob_type + 0x8) as *const usize) }
-                        > 0x10000;
+                    && {
+                        let bs =
+                            unsafe { std::ptr::read_unaligned((mob_type + 0x20) as *const usize) };
+                        bs > 0 && bs < 0x10000
+                    };
+                // gh #600 R62 — THE TP_NAME ALIGNMENT FIX (same face as
+                // the rewire gate above): the metas' tp_name words are
+                // string-pool BYTE addresses (&7 = 3/4 — live ground
+                // truth), so the alignment clause rejected every seed.
+                // cstr probe instead of alignment.
                 let mtp_name_sane = mtp_name > 0x10000
-                    && mtp_name & 0x7 == 0
                     && (mtp_name >> 56) != 0x5
                     && mtp_name < 0x1000000000000
-                    && (unsafe { std::ptr::read_unaligned(mtp_name as *const u8) } as char)
-                        .is_ascii_graphic();
+                    && crate::exports_pyfunc::foreign_cstr_plausible(mtp_name);
                 if mob_type_sane && mob_size == 0 && mtp_name_sane {
                     let cur_c8 =
                         unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
@@ -2705,8 +2815,17 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
                         eprintln!("[r61] ob_type-chain seed SKIP stat={stat:#x} meta={meta:#x} cur_c8={cur_c8:#x}");
                     }
                 } else if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                    // R62 DIAGNOSTIC: dump the first 0x28 words of the
+                    // rejected meta block (through the fault-free
+                    // vm_read_overwrite probe — a half-minted or
+                    // protected block cannot fault the read) so the
+                    // real tp_name posture is NAMED, not guessed.
+                    let dump =
+                        crate::exports_pyfunc::foreign_block_word_dump(meta as CeHandle, 0x28);
+                    let mob8 =
+                        unsafe { std::ptr::read_unaligned((mob_type + 0x8) as *const usize) };
                     eprintln!(
-                        "[r61] ob_type-chain seed SHAPE-REJECT stat={stat:#x} meta={meta:#x} ob_type={mob_type:#x} ob_size={mob_size:#x} tp_name={mtp_name:#x}"
+                        "[r61] ob_type-chain seed SHAPE-REJECT stat={stat:#x} meta={meta:#x} ob_type={mob_type:#x} ob_type_sane={mob_type_sane} mob+8={mob8:#x} ob_size={mob_size:#x} tp_name={mtp_name:#x} tp_name_sane={mtp_name_sane} dump={dump:?}"
                     );
                 }
             } else if std::env::var_os("APX_CE_R61_TRACE").is_some() {

@@ -882,6 +882,34 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
             let descr_type = base + crate::numpy_image::descr_type_full();
             let meta_type = base + crate::numpy_image::dtype_meta_type();
             if b as usize == descr_type || b as usize == meta_type {
+                // gh #600 R62 — THE METACLASS-IDENTITY SUBTYPE FACE (the
+                // converter-decline author, named this round): with the
+                // R62 gate fixes the rewire answers the band STATIC
+                // descr; the DTypeOrDescr converter's descr branch then
+                // queries IsSubtype(Py_TYPE(static), &PyArrayDescr_
+                // TypeFull) — Py_TYPE(static) is the heap META whose
+                // tp_base/tp_mro words are 0 on this image (the
+                // half-applied wrap), so the foreign base-chain walk
+                // answers 0 and the converter DECLINES the descr (the
+                // dtype slot stays Py_None; Empty walks None -> the
+                // NULL+0x50 wall, live t8/t9). CPython-faithful answer:
+                // a real scalar descr's type IS a DTypeMeta, and
+                // DTypeMeta's base IS PyArrayDescr_TypeFull — the
+                // metaclass identity [a+0x8] == &PyArrayDTypeMeta_Type
+                // proves the face without the broken base chain. Answer
+                // TRUE for a FOREIGN type-shaped block whose ob_type is
+                // the metatype static, queried against either numpy
+                // dtype-resolution target. Probe-before-deref: the
+                // foreign-type probe is vm_read-backed (fault-free).
+                if std::env::var_os("APX_CE_R62_METACLASS").is_some()
+                    && unsafe { apx_foreign_cpython_type(a) } == 1
+                {
+                    let a_ob_type =
+                        unsafe { std::ptr::read_unaligned((a as usize + 0x8) as *const usize) };
+                    if a_ob_type == meta_type as usize {
+                        return 1;
+                    }
+                }
                 // PROBE-BEFORE-DEREF (the R52 rule): a minted CeObject's
                 // ob_type word is the CeKind discriminant — only MINTED
                 // handles reach value_of; foreign CPython-layout memory
