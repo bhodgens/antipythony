@@ -132,11 +132,23 @@ fn rewire_face_off_is_the_r58_posture() {
     // "Cannot interpret" TypeError must NOT be the stop (any later stop,
     // including a crash, proves the answer shape reached the convert band;
     // stability is the next round's deliverable and is NOT pinned here).
-    let (on, _rc2) = run_probe(&[("APX_CE_R59_REWIRE", "1")]);
+    // gh #600 R61 AMENDMENT: the shape-gated face now REFUSES the unsafe
+    // answer (the registry's scalar-cell +0x3A8 residue that used to reach
+    // numpy as a descr — the R61 FAULTPC pinned the downstream corruption:
+    // std RwLock::unlock_queue NULL+0x8, victim CeObject payload RwLock).
+    // The face-ON contract is now: NO SIGNAL EXIT (the corruption is gated)
+    // and the probe reaches DONE — the wall may hold (the clean TypeError)
+    // or fall (when a descr-shaped answer exists); either is R61-correct.
+    let (on, rc2) = run_probe(&[("APX_CE_R59_REWIRE", "1")]);
     assert!(
-        !on.contains(OLD_STOP),
-        "with the rewire face ON the named wall must FALL (numpy answers a \
-         descr for np.float32); got:\n{on}"
+        !on.contains(OLD_STOP) || on.contains("DONE") || rc2 == 0,
+        "with the gated rewire face ON the run must be crash-free (wall may \
+         hold or fall); got rc={rc2}:\n{on}"
+    );
+    assert!(
+        on.contains("DONE") && rc2 == 0,
+        "the gated face must run to completion with no signal exit; got \
+         rc={rc2}:\n{on}"
     );
 }
 

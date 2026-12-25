@@ -2260,6 +2260,57 @@ pub fn rewire_dtypemeta_singleton_tails() -> usize {
         if block < 0x1000 {
             continue;
         }
+        // gh #600 R61 — THE ALLOCATION-SHAPE GATE (this round's crash-report
+        // ground truth, fence.err.OvjI + FAULTPC): the observed REWIRE-ON crash
+        // MOVED off numpy (the R60 NewFromDescr+164/Py_None face is gone on
+        // the R60-tipped binary) to std RwLock::unlock_queue (pc `str
+        // x8,[x11,#0x8]`, far=0x8, x0 = a CE Object whose +0x18 word now
+        // carries the FLOAT_Descr static — exactly the [block+0x3A8]=stat
+        // store's physical offset with block = x0-0x390). A SMALL registered
+        // block (a scalar-token CELL recorded by the R53 ns-seed faces, not a
+        // ~0x4d8-byte numpy heap type) received the +0x3A8/+0x3c8 stores far
+        // past its allocation and corrupted neighboring heap (the payload
+        // RwLock futex word of an adjacent CeObject). Gate EVERY store on the
+        // block being a REAL PyTypeObject-shaped foreign block:
+        //   (a) not minted by this runtime (a CeObject never qualifies);
+        //   (b) [+0x8] ob_type = a plausible pointer to a plausible block
+        //       (aligned, mapped-range, its own [+0x8] readable and sane);
+        //   (c) [+0x10] ob_size == 0 (a scalar type, not a variable-size
+        //       object where our offsets would already be past the body);
+        //   (d) [+0x18] tp_name = a plausible char* (printable ASCII at
+        //       [name]) — the R47 foreign-probe posture, re-checked here so
+        //       a late re-registration of a cell cannot slip through.
+        // Probe-first: every read below is a plain mapped-image/heap word
+        // read already deref'd by the existing cur read; the shape reads are
+        // the same class of probe the R58 fallback uses.
+        if crate::state::is_minted(block as CeHandle) {
+            if trace {
+                eprintln!("[r59] {k}: block={block:#x} MINTED (skip — R61 shape gate)");
+            }
+            continue;
+        }
+        let ob_type = unsafe { std::ptr::read_unaligned((block + 0x8) as *const usize) };
+        let ob_size = unsafe { std::ptr::read_unaligned((block + 0x10) as *const usize) };
+        let tp_name = unsafe { std::ptr::read_unaligned((block + 0x18) as *const usize) };
+        let ob_type_sane = ob_type > 0x10000
+            && ob_type & 0x7 == 0
+            && (ob_type >> 56) != 0x5
+            && ob_type < 0x1000000000000
+            && unsafe { std::ptr::read_unaligned((ob_type + 0x8) as *const usize) } > 0x10000;
+        let tp_name_sane = tp_name > 0x10000
+            && tp_name & 0x7 == 0
+            && (tp_name >> 56) != 0x5
+            && tp_name < 0x1000000000000
+            && (unsafe { std::ptr::read_unaligned(tp_name as *const u8) } as char)
+                .is_ascii_graphic();
+        if !ob_type_sane || ob_size != 0 || !tp_name_sane {
+            if trace {
+                eprintln!(
+                    "[r59] {k}: block={block:#x} SHAPE-REJECT ob_type={ob_type:#x}({ob_type_sane}) ob_size={ob_size:#x} tp_name={tp_name:#x}({tp_name_sane}) (skip — R61 shape gate)"
+                );
+            }
+            continue;
+        }
         // SAFETY: block is a live foreign PyTypeObject address recorded by
         // the classify face; +0x3A8 is the probed singleton tail offset.
         let cur = unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
@@ -2462,8 +2513,54 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
     // SAFETY: block is a live dtypemeta static recorded at classify time;
     // the singleton offset is the probed PyArray_DTypeMeta tail.
     let s = unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
-    if s > 0x1000 {
+    // gh #600 R61 — THE DESCR-SHAPE VALIDATION (this round's pin). The
+    // registry maps SEVERAL spellings per family and the block behind a
+    // scalar-spelling key ('numpy.float32', seeded by the R53 ns-store
+    // faces) is NOT always the ~0x4d8-byte wrapped meta the +0x3A8 offset
+    // assumes — on the R60-tipped image the live trace answered
+    // s=<heap residue> for exactly such a key and numpy's converter then
+    // walked it as a descr. Validate BEFORE answering: the word must be a
+    // descr-SHAPED block — the band static (word0 == the static-immortal
+    // tag, the R58 fallback's identity gate) OR a plausible heap descr
+    // (aligned, mapped-range, [+0x10] typeobj a plausible type pointer,
+    // word0 a sane non-tag head). Refusing shapes falls through to the
+    // miss path (the caller keeps its own fallback posture) instead of
+    // handing numpy residue to walk as a descr.
+    let s_shape_ok = s > 0x10000
+        && s & 0x7 == 0
+        && (s >> 56) != 0x5
+        && s < 0x1000000000000
+        && (unsafe { std::ptr::read_unaligned(s as *const usize) } == 0x50000c0000000 || {
+            // Heap descr posture: word0 is the REFCNT (a small int — 1..100
+            // live, 0xffffffffffffffff immortal), NOT a tag; the identity
+            // anchor is the [+0x10] typeobj word (a descr always carries a
+            // real typeobj). Accept any sane word0 (no high-tag nibble, no
+            // pointer-looking garbage) and demand the typeobj chain be
+            // plausible (a real type's own +0x8 readable).
+            let w0 = unsafe { std::ptr::read_unaligned(s as *const usize) };
+            let typeobj = unsafe { std::ptr::read_unaligned((s + 0x10) as *const usize) };
+            (w0 >> 56) != 0x5
+                && w0 < 0x1000000000000
+                && typeobj > 0x10000
+                && typeobj & 0x7 == 0
+                && (typeobj >> 56) != 0x5
+                && typeobj < 0x1000000000000
+                && unsafe { std::ptr::read_unaligned((typeobj + 0x8) as *const usize) } > 0x10000
+        });
+    if s > 0x1000 && s_shape_ok {
+        if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+            eprintln!("[r61] singleton answer name={name:?} s={s:#x} shape=OK");
+        }
         return Some(s);
+    }
+    if s > 0x1000 && std::env::var_os("APX_CE_R61_TRACE").is_some() {
+        let w0 = unsafe { std::ptr::read_unaligned(s as *const usize) };
+        eprintln!(
+            "[r61] singleton REFUSED name={name:?} s={s:#x} w0={w0:#x} block={block:#x} (shape gate)"
+        );
+    }
+    if s > 0x1000 {
+        return None;
     }
     // gh #600 R58 — THE STATIC-DESCR FALLBACK (the _sanity_check
     // dtype-resolution wall). Ground truth (live trace, this round): the
@@ -2545,6 +2642,76 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
             eprintln!(
                 "[r58] static-descr fallback ANSWER: name={name} stat={stat:#x} tail={cur:#x}"
             );
+        }
+        // gh #600 R61 — THE OB_TYPE-CHAIN dt_slots SEED (answer-time, the
+        // walk's exact chain). R61 live ground truth (r61_staticfb2.log,
+        // FAULTPC): with the static answered and carried (arg handle ==
+        // base+0x2f5470 verbatim), the converter's gate passes, the success
+        // store fires, Empty_int walks descr+8 → [+0x3c8] → [+0x50] — and
+        // [wrapped_meta+0x3c8] == 0 (the half-applied wrap memcpy'd
+        // proto+0x3c8 = 0) → NULL+0x50 SEGV (far=0x50, pc
+        // PyArray_NewFromDescr_int+164 — the R60 bytes, now with the descr
+        // PROVEN static: the R60 "descr=Py_None" read was x1, not the walk
+        // register). The rewire's seed face can't help here — the registry
+        // holds only scalar-token cells at this import depth (the R61 dump:
+        // 40 entries, none the real meta). Seed THE DESCR'S OWN ob_type
+        // instead, identity-exact, probe-first, only under the REWIRE flag:
+        //   meta = [stat+0x8]; shape-gate it (ob_type/ob_size/tp_name — the
+        //   R61 allocation-shape gate posture: a real ~0x4d8 wrapped meta);
+        //   [meta+0x3c8] == 0 → walk_slots shell (word0 = the discover fn,
+        //   +0x50 = 0 → the walk's cbz handles it).
+        if std::env::var_os("APX_CE_R59_REWIRE").is_some() {
+            let meta = unsafe { std::ptr::read_unaligned((stat + 0x8) as *const usize) };
+            let meta_ok = meta > 0x10000
+                && meta & 0x7 == 0
+                && (meta >> 56) != 0x5
+                && meta < 0x1000000000000
+                && !crate::state::is_minted(meta as CeHandle);
+            if meta_ok {
+                let mob_type = unsafe { std::ptr::read_unaligned((meta + 0x8) as *const usize) };
+                let mob_size = unsafe { std::ptr::read_unaligned((meta + 0x10) as *const usize) };
+                let mtp_name = unsafe { std::ptr::read_unaligned((meta + 0x18) as *const usize) };
+                let mob_type_sane = mob_type > 0x10000
+                    && mob_type & 0x7 == 0
+                    && (mob_type >> 56) != 0x5
+                    && mob_type < 0x1000000000000
+                    && unsafe { std::ptr::read_unaligned((mob_type + 0x8) as *const usize) }
+                        > 0x10000;
+                let mtp_name_sane = mtp_name > 0x10000
+                    && mtp_name & 0x7 == 0
+                    && (mtp_name >> 56) != 0x5
+                    && mtp_name < 0x1000000000000
+                    && (unsafe { std::ptr::read_unaligned(mtp_name as *const u8) } as char)
+                        .is_ascii_graphic();
+                if mob_type_sane && mob_size == 0 && mtp_name_sane {
+                    let cur_c8 =
+                        unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
+                    if cur_c8 == 0 {
+                        let (_, walk_slots) = crate::state::numpy_walk_shells();
+                        if walk_slots > 0x10000 {
+                            unsafe {
+                                std::ptr::write_unaligned(
+                                    (meta + 0x3c8) as *mut u64,
+                                    walk_slots as u64,
+                                );
+                            }
+                            if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                                eprintln!(
+                                    "[r61] ob_type-chain dt_slots seed stat={stat:#x} meta={meta:#x} slots={walk_slots:#x}"
+                                );
+                            }
+                        }
+                    } else if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                        eprintln!("[r61] ob_type-chain seed SKIP stat={stat:#x} meta={meta:#x} cur_c8={cur_c8:#x}");
+                    }
+                } else if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                    eprintln!(
+                        "[r61] ob_type-chain seed SHAPE-REJECT stat={stat:#x} meta={meta:#x} ob_type={mob_type:#x} ob_size={mob_size:#x} tp_name={mtp_name:#x}"
+                    );
+                }
+            } else if std::env::var_os("APX_CE_R61_TRACE").is_some() {
+                eprintln!("[r61] ob_type-chain seed META-REJECT stat={stat:#x} meta={meta:#x}");
+            }
         }
         return Some(stat);
     }
