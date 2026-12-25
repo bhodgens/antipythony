@@ -43,6 +43,7 @@ use std::sync::OnceLock;
 
 use ap_obj::value::Value;
 
+use crate::capsule_ctx;
 use crate::ffi_types::PyObjPtr;
 
 // t5-scalar R41: the fault-free foreign-block discriminator (the shim's
@@ -237,6 +238,76 @@ fn get_attr_impl(o: PyObjPtr, name: PyObjPtr, quiet: bool) -> PyObjPtr {
         return std::ptr::null_mut();
     };
     let attr = s.as_str().to_string();
+    // gh #600 R57 — THE _ARRAY_API CAPSULE EXPORT FACE (the real .so route).
+    // _multiarray_umath's exec builds the PyArray_API table INSIDE ITS IMAGE
+    // (a static array filled by __fill_dtype_api), mints the capsule with
+    // PyCapsule_New(table_ptr, NULL, NULL) — name = NULL (probed disasm:
+    // NpyCapsule_FromVoidPtr passes x1=0) — and PyDict_SetItemString's it
+    // into the module dict as "_ARRAY_API"/"_UFUNC_API". Consumers
+    // (PyCapsule_GetPointer(c, NULL) — the disasm shows x1=0 at both call
+    // sites) compare ob_type against _PyCapsule_Type inline, so the Value
+    // mint never satisfies them. The REAL answer: the capsule block whose
+    // pointer is the image's API table. Synthesize it from the registry row
+    // (the to_value clone still carries the <ptr> attr — the capsule
+    // metadata) as a FRESH CPython-layout block with the SAME pointer and a
+    // NULL name.
+    if attr == "_ARRAY_API" || attr == "_UFUNC_API" {
+        if let Value::Obj(mo) = &v {
+            if mo.kind == ap_obj::ObjKind::Module
+                && (mo.name.contains("multiarray_umath") || mo.name == "_multiarray_umath")
+            {
+                let candidates: [String; 2] =
+                    [mo.name.clone(), "numpy._core._multiarray_umath".to_string()];
+                for cand in &candidates {
+                    if let Some((_, ns)) = crate::exports_pyfunc::module_payload_any_by_name(cand) {
+                        if let Some(cv) = ns.get(&ap_obj::value::Value::Str(
+                            ap_obj::value::PyString::new(attr.clone()),
+                        )) {
+                            // The registry clone carries <ptr>/<name> capsule
+                            // attrs (capsules.rs make_capsule_obj seeds them).
+                            if let Some(ptr_val) = (|| {
+                                let o = match &cv {
+                                    Value::Obj(o) => o,
+                                    _ => return None,
+                                };
+                                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                a.get(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+                                    "<ptr>",
+                                )))
+                            })() {
+                                let ptr =
+                                    ptr_val.as_int().and_then(|i| i.to_i64()).unwrap_or(0) as usize;
+                                if ptr > 0x10000 {
+                                    let block = crate::exports_capsule::mint_pycapsule_block_pub(
+                                        ptr, None, 0,
+                                    );
+                                    if !block.is_null() {
+                                        ce_newref(block);
+                                        if std::env::var_os("APX_CE_TRACE").is_some() {
+                                            eprintln!(
+                                                "[r57] {} answered from registry ptr={ptr:#x} via {cand}",
+                                                attr
+                                            );
+                                        }
+                                        return block as PyObjPtr;
+                                    }
+                                }
+                            }
+                            if std::env::var_os("APX_CE_TRACE").is_some() {
+                                eprintln!(
+                                    "[r57] {attr} registry row present but unusable via {cand}"
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
+                if std::env::var_os("APX_CE_TRACE").is_some() {
+                    eprintln!("[r57] {attr} registry walk MISSED for {}", mo.name);
+                }
+            }
+        }
+    }
     // t5-scalar R41 — THE MODULE-ATTR IDENTITY FACE (the 'not_equal'
     // wall): a foreign block PARKED on this (module, name) answers the
     // ORIGINAL address, never a fresh mint (numpy's add_loops fetches
@@ -258,10 +329,19 @@ fn get_attr_impl(o: PyObjPtr, name: PyObjPtr, quiet: bool) -> PyObjPtr {
     }
     match (t.attr_get)(&v, &attr) {
         r if !r.ok => {
+            if std::env::var_os("APX_CE_TRACE").is_some() && attr == "_ARRAY_API" {
+                eprintln!(
+                    "[r57] get_attr(_ARRAY_API) FAILED: {}:{}",
+                    r.err_class, r.err_msg
+                );
+            }
             err_set(&r.err_class, &r.err_msg);
             std::ptr::null_mut()
         }
         r if r.missing => {
+            if std::env::var_os("APX_CE_TRACE").is_some() && attr == "_ARRAY_API" {
+                eprintln!("[r57] get_attr(_ARRAY_API) MISSING: {}", r.miss_text);
+            }
             if quiet {
                 std::ptr::null_mut() // NO error set (the Optional contract)
             } else {

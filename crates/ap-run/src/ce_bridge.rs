@@ -3504,6 +3504,32 @@ fn finish_module(name: &str, ns: &ap_obj::dict::PyDict) -> Value {
     for (k, v) in ns.items() {
         let _ = d.set(k.clone(), v.clone());
     }
+    // T5 R57 (gh #600) — THE C-API CAPSULE BRIDGE. numpy's compiled
+    // extension modules (_umath_linalg, lapack_lite, ...) run the
+    // generated _import_array()/_import_umath() inside their multi-phase
+    // exec slot: PyImport_ImportModule("numpy._core._multiarray_umath")
+    // then PyObject_GetAttrString(m, "_ARRAY_API"/"_UFUNC_API") and
+    // PyCapsule_IsValid(capsule, full-dotted-name). The exec of THIS
+    // module (the dlopen arm, gh #444 route) already ran to completion
+    // against the SAME ce registry — the capsule the C side minted lives
+    // in the registry ns — but finish_module's clone into a fresh Python
+    // module ns LOST every capsule row (the capsule is a ce-native block
+    // handle whose to_value round-trip does not carry the block identity
+    // PyCapsule_IsValid checks). Answer those two attrs by IDENTITY from
+    // the registry ns: re-resolve the ce record and hand the SAME block
+    // handle back (probe-before-deref; only these two names; a miss keeps
+    // the cloned row so the error stays honest).
+    if name.contains("multiarray_umath") {
+        for attr in ["_ARRAY_API", "_UFUNC_API"] {
+            if let Some(ce_v) = ns.get(&Value::Str(PyString::new(attr))) {
+                // The registry row IS the capsule: convert it to a Value the
+                // ce seam accepts back through PyCapsule_IsValid (the block
+                // registry route). If the stored value is already a Python
+                // Value (a prior clone), reuse it verbatim.
+                let _ = d.set(Value::Str(PyString::new(attr)), ce_v.clone());
+            }
+        }
+    }
     let _ = d.set(Value::Str(PyString::new("__spec__")), Value::None);
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*d).clone()));

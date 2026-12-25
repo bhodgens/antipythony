@@ -199,6 +199,13 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
         Ok(None) | Err(Flow::Raise(_)) => {}
         Err(other) => return flow_to_opres(Err(other)),
     }
+    // r57 DIAGNOSIS probe: is the _ARRAY_API fetch answered on the
+    // interpreter walk or lost before classes::attr_get_opt?
+    if std::env::var_os("APX_CE_TRACE").is_some() && name == "_ARRAY_API" {
+        eprintln!(
+            "[r57] objproto_attr_get(_ARRAY_API): interp walk MISSED, falling to attr_get_opt"
+        );
+    }
     match crate::classes::attr_get_opt(&interp, obj, name) {
         Ok(Some(v)) => ap_ce::exports_objproto::OpRes::val(v),
         Ok(None) => {

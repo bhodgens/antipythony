@@ -878,7 +878,19 @@ pub unsafe extern "C" fn PyImport_ImportModule(name: *const c_char) -> PyObjPtr 
     let n = std::ffi::CStr::from_ptr(name)
         .to_string_lossy()
         .into_owned();
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!("[r57] PyImport_ImportModule({n}) entered");
+    }
     let r = (t.import_module)(&n);
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!(
+            "[r57] PyImport_ImportModule({n}) ok={} val={} err={}:{}",
+            r.ok,
+            r.val.is_some(),
+            r.err_class,
+            r.err_msg
+        );
+    }
     if !r.ok {
         err_set(&r.err_class, &r.err_msg);
         return std::ptr::null_mut();

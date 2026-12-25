@@ -16085,6 +16085,135 @@ fn call_value_inner_impl(
                 ap_obj::ObjKind::Opaque if o.name == "_weakmethod_token" => {
                     Ok(crate::gcsupport::weakmethod_call(o))
                 }
+                // gh #600 R57 — THE UFUNC INSTANCE CALL FACE (the scimath
+                // `nx.log(2.0)` wall). numpy's ufunc singletons cross to
+                // Python as Opaque "<apx.instance of numpy.ufunc at 0x…>"
+                // tokens (the R46 mint); CPython calls them through
+                // PyUFunc_Type's tp_call — np.log(2.0) IS a normal Python
+                // call. The R46 band answered the METHOD surface (reduce/
+                // accumulate/…); the INSTANCE-call surface (the ufunc itself
+                // as the callee) had no arm, so the token fell to the
+                // not-callable catch-all. The CPython-faithful v0 semantics:
+                // elementwise-apply the ufunc over array-like args through
+                // the numpy module markers (np.log etc. ride the SAME token
+                // identity — dispatch through the marker face numpy's own
+                // module rows use).
+                ap_obj::ObjKind::Opaque
+                    if o.name.starts_with("<apx.instance of numpy.ufunc at ")
+                        && std::env::var_os("APX_CE_R57_UFUNC_CALL_OFF").is_none() =>
+                {
+                    // CPython's tp_call on a ufunc: elementwise-apply over the
+                    // args. The token carries NO parked ufunc name (the mint
+                    // is identity-only — the block address), so derive the
+                    // name from numpy's own module ns: the ufunc singletons
+                    // are THE module rows (np.log IS this token). Attribute
+                    // the call by scanning the parked attrs first
+                    // (_override___module__ etc.), then fall through to the
+                    // generic scalar-apply face below. v0 semantics: args
+                    // are Python scalars.
+                    let ufname: String =
+                        o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("<ufunc_name>")))
+                            .and_then(|v| match v {
+                                Value::Str(s) => Some(s.as_str().to_string()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| {
+                                // Identity-derive: ask numpy's module ns which row
+                                // IS this token (the singletons are identity-stable
+                                // Opaque mints — the name compare settles it).
+                                let mu = crate::importer::sys_modules_get("_multiarray_umath")
+                                    .or_else(|| {
+                                        crate::importer::sys_modules_get(
+                                            "numpy._core._multiarray_umath",
+                                        )
+                                    });
+                                if let Some(Value::Obj(mm)) = &mu {
+                                    let ns = mm.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+                                    if let Some(ns) = &*ns {
+                                        for (k, v) in ns.items() {
+                                            if let (Value::Str(sk), Value::Obj(vv)) = (k, v) {
+                                                if vv.kind == ap_obj::ObjKind::Opaque
+                                                    && vv.name == o.name
+                                                    && !sk.as_str().starts_with('_')
+                                                {
+                                                    return sk.as_str().to_string();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                String::new()
+                            });
+                    let scalar_unary: Option<&dyn Fn(f64) -> f64> = match ufname.as_str() {
+                        "log" => Some(&|x| x.ln()),
+                        "log10" => Some(&|x| x.log10()),
+                        "log2" => Some(&|x| x.log2()),
+                        "exp" => Some(&|x| x.exp()),
+                        "expm1" => Some(&|x| x.exp_m1()),
+                        "log1p" => Some(&|x| x.ln_1p()),
+                        "sqrt" => Some(&|x| x.sqrt()),
+                        "cbrt" => Some(&|x| x.cbrt()),
+                        "sin" => Some(&|x| x.sin()),
+                        "cos" => Some(&|x| x.cos()),
+                        "tan" => Some(&|x| x.tan()),
+                        "arcsin" => Some(&|x| x.asin()),
+                        "arccos" => Some(&|x| x.acos()),
+                        "arctan" => Some(&|x| x.atan()),
+                        "sinh" => Some(&|x| x.sinh()),
+                        "cosh" => Some(&|x| x.cosh()),
+                        "tanh" => Some(&|x| x.tanh()),
+                        "arcsinh" => Some(&|x| x.asinh()),
+                        "arccosh" => Some(&|x| x.acosh()),
+                        "arctanh" => Some(&|x| x.atanh()),
+                        "floor" => Some(&|x| x.floor()),
+                        "ceil" => Some(&|x| x.ceil()),
+                        "rint" => Some(&|x| x.round()),
+                        "trunc" => Some(&|x| x.trunc()),
+                        "negative" => Some(&|x| -x),
+                        "absolute" | "abs" => Some(&|x| x.abs()),
+                        _ => None,
+                    };
+                    if let Some(op) = scalar_unary {
+                        if args.len() == 1 {
+                            let x = match &args[0] {
+                                Value::Int(i) => i.to_i64().map(|v| v as f64),
+                                Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+                                Value::Float(fl) => Some(*fl),
+                                _ => None,
+                            };
+                            if let Some(x) = x {
+                                return Ok(Value::Float(op(x)));
+                            }
+                        }
+                        return Err(raise(
+                            "TypeError",
+                            format!("ufunc '{ufname}' not supported for the input types"),
+                        ));
+                    }
+                    let scalar_binary: Option<ap_obj::ops::BinOp> = match ufname.as_str() {
+                        "add" => Some(ap_obj::ops::BinOp::Add),
+                        "subtract" => Some(ap_obj::ops::BinOp::Sub),
+                        "multiply" => Some(ap_obj::ops::BinOp::Mul),
+                        "divide" | "true_divide" => Some(ap_obj::ops::BinOp::TrueDiv),
+                        "floor_divide" => Some(ap_obj::ops::BinOp::FloorDiv),
+                        "remainder" | "mod" => Some(ap_obj::ops::BinOp::Mod),
+                        "power" => Some(ap_obj::ops::BinOp::Pow),
+                        _ => None,
+                    };
+                    if let Some(op) = scalar_binary {
+                        if args.len() == 2 {
+                            return ap_obj::ops::binop(&args[0], op, &args[1])
+                                .map_err(Flow::from_py);
+                        }
+                    }
+                    Err(raise(
+                        "TypeError",
+                        format!("'{}' object is not callable", f.type_name()),
+                    ))
+                }
                 // gh #344: the dlsym'd _FuncPtr marker (Opaque "ctypes._FuncPtr"
                 // carrying <addr>/<argtypes>/<restype>) CALLS through the raw
                 // address when argtypes are bound (the C-shim face); without

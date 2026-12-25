@@ -25,7 +25,7 @@ use std::ffi::{c_char, c_int, c_void};
 
 use crate::capsule_ctx;
 use crate::ffi_types::PyObjPtr;
-use crate::state::{err_set, from_value, CeHandle, CePayload};
+use crate::state::{ce_newref, err_set, from_value, CeHandle, CePayload};
 use ap_obj::value::Value;
 
 // ---------------------------------------------------------------------------
@@ -126,6 +126,10 @@ pub unsafe fn pycapsule_block_ce_object(h: CeHandle) -> CeHandle {
 /// slot words AND the co-allocated payload carry identical field values so
 /// the macro readers (ob_type compares, GetPointer's +0x10 read) and the
 /// runtime-seam readers agree. Returns null only on allocation failure.
+pub fn mint_pycapsule_block_pub(pointer: usize, name: Option<String>, dtor: usize) -> CeHandle {
+    mint_pycapsule_block(pointer, name, dtor)
+}
+
 fn mint_pycapsule_block(pointer: usize, name: Option<String>, dtor: usize) -> CeHandle {
     use std::sync::atomic::{AtomicU64, Ordering};
     let head = PYCAPSULE_DTOR_OFFSET + 8;
@@ -390,9 +394,16 @@ pub unsafe extern "C" fn PyCapsule_New(
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_IsValid(o: PyObjPtr, name: *const c_char) -> c_int {
     let Some(h) = (o as CeHandle).non_null() else {
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!("[r57] PyCapsule_IsValid({:?}): NULL capsule obj", name);
+        }
         return 0;
     };
     let Some((v, _)) = capsule_state(h) else {
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            let tn = type_name_ce(h);
+            eprintln!("[r57] PyCapsule_IsValid: capsule_state miss on {tn}");
+        }
         return 0;
     };
     let want = if name.is_null() {
@@ -406,6 +417,12 @@ pub unsafe extern "C" fn PyCapsule_IsValid(o: PyObjPtr, name: *const c_char) -> 
         )
     };
     let has = capsule_ctx::capsule_name_of(&v);
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!(
+            "[r57] PyCapsule_IsValid: want={want:?} has={has:?} -> {}",
+            if has == want { 1 } else { 0 }
+        );
+    }
     if has == want {
         1
     } else {
@@ -588,6 +605,57 @@ pub unsafe extern "C" fn PyCapsule_Import(name: *const c_char, _no_block: c_int)
     let full = std::ffi::CStr::from_ptr(name)
         .to_string_lossy()
         .into_owned();
+    // gh #600 R57 — the numpy C-API face: the _ARRAY_API capsule was minted
+    // as a CE-NATIVE block (PyCapsule_New through the ce seam) during the
+    // _multiarray_umath exec; a from_value round-trip does NOT carry the
+    // block identity PyCapsule_IsValid demands. Resolve the LIVE ce handle
+    // from the registry ns first; fall back to the Value walk only when the
+    // row is absent.
+    {
+        let Some((module, attr)) = full.rsplit_once('.') else {
+            err_set(
+                "ImportError",
+                format!("PyCapsule_Import: {full} must be in the form \"module.attr\""),
+            );
+            return std::ptr::null_mut();
+        };
+        if attr == "_ARRAY_API" || attr == "_UFUNC_API" {
+            let cands = [module.to_string(), "_multiarray_umath".to_string()];
+            for cand in &cands {
+                if let Some((_, ns)) = crate::exports_pyfunc::module_payload_any_by_name(cand) {
+                    if let Some(cv) = ns.get(&ap_obj::value::Value::Str(
+                        ap_obj::value::PyString::new(attr.to_string()),
+                    )) {
+                        let h = from_value(&cv);
+                        ce_newref(h);
+                        // The registry row is the to_value MINT of the
+                        // capsule — mint a FRESH block carrying the same
+                        // pointer/name so PyCapsule_IsValid's block-identity
+                        // gate passes (the registry Value is the Python-side
+                        // face; the C face is the block).
+                        if let Some(ptr) =
+                            capsule_ctx::capsule_take_pointer(&cv, Some(full.clone()))
+                        {
+                            let block = mint_pycapsule_block(ptr as usize, Some(full.clone()), 0);
+                            if !block.is_null() {
+                                if std::env::var_os("APX_CE_TRACE").is_some() {
+                                    eprintln!(
+                                        "[r57] PyCapsule_Import({full}): re-minted block ptr={ptr:#x}"
+                                    );
+                                }
+                                return PyCapsule_GetPointer(block as PyObjPtr, name);
+                            }
+                        }
+                        if std::env::var_os("APX_CE_TRACE").is_some() {
+                            eprintln!(
+                                "[r57] PyCapsule_Import({full}): registry row unusable (pointer/name miss)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let Some((module, attr)) = full.rsplit_once('.') else {
         err_set(
             "ImportError",
@@ -625,6 +693,15 @@ pub unsafe extern "C" fn PyCapsule_Import(name: *const c_char, _no_block: c_int)
         return std::ptr::null_mut();
     };
     let r = (t.import_module)(module);
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!(
+            "[r57] PyCapsule_Import({full}): import_module({module}) ok={} val={} err={}:{}",
+            r.ok,
+            r.val.is_some(),
+            r.err_class,
+            r.err_msg
+        );
+    }
     if !r.ok {
         err_set(&r.err_class, &r.err_msg);
         return std::ptr::null_mut();
@@ -644,6 +721,16 @@ pub unsafe extern "C" fn PyCapsule_Import(name: *const c_char, _no_block: c_int)
         return std::ptr::null_mut();
     };
     let a = (ov.attr_get)(&mv, attr);
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!(
+            "[r57] PyCapsule_Import({full}): attr_get ok={} missing={} val={} err={}:{}",
+            a.ok,
+            a.missing,
+            a.val.is_some(),
+            a.err_class,
+            a.err_msg
+        );
+    }
     if !a.ok {
         if a.missing {
             err_set(
@@ -665,6 +752,12 @@ pub unsafe extern "C" fn PyCapsule_Import(name: *const c_char, _no_block: c_int)
     // Is it a capsule? (the runtime capsule Opaque shape)
     let is_capsule = matches!(&av, Value::Obj(o)
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule");
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!(
+            "[r57] PyCapsule_Import({full}): attr type={} is_capsule={is_capsule}",
+            av.type_name()
+        );
+    }
     if !is_capsule {
         err_set(
             "ImportError",

@@ -1978,6 +1978,20 @@ pub fn module_payload_any(h: CeHandle) -> Option<(String, ap_obj::int::Gc<ap_obj
     }
 }
 
+/// gh #600 R57: registry lookup BY NAME — the ns dict of the module record
+/// registered under `name` (either face). The _ARRAY_API capsule face reads
+/// the LIVE registry ns (the exec slot fills it after the Python-side mint
+/// cloned a snapshot).
+pub fn module_payload_any_by_name(
+    name: &str,
+) -> Option<(String, ap_obj::int::Gc<ap_obj::dict::PyDict>)> {
+    let tab = crate::api::module_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let rec = tab.iter().find(|m| m.name == name)?;
+    module_payload_any(rec.handle as CeHandle)
+}
+
 // ---------------------------------------------------------------------------
 // The layout-backed function_record PyObject face (T5-CPPFN, gh #63 band).
 //

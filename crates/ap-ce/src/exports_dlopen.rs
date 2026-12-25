@@ -381,6 +381,49 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
                     // OWN module object would be THE module in CPython; our
                     // registry keys the minted handle, so exec continues
                     // against the mint (trace-visible).
+                    //
+                    // gh #600 R57 — THE SELF-IMPORT ANCHOR: numpy's compiled
+                    // multi-phase modules (all of them: _multiarray_umath,
+                    // _umath_linalg, lapack_lite) run the generated
+                    // _import_array() inside the exec slot, which is
+                    // PyImport_ImportModule(<this module's own dotted name>)
+                    // + GetAttr(_ARRAY_API) + PyCapsule_IsValid. CPython
+                    // answers that import from sys.modules — the loader
+                    // inserted the partial module BEFORE the def exec. Our
+                    // seam inserts sys.modules only AFTER dlopen_and_run_
+                    // pyinit returns, so the self-import falls through to
+                    // the dotted file finder and returns a FRESH module
+                    // whose ns has no _ARRAY_API (or, pre-R56, re-entered
+                    // PyInit). Anchor the create slot's return: register it
+                    // in the ce module registry under BOTH the full name
+                    // and the def name, so the in-exec self-import hits the
+                    // registry and PyModule_GetDict sees the exec-time rows.
+                    if made != 0 {
+                        let def_name_self = registry_name_of_handle(made as CeHandle)
+                            .unwrap_or_else(|| name.to_string());
+                        {
+                            let mut tab = crate::api::module_registry()
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let mk = |m: &mut Vec<crate::api::ModuleRecord>, n: &str, h: usize| {
+                                if !m.iter().any(|r| r.name == n) {
+                                    m.push(crate::api::ModuleRecord {
+                                        name: n.to_string(),
+                                        handle: h,
+                                    });
+                                }
+                            };
+                            mk(&mut tab, &name, made as usize);
+                            if def_name_self != name {
+                                mk(&mut tab, &def_name_self, made as usize);
+                            }
+                        }
+                        if std::env::var_os("APX_CE_TRACE").is_some() {
+                            eprintln!(
+                                "[r57] create slot: self-import anchor registered {name} (def {def_name_self})"
+                            );
+                        }
+                    }
                     if std::env::var_os("APX_CE_TRACE").is_some() {
                         eprintln!(
                             "[gh444] create slot for {name} returned {made:#x}; exec continues on mint {:x}",
