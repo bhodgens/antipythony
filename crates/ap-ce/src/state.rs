@@ -2197,7 +2197,96 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
     // SAFETY: block is a live dtypemeta static recorded at classify time;
     // the singleton offset is the probed PyArray_DTypeMeta tail.
     let s = unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
-    (s > 0x1000).then_some(s)
+    if s > 0x1000 {
+        return Some(s);
+    }
+    // gh #600 R58 — THE STATIC-DESCR FALLBACK (the _sanity_check
+    // dtype-resolution wall). Ground truth (live trace, this round): the
+    // registry's Float32 dtypemeta block carries +0x3A8 = 0 — numpy's
+    // legacy-wrap heap copy landed on our image with an UNWIRED singleton
+    // tail (the R14/R21/R22 repair faces serve the Pack walk, not the
+    // wrap-copy tail), so from_value's singleton face missed and the
+    // dtype=np.float32 arg round-tripped as a minted TYPE TOKEN whose
+    // [+8] is our metaclass handle — _convert_from_any's identity cmp
+    // failed, IsSubtype(ob_type, TypeFull) answered 0, and the convert
+    // walk band raised "Cannot interpret <class 'numpy.float32'> as a
+    // data type". CPython-faithful answer: the scalar family's STATIC
+    // descr in the descr band (file +8 = &PyArrayDescr_TypeFull, word0 =
+    // the static-immortal tag) IS the dtype identity numpy itself used
+    // pre-wrap; its +0x3c8 walk tail gets the SAME walk-shell wire the
+    // LONG face landed (idempotent, once per static). Numeric families
+    // only — the conservative face; anything else keeps the miss.
+    // GATED (A/B, this round): answering the static descr still SEGVs
+    // PyArray_Empty downstream (the wrap half-applied on our image: the
+    // static's +0x10 typeobj carries the heap meta while other words are
+    // file-static) — default OFF, APX_CE_R58_STATICFB enables for the
+    // next round's A/B.
+    if std::env::var_os("APX_CE_R58_STATICFB").is_none() {
+        return None;
+    }
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let band_off: usize = match last {
+        "bool" | "bool_" => 0x000,
+        "int8" => 0x078,
+        "uint8" => 0x0f0,
+        "int16" => 0x168,
+        "uint16" => 0x1e0,
+        "int32" => 0x258,
+        "uint32" => 0x2d0,
+        "int64" | "long" | "longlong" => 0x348,
+        "uint64" | "ulong" | "ulonglong" => 0x3c0,
+        "longlong" => 0x438,
+        "ulonglong" => 0x4b0,
+        "float16" | "half" => 0x528,
+        "float32" | "single" => 0x5a0,
+        "float64" | "double" => 0x618,
+        "float128" | "longdouble" => 0x690,
+        "complex64" | "csingle" => 0x708,
+        "complex128" | "cdouble" => 0x780,
+        "complex256" | "clongdouble" => 0x7f8,
+        _ => return None,
+    };
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+            eprintln!("[r58fb] no image base for {name}");
+        }
+        return None;
+    }
+    // BOOL_Descr = base+0x2f4ed0 (nm ground truth; band_lo()+8). The
+    // mapping offsets above are the fixed 0x78 strides from BOOL.
+    let stat = base + 0x2f4ed0 + band_off;
+    // PROBE-BEFORE-DEREF (R52 rule): identify the static by its word0 —
+    // the static-immortal tag (live ground truth this round: numpy's own
+    // legacy wrap rewrote the static's +8 to a heap word, so the +8 ==
+    // TypeFull file gate would wrongly decline; the tag is stable).
+    let w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+    if w0 != 0x50000c0000000 {
+        if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+            eprintln!("[r58fb] word0 mismatch name={name} stat={stat:#x} w0={w0:#x}");
+        }
+        return None;
+    }
+    // NO TAIL WIRE (A/B ground truth, this round): writing the walk shell
+    // into every static's +0x3c8 SIGBUSes the run (numpy's own late wrap
+    // reads those tails expecting per-family dt_slots; the R14 lesson is
+    // LONG-only). The fallback only ANSWERS the static when its live
+    // +0x3c8 walk tail is ALREADY walk-plausible (numpy's own wrap wired
+    // it: live reads showed plausible heap tails for every numeric
+    // family).
+    let cur = unsafe { std::ptr::read_unaligned((stat + 0x3c8) as *const usize) };
+    if cur > 0x10000 && cur & 0x7 == 0 {
+        if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+            eprintln!(
+                "[r58] static-descr fallback ANSWER: name={name} stat={stat:#x} tail={cur:#x}"
+            );
+        }
+        return Some(stat);
+    }
+    if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+        eprintln!("[r58] static-descr fallback DECLINED: name={name} stat={stat:#x} tail={cur:#x}");
+    }
+    None
 }
 
 /// t5-scalar R44 — THE SINGLETON VALIDATOR. The registry can carry BOTH
@@ -3129,7 +3218,19 @@ pub fn from_value(v: &Value) -> CeHandle {
             // from_value answering the same object keeps numpy's caches
             // clean. The token mint stays for every NON-DType class.
             if let Some(singleton) = crate::state::dtypemeta_singleton_for_class(&o.name.clone()) {
+                if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+                    eprintln!("[r58fv] singleton HIT name={:?} s={:#x}", o.name, singleton);
+                }
                 return singleton as CeHandle;
+            } else if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+                let blk = crate::state::dtypemeta_class_block(&o.name.clone());
+                let sval = blk
+                    .map(|b| unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) })
+                    .unwrap_or(0);
+                eprintln!(
+                    "[r58fv] singleton MISS name={:?} blk={blk:?} +3a8={sval:#x}",
+                    o.name
+                );
             }
             // Class Values round-trip as Type handles (spec reverse lookup
             // by class name; single-spec-per-name is the S0 contract).

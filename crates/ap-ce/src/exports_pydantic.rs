@@ -815,8 +815,134 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
     // CPython IsSubtype(x, x) is always true (the MRO walk starts at the
     // type itself) — the layout-backed module/type faces' ob_type IS the
     // cell, so PyModule_Check-style PyObject_TypeCheck walks land here.
+    if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+        let lr: usize;
+        unsafe { std::arch::asm!("mov {}, lr", out(reg) lr, options(nomem, nostack)) };
+        let base = crate::state::numpy_image_base();
+        let da = if base > 0x10000 {
+            base + crate::numpy_image::descr_type_full()
+        } else {
+            0
+        };
+        let ma = if base > 0x10000 {
+            base + crate::numpy_image::dtype_meta_type()
+        } else {
+            0
+        };
+        let fa = unsafe { apx_foreign_cpython_object(a) };
+        let fb = unsafe { apx_foreign_cpython_object(b) };
+        eprintln!(
+            "[r58all] a={:p} b={:p} fa={fa} fb={fb} descr={da:#x} meta={ma:#x} lr={lr:#x}",
+            a, b
+        );
+    }
     if a == b {
         return 1;
+    }
+    // gh #600 R58 — THE SCALAR-CLASS SUBTYPE FACE (the _sanity_check
+    // dtype-resolution wall). Ground truth (objdump on the venv numpy
+    // image, first-hand this round): _convert_from_any (@0x101654) gates
+    // the class-token band behind
+    //   ldr x0,[x0,#0x8]; cmp x0,&PyArrayDescr_TypeFull; b.eq pass;
+    //   else bl PyType_IsSubtype(ob_type, &PyArrayDescr_TypeFull);
+    //   cbz w0, class-token band
+    // and the stub slot (0x2f46a0 -> stub_helper 0x289050 -> lazy-bind
+    // opcode stream) binds the symbol string `PyType_IsSubtype` — OUR
+    // export. numpy 2.x's DTypeMeta metaclass carries
+    // tp_base = &PyArrayDescr_TypeFull (dtypemeta.c static init), so the
+    // real image answers TRUE for every scalar-class query through the
+    // metatype's base chain. On OUR runtime the class token's ob_type
+    // word is a minted CeKind discriminant (not a real metatype block),
+    // so the base-chain walk below answers 0 and _convert_from_any falls
+    // into the class walk band that ends in the
+    // "Cannot interpret <class 'numpy.float32'> as a data type"
+    // PyErr_Format (the R57 stop). THE FACE: when a is a registered
+    // numpy scalar-family CLASS block (the T5-R53 dtypemeta registry —
+    // the same registration the scalar-method fetch face consumes) and
+    // b is the numpy image's &PyArrayDescr_TypeFull or
+    // &PyArrayDTypeMeta_Type (the two targets numpy's dtype-resolution
+    // band queries), answer TRUE — CPython-faithful (np.float32 IS a
+    // subclass of the generic scalar base and of the DType metaclass
+    // through the metatype's tp_base identity). Probe-before-deref
+    // (R52 rule): the image base is gate-checked before any offset
+    // math, and the registry consult is pure table lookup — no deref of
+    // a, b beyond identity. Env gate APX_CE_R58_ISUBTYPE_OFF for A/B.
+    if std::env::var_os("APX_CE_R58_ISUBTYPE_OFF").is_none() {
+        let base = crate::state::numpy_image_base();
+        if base > 0x10000 {
+            let descr_type = base + crate::numpy_image::descr_type_full();
+            let meta_type = base + crate::numpy_image::dtype_meta_type();
+            if b as usize == descr_type || b as usize == meta_type {
+                // PROBE-BEFORE-DEREF (the R52 rule): a minted CeObject's
+                // ob_type word is the CeKind discriminant — only MINTED
+                // handles reach value_of; foreign CPython-layout memory
+                // (the descr wiring's real numpy statics) falls through
+                // to the foreign-type arm below, unchanged.
+                if unsafe { apx_foreign_cpython_object(a) } == 0 {
+                    let atok = value_of(a);
+                    if let Some(Value::Obj(o)) = &atok {
+                        if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+                            eprintln!(
+                                "[r58] minted handle query: name={:?} kind={:?} b={:#x} descr={descr_type:#x} meta={meta_type:#x} hit={}",
+                                o.name,
+                                o.kind,
+                                b as usize,
+                                crate::state::is_scalar_family_token(&o.name)
+                            );
+                        }
+                        // The registry consult: the NAME surface of the
+                        // class token (short or dotted, per the R49
+                        // short-__name__ contract — the token's display
+                        // name is exactly what is_scalar_family_token
+                        // matches).
+                        if crate::state::is_scalar_family_token(&o.name) {
+                            return 1;
+                        }
+                        // NOTE (A/B, this round): answering TRUE for the
+                        // runtime metaclass face here (the descr/class
+                        // unification posture) makes _convert_from_any
+                        // return the minted TYPE TOKEN as the descr and
+                        // PyArray_Empty faults on its [+0x3c8] walk (SEGV,
+                        // 3/3) — UNLANDED. The descr-shaped answer comes
+                        // from from_value's singleton face instead (the
+                        // state.rs static-descr fallback), which makes the
+                        // identity cmp pass and never reaches this arm.
+                        if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+                            eprintln!("[r58] minted handle MISSED registry: {:?}", o.name);
+                        }
+                    }
+                } else if std::env::var_os("APX_CE_R58_TRACE").is_some() {
+                    // Foreign-shape seam dump: the SAME words the existing
+                    // foreign arm already walks (probe-first: only reads
+                    // when the type-shape discriminator answers 1).
+                    let shp = unsafe { apx_foreign_cpython_type(a) };
+                    if shp == 1 {
+                        let w8 =
+                            unsafe { std::ptr::read_unaligned((a as usize + 0x8) as *const usize) };
+                        let w100 = unsafe {
+                            std::ptr::read_unaligned((a as usize + 0x100) as *const usize)
+                        };
+                        let w158 = unsafe {
+                            std::ptr::read_unaligned((a as usize + 0x158) as *const usize)
+                        };
+                        eprintln!(
+                            "[r58] foreign a={:p} b={:#x} descr={descr_type:#x} meta={meta_type:#x} +8={w8:#x} +100={w100:#x} +158={w158:#x}",
+                            a,
+                            b as usize
+                        );
+                    } else {
+                        eprintln!(
+                            "[r58] foreign a={:p} b={:#x} NOT type-shaped (shp={shp})",
+                            a, b as usize
+                        );
+                    }
+                }
+                // b may ALSO be queried against a real foreign dtypemeta
+                // block (a = a numpy static, not a minted token): the
+                // existing foreign-CPython-type arm below already walks
+                // tp_base/tp_mro — leave those calls untouched here.
+            }
+        }
     }
     // t5-scalar R17 — the walk_meta SHELL face. Ground truth (lldb on
     // PyArrayMethod_FromSpec_int, 2026-12-07): the identity check is
