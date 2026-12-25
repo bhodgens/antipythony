@@ -528,6 +528,21 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 Some("PyUFunc_Type") => Some("numpy.ufunc".to_string()),
                 _ => None,
             })
+            // gh #600 R70 - THE DISPATCHER-CELL NAME BRIDGE: the
+            // _multiarray_umath C-face bind lands numpy's
+            // _ArrayFunctionDispatcher TYPE cell on our export-cell table
+            // (tp_name unreadable, name_for_cell serves the C registration
+            // name); without this arm the class token synthesized as <???>
+            // and the overrides.py import band built wrappers of the WRONG
+            // class (the R69 has_impl=false wall — the call face keys on
+            // o.name == "numpy._ArrayFunctionDispatcher"). CPython: the
+            // C tp_name IS "numpy._ArrayFunctionDispatcher" (.so strings).
+            .or_else(|| match crate::exports_alias::name_for_cell(h as usize) {
+                Some("_ArrayFunctionDispatcher") => {
+                    Some("numpy._ArrayFunctionDispatcher".to_string())
+                }
+                _ => None,
+            })
             // T5-R53 — THE SCALAR-FAMILY NS-ROW NAME BRIDGE: the scalar
             // blocks' tp_name is unreadable on this image (name=<???>
             // mint rows), so the token would synthesize as <???> and every

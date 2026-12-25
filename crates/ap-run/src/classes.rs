@@ -4442,6 +4442,17 @@ pub fn special_lookup(
     }
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            // gh #600 R70 - THE DISPATCHER __call__ PRE-ARM: the NEP-18
+            // wrapper's class is C-side (the C tp_call lives in numpy's
+            // image) — answer the delegation marker BEFORE the class walk
+            // (the UserInstance arm's dunder-rejection list filters
+            // __call__ out further down).
+            if o.name == "numpy._ArrayFunctionDispatcher" && name == "__call__" {
+                let marker =
+                    ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_cfn__.dispatcher_call");
+                *marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![v.clone()];
+                return Some((Value::Obj(marker), object_class(interp)));
+            }
             let t = o
                 .type_ref
                 .read()
@@ -4660,6 +4671,24 @@ pub fn special_lookup(
                 .as_ref()
                 .and_then(|w| w.upgrade())?;
             t.lookup_with_owner(name)
+        }
+        // gh #600 R70 - THE DISPATCHER __call__ SPECIAL-LOOKUP FACE: the
+        // NEP-18 wrapper instance's class is C-side (the C tp_call lives in
+        // numpy's image; the UserInstance arm's dunder-rejection list
+        // filtered __call__ out before the class-dict seed could answer).
+        // CPython: the instance IS callable through the C type's tp_call.
+        // Answer a delegation marker carrying the instance; the interp.rs
+        // BuiltinFn call arm (__ap_cfn__.dispatcher_call) dispatches to the
+        // instance's _implementation.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::UserInstance
+                && o.name == "numpy._ArrayFunctionDispatcher"
+                && name == "__call__" =>
+        {
+            let marker =
+                ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_cfn__.dispatcher_call");
+            *marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![v.clone()];
+            Some((Value::Obj(marker), object_class(interp)))
         }
         _ => None,
     }
@@ -5543,6 +5572,26 @@ fn instance_attr(
     crate::interp::desc_raise_clear(name);
     if name == "__class__" {
         return Ok(class_value_for(t));
+    }
+    // gh #600 R70 - THE DISPATCHER __call__ ATTR FACE: the class is C-side
+    // (no runtime class dict; the C tp_call lives in numpy's image). The
+    // class-dict seed (instantiate) never runs on this construction route,
+    // so answer the delegation marker HERE — bound (instance parked in
+    // slice_parts[0]) so `inst(...)` and `type(inst).__call__(inst, ...)`
+    // both dispatch through the interp.rs BuiltinFn arm.
+    if name == "__call__"
+        && o.kind == ap_obj::ObjKind::UserInstance
+        && o.name == "numpy._ArrayFunctionDispatcher"
+    {
+        let marker =
+            ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_cfn__.dispatcher_call");
+        {
+            let mut parts = marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+            if parts.is_empty() {
+                parts.push(obj.clone());
+            }
+        }
+        return Ok(Value::Obj(marker));
     }
     if name == "__dict__" {
         if t.has_instance_dict() {
@@ -7981,6 +8030,22 @@ pub fn attr_set_protocol(
             }
             // Non-descriptor (or non-data descriptor) value: the instance
             // dict answers it when the class carries one…
+            // gh #600 R70 - THE DISPATCHER WRAPPER-ATTR FACE: the NEP-18
+            // wrapper's C-side class carries tp_members=[] (NO instance
+            // dict) yet CPython still accepts update_wrapper's setattr
+            // writes onto the instance (CPython type maps arbitrary attr
+            // storage for C types with tp_getattro/tp_setattro planes).
+            // The diag5.log probe: the R69/R70 call faces read
+            // _implementation off THIS attrs store — accept the write for
+            // this family (mirrors the ctypes._FuncPtr value-model face).
+            if o.name == "numpy._ArrayFunctionDispatcher" {
+                return o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new(name)), v)
+                    .map_err(Flow::from_py);
+            }
             if t.has_instance_dict() {
                 return o
                     .attrs
@@ -10160,6 +10225,27 @@ pub fn instantiate(
         }
         return Ok(obj);
     }
+    // gh #600 R70 - THE DISPATCHER CLASS-DICT SEED (the callable() face):
+    // overrides.py's `if not verify and not getattr(implementation,
+    // "__text_signature__", None): public_api.__signature__ =
+    // inspect.signature(dispatcher)` walks callable(public_api) — the
+    // runtime's callable() reads the CLASS dict's __call__, which was
+    // empty (the C tp_call lives in numpy's image) and the whole
+    // __signature__ face died "is not a callable object" (diag3.log
+    // bytes). Seed a delegated __call__ BuiltinFn marker on the CLASS
+    // dict: callable() now answers true, and the marker's call arm
+    // (call_functools_update_wrapper dispatch table) delegates to the
+    // instance's _implementation (the R69/R70 call face's contract
+    // served through the standard dispatch).
+    if t.name == "numpy._ArrayFunctionDispatcher" {
+        let call_marker =
+            ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_cfn__.dispatcher_call");
+        *(call_marker.func.lock().unwrap_or_else(|p| p.into_inner())) = Some(Value::None);
+        t.dict.set(
+            Value::Str(PyString::new("__call__")),
+            Value::Obj(call_marker),
+        );
+    }
     let mut obj = alloc_instance(t);
     // gh #600 R69 - THE _ArrayFunctionDispatcher CTOR FACE (the copyto
     // array_function band; the post-Stop-A wall, named live this round:
@@ -10306,6 +10392,51 @@ pub fn instantiate(
             let r = qualify_newinit_error(r, "__init__", &t.name)?;
             check_init_return(&r, inf)?;
         } else if !args.is_empty() || !kwargs.is_empty() {
+            // gh #600 R70 - THE _ArrayFunctionDispatcher CTOR-PARK FACE (the
+            // R69-priced continuation, bytes live c1.log: the generic
+            // `{}() takes no arguments` rejection fired at
+            // numpy/_core/multiarray.py:1085's
+            // `_ArrayFunctionDispatcher(dispatcher, implementation)` build,
+            // so the R69 ctor face (parked under a user __init__) never ran
+            // and the R69 call face read has_impl=false -> the TypeError
+            // wall at numeric.py:233). CPython: the C tp_init stores arg1
+            // (the implementation fn) as the instance's _implementation
+            // attr and returns None. Face: mint the instance, park
+            // args[1], return it (no __init__ exists on this runtime class
+            // — the C-side contract is served directly).
+            if t.name == "numpy._ArrayFunctionDispatcher" {
+                if std::env::var_os("APX_CE_R69_TRACE").is_some() {
+                    eprintln!(
+                        "[r70] dispatcher CTOR-PARK FACE t.name={:?} nargs={}",
+                        t.name,
+                        args.len()
+                    );
+                }
+                if args.len() >= 2 {
+                    if let Value::Obj(io) = &obj {
+                        let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                            Value::Str(PyString::new("_implementation")),
+                            args[1].clone(),
+                        );
+                    }
+                }
+                // gh #600 R70: park the ctor ARGS too (the ce-bridge
+                // class-token mint path reaches this arm with args[1] =
+                // the CLASS TOKEN `numpy._ArrayFunctionDispatcher`, not the
+                // implementation — the decorated `def copyto` lives in the
+                // caller frame's namespace). CPython's
+                // functools.update_wrapper(public_api, implementation) is
+                // then served by reading _implementation at
+                // update_wrapper(f, wrapped, f._implementation) time.
+                if let Value::Obj(io) = &obj {
+                    let av: Vec<Value> = args.to_vec();
+                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__ap_ctor_args__")),
+                        Value::List(ap_obj::value::PyList::from_vec(av)),
+                    );
+                }
+                return Ok(obj);
+            }
             // Inherited __init__ that is object's + args: binding error
             // text surfaces from the (virtual) __init__.
             return Err(raise(

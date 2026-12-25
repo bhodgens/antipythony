@@ -1055,6 +1055,14 @@ pub fn call_named_kw(
     if name == "TextIOWrapper.detach" {
         return call_io("detach", args, kwargs).unwrap_or_else(|| Ok(Value::None));
     }
+    // gh #600 R70: the contextvar token's bound markers (set/get/reset
+    // over the `_contextvar:` token riding args[0]) — dispatch before the
+    // generic name table.
+    if let Some(rest) = name.strip_prefix("contextvars.ContextVar.") {
+        if let Some(r) = call_contextvar_method(&format!("ContextVar.{rest}"), args) {
+            return r;
+        }
+    }
     // gh #332: the pyexpat parser bound markers ("pyexpat.xmlparser.Parse"
     // over the receiver riding args[0]) dispatch before the generic name
     // table.
@@ -9416,6 +9424,74 @@ pub fn call_functools(name: &str, args: &[Value], kwargs: &[(String, Value)]) ->
                     .cloned()
                     .ok_or_else(|| raise("TypeError", "update_wrapper expected 2 arguments"))?;
                 let wrapped = args.get(1).cloned().unwrap_or(Value::None);
+                // gh #600 R70 - THE _ArrayFunctionDispatcher WRAPPER FACE
+                // (CPython functools.update_wrapper(public_api,
+                // implementation) at overrides.py:165 — the import band died
+                // "'numpy._ArrayFunctionDispatcher' object has no attribute
+                // 'get'" on getattr(wrapper,'__dict__') because the wrapper
+                // here is a minted UserInstance, not a function). CPython
+                // setattr on a FunctionObject writes per-instance attrs; the
+                // minted-instance face parks them on attrs (the same store
+                // the R69 call face's get_str reads) and the __dict__ walk
+                // answers an empty dict, then updates it with the wrapped's
+                // dict (CPython-updates order preserved).
+                let is_dispatch_wrapper = match &wrapper {
+                    Value::Obj(wo) => wo.name == "numpy._ArrayFunctionDispatcher",
+                    _ => false,
+                };
+                if is_dispatch_wrapper {
+                    if let Value::Obj(wo) = &wrapper {
+                        for attr in ["__module__", "__name__", "__qualname__", "__doc__"] {
+                            if let Some(v) = crate::interp::attr_get_public_opt(&wrapped, attr) {
+                                let _ = wo
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .set(s(attr), v);
+                            }
+                        }
+                        // gh #600 R70: CPython's tp_init parks arg1 (the
+                        // implementation fn) as the instance's _implementation
+                        // BEFORE update_wrapper runs (the C ctor contract);
+                        // park it here too — the mint route this face serves
+                        // never carries ctor args (diag5.log: the wrapper's
+                        // dict pre-update carries __value__ only, no
+                        // _implementation), and the R69/R70 call faces key on
+                        // this attr for the delegation.
+                        let _ = wo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("_implementation"), wrapped.clone());
+                        // updated = ('__dict__',): CPython
+                        // getattr(wrapper,'__dict__').update(wrapped's dict
+                        // or {}). The wrapper instance's dict face: a fresh
+                        // backing PyDict parked as __ap_wrapper_dict__ AND
+                        // served for the '__dict__' attr read.
+                        let wd = crate::interp::wrapped_dict_of(&wrapped);
+                        let _ = wo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("__ap_wrapper_dict__"), wd);
+                    }
+                    if let Some(v) = crate::interp::attr_get_public_opt(&wrapped, "__wrapped__") {
+                        if let Value::Obj(wo) = &wrapper {
+                            let _ = wo
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .set(s("__wrapped__"), v);
+                        }
+                    } else if let Value::Obj(wo) = &wrapper {
+                        let _ = wo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("__wrapped__"), wrapped.clone());
+                    }
+                    return Ok(wrapper);
+                }
                 let interp = current_interp();
                 for attr in [
                     "__module__",
@@ -32216,6 +32292,11 @@ pub fn call_native(
         // gh #332: the pyexpat parser-object bound methods (Parse/
         // ParseFile/... ride the dotted marker).
         "pyexpat.xmlparser" => crate::pyexpat_mod::call_pyexpat_method(fname, args),
+        // gh #600 R70: the C-side contextvar token's bound methods
+        // (set/get/reset — the receiver is the `_contextvar:` Opaque
+        // token; stores route through the `<default>` attr the
+        // PyContextVar_Get/Set faces read).
+        "contextvars.ContextVar" => call_contextvar_method(fname, args),
         "itertools" => call_itertools(fname, args, kwargs),
         "operator" => call_operator(fname, args, kwargs),
         "heapq" => call_heapq(fname, args, kwargs),
@@ -33554,6 +33635,33 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #600 R70 - THE CONTEXTVAR TOKEN METHOD FACE: the C-side
+        // _PyContextVar_New token (exports_numpy.rs, name
+        // `_contextvar:<name>:<n>`) must answer set/get/reset from PYTHON
+        // (numpy's errstate calls `_extobj_contextvar.set(extobj)`).
+        // The stores route through the same `<default>` attr the
+        // PyContextVar_Get/Set faces read (one store, both planes).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name.starts_with("_contextvar:") {
+            if matches!(name, "set" | "get" | "reset") {
+                let mname = format!("contextvars.ContextVar.{name}");
+                // func stays None: the BoundMethod v0 route dispatches the
+                // dotted name with self in args[0] (the interp.rs
+                // contextvars.ContextVar.* arm).
+                let bm =
+                    PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname.clone(), obj.clone());
+                return Some(Value::Obj(bm));
+            }
+            if name == "name" {
+                // CPython: var.name is the string between the underscores.
+                return Some(Value::Str(PyString::new(
+                    o.name
+                        .trim_start_matches("_contextvar:")
+                        .rsplit_once(':')
+                        .map(|(n, _)| n.to_string())
+                        .unwrap_or_else(|| o.name.clone()),
+                )));
+            }
+        }
         // gh #332 (ElementTree._get_writer): TextIOWrapper.detach —
         // contextlib.ExitStack's close callback reads it OFF the wrapper
         // (an attribute read before any call). v0: an inert bound no-op.
@@ -35236,6 +35344,59 @@ pub fn call_native_marker_impl(
     // dispatch through the normal dotted-module route — the face is the
     // marker's TYPE/repr/attr surface, the call semantics are the module's.
     if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
+        // gh #600 R70: the dispatcher __call__ delegation marker (classes.rs
+        // special_lookup pre-arm; the instance rides slice_parts[0]).
+        // CPython: the C tp_call dispatches to the instance's
+        // _implementation (the override walk is empty on this runtime).
+        if rest == "dispatcher_call" {
+            // gh #600 R70 - THE DELEGATION ROUTE (builtins.rs path): the
+            // marker is a plain `__ap_cfn__.dispatcher_call` BuiltinFn
+            // (minted in classes.rs special_lookup's pre-arm with the
+            // INSTANCE parked in slice_parts[0]); the call lands in
+            // builtins::call_builtin's dotted route with NO marker_obj, so
+            // the interp.rs BuiltinFn arm never saw it. Dispatch here:
+            // resolve the instance (slice_parts[0] -> args[0] fallback),
+            // copy _implementation out of its attrs, and delegate with the
+            // CALL args only (CPython tp_call semantics: self is consumed
+            // by the dispatch).
+            let inst_v: Option<Value> = match args.first() {
+                Some(Value::Obj(io))
+                    if io.name == "numpy._ArrayFunctionDispatcher"
+                        && io.kind == ap_obj::ObjKind::UserInstance =>
+                {
+                    let parked = io
+                        .slice_parts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .first()
+                        .cloned();
+                    Some(parked.unwrap_or_else(|| Value::Obj(io.clone())))
+                }
+                Some(v) => Some(v.clone()),
+                None => None,
+            };
+            if let Some(Value::Obj(inst)) = inst_v {
+                if inst.name == "numpy._ArrayFunctionDispatcher" {
+                    let imp = {
+                        inst.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_str("_implementation")
+                    };
+                    if let Some(imp) = imp {
+                        let call_args: Vec<Value> = if args.first().iter().any(
+                            |a| matches!(a, Value::Obj(ao) if std::sync::Arc::ptr_eq(ao, &inst)),
+                        ) {
+                            args[1..].to_vec()
+                        } else {
+                            args.to_vec()
+                        };
+                        return Some(crate::interp::call_value_pub2(&imp, &call_args, &[]));
+                    }
+                }
+            }
+            return Some(Ok(Value::None));
+        }
         return crate::builtins::call_builtin_dotted(rest, args, &[]);
     }
     // T5 wall-2 F2/F3: the machinery SourceFileLoader bound method surface
@@ -42221,5 +42382,76 @@ pub fn call__hmac(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
     match r {
         Err(Flow::Next) => None,
         other => Some(other),
+    }
+}
+
+/// gh #600 R70 - the C-side contextvar token's bound-method calls
+/// (`contextvars.ContextVar.<m>` dotted markers; the receiver token rides
+/// args[0]). Stores route through the token's `<default>` attr — the same
+/// store the exports_numpy.rs PyContextVar_Get/Set faces read (one store,
+/// both planes). CPython semantics per the vendored _contextvars stub:
+/// set -> the old (value, set) pair; get(default?) -> current or default
+/// or LookupError; reset(token) -> restore.
+fn call_contextvar_method(mname: &str, args: &[Value]) -> Option<BResult> {
+    let rest = mname.strip_prefix("ContextVar.")?;
+    let Some(Value::Obj(recv)) = args.first() else {
+        return None;
+    };
+    let attr_key = || Value::Str(PyString::new("<default>"));
+    match rest {
+        "set" => {
+            let v = args.get(1).cloned().unwrap_or(Value::None);
+            let old = recv
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&attr_key());
+            let _ = recv
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(attr_key(), v);
+            Some(Ok(old.unwrap_or(Value::None)))
+        }
+        "get" => {
+            let cur = recv
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&attr_key());
+            if let Some(v) = cur {
+                return Some(Ok(v));
+            }
+            if let Some(d) = args.get(1) {
+                return Some(Ok(d.clone()));
+            }
+            Some(Err(raise(
+                "LookupError",
+                format!(
+                    "no context value set for {}",
+                    recv.name
+                        .trim_start_matches("_contextvar:")
+                        .rsplit_once(':')
+                        .map(|(n, _)| n.to_string())
+                        .unwrap_or_else(|| recv.name.clone())
+                ),
+            )))
+        }
+        "reset" => {
+            let tok = args.get(1).cloned().unwrap_or(Value::None);
+            if let Some(v) = match tok {
+                Value::Tuple(t) => t.0.first().cloned(),
+                Value::Obj(_) | Value::None => Some(tok),
+                _ => None,
+            } {
+                let _ = recv
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(attr_key(), v);
+            }
+            Some(Ok(Value::None))
+        }
+        _ => None,
     }
 }

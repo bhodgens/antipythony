@@ -2467,6 +2467,75 @@ unsafe extern "C" fn runtime_pycall(
         }
         return inst;
     }
+    // gh #600 R70 - THE _ArrayFunctionDispatcher CALL-DELEGATION FACE (the
+    // R69-priced continuation). Ground truth (numpy .so strings + CPython
+    // source): _ArrayFunctionDispatcher is a C type (tp_new
+    // OO:_ArrayFunctionDispatcher in _multiarray_umath). numpy/_core/
+    // overrides.py:164 `public_api = _ArrayFunctionDispatcher(dispatcher,
+    // implementation)` CALLS it -> PyObject_Call on the C TYPE cell -> our
+    // runtime_pycall receives callable = the class cell, NOT a Python-side
+    // class token — so the classes.rs instantiate ctor faces never run (the
+    // R69 CTOR-FACE trace stayed silent; c1/c2/c3 has_impl=false). CPython
+    // tp_new/tp_init: the instance carries _implementation = args[1] and
+    // tp_call dispatches the call to it. Face: intercept here — a callable
+    // block whose foreign tp_name is numpy._ArrayFunctionDispatcher answers
+    // a UserInstance named the same, parked with _implementation = the
+    // to_value(args[1]) value; the R69 interp.rs call face (o.name ==
+    // numpy._ArrayFunctionDispatcher -> call _implementation) is the call
+    // half. BuiltinFn-kind markers only for foreign faces — this is a
+    // UserInstance (the CPython instance shape), so the probe-before-deref
+    // and marker rules are untouched. Non-matching callables fall through
+    // to the generic class-call arm unchanged.
+    if !callable.is_null() {
+        let tn = if ap_ce::exports_pyfunc::is_foreign_type_object(callable as CeHandle) {
+            ap_ce::exports_alias::name_for_cell(callable as usize)
+                .map(|s| s.to_string())
+                .or_else(|| ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle))
+        } else {
+            ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle)
+        };
+        if tn.as_deref() == Some("numpy._ArrayFunctionDispatcher") {
+            if std::env::var_os("APX_CE_R69_TRACE").is_some() {
+                eprintln!(
+                    "[r70] PYCALL dispatcher face: callable={:#x} name={tn:?}",
+                    callable as usize
+                );
+            }
+            let io = ap_obj::PyObject::new(
+                ap_obj::ObjKind::UserInstance,
+                "numpy._ArrayFunctionDispatcher",
+            );
+            let arg_handles: Vec<CeHandle> = if !args.is_null()
+                && ap_ce::state::is_minted(args as CeHandle)
+            {
+                ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let impl_v = arg_handles
+                .get(1)
+                .and_then(|h| ap_ce::value_conv::to_value(*h));
+            if let Some(iv) = impl_v {
+                let _ = io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new("_implementation")), iv);
+            }
+            if std::env::var_os("APX_CE_R69_TRACE").is_some() {
+                let has = io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_str("_implementation")
+                    .is_some();
+                eprintln!("[r70] PYCALL dispatcher face parked impl={has}");
+            }
+            let h = from_value(&Value::Obj(io));
+            ce_newref(h);
+            return h as PyObjPtr;
+        }
+    }
     // T5 descfunc (gh #75): a foreign (unminted) callable arriving through
     // PyObject_Call — name the C++ caller (full backtrace, libtorch frames
     // included) before the conversion synthesizes a Str.

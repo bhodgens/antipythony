@@ -9332,6 +9332,17 @@ pub fn builtin_callable(args: &[Value]) -> BResult {
         // 02.04: instances whose class defines __call__ are callable
         // (unittest suite.addTest probes callable(test)).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            // gh #600 R70 - THE DISPATCHER CALLABLE FACE: the NEP-18
+            // wrapper instance's class dict is C-side on this runtime
+            // (the C tp_call lives in numpy's image; overrides.py:166
+            // `public_api.__signature__ = inspect.signature(dispatcher)`
+            // walks callable(public_api) and the pre-fix answer False
+            // died `is not a callable object` — diag3.log bytes). The
+            // instance is callable by CONSTRUCTION (CPython: the C type
+            // carries tp_call): answer True for this family directly.
+            if o.name == "numpy._ArrayFunctionDispatcher" {
+                return Ok(Value::Bool(true));
+            }
             let has_call = o
                 .type_ref
                 .read()
@@ -12074,6 +12085,55 @@ pub fn call_builtin_dotted(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
+    // gh #600 R70 - THE DISPATCHER DELEGATION (dotted route): the
+    // `__ap_cfn__.dispatcher_call` marker (classes.rs special_lookup
+    // pre-arm; the instance parked in slice_parts[0]) reaches calls through
+    // call_builtin_pub -> here. Resolve the instance, copy _implementation
+    // out of its attrs, delegate with the call args (self consumed by the
+    // marker parking — CPython tp_call contract).
+    if name == "__ap_cfn__.dispatcher_call" {
+        let inst_v: Option<Value> = match args.first() {
+            Some(Value::Obj(io))
+                if io.name == "numpy._ArrayFunctionDispatcher"
+                    && io.kind == ap_obj::ObjKind::UserInstance =>
+            {
+                let parked = io
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .first()
+                    .cloned();
+                Some(parked.unwrap_or_else(|| Value::Obj(io.clone())))
+            }
+            Some(v) => Some(v.clone()),
+            None => None,
+        };
+        if let Some(Value::Obj(inst)) = inst_v {
+            if inst.name == "numpy._ArrayFunctionDispatcher" {
+                let imp = {
+                    inst.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("_implementation")
+                };
+                if let Some(imp) = imp {
+                    let call_args: Vec<Value> =
+                        if args.first().iter().any(
+                            |a| matches!(a, Value::Obj(ao) if std::sync::Arc::ptr_eq(ao, &inst)),
+                        ) {
+                            args[1..].to_vec()
+                        } else {
+                            args.to_vec()
+                        };
+                    return Some(crate::interp::call_value_pub2(&imp, &call_args, kwargs));
+                }
+            }
+        }
+        return Some(Err(raise(
+            "TypeError",
+            "'numpy._ArrayFunctionDispatcher' object is not callable".to_string(),
+        )));
+    }
     // gh #20 sweep: the object-virtual marker names reach the dotted
     // dispatcher too (call_builtin_pub routes every BuiltinFn call through
     // here before call_builtin). object.__annotate__ answers None (no

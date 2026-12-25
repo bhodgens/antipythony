@@ -4258,6 +4258,25 @@ pub fn from_value(v: &Value) -> CeHandle {
             }
             new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
         }
+        // gh #600 R70 - THE DISPATCHER INSTANCE MINT FACE (from_value): a
+        // runtime UserInstance named numpy._ArrayFunctionDispatcher (the
+        // R69/R70 call-delegation half's own product) crosses back to the C
+        // side as a MINTED CeKind::Type token with its ob_type word =
+        // PyType_Type (the token mints' kind_cell_word(Type)). The name_for_cell
+        // remap of that CELL answers "_ArrayFunctionDispatcher" —
+        // is_minted(h)==true, so every foreign-side classification of the
+        // wrapper instance read a CLASS NAME off an INSTANCE. CPython: this
+        // object IS an instance (its class is the C type). Mint CeKind::Opaque
+        // carrying the instance: the dlopen/export-table face keeps a distinct
+        // kind and to_value's Opaque arm clones it back byte-identical (the
+        // faithful clone arm), while ob_type stays the BaseObject cell (a
+        // class-less instance shape, CPython-ob_type honest).
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::UserInstance
+                && o.name == "numpy._ArrayFunctionDispatcher" =>
+        {
+            new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
+        }
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Opaque
                 && o.name

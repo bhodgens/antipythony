@@ -10077,6 +10077,70 @@ fn call_value_inner_impl(
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
                         eprintln!("[TDEBUG] BuiltinFn call: {}", o.name);
                     }
+                    // gh #600 R70 - THE DISPATCHER __call__ DELEGATION MARKER
+                    // (the class-dict seed's call half): the seeded class
+                    // marker `__ap_cfn__.dispatcher_call` (classes.rs
+                    // instantiate, the callable() face) carries the instance
+                    // in args[0] (bound-descriptor shape); CPython's C
+                    // tp_call dispatches to the instance's _implementation.
+                    // The override walk is empty on this runtime (no
+                    // __array_function__ overrides can register), so the
+                    // delegation IS the CPython semantics.
+                    if o.name == "__ap_cfn__.dispatcher_call" {
+                        // Bound shape: the special-lookup face parks the
+                        // INSTANCE in slice_parts[0] (bound-descriptor
+                        // shape — args[0] is the first CALL arg).
+                        let inst_v = o
+                            .slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .first()
+                            .cloned()
+                            .or_else(|| args.first().cloned());
+                        if let Some(Value::Obj(inst)) = inst_v {
+                            if inst.name == "numpy._ArrayFunctionDispatcher" {
+                                // gh #600 R70: the ce-bridge class-token mint
+                                // ALREADY parks the implementation under
+                                // __value__ (diag10.log: the wrapper's dict
+                                // pre-update carries __value__ = the impl fn),
+                                // read it as the primary delegation target,
+                                // _implementation as the update_wrapper-park
+                                // fallback.
+                                let imp = {
+                                    let attrs =
+                                        inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                    attrs
+                                        .get_str("__value__")
+                                        .or_else(|| attrs.get_str("_implementation"))
+                                };
+                                if let Some(imp) = imp {
+                                    // The call may arrive (a) through the
+                                    // UserInstance __call__ route — args[0] is
+                                    // the instance (full = [f] + args) — or
+                                    // (b) through a direct bound-marker call —
+                                    // args are already raw. Strip the instance
+                                    // when it leads.
+                                    let call_args: &[Value] =
+                                        if args.first().is_some_and(|a| match a {
+                                            Value::Obj(ao) => std::sync::Arc::ptr_eq(ao, &inst),
+                                            _ => false,
+                                        }) {
+                                            &args[1..]
+                                        } else {
+                                            args
+                                        };
+                                    return call_value(interp, caller, &imp, call_args, kwargs);
+                                }
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "'{}' object is not callable",
+                                        crate::classes::display_type_name(f)
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     // Wave-70: copy._reconstruct marker calls.
                     if o.name == "__dict__new__" {
                         let cls = o
@@ -15996,6 +16060,16 @@ fn call_value_inner_impl(
                                 // (p.Parse(data, final) is the bound
                                 // Parse(self, data, final)).
                                 if o.name.starts_with("pyexpat.xmlparser.") {
+                                    let mut full: Vec<Value> = vec![recv.clone()];
+                                    full.extend_from_slice(args);
+                                    return crate::builtins_modules::call_named_kw(
+                                        &o.name, &full, kwargs,
+                                    );
+                                }
+                                // gh #600 R70: contextvar token bound methods —
+                                // the receiver token rides args[0] (bound
+                                // self, CPython bound-method shape).
+                                if o.name.starts_with("contextvars.ContextVar.") {
                                     let mut full: Vec<Value> = vec![recv.clone()];
                                     full.extend_from_slice(args);
                                     return crate::builtins_modules::call_named_kw(
@@ -32537,4 +32611,25 @@ pub(crate) fn static_method_name(name: &str) -> Option<&'static str> {
         "remove",
     ];
     NAMES.iter().find(|n| **n == name).copied()
+}
+
+/// gh #600 R70 - the Option form of attr_get_public (errors swallowed to
+/// None: the update_wrapper face's per-attr copy is a best-effort walk,
+/// CPython's try/except AttributeError at functools.py:64).
+pub fn attr_get_public_opt(obj: &Value, name: &str) -> Option<Value> {
+    let interp = current_interp_for_bindings();
+    attr_get_public(&interp, obj, name).ok().flatten()
+}
+
+/// gh #600 R70 - the WRAPPED's `__dict__` face for update_wrapper's
+/// `updated` walk: a Function value's func dict on this runtime (attrs of
+/// the func ObjKind::Function marker); anything else answers an empty dict
+/// (CPython getattr(wrapped, attr, {}) default).
+pub fn wrapped_dict_of(wrapped: &Value) -> Value {
+    if let Value::Obj(fo) = wrapped {
+        if let Some(Value::Dict(d)) = fo.func.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Value::Dict(d);
+        }
+    }
+    Value::Dict(PyDict::new())
 }
