@@ -1719,6 +1719,26 @@ class OrderedDict(dict):
         del self[k]
         return (k, v)
 
+    # stdlib-sweep (face parity): CPython's OrderedDict.__eq__ is
+    # order-sensitive against another OrderedDict and order-INSENSITIVE
+    # against a plain dict. The runtime's dict.__eq__ slot rejects
+    # dict-subclass receivers (returns False for equal content), so route
+    # both arms through items()/dict() comparisons here.
+    def __eq__(self, other):
+        if isinstance(other, OrderedDict):
+            if len(self) != len(other):
+                return False
+            return list(self.items()) == list(other.items())
+        if isinstance(other, dict):
+            return dict(self) == dict(other)
+        return NotImplemented
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
     # gh #498 face 1: CPython's OrderedDict.copy preserves the subclass
     # (type(OrderedDictSub().copy()) is the subclass; a subclass-free copy
     # comes back as OrderedDict). The v0 dict.copy face returned a plain
