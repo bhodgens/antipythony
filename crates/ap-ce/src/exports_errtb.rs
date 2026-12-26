@@ -1596,6 +1596,28 @@ pub unsafe extern "C" fn apx_errtb_obj_text(o: PyObjPtr, use_repr: c_int) -> *co
     if h.is_null() {
         return b"NULL\0".as_ptr() as *const c_char;
     }
+    // T5-R72 — THE ERROR-PATH PROBE (the result-crossing SEGV round). The
+    // crash report (antipythony-2026-12-26-030417.ips) faults INSIDE the
+    // CePayload::clone of the to_value this fn calls, when numpy's own
+    // array_dot error band formats the object it declined. Identify the
+    // handle in bytes BEFORE any deref (fault-free word dump + registry
+    // membership) so the fix is grounded, not guessed. Gate APX_CE_R72_TRACE.
+    if std::env::var_os("APX_CE_R72_TRACE").is_some() {
+        let words = crate::exports_pyfunc::foreign_block_word_dump(h, 8);
+        eprintln!(
+            "[r72] ERRTB h={:#x} minted={} heapinst={} heapblock={} funcrec={} pystr={} pytuple={} pylist={} descrinst={} words={:?}",
+            h as usize,
+            crate::state::is_minted(h),
+            crate::state::is_heaptype_instance(h),
+            crate::state::is_heaptype_block(h),
+            crate::state::is_funcrec_block(h),
+            crate::exports_pyfunc::is_pystr_block(h),
+            crate::exports_pyfunc::is_pytuple_block(h),
+            crate::exports_pyfunc::is_pylist_block(h),
+            crate::state::is_descr_instance_block(h as usize),
+            words.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>(),
+        );
+    }
     let Some(v) = crate::value_conv::to_value(h) else {
         return b"<str failed>\0".as_ptr() as *const c_char;
     };

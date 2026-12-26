@@ -60,8 +60,36 @@ PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
             apx_render_obj(buf, sizeof(buf), &n, va_arg(ap, PyObject *), 1);
             break;
         case 'A':
-        case 's':
+            /* R72 note: kept at use_repr=0 (the pre-face posture) — the
+               repr-face walk on half-minted foreign blocks Bus-errored
+               during the _add_newdocs_scalars band (2/2 live). CPython
+               %A=ascii() wants repr text, but the str face is the only
+               walk proven safe on this image; a %A call site that needs
+               true repr is a priced follow-up. */
+            apx_render_obj(buf, sizeof(buf), &n, va_arg(ap, PyObject *), 0);
+            break;
+        case 's': {
+            /* gh #600 R72 — THE %s CHAR* FACE (the result-crossing SEGV):
+               CPython's PyErr_Format 's' conversion takes a CHAR* (the
+               do_signtable: 's' = C string, NOT an object). The old arm
+               va_arg'd a PyObject* and handed the raw char* to
+               apx_errtb_obj_text -> to_value payload-borrowed a C string
+               as a CeObject -> memmove fault (crash-report ground truth:
+               EXC_BAD_ACCESS inside _platform_memmove <- CePayload::clone
+               <- to_value_impl <- apx_errtb_obj_text <- PyErr_Format <-
+               numpy's PyArray_ObjectType %s "numpy.bool"-class text).
+               Render the C string directly; NULL renders as "NULL"
+               (glibc/CPython posture for a NULL %s is implementation-
+               defined — CPython crashes, we answer NULL). */
+            const char *cs = va_arg(ap, const char *);
+            if (!cs) cs = "NULL";
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s", cs);
+            break;
+        }
         case 'N':
+            /* CPython: %N is repr() of a PYOBJECT whose reference the
+               format steals. Kept at use_repr=0 (the pre-face posture —
+               same Bus-error isolation as %A above). */
             apx_render_obj(buf, sizeof(buf), &n, va_arg(ap, PyObject *), 0);
             break;
         case 'd':
