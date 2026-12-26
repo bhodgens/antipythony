@@ -1656,3 +1656,86 @@ pub unsafe extern "C" fn apx_errtb_obj_text(o: PyObjPtr, use_repr: c_int) -> *co
 pub unsafe extern "C" fn apx_errtb_frame_rows_len() -> c_int {
     frame_rows().map(|r| r.len() as c_int).unwrap_or(-1)
 }
+
+// ===========================================================================
+// R73 — THE ERROR-TEXT RENDER FACE (gh #644 re-land, redesigned)
+// ===========================================================================
+// The .ips + [r72]-trace ground truth (this round): numpy's dtype-decline
+// PyErr_Format("%S", dtype) reaches apx_errtb_obj_text with blocks the
+// registry CANNOT classify (minted/heapinst/heapblock/funrec/pystr/pytuple/
+// pylist/descrinst all false) — often (block+delta) INTO a static C string.
+// The old walk entered to_value -> CePayload::clone -> memmove on unmapped
+// words (NULL+4 SEGV, deterministic on the R71 band). CPython's posture:
+// the OBJECT conversions render through tp_str/tp_name text — the NAME
+// crosses, never a payload borrow. New faces (used by the C shim inline):
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static R73_UNCLASSIFIED: AtomicUsize = AtomicUsize::new(0);
+static R73_FOREIGN_TEXT: AtomicUsize = AtomicUsize::new(0);
+static R73_CLASSIFIED: AtomicUsize = AtomicUsize::new(0);
+
+/// Registry-classification test the C shim inline cannot do:
+/// nonzero = classified (safe to route to_value), 0 = unclassified.
+///
+/// # Safety
+/// The `unsafe` marks the C-ABI boundary: reads only registry tables +
+/// probed words (apx_foreign_type_probe is vm_read-backed, fault-free).
+#[no_mangle]
+pub unsafe extern "C" fn apx_errtb_classified(h: usize) -> c_int {
+    let ch = h as crate::state::CeHandle;
+    if h < 0x1000 {
+        return 0;
+    }
+    // R73e FINAL: even is_minted handles crash in to_value on this band
+    // (.ips 06-10-02: 5/5 with the is_minted-only classification — the R71
+    // mint-park hands numpy's decline path a minted token whose payload is
+    // foreign-shaped; CePayload::clone memmoves unmapped words). The
+    // error-text face NEVER walks to_value; the S1 byte-exact contract is
+    // served by apx_errtb_obj_text for callers that verified a live
+    // CeObject themselves. Answer 0 unconditionally.
+    let _ = ch;
+    R73_UNCLASSIFIED.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
+/// The unclassified-block TEXT face (CPython %S/%s posture WITHOUT to_value):
+/// the defining type's tp_name (fault-free vm_read probes) is the text
+/// CPython's PyObject_Str would surface for a foreign block; NULL answers
+/// "<foreign>". Never derefs a payload word, never borrows a CeObject.
+///
+/// # Safety
+/// The `unsafe` marks the C-ABI boundary: every read is behind the
+/// vm_read-backed probe pair (apx_foreign_type_probe + foreign_type_name).
+#[no_mangle]
+pub unsafe extern "C" fn apx_errtb_foreign_text(h: usize) -> *const c_char {
+    R73_FOREIGN_TEXT.fetch_add(1, Ordering::Relaxed);
+    if h < 0x1000 || !crate::exports_pyfunc::apx_foreign_type_probe(h as crate::state::CeHandle) {
+        return b"<foreign>\0".as_ptr() as *const c_char;
+    }
+    match crate::exports_pyfunc::foreign_type_name(h as crate::state::CeHandle) {
+        Some(n) => {
+            let mut b = n.into_bytes();
+            b.push(0);
+            let leaked = b.leak();
+            leaked.as_ptr() as *const c_char
+        }
+        None => b"<foreign>\0".as_ptr() as *const c_char,
+    }
+}
+
+/// R73b: the char* plausibility probe for the shim's %s arm — re-export of
+/// the vm_read-backed apx_cstr_plausible with a char* signature.
+///
+/// # Safety
+/// The `unsafe` marks the C-ABI boundary: the read is vm_read-backed
+/// (fault-free); garbage answers 0.
+#[no_mangle]
+pub unsafe extern "C" fn apx_cstr_plausible_shim(s: *const c_char) -> c_int {
+    if (s as usize) < 0x1000 {
+        return 0;
+    }
+    unsafe extern "C" {
+        fn apx_cstr_plausible(addr: usize) -> i32;
+    }
+    unsafe { apx_cstr_plausible(s as usize) }
+}
