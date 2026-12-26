@@ -718,24 +718,55 @@ pub fn resume_live(
     }
 }
 
-/// Fiber stack sizes (F1, oom-bughunt-2026-11-06). The original single
-/// 64MB-per-generator stack made every suspended def-generator pin its full
-/// reservation and risked VA exhaustion (8k held generators = 512GB VA).
-/// Two shapes need depth:
+/// Fiber stack sizes (F1, oom-bughunt-2026-11-06; t7 gh #602 FACE 1 sizing
+/// policy). The original single 64MB-per-generator stack made every
+/// suspended def-generator pin its full reservation and risked VA exhaustion
+/// (8k held generators = 512GB VA). Two shapes need depth:
 /// - plain generator bodies: vendored-stdlib nesting (genexpr/listcomp inside
 ///   a generator) costs real Rust stack — measured: the T2 pytest gate
-///   (pluggy plugin chain) SIGBUSes below 4MB in debug builds, so the floor
-///   is 8MB (debug-frame overhead is ~4x release);
+///   (pluggy plugin chain) SIGBUSes below 4MB in debug builds;
 /// - deep recursion THROUGH a generator chain (rare): opt-in via
-///   AP_GEN_STACK_MB. AP_GEN_STACK_MB=64 restores the old size exactly.
-///   Committed RSS is UNCHANGED by this knob for shallow generators (a fiber
-///   commits only its touched pages, ~330KB measured); the knob bounds the
-///   RESERVATION, which is what compounds across simultaneously-held fibers.
+///   AP_GEN_STACK_MB. AP_GEN_STACK_MB=64 still restores the old size exactly.
+///   Committed RSS is UNCHANGED by the reservation size for shallow
+///   generators (a fiber commits only its touched pages, ~330KB measured);
+///   the knob bounds the RESERVATION, which is what compounds across
+///   simultaneously-held fibers.
+///
+/// t7 (gh #602 FACE 1): rich's Syntax.__rich_console__ runs highlight()
+/// INSIDE a generator fiber; the cold-pygments path (LEXERS ~450-entry alias
+/// scan -> importlib -> PythonLexer(**kwargs)) needs more than 8MB of debug
+/// frame — SIGBUS/rc=138 measured at the 8MB default on darwin/debug. The
+/// default is therefore raised 2x to 16MB (~1/4 of the 64MB old-size
+/// restore), which fits the pygments chain with headroom: the minimal
+/// Syntax render (the FACE 1 repro) is byte-exact vs CPython 3.14 at 16MB
+/// with NO env knob. Measured upper bound on this image: the full t7
+/// corpus traceback row (FACE 2's print_exception, which re-enters the
+/// pygments lexer per frame through fibers) still exhausts 16MB in debug
+/// and completes at 24MB — that row is already byte-divergent (FACE 2,
+/// deferred) and its differential arm pins AP_GEN_STACK_MB=64 until the
+/// interpreter face lands, so 16MB covers FACE 1 and the knob covers the
+/// rest.
+///
+/// Tradeoff (why a constant and not a tiered watermark rule): the pool does
+/// NOT track per-fiber touched-pages watermarks (PooledStack is a plain
+/// size-classed free list — no accounting beyond the madvise-on-drop), so a
+/// tiered rule has nothing to key on and the simple constant raise wins.
+/// The cost of the larger constant is RESERVATION compounding across
+/// simultaneously-held fibers. Measured bound: the full t7 rich corpus
+/// (rows 1-6, instrumented run) holds at most 52 fibers simultaneously, so
+/// the worst-case peak reservation is 52 x 16MB ~= 832MB VA (vs 416MB at
+/// the old 8MB) while committed RSS stays ~52 x 330KB ~= 17MB — the same
+/// class of committed cost. The per-class pool cap (STACK_POOL_CLASS_CAP=16)
+/// bounds the POOLED VA at 16 x 16MB = 256MB per thread per class; live
+/// (non-pooled) fibers hold their reservation only while suspended. VA
+/// exhaustion therefore still needs ~tens of thousands of simultaneously
+/// suspended generators, not thousands. AP_GEN_STACK_MB remains the
+/// override and wins over this default.
 pub fn gen_stack_size() -> usize {
     let mb = std::env::var("AP_GEN_STACK_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(8);
+        .unwrap_or(16);
     mb.max(1) * 1024 * 1024
 }
 
@@ -1155,5 +1186,41 @@ mod fiber_alloc_tests {
             text.contains("4242"),
             "message must carry the fiber id: {text}"
         );
+    }
+
+    /// t7 (gh #602 FACE 1) sizing policy: the default reservation must be
+    /// the raised 16MB (not the pre-t7 8MB floor), and AP_GEN_STACK_MB must
+    /// still override the default in both directions (a larger value wins,
+    /// and an explicit smaller value is honored — the knob is an override,
+    /// not a floor). Env manipulation is serialized behind a mutex because
+    /// gen_stack_size reads the process env directly.
+    #[test]
+    fn gen_stack_default_raised_and_knob_overrides() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // Save + restore any inherited value so the default branch is real.
+        let saved = std::env::var("AP_GEN_STACK_MB").ok();
+        std::env::remove_var("AP_GEN_STACK_MB");
+        assert_eq!(
+            gen_stack_size(),
+            16 * 1024 * 1024,
+            "default reservation must be the raised 16MB (t7 FACE 1)"
+        );
+        std::env::set_var("AP_GEN_STACK_MB", "64");
+        assert_eq!(
+            gen_stack_size(),
+            64 * 1024 * 1024,
+            "AP_GEN_STACK_MB=64 must restore the old full size exactly"
+        );
+        std::env::set_var("AP_GEN_STACK_MB", "1");
+        assert_eq!(
+            gen_stack_size(),
+            1024 * 1024,
+            "an explicit smaller override must be honored (knob is an override, not a floor)"
+        );
+        match saved {
+            Some(v) => std::env::set_var("AP_GEN_STACK_MB", v),
+            None => std::env::remove_var("AP_GEN_STACK_MB"),
+        }
     }
 }
