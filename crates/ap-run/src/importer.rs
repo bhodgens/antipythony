@@ -2526,7 +2526,8 @@ fn exec_found_inner(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Res
 /// (`__cpu_features__`, the sibling DICT, round-trips fine — 68 real
 /// string keys). The consumer is numpy/__config__.py's SIMD rows:
 ///
-///     "found": [f for f in __cpu_dispatch__ if __cpu_features__[f]],
+/// (excerpt:) "found": [f for f in __cpu_dispatch__ if
+/// __cpu_features__[f]],
 ///
 /// f == None -> `__cpu_features__[None]` -> KeyError(None) — the
 /// "numpy/__config__.py:86 KeyError: None" stop (line 86 is the CONFIG
