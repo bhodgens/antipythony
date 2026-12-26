@@ -556,6 +556,16 @@ mod imp {
     }
     impl EvpCtx {
         pub fn new(_alg: EvpAlg) -> Option<Self> {
+            // gh #365 CI (run 51935704552): the selection DIAG must fire at
+            // the SAME site as the macos imp — first sha256/md5 CORE
+            // construction (core_for -> EvpCtx::new -> resolve()). The macos
+            // resolve() prints there; the stub printed only from `oneshot`,
+            // which the live-hasher route never reaches (new's None sends
+            // the caller to the pure-Rust core without consulting the fused
+            // one-shot) => empty stderr => the pin's forced-rust line assert
+            // fired on linux. diag_init_once is OnceLock-gated, so calling
+            // it here AND in oneshot stays exactly-once per process.
+            diag_init_once();
             None
         }
         pub fn alg(&self) -> EvpAlg {
