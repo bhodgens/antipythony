@@ -353,23 +353,65 @@ pub fn apx_foreign_type_probe(h: CeHandle) -> bool {
 /// string-pool C strings sit at byte-granular addresses (0x...813,
 /// 0x...4dc: 3 and 4 mod 8) and the old `& 7 == 0` clause rejected
 /// every real tp_name in the band.
+/// gh #642 — the per-process dlsym faces for the two shim probes the
+/// darwin-only band defines. `RTLD_DEFAULT` searches every loaded image
+/// (the shim staticlib is linked into the binary), so the resolution is
+/// identical to the old link-time bind on darwin; on linux the miss
+/// answers 0 and the callers take their existing fault-free fallback
+/// (false / empty dump) instead of reding the link.
+static APX_CSTR_PLAUSIBLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static APX_READ_WORDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Resolve `name` through dlsym(RTLD_DEFAULT) once per process, memoized
+/// in `cell` (0 = unresolved — a miss is cached too, matching ce_bridge's
+/// AtomicUsize posture). Returns the symbol address or 0.
+fn dlsym_shim_once(cell: &std::sync::OnceLock<usize>, name: &[u8]) -> usize {
+    *cell.get_or_init(|| {
+        // SAFETY: dlsym with a NUL-terminated literal; the returned
+        // pointer is only ever cast back to the matching extern fn type.
+        let h = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const libc::c_char) };
+        h as usize
+    })
+}
+
 pub fn foreign_cstr_plausible(addr: usize) -> bool {
     if addr < 0x1000 {
         return false;
     }
-    unsafe extern "C" {
-        fn apx_cstr_plausible(addr: usize) -> i32;
+    // gh #642: dlsym-resolved (RTLD_DEFAULT, OnceLock'd per-process —
+    // the ce_bridge.rs R31 posture) instead of a link-time extern: the
+    // shim's __APPLE__ band is the only definition of some of these
+    // symbols, and a link-time extern reds every linux link
+    // (undefined symbol). dlsym keeps darwin byte-identical (the same
+    // symbol in the same image the link-time bind found); a resolution
+    // miss answers false (the callers' fault-free unreadable contract).
+    // SAFETY: the resolved pointer is the shim's own
+    // apx_cstr_plausible (vm_read-backed, never faults); a null
+    // resolution short-circuits before any call.
+    let sym = dlsym_shim_once(&APX_CSTR_PLAUSIBLE, b"apx_cstr_plausible\0");
+    if sym == 0 {
+        return false;
     }
-    unsafe { apx_cstr_plausible(addr) == 1 }
+    let f: unsafe extern "C" fn(usize) -> i32 = unsafe { std::mem::transmute(sym) };
+    unsafe { f(addr) == 1 }
 }
 
 pub fn foreign_block_word_dump(h: CeHandle, words: usize) -> Vec<u64> {
     if (h as usize) < 0x1000 || words == 0 || words > 0x100 {
         return Vec::new();
     }
-    unsafe extern "C" {
-        fn apx_read_words(addr: u64, out: *mut u64, got: *mut u64, ok: *mut i32);
+    // gh #642: dlsym-resolved (see foreign_cstr_plausible above — the
+    // ce_bridge.rs R31 posture). A resolution miss answers the empty
+    // dump, the same shape an ok!=1 short read already produces.
+    // SAFETY: the resolved pointer is the shim's own apx_read_words
+    // (vm_read_overwrite-backed, never faults); a null resolution
+    // short-circuits before any call.
+    let sym = dlsym_shim_once(&APX_READ_WORDS, b"apx_read_words\0");
+    if sym == 0 {
+        return Vec::new();
     }
+    let apx_read_words: unsafe extern "C" fn(u64, *mut u64, *mut u64, *mut i32) =
+        unsafe { std::mem::transmute(sym) };
     let mut out = vec![0u64; words];
     let mut done = 0usize;
     while done < words {
