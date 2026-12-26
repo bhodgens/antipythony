@@ -33635,6 +33635,29 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #600 R71 - THE NDARRAY INSTANCE METHOD FACE (the x.dot(x)
+        // wall): the instance token minted named-from-the-defining-type
+        // ("numpy.ndarray" on the empty()/ones() band) answers method
+        // reads with the numpy.method.<name> BuiltinFn marker (the
+        // instance parked in slice_parts[0]; the marker call face blrs
+        // numpy's own fn). Identity: the row must exist in the walked
+        // FOREIGN image registry (find_method_foreign_module_first — the
+        // R47 no-answer-without-the-image rule). Gate: APX_CE_R71_ARRMETHODS.
+        if o.name == "numpy.ndarray"
+            && std::env::var_os("APX_CE_R71_ARRMETHODS").is_some()
+            && !matches!(name, "__class__" | "__dict__" | "__name__" | "__doc__")
+            && ap_ce::api::find_method_foreign_module_first(name).is_some()
+        {
+            if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                eprintln!("[r71] INSTANCE-ATTR name={name}");
+            }
+            let marker = PyObject::with_self(
+                ap_obj::ObjKind::BuiltinFn,
+                format!("numpy.method.{name}"),
+                obj.clone(),
+            );
+            return Some(Value::Obj(marker));
+        }
         // gh #600 R70 - THE CONTEXTVAR TOKEN METHOD FACE: the C-side
         // _PyContextVar_New token (exports_numpy.rs, name
         // `_contextvar:<name>:<n>`) must answer set/get/reset from PYTHON

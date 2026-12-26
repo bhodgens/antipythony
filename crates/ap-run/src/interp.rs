@@ -10211,6 +10211,82 @@ fn call_value_inner_impl(
                             )),
                         };
                     }
+                    // T5-R71 — THE NDARRAY METHOD-SURFACE MARKER CALL FACE.
+                    // The class_attr_get image face answered `x.dot` (x an
+                    // ndarray token) with a BuiltinFn marker named
+                    // `numpy.method.<name>`; the call lands here. The row's
+                    // fn pointer comes from the walked IMAGE table (find_
+                    // method_foreign_for_block, base_block-keyed — identity
+                    // recorded at marker mint in slice_parts[0] =
+                    // [defining_type_block, instance Value]). SAFETY: the
+                    // pointer is numpy's own PyMethodDef entry (a registered
+                    // foreign row — the R46 Descriptor-kind lesson keeps
+                    // this a BuiltinFn marker, and the call uses the exact
+                    // CPython ABI the flags describe: the self handle
+                    // FIRST). Gate: the whole face is under
+                    // APX_CE_R71_ARRMETHODS (the walk arm's gate — no row
+                    // exists without the walk).
+                    if let Some(mname) = o.name.strip_prefix("numpy.method.") {
+                        let (block, self_v) = {
+                            let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                            (
+                                parts.first().and_then(|v| match v {
+                                    Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                                    _ => None,
+                                }),
+                                parts.get(1).cloned(),
+                            )
+                        };
+                        let block = match block {
+                            Some(b) if b > 0x1000 => b,
+                            _ => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!("'{}' marker carries no defining type", mname),
+                                ))
+                            }
+                        };
+                        let (flags, f) =
+                            match ap_ce::api::find_method_foreign_for_block(block, mname) {
+                                Some(r) => r,
+                                None => {
+                                    return Err(raise(
+                                        "TypeError",
+                                        format!("'{}' has no image row on this type", mname),
+                                    ))
+                                }
+                            };
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!(
+                                "[r71] METHOD-CALL name={} block={:#x} flags={:#x} self={:?}",
+                                mname, block, flags, self_v
+                            );
+                        }
+                        // SAFETY: f is a registered foreign image fn whose
+                        // def flags carry METH_*. The self handle comes from
+                        // the parked INSTANCE (from_value — the same bridge
+                        // every module_fn call uses); an unparked marker
+                        // (the class-token fetch shape) binds args[0] as
+                        // self instead (unbound-method semantics).
+                        let self_ptr: ap_ce::ffi_types::PyObjPtr = match &self_v {
+                            Some(v) => ap_ce::state::from_value(v) as ap_ce::ffi_types::PyObjPtr,
+                            None => ap_ce::state::from_value(args.first().unwrap_or(&Value::None))
+                                as ap_ce::ffi_types::PyObjPtr,
+                        };
+                        let call_args: Vec<Value> = if self_v.is_some() {
+                            args.to_vec()
+                        } else {
+                            args[1..].to_vec()
+                        };
+                        let ret =
+                            crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, &call_args);
+                        return match ret {
+                            Some(r) => r,
+                            None => {
+                                Err(raise("TypeError", format!("{}() returned no value", mname)))
+                            }
+                        };
+                    }
                     // T5-R50 — THE SLOT-WRAPPER MARKER CALL FACE. The
                     // class_attr_get face answered `numpy.dtype.__ge__` with
                     // a BuiltinFn marker named `numpy.slotwrapper.<name>`;
@@ -15112,6 +15188,69 @@ fn call_value_inner_impl(
                     // "starmap". The fn1 marker's dotted dispatch still
                     // serves calls; the type() face comes from the
                     // name-routed arms.
+                    // T5-R71 — THE MODULE-ROW BOUND-METHOD FACE. When the
+                    // fetch answered a MODULE-row marker ("numpy.dot" —
+                    // the ns face) and args[0] IS the ndarray instance
+                    // token, this is the x.dot(x) bound-method shape:
+                    // CPython bound the receiver; the C fn takes
+                    // (self, args). Route through the foreign-row bridge
+                    // with self=args[0] (identity: the instance's parked
+                    // defining block carries the walked rows; no row ->
+                    // fall through to the plain module call). Gate: R71.
+                    if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some()
+                        && o.name.starts_with("numpy.")
+                    {
+                        let mname = o.name["numpy.".len()..].to_string();
+                        let is_arr_recv = matches!(
+                            args.first(),
+                            Some(Value::Obj(io))
+                                if (io.kind == ap_obj::ObjKind::UserClass
+                                    || io.kind == ap_obj::ObjKind::UserInstance)
+                                    && io.name == "numpy.ndarray"
+                        );
+                        if is_arr_recv {
+                            if let Some(Value::Obj(io)) = args.first() {
+                                let defb = io
+                                    .slice_parts
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .first()
+                                    .and_then(|v| match v {
+                                        Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                                        _ => None,
+                                    });
+                                if let Some(b) = defb {
+                                    if b > 0x1000 {
+                                        if let Some((flags, f)) =
+                                            ap_ce::api::find_method_foreign_for_block(b, &mname)
+                                        {
+                                            if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                                                eprintln!(
+                                                    "[r71] MODULEROW-BOUND name={mname} block={b:#x} flags={flags:#x}"
+                                                );
+                                            }
+                                            let self_ptr =
+                                                ap_ce::state::from_value(args.first().unwrap())
+                                                    as ap_ce::ffi_types::PyObjPtr;
+                                            let ret = crate::ce_bridge::call_foreign_tpmethod(
+                                                f,
+                                                flags,
+                                                self_ptr,
+                                                &args[1..],
+                                            );
+                                            return match ret {
+                                                Some(r) => r,
+                                                None => Err(raise(
+                                                    "TypeError",
+                                                    format!("{}() unsupported ABI", mname),
+                                                )),
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     builtins::call_builtin(interp, &o.name, args, kwargs)
                 }
                 // Class-1 (gh #327): a BuiltinFn-kind object carrying an
@@ -26034,6 +26173,48 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         {
             if let Some((module, _bare)) = o.name.rsplit_once('.') {
                 if ap_ce::api::find_method(module, name).is_some() {
+                    // T5-R71 — THE BOUND ndarray-SURFACE MARKER. When this
+                    // token IS the ndarray crossing (R71 mint: defining
+                    // block parked in slice_parts[0], gate on), the row is
+                    // the walked tp_methods IMAGE row — answer the
+                    // numpy.method.<name> marker with [defining_block,
+                    // receiver] parked (the marker call face blrs numpy's
+                    // own fn with the receiver as self — the bound-method
+                    // contract). The pre-R71 face answered the UNBOUND
+                    // module-dotted marker (x.dot resolved numpy.dot, the
+                    // call lost the receiver).
+                    if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some()
+                        && o.name == "numpy.ndarray"
+                    {
+                        let defb = o
+                            .slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .first()
+                            .and_then(|v| match v {
+                                Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                                _ => None,
+                            });
+                        if let Some(b) = defb {
+                            if b > 0x1000 {
+                                let marker = ap_obj::PyObject::new(
+                                    ap_obj::ObjKind::BuiltinFn,
+                                    format!("numpy.method.{name}"),
+                                );
+                                {
+                                    let mut parts = marker
+                                        .slice_parts
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    parts.push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(
+                                        b as i64,
+                                    )));
+                                    parts.push(Value::Obj(o.clone()));
+                                }
+                                return Ok(Some(Value::Obj(marker)));
+                            }
+                        }
+                    }
                     let marker = ap_obj::PyObject::new(
                         ap_obj::ObjKind::BuiltinFn,
                         format!("{}.{}", module, name),
@@ -26354,6 +26535,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             if let Some(v) = crate::builtins_modules::native_attr(obj, name) {
                 return Ok(Some(v));
             }
+        }
+        // T5-R71 — THE NDARRAY INSTANCE __class__ FACE. The instance
+        // token mints named from the DEFINING type's tp_name
+        // ("numpy.ndarray" on the empty()/ones() band); its __class__
+        // must answer the interned Type with THAT name (CPython:
+        // type(x) is numpy.ndarray) — the Object.__class__ generic
+        // route would mint an interned Type named from the TOKEN,
+        // which carried the tp_name placeholder "heaptype" pre-R71
+        // and poisoned every subsequent attr read (the AttrError
+        // naming 'heaptype').
+        if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some()
+            && matches!(obj, Value::Obj(o) if o.name == "numpy.ndarray")
+            && name == "__class__"
+        {
+            let t = crate::builtins::interned_type(interp, "numpy.ndarray");
+            return Ok(Some(t));
         }
         let tname = match obj {
             Value::Frozen(_) => "frozenset",

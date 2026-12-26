@@ -1291,6 +1291,9 @@ pub unsafe fn register_foreign_tp_methods_pub(base: usize, tp_methods: usize) {
                     // find_method-addressable for the attr face.
                     foreign: true,
                     self_word: 0,
+                    // T5-R71: the DEFINING type block — the identity
+                    // key the ndarray method-surface face reads.
+                    base_block: base,
                 });
         }
         i += 1;

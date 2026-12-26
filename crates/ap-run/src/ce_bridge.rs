@@ -2778,6 +2778,85 @@ fn args_to_handle(args: &[Value]) -> CeHandle {
     t
 }
 
+/// T5-R71 — THE FOREIGN tp_methods ROW CALL BRIDGE. `f` is a PyMethodDef
+/// entry's ml_meth from numpy's OWN image (registered block-keyed by the
+/// walk face); `flags` is ml_flags. The CPython ABI forms used by ndarray's
+/// method table: METH_VARARGS (+KEYWORDS) and METH_NOARGS / METH_O.
+/// SAFETY: the caller verified the row is a registered FOREIGN image fn
+/// (never blr'd with a synthetic self); self is the ndarray instance block.
+pub(crate) fn call_foreign_tpmethod(
+    f: ap_ce::ffi_types::PyCFunctionRaw,
+    flags: i32,
+    self_ptr: PyObjPtr,
+    args: &[Value],
+) -> Option<Result<Value, Flow>> {
+    unsafe {
+        if flags & 0x1 != 0 {
+            // METH_VARARGS (+KEYWORDS: kw always NULL — ndarray rows
+            // accept positional; a kw-bearing call errs CPython-exact
+            // downstream instead of manufacturing a dict).
+            let args_h = args_to_handle(args);
+            let func: ap_ce::ffi_types::PyCFunctionRaw = f;
+            let r = func(self_ptr, args_h as PyObjPtr);
+            return Some(value_of_pub(r));
+        }
+        if flags & 0x4 != 0 {
+            // METH_NOARGS: CPython passes the args tuple too (always NULL
+            // for a plain noargs def; ndarray's noargs rows ignore it).
+            let func: ap_ce::ffi_types::PyCFunctionRaw = f;
+            let r = func(self_ptr, std::ptr::null_mut());
+            return Some(value_of_pub(r));
+        }
+        if flags & 0x8 != 0 {
+            // METH_O: exactly one arg (the single object, no tuple).
+            let arg_v = args.first().cloned().unwrap_or(Value::None);
+            let arg_h = from_value(&arg_v);
+            let func: ap_ce::ffi_types::PyCFunctionRaw = f;
+            let r = func(self_ptr, arg_h as PyObjPtr);
+            return Some(value_of_pub(r));
+        }
+        if flags & 0x80 != 0 {
+            // METH_FASTCALL: (self, args**, n[, kwargs]).
+            let vec: Vec<CeHandle> = args.iter().map(from_value).collect();
+            let fast: ap_ce::ffi_types::FastcallRaw = std::mem::transmute::<
+                ap_ce::ffi_types::PyCFunctionRaw,
+                ap_ce::ffi_types::FastcallRaw,
+            >(f);
+            let r = fast(
+                self_ptr,
+                vec.as_ptr() as *const PyObjPtr,
+                vec.len() as isize,
+                std::ptr::null_mut(),
+            );
+            return Some(value_of_pub(r));
+        }
+    }
+    None
+}
+
+/// Convert a C return handle to the Python Value result (NULL -> the
+/// Python-visible error the C function already raised — surfaced as a
+/// generic RuntimeError-shaped failure, the same posture module_fn uses
+/// for foreign rows that answered NULL).
+fn value_of_pub(h: PyObjPtr) -> Result<Value, Flow> {
+    if h.is_null() {
+        // The C fn set a Python exception (the CPython contract for a NULL
+        // return). Surface OUR bridge's captured raise first (the
+        // instance-raise channel module_fn uses), then the generic shape.
+        if let Some(flow) = take_instance_raise() {
+            return Err(flow);
+        }
+        return Err(raise(
+            "RuntimeError",
+            "foreign ndarray method returned NULL (the C error is not translated)",
+        ));
+    }
+    match ap_ce::value_conv::to_value(h as CeHandle) {
+        Some(v) => Ok(v),
+        None => Ok(Value::None),
+    }
+}
+
 /// `SystemError: <label> returned a result with an exception set`, with the
 /// C function's own error chained as `__cause__` — CPython's
 /// `_Py_CheckFunctionResult` shape.
@@ -3131,6 +3210,16 @@ fn fastcall_abi(flags: i32) -> FastcallAbi {
 
 /// Route 2: dotted `mod.name` for registered module functions.
 pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Result<Value, Flow>> {
+    // T5-R71 diag: who routes numpy.dot through the module bridge?
+    if std::env::var_os("APX_CE_R71_TRACE").is_some() && module == "numpy" && fname == "dot" {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt
+            .lines()
+            .filter(|l| l.contains("ap_run::") || l.contains("ap_ce::"))
+            .take(10)
+            .collect();
+        eprintln!("[r71] BRIDGE-DOT bt:{}", frames.join(" | "));
+    }
     // T5-R48 — THE ADD_DOCSTRING JUNK-tp_dict FACE (the .ips SIGBUS
     // family this round: antipythony-2026-12-16-201514 + the first
     // repair's own KERN_PROTECTION crash at 202648): numpy's

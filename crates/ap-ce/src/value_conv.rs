@@ -166,6 +166,47 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 }
             }
         }
+        // T5-R71 (the ndarray method-surface face, the x.dot(x) wall):
+        // the PyArray_Type block is a numpy STATIC type whose
+        // tp_methods table (@+0xe8) carries the ndarray method rows
+        // (dot/shape/reshape/...). The R42 walk registered rows from
+        // OTHER PyTypeObject blocks before this crossing; if the
+        // ndarray block itself has no registered rows yet (a DIFFERENT
+        // block class), walk + park its tp_methods into the R42
+        // registry keyed on THE RETURN'S ob_type block (instances of
+        // the same type share the type's method surface). Gate: the
+        // R71 face env (default-OFF posture preserved). Every row
+        // read is probe-before-deref (the return's ob_type passed
+        // apx_foreign_type_probe; table reads are bounded NULL-name
+        // walks, the CPython ABI sentinel); BuiltinFn-kind markers
+        // only (the R46 Descriptor-kind SIGBUS lesson).
+        if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+            let ob_type =
+                unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const u64) } as usize;
+            if ob_type >= 0x1000
+                && !crate::state::is_minted(ob_type as crate::state::CeHandle)
+                && crate::exports_pyfunc::apx_foreign_type_probe(ob_type as crate::state::CeHandle)
+            {
+                let already = crate::api::foreign_tp_method_row_count_for_block(ob_type);
+                if already == 0 {
+                    let tpm = unsafe { std::ptr::read_unaligned((ob_type + 0xe8) as *const u64) }
+                        as usize;
+                    if tpm >= 0x1000 {
+                        // SAFETY: ob_type is probed-mapped foreign image
+                        // memory; the walk is bounded + NULL-name sentinel.
+                        unsafe {
+                            crate::exports_t5r4::register_foreign_tp_methods_pub(ob_type, tpm)
+                        };
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!(
+                                "[r71] ARRMETHODS walk type={:#x} tpm={:#x} empty_ret={:#x}",
+                                ob_type, tpm, h as usize
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // t5-scalar R43 — THE DESCR-INSTANCE IDENTITY TOKEN (the _dtype.py
         // `__str__` wall): an exec-band descr singleton (unminted block
         // whose ob_type IS a recorded dtypemeta class block — the trace:
@@ -315,6 +356,61 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         if std::env::var_os("APX_CE_R46_TRACE").is_some() {
             eprintln!("[r46] instance-token mint {} {:#x}", tok_name, h as usize);
         }
+        // T5-R71 — THE NDARRAY INSTANCE-TOKEN MINT (the x.dot(x) wall,
+        // gh #600 R71): when this heaptype-instance mint's DEFINING type
+        // block (recorded at mint time) carries walked tp_methods rows
+        // (numpy's ndarray method surface), answer a UserInstance token
+        // (attrs-able, CPython-instance shape — not the display Opaque)
+        // with the defining block parked in slice_parts[0]; the
+        // attr_get_opt instance face answers `numpy.method.<name>`
+        // markers from the walked rows. Identity: block-keyed rows, the
+        // parked block address — no name-table synthesis.
+        if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+            if let Some(defb) = crate::state::arrinstance_defining_block_of(h as usize) {
+                if defb > 0x1000 {
+                    // EAGER WALK: ensure the defining block's tp_methods rows
+                    // are registered (the walk-once-per-block gate lives in
+                    // the count check + register_foreign_tp_methods_pub's
+                    // mod_key guard). The ndarray token only mints when the
+                    // walk produced rows.
+                    if crate::api::foreign_tp_method_row_count_for_block(defb) == 0 {
+                        // SAFETY: defb is the mint's ob_type word (a live
+                        // numpy static type block — the mint read it as the
+                        // CPython contract); probe-before-deref before any
+                        // table walk.
+                        if crate::exports_pyfunc::apx_foreign_type_probe(
+                            defb as crate::state::CeHandle,
+                        ) {
+                            let tpm =
+                                unsafe { std::ptr::read_unaligned((defb + 0xe8) as *const u64) }
+                                    as usize;
+                            if tpm >= 0x1000 {
+                                unsafe {
+                                    crate::exports_t5r4::register_foreign_tp_methods_pub(defb, tpm)
+                                };
+                                if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                                    eprintln!("[r71] EAGER-WALK defining={defb:#x} tpm={tpm:#x}");
+                                }
+                            }
+                        }
+                    }
+                    if crate::api::foreign_tp_method_row_count_for_block(defb) > 0 {
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!(
+                                "[r71] INSTANCE-TOKEN mint block={:#x} defining={defb:#x} name={tok_name}",
+                                h as usize
+                            );
+                        }
+                        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, tok_name);
+                        io.slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(defb as i64)));
+                        return Some(Value::Obj(io));
+                    }
+                }
+            }
+        }
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,
             format!("<apx.instance of {} at {:#x}>", tok_name, h as usize),
@@ -393,6 +489,54 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // dict so PyObject_SetAttrString on them succeeds (pybind internals
     // step 2 sets __module__ on the type).
     if crate::state::is_heaptype_block(h) {
+        // T5-R71 — THE NDARRAY METHOD-SURFACE FACE (the x.dot(x) wall,
+        // gh #600 R71): the R69 descr band answers `empty(2, float32)`
+        // through numpy's OWN PyArray_NewFromDescr_int, which allocates the
+        // array via PyType_Type.tp_alloc/tp_new — OUR heaptype mint faces
+        // (exports_typelayout.rs, the [t5ht] trace) — so the RETURN crosses
+        // back as a minted HEAPTYPE BLOCK whose ob_type word IS numpy's
+        // static PyArray_Type block. CPython: the instance carries the
+        // TYPE's method surface (dot/shape/reshape/matmul/... read through
+        // _PyObject_LookupSpecial on ob_type). The pre-fix face answered a
+        // plain UserClass named `heaptype` (tp_name unreadable on the
+        // zeroed mint) with NO method surface -> the __init__.py:822
+        // AttributeError. Face (env-gated APX_CE_R71_ARRMETHODS, default
+        // OFF): identify the ndarray-instance posture by the ob_type WORD
+        // (probe-before-deref), walk the REAL image tp_methods table
+        // (+0xe8, the R42 pattern) once per defining block, register the
+        // rows block-keyed (base_block), and mint the class Value named
+        // from the CALLER type's tp_name (numpy.ndarray) — the method rows
+        // then answer through the identity-keyed class-attr face.
+        if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+            // SAFETY: h passed is_heaptype_block (a mapped, live block).
+            let ob_type =
+                unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const u64) } as usize;
+            if ob_type >= 0x1000
+                && !crate::state::is_minted(ob_type as crate::state::CeHandle)
+                && crate::exports_pyfunc::apx_foreign_type_probe(ob_type as crate::state::CeHandle)
+            {
+                // Walk once per DEFINING block (rows are block-keyed; the
+                // count is the dedupe gate — rows from other blocks sharing
+                // the module prefix never suppress this walk).
+                if crate::api::foreign_tp_method_row_count_for_block(ob_type) == 0 {
+                    let tpm = unsafe { std::ptr::read_unaligned((ob_type + 0xe8) as *const u64) }
+                        as usize;
+                    if tpm >= 0x1000 {
+                        // SAFETY: ob_type is probed-mapped foreign image
+                        // memory; the walk is bounded + NULL-name sentinel.
+                        unsafe {
+                            crate::exports_t5r4::register_foreign_tp_methods_pub(ob_type, tpm)
+                        };
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!(
+                                "[r71] ARRMETHODS walk type={:#x} tpm={:#x} inst={:#x}",
+                                ob_type, tpm, h as usize
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // T5 HEAPTYPE (gh #82): the FromSpec heaptype BLOCK face. Two
         // populations share the heaptype-block registry:
         //   1. FromSpec-minted blocks (spec-keyed) — restore the spec's REAL
@@ -466,11 +610,146 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         {
             return Some(v);
         }
+        // T5-R71 — THE DEFINING-TYPE NAME BRIDGE (the x.dot(x) wall's
+        // class-naming half). The tp_new/tp_alloc mints write the CALLER's
+        // type block at +0x8 (ob_type — CPython GenericAlloc contract);
+        // on the empty()/ones() band that block is numpy's REAL
+        // PyArray_Type whose tp_name IS readable ("numpy.ndarray" — the
+        // [t5ht] caller_type_name trace reads it verbatim). Name the
+        // CLASS VALUE from the DEFINING type, not the mint's placeholder
+        // static ("apx.heaptype") — the class token then answers
+        // __name__/type(x) CPython-exact and the method-surface faces
+        // key on the SAME block identity. Walk + register the defining
+        // block's tp_methods rows once (probe-before-deref; BuiltinFn
+        // markers only). Gate: APX_CE_R71_ARRMETHODS (default-OFF).
+        if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+            // SAFETY: h passed is_heaptype_block (a mapped, live block).
+            let ob_type_w =
+                unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const u64) } as usize;
+            if ob_type_w > 0x1000
+                && !crate::state::is_minted(ob_type_w as crate::state::CeHandle)
+                && crate::exports_pyfunc::apx_foreign_type_probe(
+                    ob_type_w as crate::state::CeHandle,
+                )
+            {
+                // The defining type's tp_name (the readable static) is the
+                // class name CPython reports for instances of it.
+                if let Some(defname) =
+                    crate::exports_pyfunc::foreign_type_name(ob_type_w as crate::state::CeHandle)
+                {
+                    // Walk once per DEFINING block.
+                    if crate::api::foreign_tp_method_row_count_for_block(ob_type_w) == 0 {
+                        let tpm =
+                            unsafe { std::ptr::read_unaligned((ob_type_w + 0xe8) as *const u64) }
+                                as usize;
+                        if tpm >= 0x1000 {
+                            // SAFETY: ob_type_w is probed-mapped foreign
+                            // image memory; the walk is bounded + NULL-name
+                            // sentinel (the CPython ABI).
+                            unsafe {
+                                crate::exports_t5r4::register_foreign_tp_methods_pub(ob_type_w, tpm)
+                            };
+                            if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                                eprintln!(
+                                    "[r71] ARRMETHODS walk type={:#x} tpm={:#x} inst={:#x}",
+                                    ob_type_w, tpm, h as usize
+                                );
+                            }
+                        }
+                    }
+                    if crate::api::foreign_tp_method_row_count_for_block(ob_type_w) > 0 {
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!(
+                                "[r71] HEAPTYPE-CLASS mint={:#x} defining={ob_type_w:#x} name={defname}",
+                                h as usize
+                            );
+                        }
+                        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, defname.clone());
+                        // Park [defining_block, mint_block] in slice_parts:
+                        // the attr-face's method marker and the from_value
+                        // round-trip both need the exact identities (the
+                        // defining block keys the walked rows; the MINT
+                        // block is the instance allocation the C fn must
+                        // receive as self — multiple ndarrays share one
+                        // defining block, so the reverse scan cannot pick).
+                        io.slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(
+                                ob_type_w as i64,
+                            )));
+                        io.slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(h as i64)));
+                        if let Some(bare) = defname.rsplit_once('.').map(|(_, b)| b.to_string()) {
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                ap_obj::value::interned_key("__name__"),
+                                Value::Str(ap_obj::value::PyString::new(bare.clone())),
+                            );
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                ap_obj::value::interned_key("__qualname__"),
+                                Value::Str(ap_obj::value::PyString::new(bare)),
+                            );
+                        }
+                        let v = Value::Obj(io);
+                        crate::state::block_class_values()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(h as usize, v.clone());
+                        return Some(v);
+                    }
+                }
+            }
+        }
         let name =
             crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "heaptype".to_string());
+        // T5-R71 — THE NDARRAY METHOD-SURFACE CLASS-ATTR FACE (the
+        // x.dot(x) wall, gh #600 R71): the PyArray_Type block is a
+        // numpy STATIC type whose tp_methods table (@+0xe8) carries
+        // the ndarray method rows (dot/shape/reshape/...). When a
+        // class Value backed by THIS block (the heaptype mint's
+        // ob_type word recorded at mint time) misses a normal attr,
+        // consult the walked IMAGE rows and answer a BuiltinFn-kind
+        // marker `numpy.method.<name>` (the R53 scalarmethod
+        // shape); the marker call face (interp.rs numpy.method.*
+        // arm) blrs numpy's own fn with the instance handle.
+        // Identity: the block->row mapping is address-keyed (the
+        // R47 identity rule — no name-table answer without the
+        // image); the marker parks [ob_type_block, instance
+        // handle] in slice_parts so the call face never guesses
+        // the receiver. Gate: APX_CE_R71_ARRMETHODS (default-OFF
+        // posture preserved; no row exists without the walk).
+        if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+            // SAFETY: h passed is_heaptype_block (a mapped, live block).
+            let ob_type_w =
+                unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const u64) } as usize;
+            if ob_type_w > 0x1000 {
+                let hit = crate::api::find_method_foreign_for_block(ob_type_w, &name);
+                if hit.is_some() {
+                    if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                        eprintln!(
+                            "[r71] METHOD-FETCH class={} name={} block={:#x}",
+                            name, name, ob_type_w
+                        );
+                    }
+                    let marker = ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("numpy.method.{name}"),
+                    );
+                    {
+                        let mut parts =
+                            marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                        parts.push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(
+                            ob_type_w as i64,
+                        )));
+                        parts.push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(h as i64)));
+                    }
+                    return Some(Value::Obj(marker));
+                }
+            }
+        }
         let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name.clone());
-        // Seed the identity surface the FromSpec face guarantees (the
-        // pybind signature walk reads __module__/__qualname__ uncaught).
         if let Some(full) = crate::exports_pyfunc::foreign_type_name(h) {
             if let Some(bare) = full.rsplit_once('.').map(|(_, b)| b.to_string()) {
                 let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(

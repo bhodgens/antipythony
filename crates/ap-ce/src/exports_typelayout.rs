@@ -684,6 +684,23 @@ unsafe extern "C" fn pytype_type_tp_new(
     // setattr-able class-ish Value, NOT synthesize a foreign repr.
     crate::state::note_minted_tag(raw as usize, "typelayout_1");
     crate::state::note_heaptype_block(raw as usize);
+    // T5-R71 — THE DEFINING-TYPE PARK (the ndarray method-surface face's
+    // identity anchor). The mint's ob_type word IS the caller's type block
+    // (numpy's PyArray_Type on the empty()/ones() band — CPython
+    // GenericAlloc's ob_type contract). Record (mint_block -> ob_type
+    // block) so the to_value instance mint can park the identity in the
+    // Python-side token and the method-surface faces can resolve rows
+    // block-keyed. Pure table note, no deref beyond the words this face
+    // just wrote.
+    if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+            eprintln!(
+                "[r71] tp_new PARK mint={:#x} caller_type={caller_type:#x}",
+                raw as usize
+            );
+        }
+        crate::state::note_arrinstance_defining_block(raw as usize, caller_type);
+    }
     raw as crate::ffi_types::PyObjPtr
 }
 
@@ -716,6 +733,18 @@ pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
     // NEVER a CeObject.
     crate::state::note_heaptype_instance(raw as usize);
     crate::state::note_minted_tag(raw as usize, "typelayout_2");
+    // T5-R71 — THE DEFINING-TYPE PARK (tp_alloc arm). The tp_alloc slot is
+    // invoked as type->tp_alloc(type, n) with the TYPE in the first slot of
+    // the block's ob_type word (the mint wrote caller_type at +0x8 only on
+    // the tp_new face); record the caller type when it is NOT the
+    // PyType_Type cell itself (a real instance allocation names its class).
+    if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+        let ob_type_w = std::ptr::read_unaligned((raw as usize + 0x8) as *const usize);
+        let ptt = cell_address_pub("PyType_Type");
+        if ob_type_w > 0x1000 && ob_type_w != ptt {
+            crate::state::note_arrinstance_defining_block(raw as usize, ob_type_w);
+        }
+    }
     raw
 }
 

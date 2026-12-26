@@ -4985,6 +4985,63 @@ pub fn attr_get_opt(
 ) -> Result<Option<Value>, Flow> {
     match obj {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            // T5-R71 — THE NDARRAY INSTANCE METHOD-SURFACE FACE (the
+            // x.dot(x) wall, gh #600 R71). The ndarray returned by
+            // empty()/ones() crosses as a UserInstance whose CLASS token
+            // is the heaptype mint named `heaptype` (the ob_type word is
+            // numpy's real PyArray_Type block, recorded at mint). A plain
+            // method read (x.dot) must answer numpy's own tp_methods row
+            // — BuiltinFn-kind marker `numpy.method.<name>` with the
+            // defining block + the INSTANCE parked in slice_parts (the
+            // call face blrs numpy's own fn with the instance handle).
+            // Identity: address-keyed (find_method_foreign_for_block on
+            // the instance's class mint block) — the R47 no-answer-
+            // without-the-image rule. Gate: APX_CE_R71_ARRMETHODS (the
+            // walk arm's gate; no row exists without the walk).
+            if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
+                let is_arr_inst = o.name == "numpy.ndarray"
+                    && !matches!(name, "__class__" | "__dict__" | "__name__" | "__doc__");
+                if is_arr_inst {
+                    // The instance's class mint block: parked in slice_parts[0]
+                    // at mint time (the R71 mint face), typed Int.
+                    let block_addr = o
+                        .slice_parts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .first()
+                        .and_then(|v| match v {
+                            Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                            _ => None,
+                        });
+                    if let Some(ba) = block_addr {
+                        if ba > 0x1000
+                            && ap_ce::api::find_method_foreign_for_block(ba, name).is_some()
+                        {
+                            if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                                eprintln!(
+                                    "[r71] INSTANCE-METHOD-FETCH name={} block={ba:#x}",
+                                    name
+                                );
+                            }
+                            let marker = ap_obj::PyObject::new(
+                                ap_obj::ObjKind::BuiltinFn,
+                                format!("numpy.method.{name}"),
+                            );
+                            {
+                                let mut parts =
+                                    marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                                parts.push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(
+                                    ba as i64,
+                                )));
+                                // The INSTANCE itself (not a handle int) —
+                                // the call face's self conversion.
+                                parts.push(obj.clone());
+                            }
+                            return Ok(Some(Value::Obj(marker)));
+                        }
+                    }
+                }
+            }
             let t = match o
                 .type_ref
                 .read()
@@ -5014,6 +5071,77 @@ pub fn attr_get_opt(
             instance_attr(interp, obj, o, &t, name).map(Some)
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            // T5-R71 — THE HEAPTYPE-CLASS METHOD-SURFACE FACE (the
+            // x.dot(x) wall's actual fetch shape, gh #600 R71). The
+            // ndarray instance crosses to Python as a CLASS-LESS token
+            // whose type_of answers the interned TYPE object named
+            // `heaptype` (the mint's tp_name placeholder); every method
+            // read (x.dot/x.shape/...) lands on THIS object and the
+            // default Type arm AttributeErrors. When the R71 gate is on,
+            // the receiver IS the heaptype token, the fetch is NOT an
+            // identity/special name, and the name carries a registered
+            // FOREIGN image row (the walked ndarray surface), answer
+            // numpy.method.<name> (the instance rides args[0] at call
+            // time — the unbound shape). Identity: row-existence in the
+            // walked registry (the R47 no-answer-without-image rule).
+            if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some()
+                && (o.name == "heaptype" || o.name == "numpy.ndarray")
+                && !matches!(
+                    name,
+                    "__class__" | "__dict__" | "__name__" | "__doc__" | "__init__" | "__new__"
+                )
+            {
+                // The defining block: parked in slice_parts[0] at the mint
+                // (the R71 name-bridge mint); the bare heaptype token (no
+                // park) falls back to the walked registry module row.
+                let block_addr = o
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                        _ => None,
+                    });
+                let hit = block_addr
+                    .filter(|&b| b > 0x1000)
+                    .and_then(|b| ap_ce::api::find_method_foreign_for_block(b, name))
+                    .or_else(|| {
+                        // The bare `heaptype`-named token: the row identity
+                        // is module-scoped (the walk keyed numpy.ndarray's
+                        // rows under module "numpy") — the R47 rule holds
+                        // because the rows only exist after the walk.
+                        if o.name == "heaptype" {
+                            ap_ce::api::find_method_foreign_module_first(name)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((flags, _f)) = hit {
+                    if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                        eprintln!(
+                            "[r71] CLASS-FETCH name={name} block={:?} flags={flags:#x}",
+                            block_addr
+                        );
+                    }
+                    let marker = ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("numpy.method.{name}"),
+                    );
+                    {
+                        let mut parts =
+                            marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(b) = block_addr {
+                            parts.push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(b as i64)));
+                        }
+                        // The INSTANCE rides as self: this UserClass token IS
+                        // the ndarray crossing (the class-value-shaped
+                        // instance mint) — bound-method semantics.
+                        parts.push(Value::Obj(o.clone()));
+                    }
+                    return Ok(Some(Value::Obj(marker)));
+                }
+            }
             // T5-R54 — THE NUMERICTYPES SCALAR-METHOD FACE, CLASS_REF-AGNOSTIC.
             // The R53 arm sat in the None-class_ref early-return branch, but
             // the scalar tokens carry a POPULATED class_ref by fetch time (the

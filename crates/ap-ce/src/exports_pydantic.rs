@@ -2867,6 +2867,7 @@ pub unsafe extern "C" fn PyCMethod_New(
             f: meth.expect("registry row guarded by meth.is_some()"),
             foreign: true,
             self_word: self_ as usize,
+            base_block: 0,
         });
         reg.len().saturating_sub(1)
     };

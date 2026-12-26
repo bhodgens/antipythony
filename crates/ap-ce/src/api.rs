@@ -36,6 +36,11 @@ pub struct MethodRecord {
     /// self (the CPython PyCFunctionObject contract: f is called with the
     /// object's OWN m_self — never a fabricated one).
     pub self_word: usize,
+    /// T5-R71: the DEFINING TYPE BLOCK address for foreign tp_methods
+    /// rows (the identity key the ndarray method-surface face reads —
+    /// `module` alone is ambiguous: every numpy type's rows carry the
+    /// same prefix). 0 = not block-keyed (own rows / pre-R71 shapes).
+    pub base_block: usize,
 }
 
 impl MethodRecord {
@@ -48,6 +53,7 @@ impl MethodRecord {
             f,
             foreign: false,
             self_word: 0,
+            base_block: 0,
         }
     }
 }
@@ -306,6 +312,41 @@ pub unsafe fn module_add_function(module: CeHandle, name: &str, flags: i32, f: P
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(MethodRecord::own(mod_name, name.to_string(), flags, f));
+}
+
+/// Lookup restricted to FOREIGN-image rows (the tp_methods walk's
+/// `foreign: true` registrations), scoped to a TYPE BLOCK ADDRESS.
+/// T5-R71: the ndarray method-surface face keys rows on the type block
+/// (the instance's ob_type) rather than the module prefix — multiple
+/// numpy types register `module=numpy` rows and the dotted prefix lookup
+/// would answer the FIRST matching row of any type.
+pub fn find_method_foreign_for_block(block: usize, name: &str) -> Option<(i32, PyCFunctionRaw)> {
+    let tab = method_registry().lock().unwrap_or_else(|p| p.into_inner());
+    tab.iter()
+        .find(|m| m.foreign && m.base_block == block && m.name == name)
+        .map(|m| (m.flags, m.f))
+}
+
+/// T5-R71 (the heaptype-class face): FIRST foreign row named `name`,
+/// regardless of defining block — the heaptype class token carries no
+/// block identity on the Python side, so the fetch gate answers on
+/// row existence (the walked ndarray surface). The CALL face re-resolves
+/// the row by (block, name) with the instance's parked identity.
+pub fn find_method_foreign_module_first(name: &str) -> Option<(i32, PyCFunctionRaw)> {
+    let tab = method_registry().lock().unwrap_or_else(|p| p.into_inner());
+    tab.iter()
+        .find(|m| m.foreign && m.name == name)
+        .map(|m| (m.flags, m.f))
+}
+
+/// T5-R71: how many foreign rows were registered FROM one type block
+/// (the walk dedupe gate: rows from OTHER blocks sharing the module
+/// prefix must not suppress a fresh walk).
+pub fn foreign_tp_method_row_count_for_block(block: usize) -> usize {
+    let tab = method_registry().lock().unwrap_or_else(|p| p.into_inner());
+    tab.iter()
+        .filter(|m| m.foreign && m.base_block == block)
+        .count()
 }
 
 /// Lookup: the dotted dispatch target for `mod.name` markers.

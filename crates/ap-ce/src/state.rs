@@ -771,6 +771,47 @@ pub fn is_heaptype_instance(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
+// ---------------------------------------------------------------------------
+// T5-R71 — THE NDARRAY INSTANCE IDENTITY REGISTRIES (the method-surface face)
+// ---------------------------------------------------------------------------
+
+/// T5-R71: (mint_block -> defining type block) for tp_new/alloc mints whose
+/// ob_type word is a numpy static type (the empty()/ones() band mints
+/// numpy.ndarray instances this way). Written at mint time (the R71 gate);
+/// read by the to_value instance-token mint to park the identity in the
+/// Python-side token.
+pub fn arrinstance_defining_blocks() -> &'static Mutex<std::collections::HashMap<usize, usize>> {
+    static T: OnceLock<Mutex<std::collections::HashMap<usize, usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn note_arrinstance_defining_block(mint: usize, defining: usize) {
+    arrinstance_defining_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(mint, defining);
+}
+
+pub fn arrinstance_defining_block_of(mint: usize) -> Option<usize> {
+    arrinstance_defining_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&mint)
+        .copied()
+}
+
+/// T5-R71: reverse lookup — the most recent MINT whose defining type block
+/// is `defining` (the ndarray instance token's round-trip face). ndarray
+/// band mints are few (numpy allocates per array); the scan is fine.
+pub fn arrinstance_mint_for_defining_block(defining: usize) -> Option<usize> {
+    arrinstance_defining_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(_, &d)| d == defining)
+        .map(|(&m, _)| m)
+}
+
 /// T5 ENTRIES (gh #84): identity-stable class Values for heaptype blocks
 /// minted OUTSIDE the spec table (pybind class_ types created through the
 /// PyType_Type.tp_new face — torch's TensorProtoDataType population). The
@@ -4330,6 +4371,54 @@ pub fn from_value(v: &Value) -> CeHandle {
                 .unwrap_or_else(|| PyDict::new());
             let name = o.name.clone();
             new_handle(CeKind::Module, CePayload::Module { name, ns })
+        }
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::UserClass
+                && o.name == "numpy.ndarray"
+                && std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() =>
+        {
+            // T5-R71 — THE NDARRAY INSTANCE ROUND-TRIP FACE. The ndarray
+            // instance token (minted at to_value with the defining block
+            // parked in slice_parts[0]) crossing BACK to C must hand the
+            // C side the REAL minted ndarray block (PyArray_DATA walks,
+            // the ufunc loop's stride reads — CPython: the instance IS
+            // the allocation). The faithful-opaque arm below would mint a
+            // token CeObject whose words are the RefCell state, and
+            // numpy's C loop would read garbage strides. Identity:
+            // reverse lookup (defining block, ...) -> the mint address
+            // via the R71 registry (an O(n) scan over a small map).
+            let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+            let part_addr = |i: usize| -> Option<usize> {
+                parts.get(i).and_then(|v| match v {
+                    Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                    _ => None,
+                })
+            };
+            let defb = part_addr(0);
+            let mint_part = part_addr(1);
+            drop(parts);
+            // The exact MINT address (parts[1]) wins — multiple ndarrays
+            // share one defining block, so the defining-keyed reverse scan
+            // cannot pick the receiver. The mint IS the instance allocation.
+            if let Some(m) = mint_part {
+                if m > 0x1000 && crate::state::is_minted(m as CeHandle) {
+                    if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                        eprintln!("[r71] INSTANCE-ROUNDTRIP token->{m:#x} (mint park)");
+                    }
+                    return m as CeHandle;
+                }
+            }
+            if let Some(db) = defb {
+                if db > 0x1000 {
+                    if let Some(mint) = crate::state::arrinstance_mint_for_defining_block(db) {
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!("[r71] INSTANCE-ROUNDTRIP token->{mint:#x} defining={db:#x}");
+                        }
+                        return mint as CeHandle;
+                    }
+                }
+            }
+            new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
             // T5-PYIDENT (gh #87/95 bridge): a heaptype-block class Value
