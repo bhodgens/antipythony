@@ -7598,6 +7598,91 @@ fn value_is(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// fp-ascii-fast pattern: first byte offset of `needle` in `hay` at or after
+/// `from` (memchr-gated; same offsets as the old window scan). For `needle`
+/// > 1 byte the memmem Finder is built here ONCE per call — `memmem::find`
+/// rebuilds the rare-byte ranker on every invocation, so a caller scanning
+/// occurrence-dense hay in a loop (bytes.split/replace) pays the build cost
+/// per occurrence unless it holds its own Finder (see bytes_count).
+pub(crate) fn bytes_find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from >= hay.len() {
+        return None;
+    }
+    if needle.is_empty() {
+        return Some(from);
+    }
+    if needle.len() > hay.len() - from {
+        return None;
+    }
+    if needle.len() == 1 {
+        return memchr::memchr(needle[0], &hay[from..]).map(|p| p + from);
+    }
+    memchr::memmem::Finder::new(needle)
+        .find(&hay[from..])
+        .map(|p| p + from)
+}
+
+/// fp-ascii-fast pattern: LAST byte offset of `needle` in `hay` at or before
+/// `end` (exclusive bound; memchr-gated). Returns the match START offset.
+pub(crate) fn bytes_rfind_end(hay: &[u8], needle: &[u8], end: usize) -> Option<usize> {
+    if end == 0 {
+        return None;
+    }
+    if needle.is_empty() {
+        return Some(end);
+    }
+    if needle.len() > end {
+        return None;
+    }
+    if needle.len() == 1 {
+        return memchr::memrchr(needle[0], &hay[..end]);
+    }
+    memchr::memmem::rfind(&hay[..end], needle)
+}
+
+/// fp-ascii-fast pattern: NON-OVERLAPPING occurrence count of `needle` in
+/// `hay` (memchr-gated). The Finder is built ONCE — `memmem::find` rebuilds
+/// the rare-byte ranker per call, which dominates on occurrence-dense hay.
+pub(crate) fn bytes_count(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return hay.len() + 1;
+    }
+    if needle.len() > hay.len() {
+        return 0;
+    }
+    if needle.len() == 1 {
+        return memchr::Memchr::new(needle[0], hay).count();
+    }
+    // Very short needles: memmem's per-hit iterator overhead exceeds a
+    // memchr-skip + memcmp check (the dense-hit count probe: 8.7ns/hit naive
+    // vs 16ns/hit FindIter), so hand-roll the skip loop there; longer needles
+    // take the Finder's two-way kernel, which wins decisively.
+    if needle.len() <= 2 {
+        // <=2-byte needle arm: keep the windows()-style walk — a 2-byte
+        // memcmp per index is below any SIMD finder's per-hit setup cost,
+        // and occurrence-dense hay degenerates to memcmp-at-pos-0. 3B+
+        // needles take the Finder below (first-byte memchr gate wins the
+        // sparse case by ~60x).
+        let nlen = needle.len();
+        let mut c = 0usize;
+        let mut pos = 0usize;
+        // a hay with NO candidate byte costs one pass instead of
+        // a byte walk. After that first hit the scan continues byte-at-a-time
+        // (a memchr CALL per candidate would dominate on occurrence-dense
+        // hay — every call returns Some(0) there and the overhead compounds).
+        while pos + nlen <= hay.len() {
+            if hay[pos..pos + nlen] == *needle {
+                c += 1;
+                pos += nlen;
+            } else {
+                pos += 1;
+            }
+        }
+        return c;
+    }
+    memchr::memmem::Finder::new(needle).find_iter(hay).count()
+}
+
 /// B2/F1: byte-substring inclusion for WTF-8 carriers — WTF-8 is
 /// self-synchronizing, so a raw byte-window search answers code-point
 /// containment and also handles lone surrogates (which have no `str` form).
@@ -7605,7 +7690,7 @@ fn contains_wtf8(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
-    hay.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 /// B2/F1: park the wrapped str payload on a freshly allocated str-derived
@@ -7820,7 +7905,7 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                 if sub.is_empty() {
                     return Ok(true);
                 }
-                Ok(bs.windows(sub.len()).any(|w| w == **sub))
+                Ok(memchr::memmem::find(bs, sub).is_some())
             }
             Value::Int(i) => {
                 let v = i.to_i64().unwrap_or(-1);

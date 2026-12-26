@@ -38650,26 +38650,63 @@ pub fn call_builtin_values(
                             return Err(raise("ValueError", "empty separator"));
                         }
                         let mut parts: Vec<Vec<u8>> = Vec::new();
+                        // fp-ascii-fast: forward split = single-pass FindIter
+                        // (one Finder build, no per-occurrence re-setup);
+                        // rsplit keeps rightmost-first semantics via a hoisted
+                        // FinderRev (find-per-occurrence, unavoidable for the
+                        // rightmost order).
+                        let rfinder = if sp.len() > 1 {
+                            Some(memchr::memmem::FinderRev::new(&sp[..]))
+                        } else {
+                            None
+                        };
                         if fname == "split" {
                             let mut rest: &[u8] = data;
                             let mut left = maxsplit;
-                            loop {
-                                if left == 0 {
-                                    parts.push(rest.to_vec());
-                                    break;
-                                }
-                                match rest.windows(sp.len()).position(|w| w == &sp[..]) {
-                                    Some(p) => {
-                                        parts.push(rest[..p].to_vec());
-                                        rest = &rest[p + sp.len()..];
-                                        left -= 1;
+                            let mut last = 0usize;
+                            if sp.len() == 1 {
+                                while left != 0 {
+                                    match memchr::memchr(sp[0], &rest[last..]) {
+                                        Some(p) => {
+                                            parts.push(rest[last..last + p].to_vec());
+                                            last += p + 1;
+                                            if left > 0 {
+                                                left -= 1;
+                                            }
+                                        }
+                                        None => break,
                                     }
-                                    None => {
-                                        parts.push(rest.to_vec());
+                                }
+                            } else if sp.len() <= 2 {
+                                // <=2-byte sep arm: keep the windows()-style
+                                // walk (per-index memcmp wins; dense hay hits
+                                // at pos 0). 3B+ seps take the Finder below.
+                                let mut rest_w: &[u8] = &rest[last..];
+                                while left != 0 {
+                                    match rest_w.windows(sp.len()).position(|w| w == &sp[..]) {
+                                        Some(p) => {
+                                            parts.push(rest_w[..p].to_vec());
+                                            rest_w = &rest_w[p + sp.len()..];
+                                            if left > 0 {
+                                                left -= 1;
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                last = rest.len() - rest_w.len();
+                            } else {
+                                for p in memchr::memmem::Finder::new(&sp[..]).find_iter(rest) {
+                                    if left == 0 {
                                         break;
                                     }
+                                    parts.push(rest[last..p].to_vec());
+                                    last = p + sp.len();
+                                    left -= 1;
                                 }
                             }
+                            parts.push(rest[last.min(rest.len())..].to_vec());
+                            return Ok(mk(parts));
                         } else {
                             let mut rest: &[u8] = data;
                             let mut left = maxsplit;
@@ -38678,7 +38715,11 @@ pub fn call_builtin_values(
                                     parts.push(rest.to_vec());
                                     break;
                                 }
-                                match rest.windows(sp.len()).rposition(|w| w == &sp[..]) {
+                                let hit = match &rfinder {
+                                    Some(f) => f.rfind(rest),
+                                    None => memchr::memrchr(sp[0], rest),
+                                };
+                                match hit {
                                     Some(p) => {
                                         parts.push(rest[p + sp.len()..].to_vec());
                                         rest = &rest[..p];
@@ -38870,22 +38911,63 @@ pub fn call_builtin_values(
                             out.extend_from_slice(&data[cnt_us..]);
                         }
                     } else {
+                        // fp-ascii-fast: single-pass FindIter — one Finder
+                        // build + one SIMD pass, no per-occurrence re-setup
+                        // (the old windows().position() and the intermediate
+                        // find-per-call loop both paid O(occurrences) setup).
                         let mut rest: &[u8] = data;
+                        let mut last = 0usize;
                         let mut left = cnt;
-                        while left != 0 {
-                            match rest.windows(old.len()).position(|w| w == old) {
-                                Some(p) => {
-                                    out.extend_from_slice(&rest[..p]);
-                                    out.extend_from_slice(new);
-                                    rest = &rest[p + old.len()..];
-                                    if left > 0 {
-                                        left -= 1;
+                        if old.len() == 1 {
+                            while left != 0 {
+                                match memchr::memchr(old[0], &rest[last..]) {
+                                    Some(p) => {
+                                        out.extend_from_slice(&rest[last..last + p]);
+                                        out.extend_from_slice(new);
+                                        last += p + 1;
+                                        if left > 0 {
+                                            left -= 1;
+                                        }
                                     }
+                                    None => break,
                                 }
-                                None => break,
+                            }
+                        } else if old.len() <= 2 {
+                            // <=2-byte needle arm: keep the windows()-style
+                            // walk — a 2-byte memcmp per index beats any SIMD
+                            // finder's per-hit setup, and occurrence-dense hay
+                            // hits at pos 0 every time. 3B+ needles take the
+                            // Finder below (its first-byte memchr gate wins the
+                            // sparse case by ~60x; dense-3B pays ~1.5x).
+                            let mut rest_w: &[u8] = &rest[last..];
+                            while left != 0 {
+                                match rest_w.windows(old.len()).position(|w| w == old) {
+                                    Some(p) => {
+                                        out.extend_from_slice(&rest_w[..p]);
+                                        out.extend_from_slice(new);
+                                        rest_w = &rest_w[p + old.len()..];
+                                        if left > 0 {
+                                            left -= 1;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                            last = rest.len() - rest_w.len();
+                        } else {
+                            for p in memchr::memmem::Finder::new(old).find_iter(rest) {
+                                if left == 0 {
+                                    break;
+                                }
+                                out.extend_from_slice(&rest[last..p]);
+                                out.extend_from_slice(new);
+                                last = p + old.len();
+                                if left > 0 {
+                                    left -= 1;
+                                }
                             }
                         }
-                        out.extend_from_slice(rest);
+                        out.extend_from_slice(&rest[last..]);
                     }
                     return Ok(Value::Bytes(Gc::new(out)));
                 }
@@ -38976,15 +39058,10 @@ pub fn call_builtin_values(
                             } else if raw_start_gt_len {
                                 None
                             } else if fname.starts_with("r") {
-                                window
-                                    .windows(sub.len())
-                                    .rposition(|w| w == sub)
+                                crate::interp::bytes_rfind_end(window, sub, window.len())
                                     .map(|p| p + offset)
                             } else {
-                                window
-                                    .windows(sub.len())
-                                    .position(|w| w == sub)
-                                    .map(|p| p + offset)
+                                crate::interp::bytes_find_from(window, sub, 0).map(|p| p + offset)
                             }
                         }
                         (None, Some(byte)) => {
@@ -39084,17 +39161,7 @@ pub fn call_builtin_values(
                             if sub.is_empty() {
                                 window.len() + 1
                             } else {
-                                let mut c = 0usize;
-                                let mut pos = 0usize;
-                                while pos + sub.len() <= window.len() {
-                                    if &window[pos..pos + sub.len()] == sub {
-                                        c += 1;
-                                        pos += sub.len();
-                                    } else {
-                                        pos += 1;
-                                    }
-                                }
-                                c
+                                crate::interp::bytes_count(window, sub)
                             }
                         }
                         (None, Some(byte)) => window.iter().filter(|&&c| c == byte).count(),
