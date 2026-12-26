@@ -14428,8 +14428,27 @@ fn call_value_inner_impl(
                                         Value::Obj(io)
                                             if io.kind == ap_obj::ObjKind::UserInstance =>
                                         {
-                                            let attrs =
-                                                io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                            // gh #646: SAME discipline as
+                                            // user_hash_pub's W111 arm above —
+                                            // snapshot the payload answers under
+                                            // a RELEASED guard. Holding the
+                                            // attrs guard across these `.get()`
+                                            // probes re-locks the instance's
+                                            // own attrs through the generic
+                                            // `PyDict::get`'s guard-released
+                                            // replay when the instance's attrs
+                                            // dict IS the probed dict (the
+                                            // self-keyed `d = c.__dict__;
+                                            // d[c] = 0` shape: the replay's
+                                            // values_eq -> str_payload re-locks
+                                            // io.attrs -> same-thread park).
+                                            let attrs = {
+                                                let a = io
+                                                    .attrs
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner());
+                                                a.clone()
+                                            }; // attrs guard released here
                                             let has_int_payload = attrs
                                                 .get(&Value::Str(PyString::new("__ap_int__")))
                                                 .is_some();
@@ -23929,23 +23948,30 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
         ))),
         Some((f, owner)) if owner.name == "object" || owner.name == "Enum" => {
             // W111 int-payload arms (IntEnum members hash by value).
+            // gh #646: probe the payload keys with the SAME lock discipline
+            // hash.rs py_hash's #172 fix uses (clone the attrs HANDLE under
+            // the guard, release, then probe the detached dict). The old
+            // shape chained `.get()` DIRECTLY on the held attrs guard: the
+            // generic `PyDict::get` can guard-release-replay its probe, and
+            // the replay's `values_eq` payload arms re-lock THIS instance's
+            // attrs — for the self-keyed dict (`d = c.__dict__; d[c] = 0`)
+            // the replay probe compares the stored key c against the
+            // "__ap_int__" query, walks `str_payload(c)`, and re-locks
+            // c.attrs — the very guard this expression still holds ->
+            // same-thread non-reentrant std Mutex re-lock -> futex park
+            // (issue172_membership_and_del_no_hang /
+            // issue172_self_keyed_dict_no_hang wedge, darwin included).
             if let Value::Obj(o) = v {
-                if let Some(Value::Int(n)) = o
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new("__ap_int__")))
-                {
+                let attrs = {
+                    let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    a.clone()
+                }; // attrs guard released here — replay probes may re-lock it
+                if let Some(Value::Int(n)) = attrs.get(&Value::Str(PyString::new("__ap_int__"))) {
                     return Some(Ok(crate::hash_public_int(&n.clone())));
                 }
                 // gh #312/_569: gate the _value_ arm on an int MIXIN base —
                 // a PLAIN Enum member keeps object identity hash.
-                if let Some(Value::Int(n)) = o
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new("_value_")))
-                {
+                if let Some(Value::Int(n)) = attrs.get(&Value::Str(PyString::new("_value_"))) {
                     let int_mixin = o
                         .class_ref
                         .read()
