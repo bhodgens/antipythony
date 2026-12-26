@@ -848,6 +848,25 @@ impl ListStorage {
 /// list, +50% RSS over the pre-rider baseline on the memory probe). On the
 /// boxed arm the original vec is returned unchanged (zero copy).
 fn smi_storage_of(items: Vec<Value>) -> (ListStorage, Vec<Value>) {
+    // perf-jsonloads-s2 (S2 audit 2026-12-26): the p10 loads shape minted
+    // EVERY list through the full two-phase walk — a raw Smi Vec is built
+    // element-by-element, then the FIRST non-Smi rebuilds a second boxed
+    // Vec re-pushing the raw prefix (measured ~7% of json_loads: the
+    // records/tags arrays are 100% non-Smi). Fast path: a non-Smi FIRST
+    // element proves the boxed outcome with zero scan work (the raw phase
+    // would have stopped there anyway) — storage is Boxed(items) with the
+    // SAME contents the fallback produces (Value order preserved, no
+    // re-push). A Smi first element takes the original two-phase walk
+    // unchanged (all-Smi lists still unbox; mixed lists keep the exact
+    // fallback shape).
+    match items.first() {
+        // NOT Value::Int(Smi): any other Value variant — including
+        // Value::Int(Big) — can never satisfy the raw lane.
+        Some(v) if !matches!(v, Value::Int(crate::int::Int::Smi(_))) => {
+            return (ListStorage::Boxed(items), Vec::new());
+        }
+        _ => {}
+    }
     let mut raw = Vec::with_capacity(items.len());
     let mut rest = items.into_iter();
     for v in rest.by_ref() {

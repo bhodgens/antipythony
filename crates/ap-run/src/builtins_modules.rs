@@ -13124,12 +13124,21 @@ impl<'a> JsonParser<'a> {
     /// only capacity_for/with_capacity, never structure), so a divergence
     /// here could only ever be a perf miss, never a behavior change —
     /// still pinned by the fix_json differential (146) + repr smoke.
+    /// perf-jsonloads-s2 (S2 audit 2026-12-26): `xcrun sample` on the 1MiB
+    /// P10 loads shape puts THIS pre-pass at ~18% of json_loads — the two
+    /// wide containers (root object, records array) each walk to their
+    /// terminator ~1MiB away because their depth-0 comma count never hits
+    /// the 4096 bail. The window is capped at 256KiB: hints beyond that
+    /// are capacity-only (a smaller hint costs a doubling realloc chain on
+    /// the items/entries Vecs — ~2 extra reallocs at 4400 elements — while
+    /// the walk saving is ~1.5MB of scan per parse). Byte-identical
+    /// counting WITHIN the window; capacity effects only past it.
     fn precount(&self, sep: u8, term: u8) -> usize {
         let bytes = self.bytes;
         let mut p = self.pos;
         let mut depth: i32 = 0;
         let mut count: usize = 1;
-        let window = bytes.len().min(p + (1 << 20));
+        let window = bytes.len().min(p + (1 << 18));
         while p < window {
             let b = bytes[p];
             match b {
