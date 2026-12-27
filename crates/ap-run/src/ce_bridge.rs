@@ -3233,6 +3233,23 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     // function_base._add_docstring try/except makes a skipped attach
     // parent-exact: it catches Exception and continues).
     if fname == "add_docstring" && args.len() == 2 {
+        // T5-R74 DIAGNOSTIC (APX_CE_R74_TRACE): name EVERY receiver reaching
+        // this arm — the ~3-10% default-posture strcmp flake (.ips
+        // 06-26-42: _platform_strcmp <- arr_add_docstring+248, far=0x9 =
+        // strcmp's FIRST LOAD of x0) needs its exact receiver population
+        // named before the guard shape is final.
+        if std::env::var_os("APX_CE_R74_TRACE").is_some() {
+            let recv_h = from_value(&args[0]) as usize;
+            let doc_h = from_value(&args[1]) as usize;
+            eprintln!(
+                "[r74] add_docstring recv kind={:?} name={:?} h={recv_h:#x} doc_h={doc_h:#x}",
+                args[0],
+                match &args[0] {
+                    Value::Obj(o) => Some(o.name.clone()),
+                    _ => None,
+                }
+            );
+        }
         // T5-R53 — the SCALAR-CLASS doc-attach receiver. The add_newdoc
         // tuple-branch receiver is the numpy.scalarmethod.<name> BuiltinFn
         // marker the None-class_ref fetch face answered (classes.rs). The
@@ -3241,6 +3258,38 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
         // and numpy's _add_docstring try/except makes a skipped attach
         // parent-exact: answer None without the C call.
         if let Value::Obj(o) = &args[0] {
+            // T5-R74 — THE MARKER-RECEIVER DOC-ATTACH SKIP (the ~3-10%
+            // default-posture strcmp flake's root cause, .ips 06-26-42:
+            // _platform_strcmp <- arr_add_docstring+248 far=0x9). The
+            // BuiltinFn-kind marker round-trips (from_value) to a minted
+            // LAYOUT PyCFunctionObject whose PyCFunction arm numpy then
+            // walks: m_ml=[recv+0x10], strcmp([m_ml+0x18] /* ml_doc */,
+            // doc) — the def's doc word is NULL on our mints and the
+            // attach-SKIP is the correct CPython semantics, but the
+            // half-minted population (ml_doc = a stale/garbage word,
+            // def pointer = a PayloadSlot borrow-flag word on the other
+            // mint path) hands strcmp a near-NULL garbage char* — the
+            // far=0x9 fault, intermittent because only the fresh-mint
+            // path carries it. Live trace (APX_CE_R74_TRACE, binary
+            // 06:59): the ENTIRE receiver population of the default-
+            // posture import is BuiltinFn markers (numpy.scalarmethod.*,
+            // numpy.is_integer) — CPython's receivers here are REAL
+            // PyCFunctionObjects/type objects, never a runtime marker.
+            // Skip BEFORE from_value (the junk block is never minted);
+            // numpy's _add_docstring try/except makes a skipped attach
+            // parent-exact. Identity-true on the KIND (the marker
+            // contract), not a name pattern: covers scalarmethod (R53),
+            // numpy.method.* (R71), slotwrapper (R50), ns-row markers,
+            // and every future marker family.
+            if o.kind == ap_obj::ObjKind::BuiltinFn {
+                if std::env::var_os("APX_CE_R74_TRACE").is_some() {
+                    eprintln!(
+                        "[r74] add_docstring SKIPPED (BuiltinFn receiver {})",
+                        o.name
+                    );
+                }
+                return Some(Ok(Value::None));
+            }
             if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("numpy.scalarmethod.") {
                 if std::env::var_os("APX_CE_R53_TRACE").is_some() {
                     eprintln!(
