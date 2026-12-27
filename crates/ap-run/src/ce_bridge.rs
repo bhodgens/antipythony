@@ -3353,6 +3353,63 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                 }
             }
         }
+        // T5-R75 — THE FALL-THROUGH RECEIVER tp_dict-PLAUSIBILITY SKIP (the
+        // residual ~5-15% tail SIGSEGV, lldb live captures 00:11-00:22:
+        // `_platform_strcmp` x0=0x6 at the _add_newdocs.py:5100 tail, and
+        // the 235539 .ips `PyDict_SetItemString+1548 <- set_typeinfo` —
+        // both on MINTED blocks with UNINITIALIZED layout words). The
+        // receivers that fall through every skip above are UserClass/Type
+        // Values (numpy._ArrayFunctionDispatcher et al — 72/import, the
+        // R75 census): from_value mints a FRESH PyTypeObject-shaped token
+        // block per round-trip, and NO mint writes tp_dict (+0x108 — zero
+        // writes to that offset anywhere in exports_pyfunc.rs), so the
+        // word holds WHATEVER the allocator had. Usually zero/small; a
+        // stale word (0x6) reaches numpy's arr_add_docstring walk and
+        // strcmps/faults INTERMITTENTLY — the allocator-garbage
+        // distribution is the flake. Face: resolve the round-trip block
+        // and skip the C call when the tp_dict word is implausible
+        // (< 0x1000) — fault-free via foreign_block_word_dump
+        // (apx_read_words, vm_read_overwrite; the minted block is
+        // 0x4A8+64 bytes so the 0x110-byte dump is in-bounds). numpy's
+        // function_base._add_docstring try/except catches Exception and
+        // continues: a skipped attach is parent-exact (the R48/R52/R74
+        // precedent). BuiltinFn-kind receivers NEVER reach here (the R74
+        // skip answers before from_value), so this arm only mints for
+        // receivers that would mint a token block anyway.
+        if let Value::Obj(o) = &args[0] {
+            if o.kind != ap_obj::ObjKind::BuiltinFn {
+                let h = from_value(&args[0]) as usize;
+                if h > 0x1000 {
+                    // 0x108 is word 33 (0x108 / 8); the dump reads 34 words
+                    // = 0x110 bytes — inside the minted block's window.
+                    let words = ap_ce::exports_pyfunc::foreign_block_word_dump(
+                        h as ap_ce::state::CeHandle,
+                        34,
+                    );
+                    let tp_dict_ok = words.len() > 33 && words[33] >= 0x1000;
+                    if !tp_dict_ok {
+                        if std::env::var_os("APX_CE_R75_TRACE").is_some() {
+                            eprintln!(
+                                "[r75] add_docstring SKIPPED (tp_dict implausible block {:#x} {} words={} w33={:#x})",
+                                h,
+                                o.name,
+                                words.len(),
+                                words.get(33).copied().unwrap_or(0)
+                            );
+                        }
+                        return Some(Ok(Value::None));
+                    }
+                    if std::env::var_os("APX_CE_R75_TRACE").is_some() {
+                        eprintln!(
+                            "[r75] add_docstring PROCEED (tp_dict plausible block {:#x} {} w33={:#x})",
+                            h,
+                            o.name,
+                            words[33]
+                        );
+                    }
+                }
+            }
+        }
     }
     // Leaf 10.04: call-back registration (module fns may call back too).
     ensure_pycall_installed();

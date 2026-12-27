@@ -1026,9 +1026,31 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                 // {name*, type@8, offset@16, flags@24, doc*@32} (live-table
                 // ground truth: broadcast = {numiter, nd, ndim} at stride
                 // 40), name at +0, NULL-name sentinel.
+                // t5-r75 — THE TABLE-WORD PLAUSIBILITY GATE (the 235539 .ips
+                // ground truth: on an UNMINTED block classified foreign whose
+                // +0xf0 word is allocator garbage — 0x00050000c0000000 — the
+                // old `>= 0x1000` clause PASSED and the row-0 name read
+                // `ldr x25,[x8]` FAULTED at PyDict_SetItemString+1548). A
+                // word-gate cannot classify mapped-vs-unmapped — only the
+                // vm_read-backed probe can (the R18 lesson, verbatim). Both
+                // table words are read fault-free through the shim's
+                // apx_cstr_plausible-on-the-first-row posture: probe the
+                // table pointer by reading its first 8 bytes fault-free
+                // (foreign_block_word_dump on the TABLE address); a dump
+                // that comes back empty or short means unmapped => skip the
+                // walk. Same gate before every row's CStr::from_ptr below
+                // (the name_ptr words get the cstr plausibility probe — a
+                // real PyMemberDef/PyGetSetDef name is a printable
+                // NUL-terminated static string; a garbage word is not).
                 let tpmem = unsafe { std::ptr::read_unaligned((vh as usize + 0xf0) as *const u64) }
                     as usize;
-                if tpmem >= 0x1000 {
+                let tpmem_mapped = tpmem >= 0x1000
+                    && !crate::exports_pyfunc::foreign_block_word_dump(
+                        tpmem as crate::state::CeHandle,
+                        1,
+                    )
+                    .is_empty();
+                if tpmem_mapped {
                     let mut mnames: Vec<String> = Vec::new();
                     let mut mi = 0usize;
                     loop {
@@ -1037,8 +1059,12 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                         if name_ptr < 0x1000 {
                             break;
                         }
-                        // SAFETY: the PyMemberDef name slot points into the
-                        // extension's static strings (CPython ABI).
+                        // SAFETY: the name word passed the cstr-plausibility
+                        // probe (a mapped printable NUL-terminated string) —
+                        // from_ptr is in-bounds per the probe contract.
+                        if !crate::exports_pyfunc::foreign_cstr_plausible(name_ptr as usize) {
+                            break; // garbage row: the walk terminates parent-exact
+                        }
                         let mname = unsafe {
                             std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
                                 .to_string_lossy()
@@ -1067,7 +1093,16 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                 }
                 let tpgs = unsafe { std::ptr::read_unaligned((vh as usize + 0xf8) as *const u64) }
                     as usize;
-                if tpgs >= 0x1000 {
+                // t5-r75: the SAME table-word gate as tp_members above (the
+                // +0xf8 garbage word passed `>= 0x1000` and faulted the
+                // row-0 read in the same 235539 posture).
+                let tpgs_mapped = tpgs >= 0x1000
+                    && !crate::exports_pyfunc::foreign_block_word_dump(
+                        tpgs as crate::state::CeHandle,
+                        1,
+                    )
+                    .is_empty();
+                if tpgs_mapped {
                     let mut names: Vec<String> = Vec::new();
                     let mut i = 0usize;
                     loop {
@@ -1080,6 +1115,12 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
                         // point into the extension's static strings (the
                         // CPython ABI contract; the same posture the
                         // tp_methods walk reads).
+                        // t5-r75: the name word is cstr-plausibility probed
+                        // first (a garbage row terminates the walk
+                        // parent-exact instead of faulting in from_ptr).
+                        if !crate::exports_pyfunc::foreign_cstr_plausible(name_ptr as usize) {
+                            break;
+                        }
                         let gname = unsafe {
                             std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
                                 .to_string_lossy()
