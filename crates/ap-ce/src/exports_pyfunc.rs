@@ -334,6 +334,36 @@ pub fn apx_foreign_type_probe(h: CeHandle) -> bool {
     unsafe { apx_foreign_cpython_type(h as *const std::ffi::c_void) == 1 }
 }
 
+/// gh #600 T5 R77 — THE DESTINATION-WRITABILITY PROBE (the Rust face for
+/// the shim's apx_dest_writable). Probe-before-STORE: the R76 face stores
+/// write into in-image metas/descrs that can sit on numpy's read-only
+/// __DATA_CONST pages — every READ probe in the R52 rule's ledger answers
+/// TRUE on those pages (they read fine) and the plain store is the
+/// faulting instruction (the in-block copy faces' early stop). This face
+/// answers the verdict the STORE needs: is [addr, addr+len) mapped AND
+/// currently writable? Never faults (mach_vm_region / /proc/self/maps —
+/// map queries, not accesses). false = the caller SKIPS the store (never
+/// clobbers numpy's wired words, never faults).
+pub fn apx_foreign_dest_writable(addr: usize, len: usize) -> bool {
+    static APX_DEST_WRITABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // gh #642 posture: dlsym-resolve (RTLD_DEFAULT) instead of a link-time
+    // extern — a miss answers false (the decline contract, fault-free).
+    let sym = *APX_DEST_WRITABLE.get_or_init(|| unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"apx_dest_writable\0".as_ptr() as *const libc::c_char,
+        ) as usize
+    });
+    if sym == 0 {
+        return false;
+    }
+    // SAFETY: the resolved pointer is the shim's own apx_dest_writable
+    // (a vm-map query — mach_vm_region / /proc/self/maps — never faults);
+    // the fn-pointer cast matches its exact signature.
+    let f: unsafe extern "C" fn(usize, usize) -> i32 = unsafe { std::mem::transmute(sym) };
+    unsafe { f(addr, len) == 1 }
+}
+
 /// The tp_name behind a foreign type object (dot-qualified, CPython ABI:
 /// `const char *tp_name` at +0x10; live static/heap memory per the foreign
 /// type registration contract). Answers None when implausible — the caller

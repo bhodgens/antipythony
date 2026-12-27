@@ -908,7 +908,114 @@ void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
     *ok = 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* gh #600 T5 R77 — THE DESTINATION-WRITABILITY PROBE                  */
+/* (probe-before-STORE, the store half of the R52 probe rule —          */
+/* platform-neutral, AFTER the __APPLE__ probe band above).             */
+/*                                                                      */
+/* READ probes (vm_read_overwrite / process_vm_readv /                  */
+/* range_readable) cannot classify a __DATA_CONST page: the page        */
+/* READS fine and the write that follows faults (EXC_BAD_ACCESS on      */
+/* the store — the R76 in-image early-stop class: the R76 faces store   */
+/* into metas/descrs that can sit in numpy's read-only __DATA_CONST     */
+/* band, where the plain store is the faulting instruction). The        */
+/* verdict a store needs is WRITABILITY of the destination page,        */
+/* answered fault-free:                                                 */
+/*                                                                      */
+/* Apple: mach_vm_region walks the vm map to the region containing      */
+/* `addr` and reports its CURRENT protection; VM_PROT_WRITE set = the   */
+/* destination accepts stores. mach_vm_region is a syscall-class map    */
+/* query on the self task port — it never faults for any addr value     */
+/* (KERN_INVALID_ADDRESS on a miss = the decline contract).             */
+/*                                                                      */
+/* Linux: parse /proc/self/maps for the region containing `addr` and    */
+/* check the +w permission flag. /proc/self/maps is the kernel's own    */
+/* map walk — fault-free for any addr value (a miss answers "not        */
+/* writable", the safe contract; an unmapped/garbage addr never         */
+/* appears in the file and takes the decline, which only ever means     */
+/* one skipped store, never a behavior change on writable pages).       */
+/*                                                                      */
+/* Contract: 1 = the range is mapped AND writable (the store is safe);  */
+/* 0 = unmapped, read-only, region-straddling, or any query failure     */
+/* (the caller SKIPS the store — never clobbers, never faults).         */
+/* No locks beyond libc's own stdio (Linux arm), no allocation.         */
+/* ------------------------------------------------------------------ */
+#endif /* __APPLE__ — the gh #89 probe band above */
+
+int apx_dest_writable(unsigned long addr, unsigned long len);
+
+#if defined(__APPLE__)
+#include <mach/mach_vm.h>
+
+int apx_dest_writable(unsigned long addr, unsigned long len) {
+    if (addr < 4096 || len == 0) {
+        return 0;
+    }
+    mach_vm_address_t address = (mach_vm_address_t)addr;
+    vm_size_t size = 0;
+    struct vm_region_basic_info_64 info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(
+        mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+        (vm_region_info_t)&info, &count, &object_name);
+    if (kr != KERN_SUCCESS) {
+        return 0;
+    }
+    if (object_name != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), object_name);
+    }
+    /* `address` is now the region BASE; the region is
+     * [address, address+size). The queried addr must fall inside it and
+     * the range must not run past the region end (a store straddling a
+     * region boundary could write half into a read-only neighbor —
+     * decline). */
+    unsigned long region_base = (unsigned long)address;
+    unsigned long region_end = region_base + (unsigned long)size;
+    if (addr < region_base || addr + len > region_end) {
+        return 0;
+    }
+    return (info.protection & VM_PROT_WRITE) == VM_PROT_WRITE ? 1 : 0;
+}
+
+#else /* !__APPLE__ */
+
+#include <stdio.h>
+#include <string.h>
+
+int apx_dest_writable(unsigned long addr, unsigned long len) {
+    if (addr < 4096 || len == 0) {
+        return 0;
+    }
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) {
+        return 0;
+    }
+    int answer = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f) != NULL) {
+        unsigned long lo = 0;
+        unsigned long hi = 0;
+        char perms[8] = {0};
+        /* The canonical maps line: lo-hi perms offset dev inode path. */
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3) {
+            continue;
+        }
+        if (addr >= lo && addr + len <= hi) {
+            answer = (strchr(perms, 'w') != NULL) ? 1 : 0;
+            break;
+        }
+        if (lo > addr) {
+            break; /* lines are ascending; the addr fell in a gap */
+        }
+    }
+    fclose(f);
+    return answer;
+}
+
 #endif /* __APPLE__ */
+
+
 
 /* ------------------------------------------------------------------ */
 /* Module-init registration (the PyInit_<mod> seam)                    */

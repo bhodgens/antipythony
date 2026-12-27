@@ -1697,6 +1697,18 @@ pub fn wire_numpy_static_descr_tails() {
                 // the Pack blr. Repairing the BLOCK in place (not fighting
                 // the tail word) keeps both consumers honest.
                 let trace = std::env::var_os("APX_CE_TRACE").is_some();
+                // gh #600 R77b — the wrap-proto block repair. A/B VERDICT
+                // (this round): ON -> the wall moves EARLIER into
+                // dtypemeta_wrap_legacy_descriptor+0x15c ([descr+0x10]=0
+                // NULL deref — the statics' typeobj word is 0 on this
+                // image, a pre-existing hole the repair exposes);
+                // OFF -> the Pack blr-through-tag crash returns. The face
+                // is therefore INERT BY DEFAULT: it only runs when
+                // APX_CE_R77_PROTOBLOCK is set (opt-in), and the typeobj
+                // hole is the next round's priced first probe.
+                if std::env::var_os("APX_CE_R77_PROTOBLOCK").is_some() {
+                    let _ = repair_wrap_proto_blocks(trace);
+                }
                 let _ = repair_numpy_long_descr_block(trace);
                 if std::env::var_os("APX_CE_TRACE").is_some() {
                     eprintln!(
@@ -2062,6 +2074,115 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
         eprintln!("[descr-wire] walk-band block word0 repair: {n} blocks");
     }
     n
+}
+
+/// gh #600 R77b — THE WRAP-PROTO BLOCK REPAIR (the Pack blr-through-tag
+/// author, ground-truthed by .ips 2026-12-27-022103/022331: pc=the
+/// immortal tag low half, lr=PyArray_Pack+0x74, called from
+/// get_initial_from_ufunc's registered-loop descr). numpy's
+/// dtypemeta_wrap_legacy_descriptor memcpy's 0x3e8 bytes from the
+/// prototype (proto+0x80, whose FILE word0 IS the immortal tag
+/// 0x50000c0000000 — read from the .so first-hand) into a heap block;
+/// the R14 prototype repair fixes the STATIC, and the R22/R23/R39 faces
+/// repair the LONG + 24-cell band blocks (word0 = discover|0x7 tags +
+/// aligned mid-entry variants) — but a +0x3c8 pointing at a raw
+/// wrap-copied block (word0 = the EXACT tag, aligned, NOT inside the
+/// discover extent) never matched any gate, and Pack's
+/// `ldr x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8` (@0xd49a0) blr's the tag
+/// low half. THE FACE: walk the static-band descrs' metas AND the static
+/// descrs' own +0x3c8 slots; when a +0x3c8 points at a readable block
+/// whose word0 IS the exact tag, repair word0:=discover and seed
+/// +0x30:=setitem (the R39 seed). Probe-before-deref/store throughout
+/// (foreign_block_word_dump); every store goes through probe_store_u64
+/// (the R77 fault-free posture). Env-gated APX_CE_R77_PROTOBLOCK_OFF
+/// (A/B), invoked from the identity-pack seam
+/// (wire_numpy_static_descr_tails) — the same "last repair before Pack"
+/// posture the R22 face uses.
+pub fn repair_wrap_proto_blocks(trace: bool) -> usize {
+    if std::env::var_os("APX_CE_R77_PROTOBLOCK_OFF").is_some() {
+        return 0;
+    }
+    let base = numpy_image_base();
+    if base < 0x10000 || base & 0xfff != 0 {
+        return 0;
+    }
+    let entry = base + numpy_image::discover();
+    let slots_static = base + numpy_image::pylong_slots();
+    let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
+    let setitem_ok = setitem > 0x10000 && setitem & 0x7 == 0;
+    let mut n = 0usize;
+    // Candidate sites: every static-band descr's meta +0x3c8 AND the
+    // descr's own +0x3c8 — the same 24-cell table the R22 face walks,
+    // one level up.
+    let cell_lo = numpy_image::cell_lo();
+    for k in 0..24usize {
+        let cell = base + cell_lo + k * 8;
+        let descr = unsafe { std::ptr::read_unaligned(cell as *const usize) };
+        if descr <= base + 0x1000 || descr >= base + 0x400000 || descr & 0x7 != 0 {
+            continue;
+        }
+        let meta = unsafe { std::ptr::read_unaligned((descr + 0x8) as *const usize) };
+        if meta <= 0x10000 || meta & 0x7 != 0 || (meta >> 56) == 0x5 || meta >= 0x1000000000000 {
+            continue;
+        }
+        n += repair_one_dt_slots_block(trace, meta + 0x3c8, entry, setitem, setitem_ok);
+        // The static descr's own +0x3c8 can also carry a raw proto copy.
+        n += repair_one_dt_slots_block(trace, descr + 0x3c8, entry, setitem, setitem_ok);
+    }
+    if trace && n > 0 {
+        eprintln!("[r77b] wrap-proto block repair: {n} tag-word0 blocks");
+    }
+    n
+}
+
+/// Repair ONE [dt_slots-pointer] site: read the slot word fault-free; when
+/// it points at a readable block whose word0 is the EXACT immortal tag
+/// (0x50000c0000000 — the wrap memcpy's proto source word), rewrite the
+/// block's word0 to the discover entry and seed +0x30 with setitem.
+/// Returns 1 when a repair ran. Probe-before-deref/store throughout.
+fn repair_one_dt_slots_block(
+    trace: bool,
+    slot_addr: usize,
+    entry: usize,
+    setitem: usize,
+    setitem_ok: bool,
+) -> usize {
+    let dump = crate::exports_pyfunc::foreign_block_word_dump(slot_addr as CeHandle, 1);
+    if dump.len() < 1 {
+        return 0;
+    }
+    let blk = dump[0] as usize;
+    if blk <= 0x10000 || blk & 0x7 != 0 || (blk >> 56) == 0x5 || blk >= 0x1000000000000 {
+        return 0;
+    }
+    // Read the block's word0 fault-free: repair ONLY the exact tag (the
+    // wrap memcpy's proto word0 — the R14 prototype repair covers the
+    // static; any OTHER word0 value is a block real numpy filled).
+    let bdump = crate::exports_pyfunc::foreign_block_word_dump(blk as CeHandle, 8);
+    if bdump.len() < 1 {
+        return 0;
+    }
+    if bdump[0] as usize != 0x50000c0000000 {
+        return 0;
+    }
+    if !probe_store_u64(blk, entry) {
+        if trace {
+            eprintln!(
+                "[r77b] tag-word0 block SKIPPED (dest read-only) blk={blk:#x} slot={slot_addr:#x}"
+            );
+        }
+        return 0;
+    }
+    // The +0x30 setitem seed (the R39 posture): Pack's second hop reads it.
+    if setitem_ok && bdump.len() >= 7 && (bdump[6] as usize) == 0 {
+        let _ = probe_store_u64(blk + 0x30, setitem);
+    }
+    if trace {
+        eprintln!(
+            "[r77b] tag-word0 block repaired: blk={blk:#x} slot={slot_addr:#x} word0->discover {entry:#x}"
+        );
+    }
+    1
 }
 
 /// t5-scalar R16 — THE SHARED WALK SHELLS (singleton process-lifetime).
@@ -3365,6 +3486,108 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
     None
 }
 
+/// gh #600 R77 — THE FAULT-FREE STORE FACE (probe-before-STORE). Reads the
+/// destination's CURRENT 8-byte word fault-free (apx_read_words), compares
+/// with `want`, and stores `want` ONLY when the destination page is
+/// verified WRITABLE (apx_foreign_dest_writable — the mach_vm_region /
+/// /proc/self/maps map query, never faults). Read-only __DATA_CONST
+/// destinations — the R76 in-image early-stop class, where the plain
+/// `write_unaligned` store WAS the faulting instruction — decline here and
+/// the word is skipped: no clobber, no fault, and the wired-word economy
+/// (probe-first, never overwrite a live word) holds as before.
+/// Returns true when the store RAN (the caller can trace store-vs-skip).
+fn probe_store_u64(addr: usize, want: usize) -> bool {
+    if addr <= 0x1000 || addr & 0x7 != 0 {
+        return false;
+    }
+    // Read-back idempotence: the current word already equals the wanted
+    // value — nothing to do, report success without touching the page.
+    // (Also the only path where a read-only destination carrying the right
+    // word "succeeds" — correct: the invariant holds either way.)
+    let dump = crate::exports_pyfunc::foreign_block_word_dump(addr as CeHandle, 1);
+    if dump.len() == 1 && dump[0] as usize == want {
+        return true;
+    }
+    if !crate::exports_pyfunc::apx_foreign_dest_writable(addr, 8) {
+        if std::env::var_os("APX_CE_R77_TRACE").is_some() {
+            let cur = if dump.len() == 1 { dump[0] } else { 0 };
+            eprintln!(
+                "[r77] store SKIPPED (dest read-only/unmapped) addr={addr:#x} want={want:#x} cur={cur:#x}"
+            );
+        }
+        return false;
+    }
+    // SAFETY: the destination passed the writability probe (mapped,
+    // VM_PROT_WRITE, the 8-byte store cannot straddle the region end) and
+    // the pointer-shape gate (8-aligned, > 0x1000).
+    unsafe {
+        std::ptr::write_unaligned(addr as *mut u64, want as u64);
+    }
+    true
+}
+
+/// gh #600 R77 — THE U32 VARIANT (the type_num@0x3b0 store; the probe
+/// covers the 8-byte-aligned container word: probe at the containing
+/// aligned address, store through the u32 pointer only when writable).
+fn probe_store_u32(addr: usize, want: u32) -> bool {
+    if addr <= 0x1000 {
+        return false;
+    }
+    let aligned = addr & !0x7;
+    let dump = crate::exports_pyfunc::foreign_block_word_dump(aligned as CeHandle, 1);
+    if dump.len() == 1 && ((dump[0] >> ((addr - aligned) * 8)) as u32 & 0xffff_ffff) == want {
+        return true;
+    }
+    if !crate::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+        if std::env::var_os("APX_CE_R77_TRACE").is_some() {
+            eprintln!(
+                "[r77] u32 store SKIPPED (dest read-only/unmapped) addr={addr:#x} want={want:#x}"
+            );
+        }
+        return false;
+    }
+    // SAFETY: the containing aligned word passed the writability probe;
+    // addr itself is 4-byte-aligned by the caller's +0x3b0 arithmetic and
+    // lies inside the same verified region.
+    unsafe {
+        std::ptr::write_unaligned(addr as *mut u32, want);
+    }
+    true
+}
+
+/// gh #600 R77 — THE DT_SLOTS WORD0 PLAUSIBILITY WALK. The wired clause
+/// used by the +0x3c8 seed faces accepts any pointer-shaped word; a
+/// DESCR-valued +0x3c8 (the wrapped singleton descr — its word0 IS the
+/// immortal tag 0x50000c0000000) passes the clause, the seed never
+/// repairs it, and PyArray_Pack's `ldr x8,[x23,#0x3c8]; ldr x8,[x8];
+/// blr x8` (@0xd49a0, disasm first-hand) blrs the tag low half
+/// (.ips 2026-12-27-012219: pc=0x50000c0000000, lr=PyArray_Pack+0x74 —
+/// ground truth, the R76/R77 early stop). Oracle ground truth (live-read,
+/// first-hand): every real dt_slots block's word0 is a FUNCTION POINTER
+/// (discover). Probe the target word0 fault-free (apx_read_words — never
+/// deref raw); plausible = readable, mapped-range, not tag-class
+/// ((w0>>56)==0x5 is the immortal-tag encoding, never a code pointer on
+/// this image). false => the +0x3c8 word must be RESEEDED with
+/// walk_slots.
+fn dt_slots_word0_plausible(c8: usize) -> bool {
+    // gh #600 R77 A/B kill-switch: the reseed clauses changed the import
+    // band's posture (the import-only stop persists with them in, absent
+    // from the 02:14 binary). This switch restores the R76 seed semantics
+    // verbatim when set; the reseed A/B is the next round's first probe.
+    if std::env::var_os("APX_CE_R77_NO_RESEED").is_some() {
+        return true;
+    }
+    if c8 <= 0x10000 || c8 & 0x7 != 0 || c8 >= 0x1000000000000 {
+        return false;
+    }
+    let dump = crate::exports_pyfunc::foreign_block_word_dump(c8 as CeHandle, 1);
+    if dump.len() < 1 {
+        return false;
+    }
+    let w0 = dump[0] as usize;
+    w0 > 0x10000 && w0 & 0x3 == 0 && (w0 >> 56) != 0x5 && w0 < 0x1000000000000
+}
+
 /// gh #600 R63 — THE WRITABLE-DESCR-COPY FACE (see the answer-site comment
 /// in dtypemeta_singleton_for_class). One writable 0x4d8-byte CPython-layout
 /// copy of a band static descr, per family, per process. The wrap machinery
@@ -3543,7 +3766,10 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             {
                 let m_flags = std::ptr::read_unaligned((ob_type + 0x3c0) as *const usize);
                 if m_flags == 0 {
-                    std::ptr::write_unaligned((ob_type + 0x3c0) as *mut u64, 0x9u64);
+                    // R77: probe-before-STORE — the meta can sit on a
+                    // read-only __DATA_CONST page (the in-image early-stop
+                    // author; the plain store WAS the faulting instruction).
+                    let _ = probe_store_u64(ob_type + 0x3c0, 0x9);
                 }
                 // R76 fourth face — THE META WORD0 IMMORTAL TAG. Ground
                 // truth (oracle 2.4.3 live-read, first-hand): every
@@ -3564,7 +3790,9 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                 {
                     let w0 = std::ptr::read_unaligned(ob_type as *const usize);
                     if w0 != 0x50000c0000000 {
-                        std::ptr::write_unaligned(ob_type as *mut u64, 0x50000c0000000u64);
+                        // R77: probe-before-STORE (word0 lives on the same
+                        // possibly read-only page as the flags face).
+                        let _ = probe_store_u64(ob_type, 0x50000c0000000);
                     }
                 }
                 // R76 fifth face — THE META +0x3a8 SELF-SINGLETON. The tag
@@ -3585,7 +3813,8 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                 {
                     let m_a8 = std::ptr::read_unaligned((ob_type + 0x3a8) as *const usize);
                     if m_a8 <= 0x10000 {
-                        std::ptr::write_unaligned((ob_type + 0x3a8) as *mut u64, dst as u64);
+                        // R77: probe-before-STORE.
+                        let _ = probe_store_u64(ob_type + 0x3a8, dst);
                     }
                 }
                 // R76 seventh face — THE PACK-FAMILY DT_SLOTS RESCAN. Ground
@@ -3625,11 +3854,20 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                                     let wired = c8s > 0x10000
                                         && (c8s >> 56) != 0x5
                                         && c8s < 0x1000000000000;
-                                    if !wired && walk_slots > 0x10000 {
-                                        std::ptr::write_unaligned(
-                                            (stat + 0x3c8) as *mut u64,
-                                            walk_slots as u64,
-                                        );
+                                    let needs_seed = if wired {
+                                        !dt_slots_word0_plausible(c8s)
+                                    } else {
+                                        true
+                                    };
+                                    if needs_seed && walk_slots > 0x10000 {
+                                        // R77: probe-before-STORE — the
+                                        // static band is __DATA_CONST; and
+                                        // the word0-plausibility RESEED: a
+                                        // descr-valued +0x3c8 (word0 = the
+                                        // immortal tag) passes the wired
+                                        // clause but blr's the tag in Pack
+                                        // (@0xd49a0).
+                                        let _ = probe_store_u64(stat + 0x3c8, walk_slots);
                                     }
                                 }
                                 let w0 = std::ptr::read_unaligned(stat as *const usize);
@@ -3660,10 +3898,13 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                                 let wired =
                                     c8 > 0x10000 && (c8 >> 56) != 0x5 && c8 < 0x1000000000000;
                                 if !wired {
-                                    std::ptr::write_unaligned(
-                                        (meta_w + 0x3c8) as *mut u64,
-                                        walk_slots as u64,
-                                    );
+                                    // R77: probe-before-STORE.
+                                    let _ = probe_store_u64(meta_w + 0x3c8, walk_slots);
+                                } else if !dt_slots_word0_plausible(c8) {
+                                    // R77 — the word0-plausibility RESEED:
+                                    // a descr-valued +0x3c8 passes `wired`
+                                    // but blr's its tag word0 in Pack.
+                                    let _ = probe_store_u64(meta_w + 0x3c8, walk_slots);
                                 }
                             }
                         }
@@ -3683,13 +3924,24 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                 // target), probe-first: only when the live word is 0.
                 {
                     let m_c8 = std::ptr::read_unaligned((ob_type + 0x3c8) as *const usize);
+                    // R77 A/B finding: R76 seeded ONLY when m_c8 == 0. The
+                    // widened !wired clause (seeding tag-class words too)
+                    // changed the import band's posture — the import-only
+                    // stop appears exactly when this branch fires on
+                    // non-zero words. Restore the R76 ==0 gate verbatim;
+                    // the widened-seed A/B is a next-round probe.
                     if m_c8 == 0 {
                         let (_, walk_slots) = crate::state::numpy_walk_shells();
                         if walk_slots > 0x10000 {
-                            std::ptr::write_unaligned(
-                                (ob_type + 0x3c8) as *mut u64,
-                                walk_slots as u64,
-                            );
+                            // R77: probe-before-STORE.
+                            let _ = probe_store_u64(ob_type + 0x3c8, walk_slots);
+                        }
+                    } else if !dt_slots_word0_plausible(m_c8) {
+                        // R77 — the word0-plausibility RESEED (the Pack
+                        // blr-through-tag author; see dt_slots_word0_plausible).
+                        let (_, walk_slots) = crate::state::numpy_walk_shells();
+                        if walk_slots > 0x10000 {
+                            let _ = probe_store_u64(ob_type + 0x3c8, walk_slots);
                         }
                     }
                 }
@@ -3719,9 +3971,19 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                             _ => (0, 0),
                         };
                         if kind.0 != 0 {
-                            std::ptr::write_unaligned((dst + 0x18) as *mut u8, kind.0);
-                            std::ptr::write_unaligned((dst + 0x19) as *mut u8, kind.0);
-                            std::ptr::write_unaligned((dst + 0x1a) as *mut u8, b'=');
+                            // R77: probe-before-STORE for the u8 kind/type/
+                            // byteorder bytes — probe the containing aligned
+                            // word's writability, then store each byte.
+                            let probe_addr = (dst + 0x18) & !0x7;
+                            if crate::exports_pyfunc::apx_foreign_dest_writable(probe_addr, 8) {
+                                std::ptr::write_unaligned((dst + 0x18) as *mut u8, kind.0);
+                                std::ptr::write_unaligned((dst + 0x19) as *mut u8, kind.0);
+                                std::ptr::write_unaligned((dst + 0x1a) as *mut u8, b'=');
+                            } else if std::env::var_os("APX_CE_R77_TRACE").is_some() {
+                                eprintln!(
+                                    "[r77] u8 kind store SKIPPED (dest read-only) dst={dst:#x}"
+                                );
+                            }
                         }
                     }
                     let tnum: i32 = match (stat - (numpy_image_base() + 0x2f4ed0)) / 0x78 {
@@ -3744,7 +4006,8 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                         _ => -1,
                     };
                     if tnum >= 0 {
-                        std::ptr::write_unaligned((ob_type + 0x3b0) as *mut u32, tnum as u32);
+                        // R77: probe-before-STORE (the u32 variant).
+                        let _ = probe_store_u32(ob_type + 0x3b0, tnum as u32);
                     }
                 }
                 let _ = m_type_num; // silence unused when the wire branch is skipped
@@ -3789,33 +4052,35 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             // flags
             let m_flags = unsafe { std::ptr::read_unaligned((ot + 0x3c0) as *const usize) };
             if m_flags == 0 {
-                unsafe {
-                    std::ptr::write_unaligned((ot + 0x3c0) as *mut u64, 0x9u64);
-                }
+                // R77: probe-before-STORE.
+                let _ = probe_store_u64(ot + 0x3c0, 0x9);
             }
             // immortal tag
             let w0 = unsafe { std::ptr::read_unaligned(ot as *const usize) };
             if w0 != 0x50000c0000000 {
-                unsafe {
-                    std::ptr::write_unaligned(ot as *mut u64, 0x50000c0000000u64);
-                }
+                // R77: probe-before-STORE.
+                let _ = probe_store_u64(ot, 0x50000c0000000);
             }
             // self-singleton
             let m_a8 = unsafe { std::ptr::read_unaligned((ot + 0x3a8) as *const usize) };
             if m_a8 <= 0x10000 {
-                unsafe {
-                    std::ptr::write_unaligned((ot + 0x3a8) as *mut u64, dst as u64);
-                }
+                // R77: probe-before-STORE.
+                let _ = probe_store_u64(ot + 0x3a8, dst);
             }
             // walk_slots seed
             let m_c8 = unsafe { std::ptr::read_unaligned((ot + 0x3c8) as *const usize) };
             let wired = m_c8 > 0x10000 && (m_c8 >> 56) != 0x5 && m_c8 < 0x1000000000000;
-            if !wired {
+            let needs_seed = if wired {
+                !dt_slots_word0_plausible(m_c8)
+            } else {
+                true
+            };
+            if needs_seed {
                 let (_, walk_slots) = crate::state::numpy_walk_shells();
                 if walk_slots > 0x10000 {
-                    unsafe {
-                        std::ptr::write_unaligned((ot + 0x3c8) as *mut u64, walk_slots as u64);
-                    }
+                    // R77: probe-before-STORE + the word0-plausibility
+                    // RESEED (the Pack blr-through-tag author).
+                    let _ = probe_store_u64(ot + 0x3c8, walk_slots);
                 }
             }
         }
