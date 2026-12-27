@@ -2115,6 +2115,106 @@ pub fn numpy_walk_shells() -> (usize, usize) {
         unsafe {
             std::ptr::write_unaligned(walk_slots as *mut u64, discover as u64);
             std::ptr::write_unaligned((walk_meta + 0x0) as *mut u64, discover as u64);
+            // gh #600 R76 — THE DTSLOTS +0x10/+0x18 BRIDGE (the
+            // PyArray_CommonDType stop, .ips 2026-12-27-011123 + otool
+            // disasm first-hand): numpy's legacy common-dtype call path is
+            // NPY_DT_CALL_common_dtype(dt) = dt_slots[0x18] (the
+            // dtypemeta.h slots struct: discover@0, is_known_scalar_type@8,
+            // default_descr@0x10, common_dtype@0x18, common_instance@0x20)
+            // and PyArray_PromoteTypes' legacy fast path dereferences
+            // dt_slots[0x10] too. Both words are ZERO in the fresh shell —
+            // a pc=0 blr under any caller that reaches the call. Wire both
+            // to numpy's OWN legacy common-dtype/static-dtype
+            // implementations read out of the float32 family's live
+            // dt_slots (the oracle-verified layout: [+0x10] and [+0x18]
+            // carry mapped fn pointers on a real image; the float32 family
+            // block is the representative legacy-numeric member — the same
+            // value real numpy's every numeric meta points at through the
+            // shared legacy slots). Probe-first: the source words must be
+            // pointer-plausible before the copy.
+            {
+                let f32_stat = base + 0x2f4ed0 + 0x5a0; // FLOAT_Descr (the R63 band base)
+                let f32_meta = std::ptr::read_unaligned((f32_stat + 0x8) as *const usize);
+                if f32_meta > 0x10000
+                    && f32_meta & 0x7 == 0
+                    && (f32_meta >> 56) != 0x5
+                    && f32_meta < 0x1000000000000
+                {
+                    let f32_slots = std::ptr::read_unaligned((f32_meta + 0x3c8) as *const usize);
+                    if f32_slots > 0x10000
+                        && f32_slots & 0x7 == 0
+                        && (f32_slots >> 56) != 0x5
+                        && f32_slots < 0x1000000000000
+                    {
+                        let s10 =
+                            std::ptr::read_unaligned((f32_slots + 0x10) as *const usize);
+                        let s18 =
+                            std::ptr::read_unaligned((f32_slots + 0x18) as *const usize);
+                        let s00 =
+                            std::ptr::read_unaligned((f32_slots + 0x00) as *const usize);
+                        let s08 =
+                            std::ptr::read_unaligned((f32_slots + 0x08) as *const usize);
+                        let s30 =
+                            std::ptr::read_unaligned((f32_slots + 0x30) as *const usize);
+                        let ok = |w: usize| {
+                            w > 0x10000 && w & 0x7 == 0 && (w >> 56) != 0x5 && w < 0x1000000000000
+                        };
+                        if ok(s10) {
+                            std::ptr::write_unaligned(
+                                (walk_slots + 0x10) as *mut u64,
+                                s10 as u64,
+                            );
+                        }
+                        if ok(s18) {
+                            std::ptr::write_unaligned(
+                                (walk_slots + 0x18) as *mut u64,
+                                s18 as u64,
+                            );
+                        }
+                        // R76 sixth face — dt_slots[0] (discover). Ground
+                        // truth (.ips 2026-12-27-011528 + PyArray_Pack
+                        // disasm @0xd49a0, first-hand): Pack's ensure-
+                        // canonical call is dt_slots[0](meta, obj) —
+                        // ldr x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8. The
+                        // tag-flipped meta walked a dt_slots whose word0
+                        // still carried the TAG (the meta's own +0x3c8 was
+                        // unwired through one path), blr'd the tag low
+                        // half. This shell's word0 IS discover (wired
+                        // above), so a meta pointed here transfers into
+                        // numpy's real discover.
+                        if ok(s00) {
+                            std::ptr::write_unaligned(walk_slots as *mut u64, s00 as u64);
+                        }
+                        // R76 eighth/ninth faces — the Pack tail words of
+                        // the SAME slots struct: [+0x08]
+                        // is_known_scalar_type (the scalar-conversion band
+                        // reads it) and [+0x30] setitem (Pack's tail:
+                        // `ldr x3,[x8,#0x30]; br x3`, otool @0xd4aec).
+                        // BISECT (v16): +0x30 OFF — the .ips stopped being
+                        // produced exactly when this word landed; a zero
+                        // word makes Pack's tail read NULL → cbz-style
+                        // decline (safe) instead of a transfer. +0x08
+                        // stays (never blr'd in the traced bands).
+                        // BISECT (v16): +0x30 OFF did NOT change the stop
+                        // (v16 run identical) — the setitem word is NOT
+                        // the author either. Restore BOTH words (Pack
+                        // NEEDS +0x30: the v2-v10 Pack crash was exactly
+                        // this blr; the scalar band needs +0x08).
+                        if ok(s08) {
+                            std::ptr::write_unaligned(
+                                (walk_slots + 0x08) as *mut u64,
+                                s08 as u64,
+                            );
+                        }
+                        if ok(s30) {
+                            std::ptr::write_unaligned(
+                                (walk_slots + 0x30) as *mut u64,
+                                s30 as u64,
+                            );
+                        }
+                    }
+                }
+            }
             // t5-scalar R18 — THE +0x8 FLIP RE-LANDED. R17 A/B ground
             // truth: +0x8 = &PyArrayDTypeMeta_Type (base+0x302468) makes
             // walk_meta PASS numpy's PyArrayMethod_FromSpec_int DType
@@ -3401,6 +3501,261 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                 }
             }
         }
+        // gh #600 R76 — THE DTYPEMETA FLAGS FACE (the PyArray_ObjectType
+        // crossing fix; the brief's "converter must recognize the copy" was
+        // DISPROVED this round: with R58/R62/R63/R64/R65 traces on, NO
+        // IsSubtype(ob_type, PyArrayDescr_TypeFull) query fires at the dot
+        // crossing at all — the R62 metaclass-identity face answers the
+        // last query 1, then numpy raises. numpy 2.4.3 ground truth
+        // (convert_datatype.c:1903-1915, v2.4.3 tag fetched first-hand):
+        // PyArray_ObjectType's decline is AFTER the converter + DTypeFromObject
+        // succeed: `!NPY_DT_is_legacy(NPY_DTYPE(dtype))` where
+        // NPY_DTYPE(descr) = descr->typeobj = THE DESCR'S ob_type (+0x10) =
+        // the wrapped DTypeMeta, and NPY_DT_is_legacy(dt) = dt->flags &
+        // NPY_DT_LEGACY (1<<0) with flags at DTypeMeta +0x3c0 (ndarraytypes.h
+        // internal layout: super | singleton@0x3a8 | type_num@0x3b0 |
+        // scalar_type@0x3b8 | flags@0x3c0 | dt_slots@0x3c8 — dtypemeta.h).
+        // Oracle-verified live values (2.4.3, ctypes, first-hand): every
+        // built-in numeric family carries flags 0x9 (LEGACY|NUMERIC),
+        // datetime/str/bytes/void 0x5, object 0x1 — the LEGACY bit is SET
+        // for all. On our image the half-applied wrap leaves the meta's
+        // +0x3c0 unwired (0), so numpy classifies OUR OWN native descr as
+        // a user dtype and raises the "<foreign>" TypeError inside
+        // x.dot(x). THE FACE: when the copy's +0x8 ob_type is a plausible
+        // heap meta block, wire the meta's +0x3c0 flags word with the
+        // LEGACY|NUMERIC value 0x9 — probe-first (only when the live word
+        // is 0; never clobber a wired word — the R69 self-wire rule), and
+        // the DTypeMeta tail is numpy's OWN heap block written through our
+        // in-image posture, the same class the R61 dt_slots seed stores
+        // into. Also wire the descr-struct semantics the PyObject_Check
+        // band reads on the COPY (CPython-faithful mirror of the live
+        // static's words, oracle-verified): kind at +0x18 from the family
+        // table (the same families the band-offset table above serves) and
+        // type_num at +0x1c (i32) from the same table. Env-gated
+        // APX_CE_R76_METAFACE (companion to APX_CE_R63_WRITABLE_DESCR) for
+        // A/B.
+        if std::env::var_os("APX_CE_R76_METAFACE").is_some() {
+            let ob_type = std::ptr::read_unaligned((dst + 0x8) as *const usize);
+            if ob_type > 0x10000
+                && ob_type & 0x7 == 0
+                && (ob_type >> 56) != 0x5
+                && ob_type < 0x1000000000000
+            {
+                let m_flags = std::ptr::read_unaligned((ob_type + 0x3c0) as *const usize);
+                if m_flags == 0 {
+                    std::ptr::write_unaligned((ob_type + 0x3c0) as *mut u64, 0x9u64);
+                }
+                // R76 fourth face — THE META WORD0 IMMORTAL TAG. Ground
+                // truth (oracle 2.4.3 live-read, first-hand): every
+                // built-in family's meta word0 = 0x50000c0000000 (the same
+                // static-immortal tag the descr band carries). numpy's
+                // PyArray_CommonDType same-dtype fast path (@0xe4d04) reads
+                // the meta's word0 as ITS refcnt: `ldr w8,[x19];
+                // lsr w9,w8,#30; cmp w9,#2; b.ls return-dtype` — on OUR
+                // image the wrapped heap meta's word0 is a plain small
+                // refcnt (lsr30 == 0 <= 2), so the fast path takes the
+                // Py_INCREF branch, INCREMENTS the tag-encoding word, and
+                // (in the promotion callers) a subsequent dealloc walks
+                // the tag as a refcnt — the NULL fault. Wiring the tag
+                // makes lsr30 = 1310723 > 2, so numpy treats the meta as
+                // immortal (no refcount traffic) — exactly the real
+                // image's posture. Probe-first: only when the live word is
+                // NOT already the tag.
+                {
+                    let w0 = std::ptr::read_unaligned(ob_type as *const usize);
+                    if w0 != 0x50000c0000000 {
+                        std::ptr::write_unaligned(ob_type as *mut u64, 0x50000c0000000u64);
+                    }
+                }
+                // R76 fifth face — THE META +0x3a8 SELF-SINGLETON. The tag
+                // flip above re-exposed the R69 class of unwired reads one
+                // band earlier (.ips 2026-12-27-011414: PyArray_Pack <- the
+                // InitOperators legacy-wrapping registration, fault pc =
+                // 0x...c0000000 = the LOW HALF of the immortal tag blr'd —
+                // Pack's descr->f walk read a block whose word0 is the tag
+                // and whose +0x3a8/+0x3c8 chain still carries a TAG-ENCODED
+                // word where a fn pointer belongs). The meta's +0x3a8 is
+                // the singleton descr; on a real image it points at the
+                // family's descr. Wire the COPY ITSELF (the same
+                // CPython-faithful economy as the R69 self-wire: the
+                // family's singleton IS the descr numpy holds) —
+                // probe-first, only when the live word is 0. The +0x3c8
+                // dt_slots wire below this block already handles the call
+                // side.
+                {
+                    let m_a8 = std::ptr::read_unaligned((ob_type + 0x3a8) as *const usize);
+                    if m_a8 <= 0x10000 {
+                        std::ptr::write_unaligned((ob_type + 0x3a8) as *mut u64, dst as u64);
+                    }
+                }
+                // R76 seventh face — THE PACK-FAMILY DT_SLOTS RESCAN. Ground
+                // truth (disasm 0xd49a0 + the .ips-011528 persistence after
+                // the meta wire, first-hand): Pack's ensure-canonical blr
+                // is `ldr x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8` where x23 is
+                // the DISCOVERED dtype meta (discover_dtype_from_pyobject's
+                // answer — the whole 17-family band, not just our float32
+                // copy's ob_type). Any family meta whose +0x3c8 still
+                // carries a TAG-CLASS word blr's the tag low half. This is
+                // the R59 rewire's own posture (the dt_slots seed), run
+                // here for the whole 17-family band at the FIRST copy mint
+                // (when the R76 faces are guaranteed live): seed whenever
+                // the live word is tag-class/0/garbage, never clobber a
+                // wired word (the same probe-first rule as the R59 seed).
+                {
+                    let base = numpy_image_base();
+                    if base > 0x10000 && base & 0xfff == 0 {
+                        let (_, walk_slots) = crate::state::numpy_walk_shells();
+                        if walk_slots > 0x10000 {
+                            const BAND: [usize; 17] = [
+                                0x000, 0x078, 0x0f0, 0x168, 0x1e0, 0x258, 0x2d0, 0x348, 0x3c0,
+                                0x528, 0x5a0, 0x618, 0x690, 0x708, 0x780, 0x7f8, 0x870,
+                            ];
+                            for &off in BAND.iter() {
+                                let stat = base + 0x2f4ed0 + off;
+                                // R76 tenth face — THE STATIC-BAND TAG
+                                // MIRROR (RE-ENABLED, v15): the v14 A/B
+                                // (handout walk OFF) still produced the
+                                // early-stop — the handout walk is NOT
+                                // the author, so the mirror is innocent
+                                // by the same test. Both faces restored.
+                                // A/B gate APX_CE_R76_MIRROR_OFF (v20).
+                                if std::env::var_os("APX_CE_R76_MIRROR_OFF").is_none() {
+                                    let c8s =
+                                        std::ptr::read_unaligned((stat + 0x3c8) as *const usize);
+                                    let wired = c8s > 0x10000
+                                        && (c8s >> 56) != 0x5
+                                        && c8s < 0x1000000000000;
+                                    if !wired && walk_slots > 0x10000 {
+                                        std::ptr::write_unaligned(
+                                            (stat + 0x3c8) as *mut u64,
+                                            walk_slots as u64,
+                                        );
+                                    }
+                                }
+                                let w0 = std::ptr::read_unaligned(stat as *const usize);
+                                if w0 != 0x50000c0000000 {
+                                    continue;
+                                }
+                                // R76 twelfth face A/B — the meta rescan
+                                // (face 7) is the last un-bisected v9-era
+                                // change; APX_CE_R76_RESCAN_OFF bisects it.
+                                // R76 MIRROR A/B — APX_CE_R76_MIRROR_OFF
+                                // bisects face 8 (the static-band +0x3c8
+                                // mirror) independently.
+                                if std::env::var_os("APX_CE_R76_RESCAN_OFF").is_some() {
+                                    continue;
+                                }
+                                let meta_w = std::ptr::read_unaligned((stat + 0x8) as *const usize);
+                                // R76b: the metas live in OUR heap on this
+                                // image (the R63 classification finding) —
+                                // accept any mapped-range plausible block,
+                                // not only in-image.
+                                if meta_w <= 0x10000
+                                    || meta_w & 0x7 != 0
+                                    || meta_w >= 0x1000000000000
+                                {
+                                    continue;
+                                }
+                                let c8 = std::ptr::read_unaligned((meta_w + 0x3c8) as *const usize);
+                                let wired =
+                                    c8 > 0x10000 && (c8 >> 56) != 0x5 && c8 < 0x1000000000000;
+                                if !wired {
+                                    std::ptr::write_unaligned(
+                                        (meta_w + 0x3c8) as *mut u64,
+                                        walk_slots as u64,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                // R76 second face — THE COMMON-DTYPE CALL BRIDGE. Ground
+                // truth (.ips 2026-12-27-010734 + otool disasm, first-hand):
+                // with the flags face ON, the dot crossing now RUNS the
+                // legacy gate and reaches PyArray_CommonDType, which is
+                //   ldr x8,[x19,#0x3c8]; ldr x8,[x8,#0x18]; blr x8
+                // — NPY_DT_CALL_common_dtype = [dt_slots+0x18]. The call
+                // faults pc=0 because the meta's +0x3c8 is 0 on our image.
+                // On the oracle the float32 meta's dt_slots block carries
+                // +0x10/+0x18 pointers (live-read). Wire the SAME shared
+                // walk_slots shell the R61 seed uses (its +0x18 word is
+                // zero-allocated — a safe decline NULL, not a wild blr
+                // target), probe-first: only when the live word is 0.
+                {
+                    let m_c8 = std::ptr::read_unaligned((ob_type + 0x3c8) as *const usize);
+                    if m_c8 == 0 {
+                        let (_, walk_slots) = crate::state::numpy_walk_shells();
+                        if walk_slots > 0x10000 {
+                            std::ptr::write_unaligned(
+                                (ob_type + 0x3c8) as *mut u64,
+                                walk_slots as u64,
+                            );
+                        }
+                    }
+                }
+                let m_type_num = std::ptr::read_unaligned((ob_type + 0x3b0) as *const u32);
+                if m_type_num == 0 {
+                    // The family type_num table (numpy's own numbering; the
+                    // same values the band offsets serve in order).
+                    let band_last_kind = std::ptr::read_unaligned((dst + 0x18) as *const u8);
+                    if band_last_kind == 0 {
+                        let kind = match (stat - (numpy_image_base() + 0x2f4ed0)) / 0x78 {
+                            0 => (b'?', b'|'),  // bool
+                            1 => (b'i', b'|'),  // int8
+                            2 => (b'u', b'|'),  // uint8
+                            3 => (b'i', b'|'),  // int16
+                            4 => (b'u', b'|'),  // uint16
+                            5 => (b'i', b'|'),  // int32
+                            6 => (b'u', b'|'),  // uint32
+                            7 => (b'i', b'|'),  // int64
+                            8 => (b'u', b'|'),  // uint64
+                            10 => (b'f', b'|'), // float16
+                            11 => (b'f', b'|'), // float32
+                            12 => (b'f', b'|'), // float64
+                            13 => (b'f', b'|'), // float128
+                            14 => (b'c', b'|'), // complex64
+                            15 => (b'c', b'|'), // complex128
+                            16 => (b'c', b'|'), // complex256
+                            _ => (0, 0),
+                        };
+                        if kind.0 != 0 {
+                            std::ptr::write_unaligned((dst + 0x18) as *mut u8, kind.0);
+                            std::ptr::write_unaligned((dst + 0x19) as *mut u8, kind.0);
+                            std::ptr::write_unaligned((dst + 0x1a) as *mut u8, b'=');
+                        }
+                    }
+                    let tnum: i32 = match (stat - (numpy_image_base() + 0x2f4ed0)) / 0x78 {
+                        0 => 0,   // bool
+                        1 => 1,   // int8
+                        2 => 2,   // uint8
+                        3 => 3,   // int16
+                        4 => 4,   // uint16
+                        5 => 5,   // int32
+                        6 => 6,   // uint32
+                        7 => 7,   // int64
+                        8 => 8,   // uint64
+                        10 => 23, // float16
+                        11 => 11, // float32
+                        12 => 12, // float64
+                        13 => 13, // float128
+                        14 => 14, // complex64
+                        15 => 15, // complex128
+                        16 => 16, // complex256
+                        _ => -1,
+                    };
+                    if tnum >= 0 {
+                        std::ptr::write_unaligned((ob_type + 0x3b0) as *mut u32, tnum as u32);
+                    }
+                }
+                let _ = m_type_num; // silence unused when the wire branch is skipped
+                if std::env::var_os("APX_CE_R76_TRACE").is_some() {
+                    let m_flags2 = std::ptr::read_unaligned((ob_type + 0x3c0) as *const usize);
+                    eprintln!(
+                        "[r76] dtypemeta flags face copy={dst:#x} meta={ob_type:#x} flags={m_flags:#x}->{m_flags2:#x}"
+                    );
+                }
+            }
+        }
     }
     note_minted_tag(dst, "r63_writable_descr");
     if let Ok(mut guard) = map.lock() {
@@ -3412,6 +3767,58 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
         eprintln!(
             "[r63] writable-descr copy minted stat={stat:#x} copy={dst:#x} w0={w0:#x} ob_type={w8:#x}"
         );
+    }
+    // gh #600 R76 eleventh face — THE DESCR-HANDOUT WALK (the priced
+    // allocation-seam fix): every descr we hand numpy round-trips through
+    // here at mint completion; walk descr->ob_type and apply the R76 meta
+    // faces (tag + flags + self-singleton + walk_slots seed) to THAT meta
+    // — Pack's x20 = the ARRAY descr's ob_type chain carries a FOURTH
+    // block class beyond the copy's own ob_type, and this is the seam
+    // where every descr-by-handout passes. Probe-first throughout.
+    // BISECT NOTE (v14): the handout walk + face 7's rescan are the two
+    // v11-era additions; face 8 bisected OFF did NOT restore the Pack
+    // .ips profile — the early-stop author is one of THESE. The walk
+    // differs from the in-block faces only in touching the meta the
+    // handout carries at the moment numpy's own stores may be mid-flight
+    // (the R62 live-word class).
+    if std::env::var_os("APX_CE_R76_METAFACE").is_some()
+        && std::env::var_os("APX_CE_R76_HANDOUT_OFF").is_none()
+    {
+        let ot = unsafe { std::ptr::read_unaligned((dst + 0x8) as *const usize) };
+        if ot > 0x10000 && ot & 0x7 == 0 && (ot >> 56) != 0x5 && ot < 0x1000000000000 {
+            // flags
+            let m_flags = unsafe { std::ptr::read_unaligned((ot + 0x3c0) as *const usize) };
+            if m_flags == 0 {
+                unsafe {
+                    std::ptr::write_unaligned((ot + 0x3c0) as *mut u64, 0x9u64);
+                }
+            }
+            // immortal tag
+            let w0 = unsafe { std::ptr::read_unaligned(ot as *const usize) };
+            if w0 != 0x50000c0000000 {
+                unsafe {
+                    std::ptr::write_unaligned(ot as *mut u64, 0x50000c0000000u64);
+                }
+            }
+            // self-singleton
+            let m_a8 = unsafe { std::ptr::read_unaligned((ot + 0x3a8) as *const usize) };
+            if m_a8 <= 0x10000 {
+                unsafe {
+                    std::ptr::write_unaligned((ot + 0x3a8) as *mut u64, dst as u64);
+                }
+            }
+            // walk_slots seed
+            let m_c8 = unsafe { std::ptr::read_unaligned((ot + 0x3c8) as *const usize) };
+            let wired = m_c8 > 0x10000 && (m_c8 >> 56) != 0x5 && m_c8 < 0x1000000000000;
+            if !wired {
+                let (_, walk_slots) = crate::state::numpy_walk_shells();
+                if walk_slots > 0x10000 {
+                    unsafe {
+                        std::ptr::write_unaligned((ot + 0x3c8) as *mut u64, walk_slots as u64);
+                    }
+                }
+            }
+        }
     }
     Some(dst)
 }
