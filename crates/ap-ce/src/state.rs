@@ -1706,6 +1706,24 @@ pub fn wire_numpy_static_descr_tails() {
                 // is therefore INERT BY DEFAULT: it only runs when
                 // APX_CE_R77_PROTOBLOCK is set (opt-in), and the typeobj
                 // hole is the next round's priced first probe.
+                // gh #600 R78 — THE TYPEOBJ HOLE IS NOW PLUGGED BEFORE THE
+                // REPAIR RUNS. dtypemeta_wrap_legacy_descriptor+0x15c reads
+                // [descr+0x10] (typeobj) and walks it (ob_type chain), and
+                // the 24 band descr statics carry [stat+0x10] == 0 on this
+                // image — every wrap copy's typeobj deref faults. THE FACE
+                // (env-gated APX_CE_R78_TYPEOBJ, probe-before-STORE, R77
+                // fault-free posture): for every tagged band descr static,
+                // when [stat+0x10] == 0, wire it to base+pylong_arrtype —
+                // the ONE real in-image legacy scalar typeobj (its word0 is
+                // the static immortal tag; the R66 base_static_ok shape
+                // gate validates it: word0 tag + tp_name cstr-plausible).
+                // This runs FIRST (before repair_wrap_proto_blocks), so the
+                // repair's heap-copy walk sees a valid typeobj on every
+                // descr it touches. A second hole here (descr+0x10 of a
+                // HEAP descr) is NOT this pass's problem: numpy minted
+                // heap descrs carry their typeobj live (real code wrote
+                // them); only the STATIC band was zero.
+                let _r78_n = wire_numpy_band_typeobj(trace);
                 if std::env::var_os("APX_CE_R77_PROTOBLOCK").is_some() {
                     let _ = repair_wrap_proto_blocks(trace);
                 }
@@ -2098,6 +2116,100 @@ pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
 /// (A/B), invoked from the identity-pack seam
 /// (wire_numpy_static_descr_tails) — the same "last repair before Pack"
 /// posture the R22 face uses.
+/// gh #600 R78 — THE DESCR->TYPEOBJ SEEDING PASS (the priced R77b first
+/// probe, now a face). lldb ground truth (this round, all-faces-ON probe):
+/// the stop is EXC_BAD_ACCESS address=0x0 at
+/// dtypemeta_wrap_legacy_descriptor+0x15c (so+0x108764), instruction
+/// `ldr w9,[x8]` where x8 = `ldr x8,[x21,#0x10]` = descr->typeobj — the
+/// wrap reads the descr's typeobj to do the refcnt probe (lsr #30 <= 2
+/// immortal check @0x108768, then `str w9,[x8]` incref) and the 24 static
+/// band descrs carry [stat+0x10] == 0 on this image, so EVERY wrap of a
+/// band descr faults before PyArray_Pack is ever reached.
+/// THE FACE (env-gated APX_CE_R78_TYPEOBJ, probe-before-STORE, the R77
+/// fault-free posture): for every tagged band descr static
+/// (base+0x2f4ed0 + 0x78*k, word0 == the static-immortal tag — the R59
+/// band identity), when [stat+0x10] == 0, wire it to base+pylong_arrtype
+/// — the ONE real in-image legacy scalar typeobj (shape-gated: word0
+/// immortal tag + tp_name cstr-plausible, the R66 base_static_ok gate).
+/// numpy's own late in-place wrap then Py_SET_TYPEs the word live (a real
+/// write by real code) — the seed only covers the pre-wrap window where
+/// the 0 faults. MUST run BEFORE PyInit (the early anchor in
+/// exports_dlopen) because set_typeinfo's wraps run INSIDE
+/// _multiarray_umath_exec; the identity-pack seam call re-asserts it
+/// (idempotent — the cur != 0 gate skips words numpy has since wired).
+/// Returns the number of repaired words.
+pub fn wire_numpy_band_typeobj(trace: bool) -> usize {
+    if std::env::var_os("APX_CE_R78_TYPEOBJ").is_none() {
+        return 0;
+    }
+    static TYPEOBJ_BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let base = *TYPEOBJ_BASE.get_or_init(|| {
+        let b = numpy_image_base();
+        if b > 0x10000 && b & 0xfff == 0 {
+            b
+        } else {
+            0
+        }
+    });
+    if base <= 0x10000 {
+        return 0;
+    }
+    let typeobj_target = base + (numpy_image::pylong_arrtype());
+    // shape-gate the target typeobj before ANY store (the R66 ground
+    // truth: word0 the immortal tag, tp_name a readable cstr).
+    let t_w0 = unsafe { std::ptr::read_unaligned(typeobj_target as *const usize) };
+    let t_name = unsafe { std::ptr::read_unaligned((typeobj_target + 0x18) as *const usize) };
+    let target_ok = typeobj_target > 0x10000
+        && typeobj_target & 0x7 == 0
+        && t_w0 == 0x50000c0000000
+        && t_name > 0x10000
+        && (t_name >> 56) != 0x5
+        && t_name < 0x1000000000000
+        && crate::exports_pyfunc::foreign_cstr_plausible(t_name);
+    if !target_ok {
+        if trace {
+            eprintln!(
+                "[r78] typeobj seeding SKIPPED: PyLongArrType_Type shape gate failed t_w0={t_w0:#x}"
+            );
+        }
+        return 0;
+    }
+    let mut repaired = 0usize;
+    let mut skipped = 0usize;
+    for k in 0..24usize {
+        let stat = base + 0x2f4ed0 + 0x78 * k;
+        let w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+        // gate on the EXACT static-immortal tag (the R59 band identity —
+        // never touch another family's cell even if the table moves).
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        let cur = unsafe { std::ptr::read_unaligned((stat + 0x10) as *const usize) };
+        if cur != 0 {
+            // a real typeobj is already wired (numpy wrapped in place) —
+            // never clobber.
+            continue;
+        }
+        if probe_store_u64(stat + 0x10, typeobj_target) {
+            repaired += 1;
+            if trace {
+                eprintln!(
+                    "[r78] band descr typeobj wired: stat={stat:#x} +0x10: 0 -> PyLongArrType {typeobj_target:#x}"
+                );
+            }
+        } else {
+            skipped += 1;
+            if trace {
+                eprintln!("[r78] band descr typeobj SKIPPED (dest read-only) stat={stat:#x}");
+            }
+        }
+    }
+    if trace {
+        eprintln!("[r78] typeobj seeding pass: repaired={repaired} skipped_ro={skipped}");
+    }
+    repaired
+}
+
 pub fn repair_wrap_proto_blocks(trace: bool) -> usize {
     if std::env::var_os("APX_CE_R77_PROTOBLOCK_OFF").is_some() {
         return 0;
@@ -3688,6 +3800,34 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             let tw = std::ptr::read_unaligned((stat + tail_off) as *const usize);
             if tw > 0x10000 && tw & 0x7 == 0 && tw < 0x1000000000000 {
                 std::ptr::write_unaligned((dst + tail_off) as *mut u64, tw as u64);
+            }
+        }
+        // gh #600 R78 — THE COPY TYPEOBJ SEED (the wrap+0x15c fault fix).
+        // lldb ground truth (A+D posture, this round): the descr numpy's
+        // set_typeinfo wraps is a HEAP R63 copy (x21=0xb04898730) whose
+        // +0x10 (typeobj) is 0 — minted from a static whose +0x10 numpy
+        // had not yet Py_SET_TYPE'd (or whose +0x10 word the struct copy
+        // captured as 0 mid-exec). dtypemeta_wrap_legacy_descriptor+0x15c
+        // reads [descr+0x10] for the refcnt probe (lsr30<=2 immortal
+        // check) and faults address=0x0. THE FACE: when the copy's +0x10
+        // is 0, wire it from the STATIC's live +0x10 (the pre-wrap static
+        // typeobj), probe-first, never clobber a wired word.
+        {
+            let d_t10 = std::ptr::read_unaligned((dst + 0x10) as *const usize);
+            if d_t10 == 0 {
+                let s_t10 = std::ptr::read_unaligned((stat + 0x10) as *const usize);
+                let t_ok = s_t10 > 0x10000
+                    && s_t10 & 0x7 == 0
+                    && (s_t10 >> 56) != 0x5
+                    && s_t10 < 0x1000000000000;
+                if t_ok {
+                    std::ptr::write_unaligned((dst + 0x10) as *mut u64, s_t10 as u64);
+                    if std::env::var_os("APX_CE_R78_TRACE").is_some() {
+                        eprintln!(
+                            "[r78] copy typeobj seeded: copy={dst:#x} +0x10: 0 -> {s_t10:#x}"
+                        );
+                    }
+                }
             }
         }
         // gh #600 R69 — THE SINGLETON-TAIL WIRE (the Stop-A fix, named from

@@ -752,6 +752,13 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 // numpy code runs (GetDefaultIdentity hands the raw static
                 // to BYTE_setitem with no runtime face in between).
                 crate::state::prime_immortal_singletons();
+                // gh #600 R78 — the descr->typeobj seeding pass MUST run
+                // HERE (pre-PyInit): set_typeinfo's
+                // dtypemeta_wrap_legacy_descriptor calls inside
+                // _multiarray_umath_exec read descr->typeobj (+0x15c) and
+                // the static band carries 0 there — an unwired band faults
+                // the wrap before any later seam is reached.
+                let _r78_early = crate::state::wire_numpy_band_typeobj(trace);
                 crate::state::wire_numpy_walk_band_tails();
                 crate::state::wire_numpy_static_descr_tails();
                 crate::state::anchor_numpy_common_cache_early(base, trace);
