@@ -2663,6 +2663,40 @@ pub fn numpy_walk_shells() -> (usize, usize) {
                     }
                 }
             }
+            // gh #600 R85 — THE WALK-SHELL TYPE_NUM WIRE (the R83-priced
+            // cast-safety lever, R77 posture). The cast-safety band:
+            // PyArray_GetCastingImpl (@e5f10) reads +0x3b0 (type_num) on
+            // BOTH metas of the pair; the SHELL leg still carries 0 there
+            // (the shell is alloc_zeroed), so the (shell, twin) pair
+            // misses the @e60a0 legacy-legacy check and the dict lookup
+            // crosses walk_slots+0x68 = 0 -> our PyDict export answers
+            // NULL -> None impl -> `Cannot cast array data ... <str-bad>`.
+            // Wire the shell's +0x3b0 := 0x21 (the SAME user-class word
+            // the twin carries — 0x21 > 0x17 so the builtin-cast TABLE
+            // band is skipped and the pair routes through numpy's own
+            // AddLegacyWrapping_CastingImpl @e6198, which needs no
+            // table). Probe-first (R77): read the live u32, store only
+            // when 0 AND the containing aligned word verified writable
+            // (probe_store_u32 = read-back idempotence + writability
+            // probe). Gated APX_CE_R85_SHELLTYNUM, default-OFF — the
+            // default posture stays byte-identical.
+            if std::env::var_os("APX_CE_R85_SHELLTYNUM").is_some() {
+                let cur =
+                    unsafe { std::ptr::read_unaligned((walk_meta + 0x3b0) as *const u32) };
+                if cur == 0 {
+                    if probe_store_u32(walk_meta + 0x3b0, 0x21) {
+                        if std::env::var_os("APX_CE_R85_TRACE").is_some() {
+                            eprintln!(
+                                "[r85] walk-shell type_num wire: walk_meta={walk_meta:#x} +0x3b0 0->0x21"
+                            );
+                        }
+                    } else if std::env::var_os("APX_CE_R85_TRACE").is_some() {
+                        eprintln!(
+                            "[r85] walk-shell type_num store SKIPPED (dest not writable) walk_meta={walk_meta:#x}"
+                        );
+                    }
+                }
+            }
             // Pack's second hop: slots[0x30] = setitem. Seed it from the
             // real _pylongdtype_slots static so a non-blr slot reader sees
             // numpy's own fn pointer (the R13 ground truth: Pack transfers
