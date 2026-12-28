@@ -7342,7 +7342,95 @@ pub fn r88_seed_meta_tnum(key: usize) {
     }
 }
 
+/// gh #600 R89 — THE PER-FAMILY +0x3b0 TYPE_NUM SEED (the named writer's
+/// repair). Ground truth (this round, disasm + live census, first-hand):
+/// - The stock .so's ONLY dtypemeta-tail +0x3b0 stores:
+///   @0x1082dc (_dtypemeta_initialize_struct_from_spec, the -1 sentinel)
+///   and @0x108788 (dtypemeta_wrap_legacy_descriptor's LEGACY branch,
+///   `ldr w8,[descr+0x1c]; str w8,[meta+0x3b0]` — a branch the 25
+///   _set_typeinfo call sites never reach on our image because the
+///   legacy arg is NULL there). The InitOperators 0x1d3xxx stores write
+///   the static ufunc tables, not dtypemetas.
+/// - Live census chain (APX_CE_R88_CENSUS): PRE-exec descr+0x8 = the
+///   shared walk shell (tnum 0x0); EXEC-FAIL per-family metas carry
+///   POINTER-CLASS +0x3b0 (0x1196e5348-class descr-band words — written
+///   post-memcpy by numpy's own mid-exec path through the 0x78-stride
+///   window); POST-exec (success runs) numpy settles them in-range —
+///   too late for InitializeCasts, which reads them BEFORE the settle.
+/// - The consumer (R88, disasm first-hand): InitializeCasts'
+///   GetStridedNumericCastFn entry guard `cmp w3,#0x17; b.hi -> NULL`
+///   @0x3df14 declines every WSR fill for a pointer-class leg; the
+///   numeric_cast spec's strided slot stays 0; FromSpec_int raises the
+///   "Must provide unaligned strided inner loop" wall.
+///
+/// THE FACE (gated APX_CE_R89_TNUMSEED, default-OFF): for every
+/// static-band descr k whose in-file type_num (descr+0x1c) is IN-RANGE
+/// (0..=0x17 — the same source the wrap's legacy branch uses), probe-
+/// before-STORE that PER-FAMILY value into the live meta's [meta+0x3b0]
+/// u32 when the live word reads POINTER-CLASS (> 0x17 as u32 with the
+/// full u64 word above the small-int band). Never clobbers a settled
+/// small type_num or a numpy-settled word. The seed must be
+/// PER-FAMILY (bool=0..float16=0x17): the @0xe9914 byte table indexes
+/// cast-fn pairs by BOTH legs' type_nums — a constant would fill wrong
+/// pairs (the Class-X divergence the brief forbids).
+pub fn wire_meta_tnum_seeds() -> usize {
+    if std::env::var_os("APX_CE_R89_TNUMSEED").is_none() {
+        return 0;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        return 0;
+    }
+    let trace = std::env::var_os("APX_CE_R89_TRACE").is_some();
+    let mut seeded = 0usize;
+    for k in 0..24usize {
+        let d = base + 0x2f4ed0 + 0x78 * k;
+        // PROBE-BEFORE-DEREF: the static must carry the immortal tag.
+        let w0 = unsafe { std::ptr::read_unaligned(d as *const usize) };
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        // THE PER-FAMILY VALUE: the static's own in-file type_num —
+        // the SAME source numpy's wrap legacy branch reads
+        // (@0x108784 `ldr w8,[x21,#0x1c]`).
+        let tnum = unsafe { std::ptr::read_unaligned((d + 0x1c) as *const u32) };
+        if tnum > 0x17 {
+            continue;
+        }
+        let meta = unsafe { std::ptr::read_unaligned((d + 0x8) as *const usize) };
+        if meta <= 0x10000 || meta & 0x7 != 0 {
+            continue;
+        }
+        // The live word: seed ONLY when it reads pointer-class (the
+        // u64 word above the small-int band AND the u32 > 0x17).
+        let w64 = unsafe { std::ptr::read_unaligned((meta + 0x3b0) as *const usize) };
+        let cur = w64 as u32;
+        if trace {
+            eprintln!("[r89] gate: k={k} meta={meta:#x} w64={w64:#x} cur={cur:#x} tnum={tnum}");
+        }
+        if !(cur > 0x17 && w64 > 0x10000) {
+            continue;
+        }
+        if trace {
+            eprintln!("[r89] tnum seed probe: k={k} meta={meta:#x} cur={cur:#x} -> {tnum}");
+        }
+        if probe_store_u32(meta + 0x3b0, tnum) {
+            seeded += 1;
+            if trace {
+                eprintln!("[r89] tnum seeded: k={k} meta={meta:#x} +0x3b0 := {tnum}");
+            }
+        } else if trace {
+            eprintln!("[r89] tnum seed SKIPPED (dest not writable): k={k} meta={meta:#x}");
+        }
+    }
+    if trace {
+        eprintln!("[r89] tnum seeds: {seeded} metas");
+    }
+    seeded
+}
+
 /// gh #600 R88 — the wrap-prototype +0x3b0 seed at the PRE-EXEC-SLOT
+
 /// seam (the bulk wire runs before the image base is anchored; this
 /// face runs right before PyInit when the base is live). See the
 /// in-body comment at the bulk site for the mechanism.

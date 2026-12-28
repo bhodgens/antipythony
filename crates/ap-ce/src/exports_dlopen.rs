@@ -467,6 +467,15 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
                     if name.contains("multiarray_umath") {
                         crate::r88_census_face::run();
                         crate::state::wire_proto_tnum_seed();
+                        // gh #600 R89 — the per-family +0x3b0 seed at the
+                        // PRE-EXEC seam (the wrap-mint metas exist by the
+                        // time a SECOND exec slot runs; on the first slot
+                        // the census shows the shared shell — the face
+                        // self-gates on pointer-class words and is inert).
+                        let seeded_pre = crate::state::wire_meta_tnum_seeds();
+                        if std::env::var_os("APX_CE_R89_TRACE").is_some() {
+                            eprintln!("[r89] pre-exec tnum seed: {seeded_pre} metas");
+                        }
                         let seeded = crate::state::wire_meta_dt_slots_seed();
                         if std::env::var_os("APX_CE_R88_TRACE").is_some() {
                             eprintln!("[r88] pre-exec dt_slots seed: {seeded} metas");
@@ -716,6 +725,16 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
         // gh #600 R88 — TRANSIENT census: the same @0xe9914 input dump at
         // the exec-FAIL seam (the numeric_cast wall's exit).
         crate::r88_census_face::run();
+        // gh #600 R89 — THE PER-FAMILY +0x3b0 SEED at the exec-FAIL seam:
+        // the wrap-mint metas carry pointer-class type_nums HERE (the
+        // A/B proof state) — seed them per-family from descr+0x1c before
+        // the import machinery retries anything that reads them.
+        {
+            let seeded = crate::state::wire_meta_tnum_seeds();
+            if std::env::var_os("APX_CE_R89_TRACE").is_some() {
+                eprintln!("[r89] exec-fail tnum seed: {seeded} metas");
+            }
+        }
         // gh #600 R88 — the fix wire at the exec-FAIL seam too (the wall's
         // exit dumps the state exactly as InitializeCasts left it).
         {
