@@ -71,6 +71,24 @@ pub fn wire_impl_loop_fn(impl_addr: usize) -> bool {
     let r40 = unsafe { std::ptr::read_unaligned((impl_addr + 0x40) as *const usize) };
     if r38 != base + DEFAULT_RESOLVE_DESCRIPTORS || r40 != base + DEFAULT_GET_STRIDED_LOOP {
         if trace {
+            // R94 diagnostic: dump the declined block's shape (read-only).
+            // Word map decides the BLOCK KIND: ArrayMethod (+0x30..+0x48
+            // resolve/getloop fns), dt_slots (fn-pointer table), or a
+            // PyTypeObject-shaped token (+0x38 tp_getattr / +0x40 tp_setattr).
+            static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = SEEN.load(std::sync::atomic::Ordering::Relaxed);
+            if n < 40 {
+                SEEN.store(n + 1, std::sync::atomic::Ordering::Relaxed);
+                let mut words = String::new();
+                for off in [
+                    0x0usize, 0x8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x50, 0x58, 0x68, 0x70,
+                ] {
+                    let w = unsafe { std::ptr::read_unaligned((impl_addr + off) as *const usize) };
+                    words.push_str(&format!(" +{off:#x}={w:#x}"));
+                    words.push('}');
+                }
+                eprintln!("[r92r94] declined shape: impl={impl_addr:#x}{words}");
+            }
             eprintln!(
                 "[r92] impl loop wire decline: impl={impl_addr:#x} +0x38={r38:#x} +0x40={r40:#x}"
             );

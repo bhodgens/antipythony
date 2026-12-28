@@ -39,6 +39,8 @@ pub const V243_PYLONG_SLOTS: usize = 0x2ffd78;
 pub const V243_COMMON_CACHE: usize = 0x32c9c8;
 pub const V243_DISCOVER: usize = 0xd1038;
 pub const V243_OBJECT_ARRTYPE_CALL: usize = 0x8c4b8;
+/// The OBJECT DType's getitem (dt_slots+0x118; nm-verified on 700142ac).
+pub const V243_OBJECT_GETITEM: usize = 0x17ea4;
 /// The FromSpec_int default +0x38 seed: `_boundarraymethod__simple_strided_call`
 /// + 0x2a0 (venv: 0xd81a8+0x2a0 == 0xd8448 — the PyErr_SetString
 /// "cannot perform method call with the given dtypes." epilogue return row,
@@ -70,6 +72,9 @@ pub struct Offsets {
     pub discover_extent: usize,
     pub object_arrtype_call: usize,
     pub fromspec_guard: usize,
+    /// The OBJECT DType's getitem fn (dt_slots+0x118; the any->object
+    /// auxdata+0x20 source — the R94 pc=0 wall).
+    pub object_getitem: usize,
     /// The cell-table lo (= __MergedGlobals(descr module) + 0x168).
     pub cell_lo: usize,
     /// band_lo = BOOL_Descr - 8.
@@ -94,6 +99,7 @@ const DEFAULTS: Offsets = Offsets {
     discover: V243_DISCOVER,
     discover_extent: V243_DISCOVER_EXTENT,
     object_arrtype_call: V243_OBJECT_ARRTYPE_CALL,
+    object_getitem: V243_OBJECT_GETITEM,
     fromspec_guard: V243_BOUND_SIMPLE_STRIDED + V243_FROMSPEC_GUARD_DELTA,
     cell_lo: V243_CELL_LO,
     band_lo: V243_BAND_LO,
@@ -159,7 +165,7 @@ fn parse_file(path: &str) -> Option<Offsets> {
 
     // Collect the wanted symbols + the nearest NEXT text symbol after the
     // discover fn (for the extent window).
-    let mut want: [Option<usize>; 10] = [None; 10];
+    let mut want: [Option<usize>; 11] = [None; 11];
     // names: 0 LONG_Descr 1 PyLongArrType_Type 2 PyArrayDTypeMeta_Type
     //        3 PyArrayDescr_TypeFull 4 wrap prototype 5 pylongdtype_slots
     //        6 __global_pytype_to_type_dict 7 discover 8 object_arrtype_call
@@ -208,6 +214,7 @@ fn parse_file(path: &str) -> Option<Offsets> {
                 discover_sect = n_sect;
             }
             "_object_arrtype_call" => want[8] = Some(value),
+            "_OBJECT_getitem" => want[10] = Some(value),
             "_BOOL_Descr" => want[9] = Some(value),
             "_boundarraymethod__simple_strided_call" => bound_simple = Some(value),
             "__MergedGlobals" => {
@@ -261,6 +268,7 @@ fn parse_file(path: &str) -> Option<Offsets> {
         discover: discover_entry,
         discover_extent,
         object_arrtype_call: get(8, V243_OBJECT_ARRTYPE_CALL),
+        object_getitem: get(10, V243_OBJECT_GETITEM),
         fromspec_guard,
         cell_lo,
         band_lo: want[9].map_or(V243_BAND_LO, |b| b - 8),
@@ -330,6 +338,9 @@ pub fn discover_extent() -> usize {
 }
 pub fn object_arrtype_call() -> usize {
     offs().object_arrtype_call
+}
+pub fn object_getitem() -> usize {
+    offs().object_getitem
 }
 pub fn fromspec_guard() -> usize {
     offs().fromspec_guard

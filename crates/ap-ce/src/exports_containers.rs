@@ -1050,8 +1050,8 @@ pub fn wire_walk_slots_casting_dict() -> CeHandle {
     // casting-dict seam. Idempotent probe-before-STORE inside; takes the
     // already-resolved walk_slots (never re-enters numpy_walk_shells).
     crate::state::wire_castfn_window(walk_slots);
-    // Already wired: answer the live word (idempotent; the caller's
-    // receiver may equal this block — the SetItem arm compares it).
+    // gh #600 R94 — the ObjectDType getitem wire rides the same seam.
+    crate::state::wire_objgetitem(walk_slots);
     let cur = unsafe { std::ptr::read_unaligned((walk_slots + 0x68) as *const usize) };
     if cur > 0x10000 && crate::exports_pyfunc::is_pydict_block(cur as CeHandle) {
         return cur as CeHandle;

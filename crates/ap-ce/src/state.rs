@@ -1878,9 +1878,10 @@ pub fn wire_numpy_walk_band_tails() {
     // re-enter the OnceLock). Idempotent, probe-before-STORE, gated
     // APX_CE_R86_CASTFN.
     wire_castfn_window(walk_slots);
-    // The prototype's lazy-dict word must be 0 BEFORE the walk (cbnz
-    // fires -> PyDict_New str's a real dict into it). Re-assert (the file
-    // value IS 0; the wrap copies never store here).
+    // gh #600 R94 — the ObjectDType dt_slots getitem wire (+0x118; the
+    // any->object auxdata+0x20 source). Same seam discipline: raw slots,
+    // idempotent, probe-before-STORE, gated APX_CE_R94_OBJGETITEM.
+    wire_objgetitem(walk_slots);
     unsafe {
         std::ptr::write_unaligned((proto + 0x1a8) as *mut u64, 0u64);
     }
@@ -2535,6 +2536,66 @@ fn repair_one_dt_slots_block(
 /// verbatim 0x178-byte copy of the legacy descr's own tail — so the
 /// source words are numpy's OWN band statics in-file
 /// [static + 0x70 + tnum*8], keyed by the static's +0x1c type_num.
+/// gh #600 R94 — THE OBJECT GETITEM WIRE (APX_CE_R94_OBJGETITEM,
+/// default-OFF). Ground truth (this round, stock 700142ac + live A/B):
+/// the pc=0 all-faces-ON crash is numpy's own
+/// _strided_to_strided_any_to_object (file 0x10d214; fault lr
+/// base+0x10d28c = the `str x0,[x25]` AFTER the `blr x8` @0x10d288)
+/// — the any->object cast inner loop. It blrs [auxdata+0x20], which
+/// any_to_object_get_loop (@0x10d09c) filled at 0x10d148-0x10d160:
+///   x8 = [context->descriptors[0] (+0x10)] -> [x8] -> [+0x8 ob_type]
+///        -> [+0x3c8 dt_slots] -> [+0x118]
+/// i.e. the OBJECT DType's dt_slots getitem word. On a REAL image that
+/// chain lands on numpy's own ObjectDType slots whose +0x118 =
+/// base+_OBJECT_getitem (0x17ea4; oracle-verified via ctypes read of
+/// dt_slots+0x118 rel 0x17ea4 in the same process). On OUR image the
+/// ObjectDType meta is the walk-shell twin, whose +0x3c8 = walk_slots
+/// (0x200 zeroed bytes) — +0x118 reads 0 and the loop blrs NULL
+/// (pc=0, x21=0x4 = the loop count; the R92-era attribution
+/// "raw_array_assign_array blr" was base-shifted by 0x33788 — the
+/// rounds derived the base from the fault lr with the assumed frame
+/// raw+0x23c; the TRUE base = that-minus 0x33788, which maps the
+/// declined-impl words to EXACT numpy symbols: popA = the long->
+/// ulonglong numeric cast ArrayMethod with resolve=getitem-pair
+/// simple_cast_resolve_descriptors/_npy_default_get_strided_loop and
+/// loops _aligned/_aligned_contig/_contig_cast_long_to_ulonglong;
+/// popB = the generic to-object impl with
+/// _any_to_object_resolve_descriptors/_any_to_object_get_loop; both
+/// healthy, correctly declined by the narrow R92 FromSpec gate).
+/// THE FIX: one word — walk_slots+0x118 := base+_OBJECT_getitem
+/// (re-derived per image by name `_OBJECT_getitem` in the symtab face;
+/// fallback the 700142ac constant 0x17ea4). Probe-before-STORE; never
+/// clobber a plausible wired word; raw walk_slots argument (this rides
+/// the wire_castfn_window seams, which take the pre-resolved slots —
+/// never re-enter numpy_walk_shells, the gh #448 rule).
+pub fn wire_objgetitem(walk_slots: usize) {
+    if std::env::var_os("APX_CE_R94_OBJGETITEM").is_none() {
+        return;
+    }
+    if walk_slots <= 0x10000 {
+        return;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return;
+    }
+    let src = base + crate::numpy_image::object_getitem();
+    if src <= 0x10000 {
+        return;
+    }
+    let dst = walk_slots + 0x118;
+    // SAFETY: pointer-shape-gated reads only (campaign posture).
+    let cur = unsafe { std::ptr::read_unaligned(dst as *const usize) };
+    if cur != 0 {
+        return; // never clobber a wired word
+    }
+    if crate::state::probe_store_u64(dst, src) {
+        if std::env::var_os("APX_CE_R92_TRACE").is_some() {
+            eprintln!("[r94] object getitem wire: walk_slots+0x118 0 -> {src:#x}");
+        }
+    }
+}
+
 pub fn wire_castfn_window(walk_slots: usize) {
     if std::env::var_os("APX_CE_R86_CASTFN").is_none() {
         return;
