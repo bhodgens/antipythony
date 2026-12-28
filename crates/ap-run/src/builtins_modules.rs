@@ -27059,7 +27059,10 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         {
                             ss.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
                         }
-                        ss.sin_family = libc::AF_INET as u8;
+                        #[cfg(target_os = "macos")]
+                        {
+                            ss.sin_family = libc::AF_INET as u8;
+                        }
                         #[cfg(not(target_os = "macos"))]
                         {
                             ss.sin_family = libc::AF_INET as u16;
@@ -27175,7 +27178,10 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         {
                             s4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
                         }
-                        s4.sin_family = libc::AF_INET as u8;
+                        #[cfg(target_os = "macos")]
+                        {
+                            s4.sin_family = libc::AF_INET as u8;
+                        }
                         #[cfg(not(target_os = "macos"))]
                         {
                             s4.sin_family = libc::AF_INET as u16;
@@ -27410,7 +27416,10 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         {
                             s4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
                         }
-                        s4.sin_family = libc::AF_INET as u8;
+                        #[cfg(target_os = "macos")]
+                        {
+                            s4.sin_family = libc::AF_INET as u8;
+                        }
                         #[cfg(not(target_os = "macos"))]
                         {
                             s4.sin_family = libc::AF_INET as u16;
