@@ -1,0 +1,91 @@
+name: unsafe-baseline-regen
+# Self-healing unsafe-baseline ratchet (gh #642). The ci.yml fast-lints
+# unsafe-ratchet step fails when docs/unsafe-baseline.txt drifts from the PR
+# head - expected, by design, whenever main's T5 unsafe-face batches land
+# while a queue PR sits in CI (the PR's rebased tree inherits main's unsafe
+# counts but not main's regenerated baseline).
+#
+# LEAST-PRIVILEGED DESIGN: nothing writes back automatically. This workflow
+# is workflow_dispatch-only (needs actions:write on the repo - maintainers
+# and the workflow file itself, never fork actors), runs on the PR's OWN
+# branch head, regenerates the inventory with the xtask subcommand, RE-RUNS
+# the --check gate in-job before pushing (regen is only committed when the
+# gate is then green), and pushes both a baseline commit and an empty
+# "CI re-trigger" guard commit (pushes to an unchanged-tree ref can produce
+# no workflow run; the empty commit forces it).
+#
+# Trigger: from the Actions tab, or via
+#   gh workflow run unsafe-baseline-regen -f pr=<number>
+# Then the PR re-runs ci.yml on the new head and the ratchet is green.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number whose branch needs a baseline regen"
+        required: true
+        type: number
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unsafe-baseline-regen-${{ github.event.inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  regen:
+    name: regen unsafe-baseline on PR #${{ github.event.inputs.pr }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve PR ref (same-repo branches only - forks refused)
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr_data=$(gh pr view "${{ inputs.pr }}" --json headRefName,headRepositoryOwner,isCrossRepository --jq '{ref:.headRefName,owner:.headRepositoryOwner.login,cross:.isCrossRepository}')
+          ref=$(echo "$pr_data" | jq -r .ref)
+          cross=$(echo "$pr_data" | jq -r .cross)
+          if [ "$cross" = "true" ]; then
+            echo "::error::PR ${{ inputs.pr }} is from a fork - the regen job cannot push to it. Run the regen locally and push to the fork branch."
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.ref }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Regenerate the baseline (--check-with-fix, regenerate only on drift)
+        run: cargo run -p xtask -- unsafe-baseline --check-with-fix
+
+      - name: Re-verify the gate is GREEN after the regen (do not push a red baseline)
+        run: |
+          bash scripts/unsafe_report.sh | grep -v '^#' > "$RUNNER_TEMP/unsafe-now.txt"
+          grep -v '^#' docs/unsafe-baseline.txt > "$RUNNER_TEMP/unsafe-base.txt"
+          diff -u "$RUNNER_TEMP/unsafe-base.txt" "$RUNNER_TEMP/unsafe-now.txt"
+          echo "unsafe-baseline regen verified: gate green at PR head"
+
+      - name: Commit + push (baseline commit, then empty guard commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "unsafe-baseline-regen[bot]"
+          git config user.email "actions@github.com"
+          if git diff --quiet -- docs/unsafe-baseline.txt; then
+            echo "no baseline drift after regen - nothing to push"
+            exit 0
+          fi
+          git add docs/unsafe-baseline.txt
+          git commit -m "chore(ci): regenerate unsafe-baseline at PR head (unsafe-baseline-regen, gh #642)"
+          # Guard commit: a push that changes no workflow-relevant tree can be
+          # deduped into no run; the empty commit guarantees ci.yml re-runs.
+          git commit --allow-empty -m "chore(ci): empty guard commit to re-trigger CI after baseline regen"
+          git push origin "HEAD:${{ steps.pr.outputs.ref }}"
+          echo "Pushed baseline regen + guard commit to ${{ steps.pr.outputs.ref }} - ci.yml will re-run."

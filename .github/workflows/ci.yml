@@ -69,11 +69,21 @@ jobs:
         # to equal docs/unsafe-baseline.txt. Growth = red build. A reduction
         # is also red until the baseline is regenerated in the same commit:
         #   scripts/unsafe_report.sh > docs/unsafe-baseline.txt
+        # gh #642 (self-healing ratchet): the usual cause of PR-lane drift is
+        # main's T5 unsafe-face batches landing while the queue PR sits in
+        # CI (rebase inherits main's counts, not main's regenerated
+        # baseline). On drift, print the two heal paths: (a) maintainer
+        # dispatches .github/workflows/unsafe-baseline-regen.yml with the
+        # PR number — it regenerates in-job, verifies the gate green, and
+        # pushes a baseline commit + an empty guard commit to the PR
+        # branch; or (b) local regen + push:
+        #   cargo run -p xtask -- unsafe-baseline --fix
         run: |
           bash scripts/unsafe_report.sh | grep -v '^#' > "${RUNNER_TEMP:-/tmp}/unsafe-now.txt"
           grep -v '^#' docs/unsafe-baseline.txt > "${RUNNER_TEMP:-/tmp}/unsafe-base.txt"
           if ! diff -u "${RUNNER_TEMP:-/tmp}/unsafe-base.txt" "${RUNNER_TEMP:-/tmp}/unsafe-now.txt"; then
             echo "::error::unsafe-baseline.txt drift — see diff above (issue #18 ratchet)"
+            echo "::notice::self-heal (gh #642): dispatch the unsafe-baseline-regen workflow with this PR's number (gh workflow run unsafe-baseline-regen -f pr=${{ github.event.pull_request.number }}), or locally: cargo run -p xtask -- unsafe-baseline --fix && git commit docs/unsafe-baseline.txt"
             exit 1
           fi
           echo "unsafe ratchet: baseline matches HEAD"
