@@ -1204,7 +1204,21 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
         // use_new_as_default rejected the descr instance
         // ("did not return a dtype instance" — the exec-slot stop).
         if a != b {
-            // CPython subtype walk, tolerant of an unbuilt tp_mro (numpy's
+            // gh #600 R83 — THE DTF-TWIN BASE-CHAIN FACE (the DescrNew
+            // product's descr identity): with the R83 DTF_TWIN face
+            // seeding [copy+0x8] := the dtf heap twin, every DescrNew
+            // RESULT descr's ob_type is the twin — and numpy's
+            // PyArrayDescrCheck(op) = PyObject_TypeCheck walks
+            // IsSubtype(Py_TYPE(descr), &PyArrayDescr_TypeFull) with
+            // a = the TWIN and b = dtf itself. The twin carries
+            // +0x100 := dtf (seeded at build below), so this walk
+            // answers 1 through the SAME base-chain branch every real
+            // dtypemeta uses — the descr is a descr by construction
+            // (numpy allocated it through a type whose base is the
+            // descr type), CPython-faithful, no synthesis.
+            //
+            // (The +0x100 store lives in numpy_dtf_live_meta_twin's
+            // post-build arm — it needs the shells first.)
             // PyType_Ready is OUR export and does not mint MRO tuples for
             // foreign statics — the tuple word at +0x158 can be garbage).
             // Walk 1: a real mro tuple when present (ob_size@0x10 /

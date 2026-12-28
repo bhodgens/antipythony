@@ -2754,6 +2754,266 @@ pub fn numpy_walk_shells() -> (usize, usize) {
     shells
 }
 
+/// gh #600 R83 — THE DTF LIVE-META TWIN (the DescrNew-product fix priced by
+/// R82's A/B verdict).
+///
+/// Ground truth, first-hand (this round):
+/// 1. `PyArray_DescrNew` @.so 0x10113c: `ldr x0,[x20,#0x8]` (the OLD
+///    descr's ob_type) then `bl __PyObject_New` (stub 0x287b20, otool
+///    -Iv) — the PRODUCT descr's ob_type INHERITS the old descr's ob_type,
+///    allocated THROUGH that type object. The walk shell-as-ob_type is
+///    therefore structurally impossible (its word0 is the discover fn,
+///    not a type head — the R82 lever-2 SEGV mechanism).
+/// 2. Oracle census (live ctypes, /opt/homebrew/bin/python3.14 + venv
+///    numpy 2.4.3): the dot RESULT descr's ob_type(+0x8) IS
+///    `np.dtypes.Float32DType` — the WRAPPED DTypeMeta — word0 = the
+///    immortal tag, flags byte @+0x3c0 = 0x9.
+/// 3. On OUR image the copies carry ob_type = &PyArrayDescr_TypeFull
+///    (dtf) whose +0x3c0 byte = 2 (bit0 CLEAR) -> the NPY_DT_is_legacy
+///    user-dtype decline at __init__.py:822. Byte-patching dtf is
+///    A/B-proven harmful BOTH ways (R82 levers 1-2; bit1 of dtf's byte
+///    is load-bearing on this image — dtf is a TYPE OBJECT, its +0x3c0
+///    is its own struct field, not a DTypeMeta flags word).
+///
+/// THE FACE: build ONE heap twin of dtf per process — a verbatim copy of
+/// the PyTypeObject head (so __PyObject_New's tp_basicsize read and any
+/// type walk see a REAL type) plus the DTypeMeta-tail words the decline
+/// and the CommonDType/Pack walks read: word0 := the immortal tag,
+/// +0x3a8 := walk_slots-carrying self (the copy's own singleton tail),
+/// +0x3c0 := 0x9 (the oracle-exact flags byte — THE fix: DescrNew
+/// products then classify legacy), +0x3c8 := walk_slots (the shared
+/// legacy dt_slots). dtf ITSELF is never written. The copy mint seeds
+/// [copy+0x8] := the twin (gated APX_CE_R83_DTF_TWIN) — DescrNew then
+/// builds every result descr with ob_type = the twin (flags 9) instead
+/// of dtf (flags 2), and the decline clears.
+///
+/// Gated APX_CE_R83_DTF_TWIN (default-OFF, A/B-armable). Returns the
+/// twin address, 0 when ungated or the image base is unknown. The twin
+/// is deliberately leaked (the process-lifetime posture every descr
+/// band block uses).
+pub fn numpy_dtf_live_meta_twin() -> usize {
+    static TWIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if std::env::var_os("APX_CE_R83_DTF_TWIN").is_none() {
+        return 0;
+    }
+    if let Some(&t) = TWIN.get() {
+        return t;
+    }
+    let base = numpy_image_base();
+    if base < 0x10000 || base & 0xfff != 0 {
+        return 0;
+    }
+    let dtf = base + numpy_image::descr_type_full();
+    if dtf <= 0x10000 {
+        return 0;
+    }
+    let twin = *TWIN.get_or_init(|| {
+        // 0x4d8: the same extent the R63 writable descr copies use —
+        // covers the PyTypeObject head AND the DTypeMeta tail (+0x3c0
+        // flags, +0x3c8 dt_slots, +0x3a8 singleton) with margin.
+        const TWIN_BYTES: usize = 0x4d8;
+        const HEAD_BYTES: usize = 0x78;
+        let layout = match std::alloc::Layout::from_size_align(TWIN_BYTES, 0x10) {
+            Ok(l) => l,
+            Err(_) => return 0usize,
+        };
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) } as usize;
+        if raw <= 0x10000 {
+            unsafe { std::alloc::dealloc(raw as *mut u8, layout) };
+            return 0usize;
+        }
+        unsafe {
+            // Word-copy the verbatim head from dtf (a REAL type object:
+            // word0 = the immortal tag, +0x8 = its own ob_type,
+            // +0x18 tp_name, tp_basicsize@+0x20 — the allocator's size
+            // source). Probe the tag first; refuse a declined source.
+            let w0 = std::ptr::read_unaligned(dtf as *const usize);
+            if w0 == 0 {
+                std::alloc::dealloc(raw as *mut u8, layout);
+                return 0usize;
+            }
+            for i in 0..HEAD_BYTES / 8 {
+                let w = std::ptr::read_unaligned((dtf + i * 8) as *const usize);
+                std::ptr::write_unaligned((raw + i * 8) as *mut u64, w as u64);
+            }
+            // THE TAIL: the DTypeMeta words numpy's classify/walk bands
+            // read off descr->ob_type. +0x3c0 := 0x9 is the load-bearing
+            // store (NPY_DT_is_legacy). THE DTSLOTS SHAPE — three words,
+            // all named from disasm this round:
+            //   +0x3c8 := walk_slots — CommonDType reads [meta+0x3c8]
+            //   then [+0x18] common_dtype and blrs it with the meta as
+            //   the arg. walk_slots+0x18 = numpy's real
+            //   float_common_dtype (@d1218: reads x1->+0x3c0 flags bit0,
+            //   x1->+0x3b0 type_num — DTypeMeta reads on the twin).
+            //   +0x3b0 := FLOAT's type_num (13, the numpy-internal
+            //   NPY_FLOAT32; read from the float32 band static's own
+            //   +0x1c) — float_common_dtype's tail switch reads it.
+            //   +0x3a8 := the float32 band STATIC (the family's real
+            //   singleton descr): float_default_descriptor (@d1210,
+            //   walk_slots+0x10) is `mov w0,#0xc; b PyArray_DescrFromType`
+            //   — a type_num lookup, so PromoteTypes' fast-path blr
+            //   (@e7b3c) returns the REAL float32 descr for any arg —
+            //   the shape real numpy itself answers for this family
+            //   (oracle: default_descr(f32) == the static). The
+            //   nonparametric fn would deref arg->f on a non-descr
+            //   arg (the A/B v1 pc=0); this wire keeps every
+            //   default_descr path family-exact instead.
+            // word0 := the immortal tag (CommonDType's same-meta fast
+            // path reads it as the refcnt; lsr30 > 2 = immortal-skip).
+            // dtf itself is NEVER written (R82 levers 1-2 both harmful).
+            let (walk_meta, walk_slots) = crate::state::numpy_walk_shells();
+            std::ptr::write_unaligned(raw as *mut u64, 0x50000c0000000u64);
+            if walk_slots > 0x10000 {
+                std::ptr::write_unaligned((raw + 0x3c8) as *mut u64, walk_slots as u64);
+            }
+            {
+                let f32_stat = base + 0x2f4ed0 + 0x5a0; // FLOAT_Descr (the R63 band base)
+                let w = std::ptr::read_unaligned((f32_stat + 0x1c) as *const u32);
+                if w > 0 && w < 0x100 {
+                    // gh #600 R83 v6 — THE GETCASTINGIMPL ROUTE: keep a
+                    // USER-class type_num (0x21 > 0x17, the numeric
+                    // legacy range's end) so GetCastingImpl's legacy
+                    // band (@e6158: type_num <= 0x17 pairs hit the
+                    // "builtin cast from %S to %S not found" hard error
+                    // — the builtin cast TABLE lookup this image cannot
+                    // answer, walk_slots+0x68 = 0) is SKIPPED and the
+                    // pair routes through AddLegacyWrapping_CastingImpl
+                    // (@e6198) — numpy's own user-dtype wrap path, which
+                    // needs no table. Census (v5): the real f32 meta's
+                    // dt_slots on OUR image = {word0, 0, 0, 0, 0} — the
+                    // half-applied wrap; the real table is not servable.
+                    // float_common_dtype reads this word too (the switch
+                    // tail) — >0x17 routes to numpy's cross-family arm,
+                    // also table-free.
+                    std::ptr::write_unaligned((raw + 0x3b0) as *mut u32, 0x21);
+                }
+                if f32_stat > 0x10000 {
+                    std::ptr::write_unaligned((raw + 0x3a8) as *mut u64, f32_stat as u64);
+                }
+            }
+            // THE +0x3c8 SLOT-BLOCK CHOICE: prefer numpy's REAL f32 meta
+            // dt_slots block ([f32_meta+0x3c8]) — it carries the live
+            // +0x18 common_dtype, +0x10 default_descr AND the +0x60/+0x68
+            // casting-impl hash tables GetCastingImpl reads. Fallback:
+            // the synthetic walk_slots + the in-image float_common_dtype
+            // fn pointer wire (0xd1218). Census lines (R83_TRACE) record
+            // which block won and its key words.
+            {
+                let f32_stat = base + 0x2f4ed0 + 0x5a0;
+                let f32_meta = std::ptr::read_unaligned((f32_stat + 0x8) as *const usize);
+                let mut real_slots = 0usize;
+                let mut slot_words = [0usize; 5];
+                if f32_meta > 0x10000
+                    && f32_meta & 0x7 == 0
+                    && (f32_meta >> 56) != 0x5
+                    && f32_meta < 0x1000000000000
+                {
+                    let s = std::ptr::read_unaligned((f32_meta + 0x3c8) as *const usize);
+                    if s > 0x10000
+                        && s & 0x7 == 0
+                        && (s >> 56) != 0x5
+                        && s < 0x1000000000000
+                    {
+                        slot_words = [
+                            std::ptr::read_unaligned(s as *const usize),
+                            std::ptr::read_unaligned((s + 0x10) as *const usize),
+                            std::ptr::read_unaligned((s + 0x18) as *const usize),
+                            std::ptr::read_unaligned((s + 0x60) as *const usize),
+                            std::ptr::read_unaligned((s + 0x68) as *const usize),
+                        ];
+                        // Plausibility: at least ONE of common_dtype(+0x18)
+                        // / casting table(+0x68) must be a mapped word.
+                        let okw =
+                            |w: usize| w > 0x10000 && w & 0x7 == 0 && w < 0x1000000000000;
+                        if okw(slot_words[2]) || okw(slot_words[4]) {
+                            real_slots = s;
+                        }
+                    }
+                }
+                if real_slots > 0x10000 {
+                    std::ptr::write_unaligned((raw + 0x3c8) as *mut u64, real_slots as u64);
+                }
+                if std::env::var_os("APX_CE_R83_TRACE").is_some() {
+                    eprintln!(
+                        "[r83] slot census: f32_meta={f32_meta:#x} real_slots={real_slots:#x} words(w0,+10,+18,+60,+68)={:016x?}",
+                        slot_words
+                    );
+                }
+                // THE WALK-SLOTS +0x68 CASTING-TABLE DICT (v7): census
+                // ground truth — the real f32 meta's dt_slots on OUR image
+                // is {word0, 0, 0, 0, 0} (the half-applied wrap: NO
+                // casting-impl table anywhere), so GetCastingImpl's dict
+                // lookup runs with x0 = NULL and our PyDict export takes
+                // the error path (the "Cannot cast array data ... <str-
+                // bad>" tail). Wire a REAL minted empty PyDict block (the
+                // PyDict_New DICT-BLOCK face — layout-true head) into
+                // walk_slots+0x68: a miss is then ERROR-FREE and the
+                // lookup falls into numpy's own legacy band deterministically.
+                //
+                // v8 A/B (this round): the minted dict advanced the run
+                // INTO _get_cast_safety_from_castingimpl, which blrs
+                // [castingimpl+0x38] — the wrap-impl's function-slot
+                // table — and the AddLegacyWrapping product numpy built
+                // during import (via OUR shell's get_initial_from_ufunc
+                // band) left +0x38 zero/garbage: pc = a garbage word
+                // (SEGV 1/1). The v4 no-dict shape (walk_slots+0x68 = 0)
+                // is the A/B-SURVIVING posture: the dict lookup then
+                // declines through OUR PyDict_GetItemWithError export
+                // (fault-free NULL-dict face) and numpy raises the
+                // NAMED "Cannot cast ... <str-bad>" wall instead of
+                // faulting. Keep walk_slots+0x68 unwired; the census
+                // line below records the live word.
+                if walk_slots > 0x10000 {
+                    let cur = std::ptr::read_unaligned((walk_slots + 0x68) as *const usize);
+                    if std::env::var_os("APX_CE_R83_TRACE").is_some() {
+                        eprintln!(
+                            "[r83] walk_slots+0x68 live word: {cur:#x} (v8 posture: UNWIRED — the minted-dict variant pc-garbage'd in _get_cast_safety_from_castingimpl blr [impl+0x38], A/B 1/1)"
+                        );
+                    }
+                }
+            }
+            // THE +0x3c8 SECOND WIRE (fallback shape): walk_slots+0x18 must be the DTypeMeta
+            // tail of common_dtype on THIS image. Ground truth (live census
+            // this round, ctypes): float32's real meta's dt_slots+0x18 =
+            // float_common_dtype @0xd1218 — NOT the +0x18 word the R76
+            // f32-slots walk captured (which mirrors the 2.4.6 layout).
+            // The A/B (v1/v2/v3 pc=0 at PromoteTypes+0x4c's CommonDType
+            // blr, lr=CommonDType+0x34, x19 = THE TWIN) names the wrong
+            // fn: CommonDType read [twin+0x3c8]->+0x18 and blr'd garbage.
+            // Source: numpy's own in-image fn pointer (never a synthesis;
+            // the fn bytes are numpy's, the CPython Image-internal pointer
+            // read face's posture).
+            {
+                let base = crate::state::numpy_image_base();
+                if base > 0x10000 {
+                    std::ptr::write_unaligned(
+                        (walk_slots + 0x18) as *mut u64,
+                        (base + 0xd1218usize) as u64,
+                    );
+                }
+            }
+            let _ = walk_meta;
+            std::ptr::write_unaligned((raw + 0x3c0) as *mut u8, 0x9u8);
+            // THE BASE WORD: +0x100 := dtf — IsSubtype(twin,
+            // &PyArrayDescr_TypeFull) then answers TRUE through the same
+            // base-chain walk every real dtypemeta uses (the
+            // exports_pydantic Walk-2 branch; the R17 face's posture).
+            // Read-only for every other face (the descr walks read
+            // [+8]->[+0x3c8]->[+0x1a8], never +0x100).
+            std::ptr::write_unaligned((raw + 0x100) as *mut u64, dtf as u64);
+        }
+        if std::env::var_os("APX_CE_R83_TRACE").is_some() {
+            let fl = unsafe { std::ptr::read_unaligned((raw + 0x3c0) as *const u8) };
+            let bs = unsafe { std::ptr::read_unaligned((raw + 0x20) as *const usize) };
+            eprintln!(
+                "[r83] dtf twin built: twin={raw:#x} dtf={dtf:#x} flags={fl} basicsize={bs:#x}"
+            );
+        }
+        raw
+    });
+    twin
+}
+
 /// t5-scalar R13: the numpy image slide base, as derived by the dladdr
 /// face at the early-anchor seam (dlopen_and_run_pyinit) and by the
 /// signed-block face (the PyLongArrType_Type static = base+0x2f9828).
@@ -4108,7 +4368,35 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                     let _ = stat_ob;
                 }
                 if cur_ob != dtf {
-                    std::ptr::write_unaligned((dst + 0x8) as *mut u64, dtf as u64);
+                    // gh #600 R83 — THE DTF-TWIN OB_TYPE SEED (the
+                    // DescrNew-product fix): seed [copy+0x8] with the dtf
+                    // LIVE-META TWIN (a heap twin of dtf — verbatim type
+                    // head, word0 = the immortal tag, +0x3c0 flags byte =
+                    // 0x9 LEGACY, +0x3c8 = the shared legacy walk_slots,
+                    // +0x3a8 = the walk-meta singleton) instead of dtf
+                    // itself. WHY: numpy's PyArray_DescrNew allocates the
+                    // RESULT descr THROUGH descr->ob_type (@0x101158:
+                    // ldr x0,[x20,#0x8]; bl __PyObject_New) and the
+                    // product INHERITS that ob_type — so every DescrNew
+                    // product on our image carried ob_type = dtf (flags
+                    // byte 2, bit0 CLEAR) and numpy's NPY_DT_is_legacy
+                    // classify declined it as a user dtype (the
+                    // __init__.py:822 wall). With the twin (flags 9) the
+                    // product classifies LEGACY and the decline clears —
+                    // the same posture the oracle carries (descr->ob_type
+                    // = np.dtypes.Float32DType, a real flags-9 meta;
+                    // ctypes census this round). dtf itself is NEVER
+                    // written (R82 proved byte-patching it harmful both
+                    // ways). Gated APX_CE_R83_DTF_TWIN, default-OFF;
+                    // falls back to the plain dtf seed when ungated.
+                    let twin = crate::state::numpy_dtf_live_meta_twin();
+                    let seed = if twin > 0x10000 { twin } else { dtf };
+                    std::ptr::write_unaligned((dst + 0x8) as *mut u64, seed as u64);
+                    if std::env::var_os("APX_CE_R83_TRACE").is_some() {
+                        eprintln!(
+                            "[r83] copy ob_type := dtf twin: copy={dst:#x} seed={seed:#x} (dtf={dtf:#x} twin={twin:#x})"
+                        );
+                    }
                     // gh #600 R82 — THE SEED-TARGET FLAGS WIRE: numpy's
                     // PyArray_ObjectType legacy byte read walks
                     // descr->ob_type -> +0x3c0; the seeded target is the
