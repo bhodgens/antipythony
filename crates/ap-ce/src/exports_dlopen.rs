@@ -434,6 +434,14 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
             }
             CPY_MOD_EXEC => {
                 if pfunc != 0 {
+                    // gh #600 R80 — the exec-slot census: print the per-name
+                    // run count at every exec invocation (env-gated). A count
+                    // > 1 names a re-exec (the wrong-class descr handoff is
+                    // a second set_typeinfo pass).
+                    if std::env::var_os("APX_CE_R80_TRACE").is_some() {
+                        let c = exec_slot_count(&name);
+                        eprintln!("[r80] execslot {name} run={c}");
+                    }
                     // gh #444 gap (a): the Py_mod_exec ABI is
                     // `int (*)(PyObject *module)` — ONE argument. The old
                     // seam transmuted `fn(PyObjPtr, c_int)` and passed a
@@ -519,6 +527,22 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
     }
     Ok(())
 }
+
+/// gh #600 R80 — the per-name exec-slot counter (the re-exec verdict for
+/// the wrong-class descr handoff; the R79 brief's descr-slot-writer probe).
+pub fn exec_slot_count(name: &str) -> usize {
+    let mut m = EXEC_SLOT_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let c = m.entry(name.to_string()).or_insert(0usize);
+    *c += 1;
+    *c
+}
+
+static EXEC_SLOT_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
 
 /// Create the module for a CPython-layout def: mint OUR module handle,
 /// install __name__/__doc__ from the def fields, register it in the
@@ -738,6 +762,65 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                         libc::write(2, head.as_ptr() as *const libc::c_void, head.len());
                         libc::write(2, dump.as_ptr() as *const libc::c_void, dump.len());
                     }
+                    // gh #600 R80 — THE FP-CHAIN WALK: name the CALLER of the
+                    // wrap instance that received the wrong-class descr arg.
+                    // Frame pointer at mcontext fp@0xF8 (the R30-pinned
+                    // offsets); AArch64 fp chain: [fp]=caller fp, [fp+8]=lr.
+                    // Every frame runs through dladdr (async-signal-safe on
+                    // this host's dyld for already-bound addresses) and prints
+                    // image+offset so the .so's LOCAL symbols (set_typeinfo,
+                    // wrap) resolve via the nm/LC_SYMTAB table offline.
+                    let mut fp = g(0xF8);
+                    let mut frame = 0usize;
+                    let mut chain = String::from("[r80] FPCHAIN:");
+                    while fp > 0x1000 && frame < 8 {
+                        let cfp = unsafe { std::ptr::read_unaligned(fp as *const u64) };
+                        let clr = unsafe { std::ptr::read_unaligned((fp + 8) as *const u64) };
+                        if cfp < fp || cfp - fp > 0x100000 {
+                            // Non-monotonic or wild frame: stop (guard the
+                            // walk; never fault inside the handler).
+                            chain.push_str(&format!(" f{frame}:stop(fp={fp:#x} cfp={cfp:#x})"));
+                            break;
+                        }
+                        let mut info: libc::Dl_info = std::mem::zeroed();
+                        let okdl = unsafe { libc::dladdr(clr as *const libc::c_void, &mut info) };
+                        if okdl != 0 {
+                            let base = info.dli_fbase as u64;
+                            let fname: String = if info.dli_fname.is_null() {
+                                "?".to_string()
+                            } else {
+                                // SAFETY: dladdr returned a live static image path.
+                                unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }
+                                    .to_string_lossy()
+                                    .into_owned()
+                            };
+                            // Shorten: keep only the basename of the image.
+                            let img = fname.rsplit('/').next().unwrap_or(&fname).to_string();
+                            let sname: String = if info.dli_sname.is_null() {
+                                String::new()
+                            } else {
+                                // SAFETY: dladdr returned a live static symbol name.
+                                unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }
+                                    .to_string_lossy()
+                                    .into_owned()
+                            };
+                            if sname.is_empty() {
+                                chain.push_str(&format!(" f{frame}:{img}+{}", clr - base));
+                            } else {
+                                let soff = clr - info.dli_saddr as u64;
+                                chain.push_str(&format!(" f{frame}:{img}!{sname}+{soff:#x}"));
+                            }
+                        } else {
+                            chain.push_str(&format!(" f{frame}:lr={clr:#x}"));
+                        }
+                        fp = cfp;
+                        frame += 1;
+                    }
+                    unsafe {
+                        libc::write(2, chain.as_ptr() as *const libc::c_void, chain.len());
+                        let nl = b"\n" as *const u8;
+                        libc::write(2, nl as *const libc::c_void, 1);
+                    }
                 }
                 // Restore SIG_DFL and re-raise so the process dies with its
                 // true signal (the R29 signal-exit discipline; the
@@ -867,6 +950,31 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 crate::state::wire_numpy_walk_band_tails();
                 crate::state::wire_numpy_static_descr_tails();
                 crate::state::anchor_numpy_common_cache_early(base, trace);
+                // gh #600 R80 — THE CELL CENSUS (env APX_CE_R80_TRACE): dump
+                // all 24 walk-band cells AFTER our pre-PyInit faces ran. Any
+                // cell whose word0 is NOT the descr static's immortal tag
+                // (0x50000c0000000) was overwritten by a face — the
+                // descr-slot writer, caught at the only seam numpy has not
+                // yet consumed (set_typeinfo runs next).
+                if std::env::var_os("APX_CE_R80_TRACE").is_some() {
+                    let cell_lo = crate::numpy_image::cell_lo();
+                    let mut bad = 0usize;
+                    for k in 0..24usize {
+                        let cellp = base + cell_lo + k * 8;
+                        let cw = unsafe { std::ptr::read_unaligned(cellp as *const usize) };
+                        // A healthy cell holds a pointer INTO the band (the
+                        // descr static); its word0 must be the tag.
+                        let ok_cell = cw > base
+                            && cw < base + 0x400000
+                            && unsafe { std::ptr::read_unaligned(cw as *const u64) }
+                                == 0x50000c0000000u64;
+                        if !ok_cell {
+                            bad += 1;
+                            eprintln!("[r80] CELL k={k} @{:#x} = {cw:#x} SUSPECT", cellp);
+                        }
+                    }
+                    eprintln!("[r80] cell census: {bad} suspect of 24");
+                }
             } else if trace {
                 eprintln!("[descr-wire] EARLY anchor skipped: dladdr base unresolved (ok={ok})");
             }

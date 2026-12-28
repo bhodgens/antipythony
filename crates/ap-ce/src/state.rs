@@ -4161,6 +4161,31 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                                 // by the same test. Both faces restored.
                                 // A/B gate APX_CE_R76_MIRROR_OFF (v20).
                                 if std::env::var_os("APX_CE_R76_MIRROR_OFF").is_none() {
+                                    // gh #600 R80 — THE CELL-CLOBBER GUARD.
+                                    // Live ground truth (the R80 cell census,
+                                    // this round): descr k=16 (CDOUBLE) and
+                                    // k=17 (CLONGDOUBLE) sit at 0x78 stride so
+                                    // their +0x3c8 words ARE the walk-band
+                                    // CELLS k=1/k=16 (CDOUBLE+0x3c8 =
+                                    // 0x2f5a18 = the BYTE cell — nm/file
+                                    // verified) — the 0x78-stride overlap ONE
+                                    // LEVEL UP from the R15 finding. The old
+                                    // reseed stored the walk_slots shell into
+                                    // BOTH cells; set_typeinfo's wrap loop then
+                                    // loaded the shell as the descr arg
+                                    // (wrap+0x15c fault, x21 = shell: word0 =
+                                    // discover, +0x8/+0x10 = 0; census: 2
+                                    // suspect cells pre-PyInit). SKIP every
+                                    // store whose tail lands in the cell
+                                    // table — the R15 rule, extended here.
+                                    let tail_now = stat + 0x3c8;
+                                    let nb = numpy_image_base();
+                                    let in_cells = nb > 0x10000
+                                        && tail_now >= nb + (numpy_image::cell_lo())
+                                        && tail_now < nb + (numpy_image::band_hi());
+                                    if in_cells {
+                                        continue;
+                                    }
                                     let c8s =
                                         std::ptr::read_unaligned((stat + 0x3c8) as *const usize);
                                     let wired = c8s > 0x10000

@@ -2402,6 +2402,24 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
 }
 
 fn exec_found_inner(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<(), Flow> {
+    // gh #600 R80 — THE RE-EXEC CENSUS (env APX_CE_R80_TRACE): the FULL-
+    // posture wrap+0x15c fault is numpy's _set_typeinfo being handed a
+    // FIRST-PASS wrap meta as the descr arg (fp-chain f0=set_typeinfo+0x3f0
+    // under f1=_multiarray_umath_exec+0x840; set_typeinfo stores each
+    // wrapped meta back into its cell, so a SECOND exec passes metas).
+    // This line names every exec (source or extension) with the sys.modules
+    // presence verdict, so a numpy re-exec cannot hide.
+    if std::env::var_os("APX_CE_R80_TRACE").is_some() {
+        let cached = if sys_modules_get(name).is_some() {
+            1
+        } else {
+            0
+        };
+        eprintln!(
+            "[r80] exec: {name} found={:?} sys_modules_cached={cached}",
+            std::mem::discriminant(found)
+        );
+    }
     match found {
         Found::Embedded {
             name: emb_name,
