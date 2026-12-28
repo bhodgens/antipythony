@@ -1098,6 +1098,16 @@ pub fn wire_dtypemeta_static_tail(block: usize) {
 /// reverted to this deferred face). Idempotent; unmapped-plausible
 /// blocks are skipped by wire_dtypemeta_static_tail's gate.
 pub fn wire_numpy_static_descr_tails() {
+    // gh #600 R87 — census + the f-table wire at THIS seam (proven live:
+    // the [descr-wire] lines print from here every run; the R86/R87
+    // post-exec faces inside run_slots never fired on the live route).
+    crate::r87_ftable::run();
+    if std::env::var_os("APX_CE_R87_FTABLE").is_some() {
+        let wired = crate::r87_ftable::wire_all_static_metas();
+        if std::env::var_os("APX_CE_R87_TRACE").is_some() {
+            eprintln!("[r87] f-table wire: {wired} metas wired");
+        }
+    }
     // t5-scalar R14 — THE WAVE-2 CLOBBERER, IDENTIFIED. Watchpoint ground
     // truth (lldb, the TRUE +0x3c8 = base+0x2f55e0 — the R13 rounds watched
     // base+0x2f55d0, LONG_Descr+0x3b8, one word off): hit#1 = our pre-exec
@@ -3793,6 +3803,21 @@ pub fn warm_all_family_descr_copies() {
     if std::env::var_os("APX_CE_R63_TRACE").is_some() {
         eprintln!("[r69] post-exec converter-band warm: {warmed} family copies memoized");
     }
+    // gh #600 R87 — THE F-TABLE WIRE (the numeric_cast registration wall's
+    // lever): the 24 static-band metas' +0x3a8 chains carry the censured
+    // {word0,0,0,0,0} dt_slots of the half-applied wrap; InitializeCasts
+    // reads the +0x28 fn-pair through those chains (@0xe9750-0xe975c) and
+    // compares the pair @0xe985c — garbage/unequal words route every
+    // in-range pair into the csel fallback NULL (the WSR-8 wall). Build
+    // the dt_slots-shaped singleton (real fn words, +0x28 = numpy's own
+    // legacy setitem vmaddr) and wire every meta whose chain does not
+    // already read plausible (probe-first, never clobber a wired word).
+    if std::env::var_os("APX_CE_R87_FTABLE").is_some() {
+        let wired = crate::r87_ftable::wire_all_static_metas();
+        if std::env::var_os("APX_CE_R87_TRACE").is_some() {
+            eprintln!("[r87] post-exec f-table wire: {wired} metas wired");
+        }
+    }
 }
 
 pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
@@ -4151,7 +4176,7 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
 /// the word is skipped: no clobber, no fault, and the wired-word economy
 /// (probe-first, never overwrite a live word) holds as before.
 /// Returns true when the store RAN (the caller can trace store-vs-skip).
-fn probe_store_u64(addr: usize, want: usize) -> bool {
+pub(crate) fn probe_store_u64(addr: usize, want: usize) -> bool {
     if addr <= 0x1000 || addr & 0x7 != 0 {
         return false;
     }

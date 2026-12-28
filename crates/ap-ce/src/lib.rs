@@ -43,6 +43,7 @@ pub mod numpy_image;
 pub mod payloads;
 #[doc(hidden)]
 pub mod r86_census_face;
+pub mod r87_ftable;
 pub mod runtime_ctx;
 pub mod slots;
 pub mod state;

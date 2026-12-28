@@ -1,12 +1,12 @@
 use crate::exports_pyfunc::foreign_block_word_dump;
 use crate::state::numpy_image_base;
 
-/// The R86 census (transient face; stripped before merge). Env
+/// The R86/R87 census (transient face; stripped before merge). Env
 /// APX_CE_R86_CENSUS. For the 24 static-band descrs (base + 0x2f4ed0 +
-/// 0x78*k): read descr->ob_type (+0x8) and [ob_type+0x3b0] fault-free
-/// (foreign_block_word_dump = apx_read_words). One stderr line per family
-/// + a summary. This names whether numpy's REAL metas carry intact
-/// type_nums on our image (the half-applied wrap question).
+/// 0x78*k): read descr->ob_type (+0x8) fault-free, then the META tail:
+/// type_num (+0x3b0), the +0x3a8 dt_slots pointer, its word0 (the +0x28
+/// fn-pair WSR-8 reads), and the +0x3c8 word. This names which metas'
+/// f-table chains are garbage on the live image (the R86 re-attribution).
 pub fn run() {
     if std::env::var_os("APX_CE_R86_CENSUS").is_none() {
         return;
@@ -25,15 +25,37 @@ pub fn run() {
         }
         let w0 = dump[0];
         let ob_type = dump[1] as usize;
-        let mut mtn: i64 = -1;
-        if ob_type > 0x1000 {
-            let md = foreign_block_word_dump((ob_type + 0x3b0) as crate::state::CeHandle, 1);
-            if !md.is_empty() {
-                mtn = md[0] as i64;
+        if ob_type <= 0x1000 {
+            eprintln!("[r86census] k={k} descr={d:#x} w0={w0:#x} ob_type={ob_type:#x} BAD");
+            continue;
+        }
+        let md = foreign_block_word_dump((ob_type + 0x3a0) as crate::state::CeHandle, 10);
+        if md.len() < 10 {
+            eprintln!("[r86census] k={k} meta={ob_type:#x} UNREADABLE");
+            continue;
+        }
+        // md[0]=+0x3a0, md[1]=+0x3a8 singleton, md[2]=+0x3b0 type_num,
+        // md[3]=+0x3b8 scalar_type, md[4]=+0x3c0 flags, md[5]=+0x3c8 dt_slots
+        let a8 = md[1] as usize;
+        let tnum = md[2];
+        let c8 = md[5] as usize;
+        let mut s0: i64 = -1;
+        let mut s28: i64 = -1;
+        let mut s5w: String = String::new();
+        if a8 > 0x1000 {
+            let sd = foreign_block_word_dump(a8 as crate::state::CeHandle, 8);
+            if !sd.is_empty() {
+                s0 = sd[0] as i64;
+            }
+            if sd.len() > 5 {
+                s28 = sd[5] as i64;
+            }
+            if sd.len() > 6 {
+                s5w = format!("{:x}", sd[6]);
             }
         }
         eprintln!(
-            "[r86census] k={k} descr={d:#x} w0={w0:#x} ob_type={ob_type:#x} meta_type_num={mtn:#x}"
+            "[r86census] k={k} descr={d:#x} meta={ob_type:#x} tnum={tnum:#x} a8={a8:#x} s0={s0:#x} s28(=+0x28)={s28:#x} c8={c8:#x} s6={s5w}"
         );
     }
     eprintln!("[r86census] done");

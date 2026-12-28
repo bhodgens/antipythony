@@ -526,6 +526,9 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
         // gh #600 R86 — TRANSIENT census (stripped before merge): dump the
         // static band descrs' meta type_nums at the post-exec seam.
         crate::r86_census_face::run();
+        // gh #600 R87 — TRANSIENT census: dump the f-table chains
+        // ([meta+0x3a8], word0, +0x28, +0x30, +0x3c8) for all 24 metas.
+        crate::r87_ftable::run();
         crate::state::warm_all_family_descr_copies();
     }
     Ok(())
@@ -677,6 +680,9 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
         // static band descrs' meta type_nums exactly as InitializeCasts
         // left them.
         crate::r86_census_face::run();
+        // gh #600 R87 — TRANSIENT census: the f-table chain dump at the
+        // exec-FAIL seam (the numeric_cast wall's exit).
+        crate::r87_ftable::run();
         rollback(h as usize, &name);
         // gh #444: propagate the slot's own (class, msg) — CPython raises
         // the exec slot's exception / SystemError verbatim, not a wrapped
