@@ -36756,6 +36756,27 @@ pub fn call_builtin_values(
                         }
                         return Err(Flow::from_py(herr));
                     }
+                    // gh #639 follow-up: a USER-INSTANCE key must probe
+                    // with the SAME consult hash the store used (the
+                    // py_hash re-derivation here diverges from
+                    // user_hash_pub for an override return — the -1 → -2
+                    // remap and the 2^61-1 bigint fold both land in a
+                    // different slot, and the hit answers as a miss).
+                    if matches!(&k, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                        if let Some(iv) = crate::builtins_modules::current_interp() {
+                            if let Some(hr) = crate::interp::user_hash_pub(&iv, &k) {
+                                match hr {
+                                    Ok(h) => {
+                                        return Ok(d
+                                            .get_hashed(&k, h as u64)
+                                            .unwrap_or_else(|| a(2).unwrap_or(Value::None)));
+                                    }
+                                    Err(Flow::Raise(e)) => return Err(Flow::Raise(e)),
+                                    Err(other) => return Err(other),
+                                }
+                            }
+                        }
+                    }
                     return Ok(d.get(&k).unwrap_or_else(|| a(2).unwrap_or(Value::None)));
                 }
                 Err(raise(
