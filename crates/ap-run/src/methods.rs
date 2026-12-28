@@ -2444,6 +2444,65 @@ impl<T> Tap for T {}
 /// del obj[key].
 pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
     match obj {
+        // gh #603 (T8 httpx band): bytearray SLICE deletion — h11's
+        // ReceiveBuffer runs `del self._data[:count]` after every extraction;
+        // the bytearray payload lives under <data>.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+            if let Ok(crate::methods::Key::Slice { lo, hi, step }) =
+                crate::methods::subscript_key(key)
+            {
+                if step == 1 {
+                    let data_v = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<data>")))
+                        .map(|v| v.clone());
+                    if let Some(Value::Bytes(data)) = data_v {
+                        let len = data.len() as i64;
+                        let lo = lo.unwrap_or(0).max(0).min(len) as usize;
+                        let hi = hi.unwrap_or(len).max(0).min(len) as usize;
+                        if lo <= hi {
+                            let mut out = data.as_ref().to_vec();
+                            out.drain(lo..hi);
+                            o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("<data>")),
+                                Value::Bytes(Gc::new(out)),
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            // gh #603: bytearray INDEX deletion (h11: `del line[-1]`).
+            if let Ok(crate::methods::Key::Index(idx)) = crate::methods::subscript_key(key) {
+                let data_v = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<data>")))
+                    .map(|v| v.clone());
+                if let Some(Value::Bytes(data)) = data_v {
+                    let mut out = data.as_ref().to_vec();
+                    let len = out.len() as i64;
+                    let i = if idx < 0 { idx + len } else { idx };
+                    if i < 0 || i >= len {
+                        return Err(raise("IndexError", "bytearray index out of range"));
+                    }
+                    out.remove(i as usize);
+                    o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("<data>")),
+                        Value::Bytes(Gc::new(out)),
+                    );
+                    return Ok(());
+                }
+            }
+            // Other del shapes on the buffer keep the CPython dialect.
+            Err(raise(
+                "TypeError",
+                "bytearray doesn't support item deletion in v0 shim",
+            ))
+        }
         // gh #483: array item/slice deletion (array.rs op).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {
             let st = crate::array::arr_state(obj)?;
@@ -2570,68 +2629,23 @@ pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
                 interp.super_pop();
                 return r.map(|_| ());
             }
-            {
-                // W112: last-chance __delitem__ dispatch. Instances whose
-                // type_ref was dropped (weakref upgrade failed) report
-                // type_name 'object' but still carry a live __class__ —
-                // OrderedDict.move_to_end's `del self[key]` (functools
-                // lru_cache / pluggy internals) crashed every failing
-                // test's collection-finish hook with "'object' object
-                // doesn't support item deletion".
-                let interp = crate::builtins_modules::current_interp();
-                if let Some(interp) = interp {
-                    // W112: direct attr lookup on the object first -
-                    // covers instances whose type_ref was dropped but
-                    // whose class payload (and __delitem__) survives via
-                    // the attribute chain.
-                    if let Ok(dv) = crate::classes::attr_get_protocol(&interp, obj, "__delitem__") {
-                        let r = crate::interp::call_value_pub(
-                            &interp,
-                            &dv,
-                            &[obj.clone(), key.clone()],
-                            &[],
-                        );
-                        return r.map(|_| ());
-                    }
-                    if let Value::Obj(io) = obj {
-                        let cls = io
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&Value::Str(PyString::new("__class__")));
-                        if let Some(cls_v) = cls {
-                            if let Ok(dv) =
-                                crate::classes::attr_get_protocol(&interp, &cls_v, "__delitem__")
-                            {
-                                let r = crate::interp::call_value_pub(
-                                    &interp,
-                                    &dv,
-                                    &[obj.clone(), key.clone()],
-                                    &[],
-                                );
-                                return r.map(|_| ());
-                            }
-                        }
-                    }
+            // W112: dict-backed legacy objects - same fallback as
+            // the catch-all arm below.
+            if let Value::Obj(io) = obj {
+                if let Some(Value::Dict(d)) = io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_dict__")))
+                {
+                    let _ = d.pop(key);
+                    return Ok(());
                 }
-                // W112: dict-backed legacy objects - same fallback as
-                // the catch-all arm below.
-                if let Value::Obj(io) = obj {
-                    if let Some(Value::Dict(d)) = io
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("__ap_dict__")))
-                    {
-                        let _ = d.pop(key);
-                        return Ok(());
-                    }
-                }
-                Err(raise(
-                    "TypeError",
-                    format!("'{}' object doesn't support item deletion", obj.type_name()),
-                ))
             }
+            Err(raise(
+                "TypeError",
+                format!("'{}' object doesn't support item deletion", obj.type_name()),
+            ))
         }
         Value::Tuple(_) => Err(raise(
             "TypeError",
@@ -3082,6 +3096,21 @@ pub fn call_method(
         | (Value::Bytes(_), "rjust")
         | (Value::Bytes(_), "center")
         | (Value::Bytes(_), "zfill")
+        // gh #603 (T8 httpx band): partition family + residual bytes faces.
+        | (Value::Bytes(_), "partition")
+        | (Value::Bytes(_), "rpartition")
+        | (Value::Bytes(_), "expandtabs")
+        | (Value::Bytes(_), "removeprefix")
+        | (Value::Bytes(_), "removesuffix")
+        | (Value::Bytes(_), "casefold")
+        | (Value::Bytes(_), "isdigit")
+        | (Value::Bytes(_), "isascii")
+        | (Value::Bytes(_), "isalpha")
+        | (Value::Bytes(_), "isalnum")
+        | (Value::Bytes(_), "isspace")
+        | (Value::Bytes(_), "istitle")
+        | (Value::Bytes(_), "islower")
+        | (Value::Bytes(_), "isupper")
         | (Value::Bytes(_), "hex") => {
             let interp2 = crate::builtins_modules::current_interp()?;
             let mut a2: Vec<Value> = vec![obj.clone()];

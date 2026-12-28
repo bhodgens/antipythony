@@ -24672,6 +24672,30 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
             "isinstance() argument 2 cannot be a parameterized generic",
         ));
     }
+    // gh #603 (T8 httpx band): typing alias targets (typing.Mapping /
+    // typing.Iterable …, the _SpecialGenericAlias face) carry a class-level
+    // __origin__ = the runtime ABC. CPython routes the check through
+    // _BaseGenericAlias.__instancecheck__ -> __subclasscheck__ ->
+    // issubclass(type(x), origin). Our alias targets are marker instances
+    // (not Type/UserClass), so the walk below answered the arg-2 TypeError
+    // (httpcore _models.py enforce_headers: isinstance(value,
+    // typing.Mapping)). Delegate to the origin when the target carries one
+    // and the origin is a usable type; every other shape keeps the
+    // existing arms.
+    if !matches!(
+        t,
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type || o.kind == ap_obj::ObjKind::UserClass
+    ) {
+        if let Ok(Some(origin)) = crate::interp::attr_get_public(interp, t, "__origin__") {
+            let origin_is_type = matches!(
+                &origin,
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Type || o.kind == ap_obj::ObjKind::UserClass
+            );
+            if origin_is_type {
+                return class_isinstance(interp, &[v.clone(), origin]);
+            }
+        }
+    }
     // 02.08f (s026): Union-marker VALUE isinstance Union-marker — the
     // vendored get_origin/get_args isinstance(tp, Union) probe requires
     // True here (CPython _UnionGenericAlias.__instancecheck__).

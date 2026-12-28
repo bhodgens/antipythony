@@ -8859,6 +8859,27 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
         Value::Obj(o) if name == "__dict__" && o.kind == ap_obj::ObjKind::Function => {
             Err(raise("TypeError", "cannot delete __dict__".to_string()))
         }
+        // gh #603 (T8 httpx band): del f.<name> on a python FUNCTION —
+        // CPython func_dealloc routes through the function's __dict__
+        // (f.__click_params__ = [] … del f.__click_params__ in click's
+        // decorators). The set arm already accepts arbitrary names into
+        // f.__dict__; the delete arm must pop from the same store. A miss
+        // keeps the plain AttributeError text (no name/obj — functions'
+        // dictdescr_del keeps the bare dialect).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Function => {
+            if o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pop(&Value::Str(PyString::new(name)))
+                .is_none()
+            {
+                return Err(raise(
+                    "AttributeError",
+                    format!("'function' object has no attribute '{}'", name),
+                ));
+            }
+            Ok(())
+        }
         Value::Obj(o) if name == "__dict__" && o.kind == ap_obj::ObjKind::Namespace => {
             if matches!(o.name.as_str(), "SimpleNamespace" | "monitoring.events") {
                 return Err(raise("AttributeError", "readonly attribute".to_string()));

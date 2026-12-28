@@ -438,7 +438,12 @@ def create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT,
     """gh #338 deep band: CPython's create_connection — resolve+connect
     loop over getaddrinfo results. The refused-port differential row
     exercises the ConnectionRefusedError[61] dialect; the arity guard
-    matches the oracle ('address' required)."""
+    matches the oracle ('address' required).
+
+    gh #603 (T8 band): the ROUTED address (the caller's host:port, not the
+    old inert-getaddrinfo 127.0.0.1:0 placeholder) drives the live loopback
+    dial; success returns a LIVE shim socket (send/recv/makefile wired).
+    A refused/timeout result keeps the gh #338 errno dialects byte-exact."""
     if address is None:
         raise TypeError(
             "create_connection() missing 1 required positional argument: 'address'"
@@ -447,16 +452,20 @@ def create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT,
     err = None
     for res in getaddrinfo(host, port, 0, SOCK_STREAM):
         af, socktype, proto, _canon, sa = res
-        _c = _ap_connect(sa[0], sa[1])
-        if _c == 0:
+        # gh #603: dial the REQUESTED endpoint (sa was the inert placeholder).
+        _route = (host, int(port)) if int(port) else sa
+        try:
             s = socket(af, socktype, proto)
             if timeout is not _GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
                 s.settimeout(timeout)
             if source_address is not None:
                 s.bind(source_address)
-            s.connect(sa)
+            s.connect(_route)
             return s
-        err = _c
+        except (gaierror, ConnectionRefusedError, TimeoutError, OSError) as _e:
+            err = getattr(_e, "errno", None)
+            if err is None:
+                err = 61
     if err == 8:
         raise gaierror(8, "nodename nor servname provided, or not known")
     if err is not None:
@@ -577,6 +586,10 @@ class socket:
         self.proto = proto
         self._closed = False
         self._bound = None
+        # gh #603 (T8 band): live data-path state (see bind/connect/accept).
+        self._listen_fd = None
+        self._live = False
+        self._peer = None
 
     # --- repr/str: the oracle's `<socket.socket ...>` face -----------------
     def __repr__(self):
@@ -594,6 +607,14 @@ class socket:
     __str__ = __repr__
 
     def fileno(self):
+        # gh #603 (T8 band): a live socket reports the LIVE kernel fd (the
+        # /dev/null record fd is useless to reactors — httpcore's
+        # wait_writable polls it and hangs forever). Listeners report the
+        # listening fd; connected sockets the conn fd.
+        if getattr(self, "_live", False) and getattr(self, "_connfd", None):
+            return self._connfd
+        if getattr(self, "_listen_fd", None) is not None:
+            return self._listen_fd
         return self.fileno_
 
     def dup(self):
@@ -622,6 +643,13 @@ class socket:
                 _os.close(self.fileno_)
             except OSError:
                 pass
+        # gh #603 (T8 band): release the live kernel fds (listener + conn).
+        if getattr(self, "_listen_fd", None) is not None:
+            _ap_close(self._listen_fd)
+            self._listen_fd = None
+        if getattr(self, "_connfd", None) is not None:
+            _ap_close(self._connfd)
+            self._connfd = None
         self._closed = True
         self.fileno_ = -1
 
@@ -656,13 +684,94 @@ class socket:
 
     def getpeername(self):
         self._check_open()
+        if self._peer is not None:
+            return self._peer
         raise OSError(57, "Socket is not connected")
+
+    # --- gh #603 (T8 band): the live byte data path ------------------------
+    def send(self, data, flags=0):
+        if self._closed:
+            raise OSError(9, "Bad file descriptor")
+        if not self._live:
+            raise OSError(57, "Socket is not connected")
+        _fd = self._conn_fd()
+        return _ap_send(_fd, bytes(data))
+
+    def sendall(self, data, flags=0):
+        if self._closed:
+            raise OSError(9, "Bad file descriptor")
+        if not self._live:
+            raise OSError(57, "Socket is not connected")
+        _fd = self._conn_fd()
+        _view = memoryview(bytes(data))
+        while _view.nbytes:
+            _n = _ap_send(_fd, bytes(_view))
+            if _n <= 0:
+                raise OSError("send returned 0")
+            _view = _view[_n:]
+
+    def recv_live(self, bufsize, flags=0):
+        # gh #603 (T8 band): the REAL byte path (the later type-face band's
+        # recv keeps the oracle's ENOTCONN/unconnected dialect and routes
+        # here when live).
+        if self._closed:
+            raise OSError(9, "Bad file descriptor")
+        if not self._live:
+            raise OSError(57, "Socket is not connected")
+        if bufsize <= 0:
+            return b""
+        _fd = self._conn_fd()
+        # gh #603 (T8 band): a PLAIN blocking recv on the main engine thread
+        # never wakes when a worker thread writes later (the runtime park in
+        # the native call misses the kernel wake). select()-gated recv gives
+        # the correct wakeup semantics: each 50ms select tick lets the
+        # engine schedule workers, and recv runs only when data is ready.
+        import select as _select
+        while True:
+            _r = _select.select([_fd], [], [], 0.05)
+            if _r[0]:
+                return _ap_recv(_fd, int(bufsize))
+
+    def recv_into(self, buffer, nbytes=None, flags=0):
+        if self._closed:
+            raise OSError(9, "Bad file descriptor")
+        if not self._live:
+            raise OSError(57, "Socket is not connected")
+        _fd = self._conn_fd()
+        _n = nbytes if nbytes is not None else len(buffer)
+        _data = _ap_recv(_fd, int(_n))
+        buffer[: len(_data)] = _data
+        return len(_data)
+
+    def _conn_fd(self):
+        # The shim records the CONNECTION fd at accept()/connect() time;
+        # for connect()-sided sockets the native probe face owns the wire —
+        # _ap_sock_conn_fd maps this shim socket to its live kernel fd.
+        fd = getattr(self, "_connfd", None)
+        if fd is None:
+            raise OSError(57, "Socket is not connected")
+        return fd
 
     def bind(self, address):
         self._check_open()
         self._check_addr(address)
-        # CPython binds a real port when port=0; the shim records the
-        # address (the gate's file:// world never listens).
+        # gh #603 (T8 band): loopback binds allocate a REAL kernel listening
+        # socket through the native face — port 0 gets the kernel's
+        # ephemeral pick back so getsockname() reports the actual port like
+        # CPython. Non-loopback hosts keep the old record-only posture (the
+        # native face refuses them).
+        _host, _port = address[0], address[1]
+        if isinstance(_port, int) and _port >= 0:
+            try:
+                _fd, _bport = _ap_bind_listen(str(_host), int(_port))
+            except (OSError, gaierror):
+                raise
+            except TypeError:
+                _fd = None
+            else:
+                self._listen_fd = _fd
+                self._bound = (str(_host), _bport)
+                return None
         self._bound = (address[0], address[1])
 
     def _check_addr(self, address):
@@ -680,6 +789,10 @@ class socket:
 
     def _check_connected(self):
         self._check_open()
+        # gh #603 (T8 band): a live connect()/accept() product passes; the
+        # never-connected shim socket keeps the oracle's ENOTCONN dialect.
+        if self._live:
+            return
         raise OSError(57, "Socket is not connected")
 
     def listen(self, backlog=128):
@@ -688,7 +801,16 @@ class socket:
 
     def accept(self):
         self._check_open()
-        # Oracle: listen()d socket accept() -> EINVAL 22.
+        # gh #603 (T8 band): a bound loopback listener accepts REAL
+        # connections through the native face. An unbound socket keeps the
+        # oracle's EINVAL dialect (CPython: listen()d socket accept()).
+        if self._listen_fd is not None:
+            _cfd, _phost, _pport = _ap_accept(self._listen_fd)
+            _conn = socket(self.family, self.type, self.proto)
+            _conn._live = True
+            _conn._peer = (_phost, _pport)
+            _conn._connfd = _cfd
+            return (_conn, (_phost, _pport))
         raise OSError(22, "Invalid argument")
 
     def connect(self, address):
@@ -703,28 +825,36 @@ class socket:
         # REAL connect so ConnectionRefusedError[61] / gaierror[8] /
         # TimeoutError byte-match the oracle on loopback probes.
         import os as _os
-        try:
-            _fd = _os.dup(self.fileno_)
-        except OSError:
-            _fd = -1
         host = address[0]
         try:
             _port = int(address[1])
         except (TypeError, ValueError):
             raise socket.gaierror(8, "nodename nor servname provided, or not known")
-        # REAL loopback connect through the native face (call_socket_band):
-        # ConnectionRefusedError[61] / gaierror[8] byte-match the oracle.
+        # gh #603 (T8 band): the live data path. On SUCCESS the connect
+        # probe's socket is REPLACED by the shim's live fd (the probe fd is
+        # discarded by the native face; here we adopt the OS-provided pipe
+        # fd as the record handle and mark the connection live so
+        # send/recv/sendall route through the native byte faces).
         import errno as _errno
-        _c = _ap_connect(host, _port)
-        if _c == 0:
-            return None
-        if _c == 8:
-            raise gaierror(8, "nodename nor servname provided, or not known")
-        if _c == 61:
-            raise ConnectionRefusedError(61, "Connection refused")
-        if _c == 36 or _c == 60:
-            raise TimeoutError("timed out")
-        raise OSError(_c, _errno.errorcode.get(_c, "unknown error"))
+        # gh #603 (T8 band): ONE dial — _ap_dial opens the live kernel
+        # connection directly and keeps the fd. (The earlier probe-then-dial
+        # pair created TWO connections: the probe consumed an accept() slot
+        # with an empty socket and the real dial queued behind it.)
+        try:
+            self._connfd = _ap_dial(host, _port)
+        except OSError as _e:
+            # Map the raw errno dialects exactly like the old probe face.
+            _c = _e.errno if _e.errno else 61
+            if _c == 8:
+                raise gaierror(8, "nodename nor servname provided, or not known")
+            if _c == 61:
+                raise ConnectionRefusedError(61, "Connection refused")
+            if _c in (36, 60):
+                raise TimeoutError("timed out")
+            raise
+        self._live = True
+        self._peer = (host, _port)
+        return None
 
     def connect_ex(self, address):
         try:
@@ -738,12 +868,6 @@ class socket:
             return 60
         except OSError as e:
             return e.errno if e.errno else 61
-
-    def send(self, data, flags=0):
-        self._check_connected()
-
-    def sendall(self, data, flags=0):
-        self._check_connected()
 
     def sendto(self, data, address, flags=0):
         self._check_open()
@@ -761,12 +885,7 @@ class socket:
             )
         if bufsize < 0:
             raise ValueError("negative buffersize in recv")
-        self._check_connected()
-        return b""
-
-    def recv_into(self, buffer, nbytes=0, flags=0):
-        self._check_connected()
-        return 0
+        return self.recv_live(bufsize, flags)
 
     def recvfrom(self, bufsize, flags=0):
         self._check_connected()
@@ -782,14 +901,13 @@ class socket:
         if not isinstance(mode, str) or any(c not in "rwb" for c in mode):
             raise ValueError("invalid mode %r (only r, w, b allowed)" % mode)
         import io as _io
-        raw = _SockRawIO(self)
-        if "b" in mode:
-            if buffering is None or buffering < 0:
-                return _io.BufferedWriter(raw) if "w" in mode else _io.BufferedReader(raw)
-            if buffering == 0:
-                return raw
-            return _io.BufferedWriter(raw) if "w" in mode else _io.BufferedReader(raw)
-        return _io.TextIOWrapper(raw, encoding=encoding or "UTF-8", errors=errors, newline=newline)
+        # gh #603 (T8 band): the engine's BufferedReader/Writer are native
+        # C faces that do NOT dispatch user raw.readinto/write — a user
+        # RawIOBase subclass reads as EOF. http.server/http.client need
+        # working readline/read/write over the live socket, so serve the
+        # pure-Python _SockFileIO wrapper instead of the io stack.
+        self._file_open_count = getattr(self, "_file_open_count", 0) + 1
+        return _SockFileIO(self)
 
     def settimeout(self, value):
         if value is not None:
@@ -829,6 +947,87 @@ class socket:
 _FAMILY_NAMES = {AF_INET: "AF_INET", AF_INET6: "AF_INET6", AF_UNIX: "AF_UNIX"}
 
 
+class _SockFileIO:
+    """gh #603 (T8 band): pure-Python buffered file object over a live shim
+    socket — readline()/read()/write() for http.server's rfile/wfile and
+    http.client's file faces. The engine io.BufferedReader ignores user
+    raw.readinto (native face), so the io stack is unusable here."""
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._buf = b""
+        self._eof = False
+        self.closed = False
+        self.name = sock.fileno_
+        self.mode = "rb"
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+    def _fill(self):
+        if self._eof:
+            return
+        chunk = self._sock.recv_live(65536, 0)
+        if not chunk:
+            self._eof = True
+        else:
+            self._buf += chunk
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            while not self._eof:
+                self._fill()
+            out, self._buf = self._buf, b""
+            return out
+        while len(self._buf) < n and not self._eof:
+            self._fill()
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def readline(self, size=-1):
+        while (b"\n" not in self._buf) and not self._eof:
+            self._fill()
+        if size is None or size < 0:
+            i = self._buf.find(b"\n")
+            i = len(self._buf) if i < 0 else i + 1
+        else:
+            i = min(size, len(self._buf))
+            j = self._buf.find(b"\n", 0, i)
+            if j >= 0:
+                i = j + 1
+        out, self._buf = self._buf[:i], self._buf[i:]
+        return out
+
+    def write(self, data):
+        self._sock.sendall(data)
+        return len(data)
+
+    def flush(self):
+        return None
+
+    def close(self):
+        # gh #603 (T8 band): http.server finish() closes rfile+wfile; the
+        # kernel conn fd must reach EOF on the peer after the LAST file for
+        # the socket closes (CPython closes the fd when the socket object's
+        # refcount drops — same observable: peer recv() -> b"").
+        self.closed = True
+        sock = self._sock
+        open_files = getattr(sock, "_file_open_count", None)
+        if open_files is not None:
+            open_files -= 1
+            sock._file_open_count = open_files
+            if open_files <= 0 and not sock._closed:
+                sock.close()
+        return None
+
+    def fileno(self):
+        return self._sock.fileno_
+
+
+
 class _SockRawIO:
     """Raw-io backing for socket.makefile (readable=fd read, write=send)."""
 
@@ -844,12 +1043,15 @@ class _SockRawIO:
         return True
 
     def readinto(self, b):
-        self._sock._check_connected()
-        return 0
+        # gh #603 (T8 band): the live read path (ENOTCONN dialect is kept by
+        # _check_connected for never-connected sockets).
+        data = self._sock.recv_live(len(b), 0)
+        b[: len(data)] = data
+        return len(data)
 
     def write(self, b):
-        self._sock._check_connected()
-        return 0
+        self._sock.sendall(bytes(b))
+        return len(b)
 
     def close(self):
         return None
@@ -1272,3 +1474,66 @@ _fallback_socketpair = socketpair
 
 # CPython keeps these implementation-private (del at module end).
 del _SockImpl, _TimeoutSentinel, _checklen, enum
+
+
+class _SockFile:
+    """gh #603 (T8 band): file-object wrapper over a live shim socket —
+    read() drains recv() until the requested count or EOF; write() routes
+    through sendall(). Serves http.server's wfile/rfile shapes."""
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._buf = b""
+        self._eof = False
+        self.closed = False
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            while not self._eof:
+                self._fill()
+            out, self._buf = self._buf, b""
+            return out
+        while len(self._buf) < n and not self._eof:
+            self._fill()
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def readline(self, size=-1):
+        while (b"\n" not in self._buf) and not self._eof:
+            self._fill()
+        if size is None or size < 0:
+            i = self._buf.find(b"\n")
+            i = len(self._buf) if i < 0 else i + 1
+        else:
+            i = min(size, len(self._buf))
+            j = self._buf.find(b"\n", 0, i)
+            if j >= 0:
+                i = j + 1
+        out, self._buf = self._buf[:i], self._buf[i:]
+        return out
+
+    def _fill(self):
+        if self._eof:
+            return
+        chunk = self._sock.recv(65536)
+        if not chunk:
+            self._eof = True
+        else:
+            self._buf += chunk
+
+    def write(self, data):
+        self._sock.sendall(data)
+        return len(data)
+
+    def flush(self):
+        return None
+
+    def close(self):
+        self.closed = True
+        return None

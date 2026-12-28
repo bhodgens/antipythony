@@ -4833,6 +4833,38 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
             }
             Ok(out)
         }
+        // gh #603 (T8 httpx band): bytearray subjects ARE bytes-like for
+        // the re engine (h11's ReceiveBuffer runs blank_line_regex.search
+        // over its internal bytearray). CPython coerces via the buffer
+        // protocol; take the payload bytes.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+            // gh #603 (T8 httpx band): bytearray subjects ARE bytes-like
+            // for the re engine (h11's ReceiveBuffer runs
+            // blank_line_regex.search over its internal bytearray).
+            // CPython coerces via the buffer protocol; take the payload.
+            let payload = if let Value::Obj(o) = v {
+                o.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<data>")))
+                    .and_then(|v| match v {
+                        Value::Bytes(b) => Some(b.as_ref().to_vec()),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            match payload {
+                Some(p) => Ok(p),
+                None => Err(raise(
+                    "TypeError",
+                    format!(
+                        "expected string or bytes-like object, got '{}'",
+                        v.type_name()
+                    ),
+                )),
+            }
+        }
         // gh #277: a str-SUBCLASS instance IS a str for the re engine —
         // configparser's _Line(str) flows straight into
         // NONSPACECRE.search(line). Contribute the __ap_str__ payload
@@ -4953,7 +4985,16 @@ fn re_op_form(
             // gh #416: bytes subjects surface Match group text as bytes
             // (CPython semantics — vendored platform.libc_ver decodes the
             // groups with .decode('latin1')).
-            let is_bytes = matches!(subj, Value::Bytes(_));
+            // gh #603 (T8 httpx band): BYTEARRAY subjects are bytes-like for
+            // the re engine too — h11 parses its response header lines (the
+            // ReceiveBuffer's bytearrays) through these regexes, and CPython
+            // returns bytes groups for them.
+            let is_bytes = matches!(subj, Value::Bytes(_))
+                || matches!(
+                    subj,
+                    Value::Obj(o)
+                        if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray"
+                );
             let text = re_str_arg(subj, op)?;
             let pos = rest
                 .get(1)
@@ -26979,10 +27020,6 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 Ok(Value::Str(PyString::new(name)))
             }
             "connect" | "_ap_connect" => {
-                // Real loopback connect (gh #338 deep band). Returns the
-                // errno as an int (0 = connected) so the vendored socket.py
-                // maps ConnectionRefusedError[61]/gaierror[8]/TimeoutError
-                // byte-exactly like the oracle.
                 let host_v = args.first().ok_or_else(|| {
                     raise("TypeError", "connect() missing required argument: 'host'")
                 })?;
@@ -27012,36 +27049,36 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                         return Ok(i(61));
                     }
                     std::net::IpAddr::V4(_) => {
-                        // v4 loopback -> the ::1 probe (same refusal
-                        // semantics; the destination port is unchanged).
-                        let mut ss: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                        // gh #603 (T8 band): probe the TRUE destination
+                        // (127.0.0.1) — the old ::1 remap mis-reported
+                        // refusal for real v4 listeners (a ::1:port refused
+                        // while 127.0.0.1:port serves). The refusal/timeout
+                        // errno dialects are unchanged (same syscalls).
+                        let mut ss: libc::sockaddr_in = unsafe { std::mem::zeroed() };
                         #[cfg(target_os = "macos")]
                         {
-                            ss.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                            ss.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
                         }
-                        #[cfg(target_os = "macos")]
-                        {
-                            ss.sin6_family = libc::AF_INET6 as u8;
-                        }
+                        ss.sin_family = libc::AF_INET as u8;
                         #[cfg(not(target_os = "macos"))]
                         {
-                            ss.sin6_family = libc::AF_INET6 as u16;
+                            ss.sin_family = libc::AF_INET as u16;
                         }
-                        ss.sin6_port = (port as u16).to_be();
+                        ss.sin_port = (port as u16).to_be();
                         let pton_rc = unsafe {
                             inet_pton(
-                                libc::AF_INET6,
-                                host_cstr("::1")?.as_ptr(),
-                                &mut ss.sin6_addr as *mut _ as *mut libc::c_void,
+                                libc::AF_INET,
+                                host_cstr("127.0.0.1")?.as_ptr(),
+                                &mut ss.sin_addr as *mut _ as *mut libc::c_void,
                             )
                         };
                         if pton_rc != 1 {
                             return Err(gai_flow(libc::EAI_NONAME));
                         }
                         (
-                            libc::AF_INET6,
+                            libc::AF_INET,
                             &ss as *const _ as *const libc::sockaddr,
-                            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
                         )
                     }
                     std::net::IpAddr::V6(v6) => {
@@ -27094,9 +27131,364 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 unsafe { libc::close(fd) };
                 Ok(i(err as i64))
             }
+            // ------------------------------------------------------------------
+            // gh #603 (T8 httpx band): REAL loopback data-path faces. The
+            // connect probe above closes the fd on every path (the gh #338
+            // posture — the connect() PROBE only reports the errno). The
+            // round-trip band needs live fds: a server socket bound+listening
+            // on 127.0.0.1, accepted connections, and byte send/recv over
+            // them. All five faces stay strictly loopback + ephemeral-port:
+            // _ap_bind_listen refuses any non-127.0.0.1 bind host.
+            // ------------------------------------------------------------------
+            "_ap_bind_listen" => {
+                // (host, port) -> (fd, bound_port) on success; raises
+                // OSError with the raw errno text on failure. port 0 lets
+                // the kernel pick an ephemeral port (the test harness's
+                // "distinct ports per arm" are allocated from here).
+                let host_v = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "_ap_bind_listen() missing 'host'"))?;
+                let port_v = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "_ap_bind_listen() missing 'port'"))?;
+                let host = match host_v {
+                    Value::Str(sv) => sv.as_str().to_string(),
+                    _ => return Err(raise("TypeError", "_ap_bind_listen() host must be str")),
+                };
+                let port = as_int_i64(port_v)?;
+                if port < 0 || port > 0xFFFF {
+                    return Err(raise("OverflowError", "port must be 0-65535"));
+                }
+                // LOOPBACK-ONLY: the T8 band never binds a non-loopback host.
+                let addr: std::net::IpAddr =
+                    host.parse().map_err(|_| gai_flow(libc::EAI_NONAME))?;
+                if !addr.is_loopback() {
+                    return Err(raise(
+                        "OSError",
+                        "bind: host must be loopback (gh #603 band is 127.0.0.1-only)",
+                    ));
+                }
+                let (domain, ss, salen) = match addr {
+                    std::net::IpAddr::V4(v4) => {
+                        let mut s4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                        #[cfg(target_os = "macos")]
+                        {
+                            s4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                        }
+                        s4.sin_family = libc::AF_INET as u8;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            s4.sin_family = libc::AF_INET as u16;
+                        }
+                        s4.sin_port = (port as u16).to_be();
+                        s4.sin_addr = libc::in_addr {
+                            s_addr: u32::from(v4).to_be(),
+                        };
+                        (
+                            libc::AF_INET,
+                            &s4 as *const _ as *const libc::sockaddr,
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        let mut s6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                        #[cfg(target_os = "macos")]
+                        {
+                            s6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            s6.sin6_family = libc::AF_INET6 as u8;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            s6.sin6_family = libc::AF_INET6 as u16;
+                        }
+                        s6.sin6_port = (port as u16).to_be();
+                        let pton_rc = unsafe {
+                            inet_pton(
+                                libc::AF_INET6,
+                                host_cstr(&v6.to_string())?.as_ptr(),
+                                &mut s6.sin6_addr as *mut _ as *mut libc::c_void,
+                            )
+                        };
+                        if pton_rc != 1 {
+                            return Err(gai_flow(libc::EAI_NONAME));
+                        }
+                        (
+                            libc::AF_INET6,
+                            &s6 as *const _ as *const libc::sockaddr,
+                            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                        )
+                    }
+                };
+                // SAFETY: socket(2)/bind(2)/listen(2) with a fully-initialized
+                // sockaddr of the matching family/len.
+                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+                if fd < 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                // SO_REUSEADDR: the differential suite re-runs rapidly and a
+                // TIME_WAIT listener address must not poison the next run.
+                let one: libc::c_int = 1;
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEADDR,
+                        &one as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if unsafe { libc::bind(fd, ss, salen) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    unsafe { libc::close(fd) };
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                if unsafe { libc::listen(fd, 16) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    unsafe { libc::close(fd) };
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                // Report the ACTUAL bound port (port 0 -> the kernel's pick).
+                let mut bound_port = port;
+                if port == 0 {
+                    let mut ss_out: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    if unsafe {
+                        libc::getsockname(
+                            fd,
+                            &mut ss_out as *mut _ as *mut libc::sockaddr,
+                            &mut len,
+                        )
+                    } == 0
+                    {
+                        bound_port = match addr {
+                            std::net::IpAddr::V4(_) => {
+                                let s4 =
+                                    unsafe { *(&ss_out as *const _ as *const libc::sockaddr_in) };
+                                u16::from_be(s4.sin_port) as i64
+                            }
+                            std::net::IpAddr::V6(_) => {
+                                let s6 =
+                                    unsafe { *(&ss_out as *const _ as *const libc::sockaddr_in6) };
+                                u16::from_be(s6.sin6_port) as i64
+                            }
+                        };
+                    }
+                }
+                Ok(tuple(vec![i(fd as i64), i(bound_port)]))
+            }
+            "_ap_accept" => {
+                // (listen_fd) -> (conn_fd, peer_host, peer_port). Blocks until
+                // a connection arrives (the harness's server thread parks
+                // here; the harness thread is a daemon the runtime joins).
+                let fd_v = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "_ap_accept() missing 'fd'"))?;
+                let lfd = as_int_i64(fd_v)? as i32;
+                let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                // SAFETY: accept(2) with an output sockaddr_storage of the
+                // max size; the fd is engine-tracked (closed via _ap_close).
+                let cfd = unsafe {
+                    libc::accept(lfd, &mut ss as *mut _ as *mut libc::sockaddr, &mut len)
+                };
+                if cfd < 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                let (peer_host, peer_port) = unsafe {
+                    match ss.ss_family as libc::c_int {
+                        libc::AF_INET => {
+                            let s4 = *(&ss as *const _ as *const libc::sockaddr_in);
+                            let b = s4.sin_addr.s_addr.to_ne_bytes();
+                            let host = format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+                            (host, u16::from_be(s4.sin_port) as i64)
+                        }
+                        libc::AF_INET6 => {
+                            let s6 = *(&ss as *const _ as *const libc::sockaddr_in6);
+                            let mut b = [0u8; 16];
+                            b.copy_from_slice(&s6.sin6_addr.s6_addr);
+                            let v6 = std::net::Ipv6Addr::from(b);
+                            (v6.to_string(), u16::from_be(s6.sin6_port) as i64)
+                        }
+                        _ => (String::new(), 0),
+                    }
+                };
+                Ok(tuple(vec![
+                    i(cfd as i64),
+                    Value::Str(PyString::new(peer_host)),
+                    i(peer_port),
+                ]))
+            }
+            "_ap_send" => {
+                // (fd, bytes) -> sent count. SAFETY: send(2) over an
+                // engine-tracked fd with a slice of the caller's bytes.
+                let fd_v = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "_ap_send() missing 'fd'"))?;
+                let fd = as_int_i64(fd_v)? as i32;
+                let data_v = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "_ap_send() missing 'data'"))?;
+                let Value::Bytes(bs) = data_v else {
+                    return Err(raise("TypeError", "_ap_send() data must be bytes"));
+                };
+                let payload: &[u8] = &*bs;
+                let sent = unsafe {
+                    libc::send(
+                        fd,
+                        payload.as_ptr() as *const libc::c_void,
+                        payload.len(),
+                        0,
+                    )
+                };
+                if sent < 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                Ok(i(sent as i64))
+            }
+            "_ap_recv" => {
+                // (fd, bufsize) -> bytes (b"" on EOF). Blocks; the harness
+                // arms set short server-side content so no arm parks forever.
+                let fd_v = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "_ap_recv() missing 'fd'"))?;
+                let fd = as_int_i64(fd_v)? as i32;
+                let n_v = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "_ap_recv() missing 'bufsize'"))?;
+                let n = as_int_i64(n_v)?;
+                if n < 0 || n > 1 << 30 {
+                    return Err(raise("ValueError", "bufsize out of range"));
+                }
+                let mut buf = vec![0u8; n as usize];
+                // SAFETY: recv(2) into our own buffer of exactly n bytes.
+                let got =
+                    unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, n as usize, 0) };
+                if got < 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                buf.truncate(got as usize);
+                Ok(Value::Bytes(Gc::new(buf)))
+            }
+            "_ap_dial" => {
+                // (host, port) -> CONNECTED fd (loopback only). The _ap_connect
+                // probe face reports the errno and closes its socket (the gh
+                // #338 posture); the CLIENT side of a live round-trip needs
+                // the connected fd to send/recv over. _ap_dial keeps the fd.
+                let host_v = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "_ap_dial() missing 'host'"))?;
+                let port_v = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "_ap_dial() missing 'port'"))?;
+                let host = match host_v {
+                    Value::Str(sv) => sv.as_str().to_string(),
+                    _ => return Err(raise("TypeError", "_ap_dial() host must be str")),
+                };
+                let port = as_int_i64(port_v)?;
+                if port < 0 || port > 0xFFFF {
+                    return Err(raise("OverflowError", "port must be 0-65535"));
+                }
+                let addr: std::net::IpAddr =
+                    host.parse().map_err(|_| gai_flow(libc::EAI_NONAME))?;
+                if !addr.is_loopback() {
+                    return Err(raise(
+                        "OSError",
+                        "connect: host must be loopback (gh #603 band is loopback-only)",
+                    ));
+                }
+                let (domain, ss, salen) = match addr {
+                    std::net::IpAddr::V4(v4) => {
+                        let mut s4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                        #[cfg(target_os = "macos")]
+                        {
+                            s4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                        }
+                        s4.sin_family = libc::AF_INET as u8;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            s4.sin_family = libc::AF_INET as u16;
+                        }
+                        s4.sin_port = (port as u16).to_be();
+                        s4.sin_addr = libc::in_addr {
+                            s_addr: u32::from(v4).to_be(),
+                        };
+                        (
+                            libc::AF_INET,
+                            &s4 as *const _ as *const libc::sockaddr,
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        let mut s6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                        #[cfg(target_os = "macos")]
+                        {
+                            s6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            s6.sin6_family = libc::AF_INET6 as u8;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            s6.sin6_family = libc::AF_INET6 as u16;
+                        }
+                        s6.sin6_port = (port as u16).to_be();
+                        let pton_rc = unsafe {
+                            inet_pton(
+                                libc::AF_INET6,
+                                host_cstr(&v6.to_string())?.as_ptr(),
+                                &mut s6.sin6_addr as *mut _ as *mut libc::c_void,
+                            )
+                        };
+                        if pton_rc != 1 {
+                            return Err(gai_flow(libc::EAI_NONAME));
+                        }
+                        (
+                            libc::AF_INET6,
+                            &s6 as *const _ as *const libc::sockaddr,
+                            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                        )
+                    }
+                };
+                // SAFETY: socket(2)/connect(2) with a fully-initialized
+                // sockaddr of the matching family/len; the fd survives (the
+                // shim socket owns it; released via _ap_close).
+                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+                if fd < 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                if unsafe { libc::connect(fd, ss, salen) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    unsafe { libc::close(fd) };
+                    return Err(raise("OSError", format!("{}", e)));
+                }
+                Ok(i(fd as i64))
+            }
+            "_ap_close" => {
+                let fd_v = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "_ap_close() missing 'fd'"))?;
+                let fd = as_int_i64(fd_v)? as i32;
+                if fd >= 0 {
+                    // SAFETY: close(2) on an engine-tracked fd; EINTR keeps
+                    // the descriptor open per POSIX, other errors still
+                    // release it — either way the face reports success
+                    // (CPython socket.close swallows close errors too).
+                    unsafe { libc::close(fd) };
+                }
+                Ok(i(0))
+            }
             _ => {
-                // Unreachable: call_socket_band is only invoked for the four
-                // names above; returning an inert SystemError keeps the
+                // Unreachable: call_socket_band is only invoked for the socket
+                // band names above; returning an inert SystemError keeps the
                 // closure's BResult type without unwrapping.
                 Err(raise(
                     "SystemError",
@@ -35183,6 +35575,23 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
             | ("pybytes", "index")
             | ("pybytes", "rindex")
             | ("pybytes", "count")
+            // gh #603 (T8 httpx band): the partition family + the remaining
+            // common bytes faces (urllib.parse._hostinfo uses
+            // netloc.rpartition; http.client header paths use removeprefix).
+            | ("pybytes", "partition")
+            | ("pybytes", "rpartition")
+            | ("pybytes", "expandtabs")
+            | ("pybytes", "removeprefix")
+            | ("pybytes", "removesuffix")
+            | ("pybytes", "casefold")
+            | ("pybytes", "isdigit")
+            | ("pybytes", "isascii")
+            | ("pybytes", "isalpha")
+            | ("pybytes", "isalnum")
+            | ("pybytes", "isspace")
+            | ("pybytes", "istitle")
+            | ("pybytes", "islower")
+            | ("pybytes", "isupper")
             // gh #201: bytes pad surface (ljust/rjust were table-missing —
             // AttributeError at attr time; gh #201).
             | ("pybytes", "ljust")
@@ -38969,6 +39378,210 @@ pub fn call_builtin_values(
                         }
                         out.extend_from_slice(&rest[last..]);
                     }
+                    return Ok(Value::Bytes(Gc::new(out)));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pybytes", "partition") | ("pybytes", "rpartition") => {
+                // gh #603 (T8 httpx band): bytes.partition/rpartition — CPython
+                // byte-level split-on-separator returning (head, sep, tail);
+                // a MISS returns (head, b"", b"") for partition and
+                // (b"", b"", tail) for rpartition.
+                let rev = fname == "rpartition";
+                let sub = match a(1) {
+                    Some(Value::Bytes(p)) => p.as_slice().to_vec(),
+                    Some(Value::Int(n)) => {
+                        let v = n.to_i64().unwrap_or(-1);
+                        if !(0..=255).contains(&v) {
+                            return Err(raise("ValueError", "byte must be in range(0, 256)"));
+                        }
+                        vec![v as u8]
+                    }
+                    _ => return Err(raise("TypeError", "separator must be bytes".to_string())),
+                };
+                if sub.is_empty() {
+                    return Err(raise("ValueError", "empty separator"));
+                }
+                if let Value::Bytes(x) = &recv {
+                    let hay = x.as_slice();
+                    let found = find_bytes(hay, &sub, rev);
+                    let triple: (&[u8], &[u8], &[u8]) = match found {
+                        Some(pos) => (&hay[..pos], &sub[..], &hay[pos + sub.len()..]),
+                        None if !rev => (&hay[..], &[][..], &[][..]),
+                        None => (&[][..], &[][..], hay),
+                    };
+                    let mk = |s: &[u8]| Value::Bytes(Gc::new(s.to_vec()));
+                    return Ok(tuple(vec![mk(triple.0), mk(triple.1), mk(triple.2)]));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pybytes", "expandtabs") => {
+                let tabsize = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(8);
+                let ts = if tabsize < 1 { 1 } else { tabsize } as usize;
+                if let Value::Bytes(x) = &recv {
+                    let mut out: Vec<u8> = Vec::new();
+                    let mut col = 0usize;
+                    for &bch in x.as_slice() {
+                        match bch {
+                            b'\t' => {
+                                let spaces = ts - (col % ts);
+                                for _ in 0..spaces {
+                                    out.push(b' ');
+                                }
+                                col += spaces;
+                            }
+                            b'\n' | b'\r' => {
+                                out.push(bch);
+                                col = 0;
+                            }
+                            _ => {
+                                out.push(bch);
+                                col += 1;
+                            }
+                        }
+                    }
+                    return Ok(Value::Bytes(Gc::new(out)));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pybytes", "removeprefix") | ("pybytes", "removesuffix") => {
+                let sub = match a(1) {
+                    Some(Value::Bytes(p)) => p.as_slice().to_vec(),
+                    _ => return Err(raise("TypeError", "argument must be bytes".to_string())),
+                };
+                if let Value::Bytes(x) = &recv {
+                    let hay = x.as_slice();
+                    let strip = if fname == "removeprefix" {
+                        hay.starts_with(&sub)
+                    } else {
+                        hay.ends_with(&sub)
+                    };
+                    let out = if strip {
+                        if fname == "removeprefix" {
+                            &hay[sub.len()..]
+                        } else {
+                            &hay[..hay.len() - sub.len()]
+                        }
+                    } else {
+                        hay
+                    };
+                    return Ok(Value::Bytes(Gc::new(out.to_vec())));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pybytes", "isdigit")
+            | ("pybytes", "isascii")
+            | ("pybytes", "isalpha")
+            | ("pybytes", "isalnum")
+            | ("pybytes", "isspace")
+            | ("pybytes", "istitle")
+            | ("pybytes", "islower")
+            | ("pybytes", "isupper") => {
+                // gh #603 (T8 httpx band): bytes is* predicates. CPython's
+                // bytes is* are ASCII-range predicates over the byte values
+                // (isascii: every byte < 128). Delegate to the same scalar
+                // logic as the pystr arms over ASCII-decoded bytes: any
+                // byte >= 128 makes every predicate except isascii False.
+                if let Value::Bytes(x) = &recv {
+                    let hay = x.as_slice();
+                    if fname == "isascii" {
+                        return Ok(Value::Bool(hay.iter().all(|&b| b < 128)));
+                    }
+                    let is_digit = |b: u8| b.is_ascii_digit();
+                    let is_alpha = |b: u8| b.is_ascii_alphabetic();
+                    let is_alnum = |b: u8| b.is_ascii_alphanumeric();
+                    let is_space = |b: u8| b.is_ascii_whitespace();
+                    let is_lower = |b: u8| b.is_ascii_lowercase();
+                    let is_upper = |b: u8| b.is_ascii_uppercase();
+                    let ok = if hay.is_empty() {
+                        false
+                    } else {
+                        match fname {
+                            "isdigit" => hay.iter().all(|&b| is_digit(b)),
+                            "isalpha" => hay.iter().all(|&b| is_alpha(b)),
+                            "isalnum" => hay.iter().all(|&b| is_alnum(b)),
+                            "isspace" => hay.iter().all(|&b| is_space(b)),
+                            "islower" => {
+                                hay.iter().any(|&b| is_lower(b))
+                                    && !hay.iter().any(|&b| is_upper(b))
+                            }
+                            "isupper" => {
+                                hay.iter().any(|&b| is_upper(b))
+                                    && !hay.iter().any(|&b| is_lower(b))
+                            }
+                            // istitle: each cased byte after a non-cased one is
+                            // upper; after a cased one is lower (ASCII-only).
+                            "istitle" => {
+                                let mut prev_cased = false;
+                                let mut has_cased = false;
+                                let mut titled = true;
+                                for &b in hay {
+                                    if is_alpha(b) {
+                                        has_cased = true;
+                                        let want_upper = !prev_cased;
+                                        let got_upper = is_upper(b);
+                                        if want_upper != got_upper {
+                                            titled = false;
+                                            break;
+                                        }
+                                        prev_cased = true;
+                                    } else {
+                                        prev_cased = false;
+                                    }
+                                }
+                                has_cased && titled
+                            }
+                            _ => false,
+                        }
+                    };
+                    return Ok(Value::Bool(ok));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pybytes", "casefold") => {
+                if let Value::Bytes(x) = &recv {
+                    // bytes.casefold == bytes.lower (CPython: ASCII-only case
+                    // mapping on the byte values).
+                    let out: Vec<u8> = x
+                        .as_slice()
+                        .iter()
+                        .map(|b| b.to_ascii_lowercase())
+                        .collect();
                     return Ok(Value::Bytes(Gc::new(out)));
                 }
                 Err(raise(
