@@ -3874,16 +3874,16 @@ path = "socket.py"
 upstream_path = "socket.py"
 status = "deviated"
 upstream_sha256 = "4a8747dc77383df192b22bb95f4620cadafeffe6b621c61b1f3b8c386393643c"
-deviated_sha256 = "2d420d583c87253ceaab2f196f552941cb0543fe3f6e7ca1502049a534057742"
+deviated_sha256 = "25b1005e597bfeef7c0df6ecbcf05c5e72c0bd9f3b2d0bd618dff00cf4139485"
 note = "gh #338 deep band: REAL _socket face (getaddrinfo/getnameinfo/if_nametoindex/if_indextoname/connect over darwin libc via call_socket_band; __ap_cfn__ markers), the socket.socket TYPE face (repr/dup/detach/fileno/os-close/context-manager, CPython errno dialects ENOTCONN 57/EINVAL 22/EBADF 9, real loopback connect), create_connection over the native band (ConnectionRefusedError[61]/gaierror[8] byte-exact), socketpair over real socket-class instances. Prior band: full darwin constant surface + enum kinds (gh #338 first pass). getfqdn/gethostbyname shim (name-resolution face only)."
 
 [[file]]
 path = "socketserver.py"
 upstream_path = "socketserver.py"
-status = "pristine"
+status = "deviated"
 upstream_sha256 = "ecbbe1a633801460399a8f10b39007aa0e13cdbdad507e39414000f097b769b5"
-deviated_sha256 = "ecbbe1a633801460399a8f10b39007aa0e13cdbdad507e39414000f097b769b5"
-note = ""
+deviated_sha256 = "bbdba32c1db3b10b6cc12ce8ca8624bff87d9d110b93a08e3e203aa7f1c6b7ed"
+note = "T8 httpx band (gh #603): _SocketWriter.closed class attribute added for the httpcore/socketserver writer face; rest byte-identical to upstream 3.14.7"
 
 [[file]]
 path = "sqlite3/__init__.py"
