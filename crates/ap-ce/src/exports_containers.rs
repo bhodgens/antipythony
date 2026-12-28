@@ -632,8 +632,24 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
         if !h.is_null() {
             return PyDict_GetItemRef(h as PyObjPtr, key, result);
         }
+        // gh #600 R88 — the per-meta casting-dict lazy mint (the
+        // InitializeCasts dedupe / GetCastingImpl cache receiver is
+        // [descr->ob_type+0x68] = 0 on the half-applied image; key = the
+        // to-leg descr names the meta). Answer the op against the minted
+        // dict (a miss on a fresh dict = CPython-exact).
+        let hd = crate::state::r88_lazy_meta_cast_dict(key as usize);
+        if hd > 0x10000 {
+            return PyDict_GetItemRef(hd as PyObjPtr, key, result);
+        }
     }
     let Some(d) = dict_of(mp as CeHandle) else {
+        // gh #600 R88 — the receiver word is unwired/garbage on the
+        // half-applied image ([meta+0x3c8] = 0 mid-exec): seed the meta's
+        // dt_slots word from the KEY (the to-leg dtype meta) and retry.
+        let hd = crate::state::r88_lazy_meta_cast_dict(key as usize);
+        if hd > 0x10000 {
+            return PyDict_GetItemRef(hd as PyObjPtr, key, result);
+        }
         bad_internal("Objects/dictobject.c:2468");
         return -1;
     };
@@ -642,6 +658,26 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
     };
     if dict_key_hash(&kv).is_err() {
         return -1;
+    }
+    // gh #600 R88 — THE MID-EXEC TYPE_NUM SEAM: GetCastingImpl's cache
+    // lookup (@e5f38) is a GetItemRef whose KEY is the to-leg DType
+    // meta. On the numpy-resident path, seed the key meta's +0x3b0
+    // (still pointer-class garbage mid-exec on our image -> every WSR
+    // fill declines NULL -> the numeric_cast wall) before the lookup.
+    if std::env::var_os("APX_CE_R88_CASTDICT").is_some()
+        && crate::state::numpy_image_base() > 0x10000
+        && (key as usize) > 0x10000
+    {
+        if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+            static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if SEEN.load(std::sync::atomic::Ordering::Relaxed) < 12 {
+                SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let w0 = unsafe { std::ptr::read_unaligned(key as *const usize) };
+                let t = unsafe { std::ptr::read_unaligned((key as usize + 0x3b0) as *const u32) };
+                eprintln!("[r88] gir key={:#x} w0={w0:#x} tnum={t:#x}", key as usize);
+            }
+        }
+        crate::state::r88_seed_meta_tnum(key as usize);
     }
     match d.get(&kv) {
         Some(v) => {
@@ -839,6 +875,18 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
                         if let Some(dd) = dict_of(h) {
                             return pydict_setitem_served(dd, key, item);
                         }
+                    }
+                }
+                // gh #600 R88 — the per-meta casting-dict lazy mint: the
+                // registration (@0xe9a54 PyDict_SetItem) crosses
+                // [descr->ob_type+0x68] = 0 with key = the to-leg descr.
+                // Mint + wire [meta+0x68] + serve — numpy must see
+                // SUCCESS (the R19 ruling: the registration is what
+                // makes the SECOND GetCastingImpl hit the cached impl).
+                let hd = crate::state::r88_lazy_meta_cast_dict(key as usize);
+                if hd > 0x10000 {
+                    if let Some(dd) = dict_of(hd as crate::state::CeHandle) {
+                        return pydict_setitem_served(dd, key, item);
                     }
                 }
                 bad_internal("Objects/dictobject.c:2722");
@@ -1118,6 +1166,16 @@ pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
                 // block face routes the payload.
                 if let Some(d) = unsafe { dict_of(rearmed) } {
                     return contains_answer(d, key);
+                }
+            }
+            // gh #600 R88 — the per-meta casting-dict lazy mint (the
+            // InitializeCasts dedupe reads [descr->ob_type+0x68] = 0; key
+            // = the to-leg descr names the meta). A miss on the fresh
+            // dict = the CPython-exact answer (register).
+            let hd = crate::state::r88_lazy_meta_cast_dict(key as usize);
+            if hd > 0x10000 {
+                if let Some(dd) = unsafe { dict_of(hd as crate::state::CeHandle) } {
+                    return contains_answer(dd, key);
                 }
             }
             return 0;

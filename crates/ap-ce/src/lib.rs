@@ -44,6 +44,7 @@ pub mod payloads;
 #[doc(hidden)]
 pub mod r86_census_face;
 pub mod r87_ftable;
+mod r88_census_face;
 pub mod runtime_ctx;
 pub mod slots;
 pub mod state;

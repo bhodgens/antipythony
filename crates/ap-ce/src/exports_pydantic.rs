@@ -812,6 +812,19 @@ pub unsafe extern "C" fn PyObject_IsSubclass(derived: PyObjPtr, cls: PyObjPtr) -
 /// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    // gh #600 R88 — the MID-EXEC TYPE_NUM SEAM: FromSpec_int's identity
+    // check (@0xd73f8 PyType_IsSubtype) runs INSIDE every
+    // PyArrayMethod_FromSpec_int — i.e. INSIDE InitializeCasts' per-pair
+    // numeric_cast build, with the method's dtypes (the DType metas)
+    // as args. This is the only our-owned export those metas cross
+    // before the WSR fill reads their +0x3b0 (pointer-class garbage on
+    // the half-applied image -> every GetStridedNumericCastFn declines
+    // NULL -> the numeric_cast wall). Seed both args (probe-before-
+    // STORE, pointer-class gate; bounded by the store's own once-ness).
+    if std::env::var_os("APX_CE_R88_CASTDICT").is_some() {
+        crate::state::r88_seed_meta_tnum(a as usize);
+        crate::state::r88_seed_meta_tnum(b as usize);
+    }
     // CPython IsSubtype(x, x) is always true (the MRO walk starts at the
     // type itself) — the layout-backed module/type faces' ob_type IS the
     // cell, so PyModule_Check-style PyObject_TypeCheck walks land here.

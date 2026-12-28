@@ -457,6 +457,25 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
                     let pre_err =
                         || crate::exports_errtb::errtb_peek().or_else(crate::state::err_peek);
                     let pre = pre_err().is_some();
+                    // gh #600 R88 — TRANSIENT census: dump BEFORE the exec
+                    // slot runs (InitializeCasts executes inside it; the
+                    // pre-state of the metas is what the walk READS) +
+                    // THE FIX WIRE (the per-meta casting dict must exist
+                    // before the first PyDict_GetItemRef/Contains/SetItem
+                    // inside InitializeCasts — post-exec is too late for
+                    // the importing process itself).
+                    if name.contains("multiarray_umath") {
+                        crate::r88_census_face::run();
+                        crate::state::wire_proto_tnum_seed();
+                        let seeded = crate::state::wire_meta_dt_slots_seed();
+                        if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+                            eprintln!("[r88] pre-exec dt_slots seed: {seeded} metas");
+                        }
+                        let wired = crate::state::wire_meta_casting_dicts();
+                        if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+                            eprintln!("[r88] pre-exec casting-dict wire: {wired} metas");
+                        }
+                    }
                     let rc = f(h as PyObjPtr);
                     if rc != 0 {
                         // Consume the error either machine holds (S0
@@ -529,6 +548,17 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
         // gh #600 R87 — TRANSIENT census: dump the f-table chains
         // ([meta+0x3a8], word0, +0x28, +0x30, +0x3c8) for all 24 metas.
         crate::r87_ftable::run();
+        // gh #600 R88 — TRANSIENT census: the @0xe9914 per-pair loop's
+        // inputs (leg type_nums + the [meta+0x68] dedupe dict word).
+        crate::r88_census_face::run();
+        // gh #600 R88 — THE FIX: wire the per-meta casting-impl dict at
+        // [meta+0x68] (the named NULL source; gated APX_CE_R88_CASTDICT).
+        {
+            let wired = crate::state::wire_meta_casting_dicts();
+            if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+                eprintln!("[r88] post-exec casting-dict wire: {wired} metas");
+            }
+        }
         crate::state::warm_all_family_descr_copies();
     }
     Ok(())
@@ -683,6 +713,17 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
         // gh #600 R87 — TRANSIENT census: the f-table chain dump at the
         // exec-FAIL seam (the numeric_cast wall's exit).
         crate::r87_ftable::run();
+        // gh #600 R88 — TRANSIENT census: the same @0xe9914 input dump at
+        // the exec-FAIL seam (the numeric_cast wall's exit).
+        crate::r88_census_face::run();
+        // gh #600 R88 — the fix wire at the exec-FAIL seam too (the wall's
+        // exit dumps the state exactly as InitializeCasts left it).
+        {
+            let wired = crate::state::wire_meta_casting_dicts();
+            if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+                eprintln!("[r88] exec-fail casting-dict wire: {wired} metas");
+            }
+        }
         rollback(h as usize, &name);
         // gh #444: propagate the slot's own (class, msg) — CPython raises
         // the exec slot's exception / SystemError verbatim, not a wrapped

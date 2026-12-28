@@ -1285,6 +1285,29 @@ pub fn wire_numpy_static_descr_tails() {
                             );
                         }
                     }
+                    // gh #600 R88 — THE WRAP-PROTOTYPE +0x3b0 TYPE_NUM SEED
+                    // (the numeric_cast NULL source fix, the R66 seam
+                    // pattern). Ground truth: the wrap memcpy's its block from
+                    // proto+0x80; dst+0x3b0 <- src+0x3b0 = proto+0x430. The
+                    // live census shows every wrap-mint meta's +0x3b0 reads
+                    // POINTER-CLASS garbage at InitializeCasts time -> WSR
+                    // fills decline NULL -> the numeric_cast wall. Store an
+                    // IN-RANGE type_num (0x0 = bool's; per-family correction
+                    // is R89's priced work) into the SOURCE word so every
+                    // later wrap copy carries a value the @0x3df14 guard
+                    // accepts. Probe-first, only when pointer-class.
+                    if std::env::var_os("APX_CE_R88_CASTDICT").is_some() {
+                        let src_tnum = base + (numpy_image::wrap_proto()) + 0x80 + 0x3b0;
+                        let cur_t = unsafe { std::ptr::read_unaligned(src_tnum as *const u32) };
+                        if cur_t > 0x17 && (cur_t as usize) > 0x10000 {
+                            let w64 = unsafe { std::ptr::read_unaligned(src_tnum as *const usize) };
+                            if probe_store_u64(src_tnum, w64 & 0xffff_ffff_0000_0000) {
+                                if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+                                    eprintln!("[r88] proto+0x430 tnum seed: {cur_t:#x} -> 0");
+                                }
+                            }
+                        }
+                    }
                     if cur_mro_src == 0 && base_static_ok {
                         // mint the leaked (base,) tuple block. Layout
                         // ground truth (CPython 3.14 PyTupleObject):
@@ -7069,4 +7092,282 @@ fn junk_tp_dict_blocks() -> &'static std::sync::Mutex<std::collections::HashSet<
     static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
         std::sync::OnceLock::new();
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// gh #600 R88 — THE PER-META CASTING-IMPL DICT WIRE (the NULL source
+/// fix). Ground truth (this round, first-hand):
+/// - Disasm (stock 2.4.3 .so): the numeric_cast dedupe + GetCastingImpl
+///   cache read the casting-impl dict as `ldr x8,[DESCR+0x8];
+///   ldr x0,[x8,#0x68]` — **+0x68 off the leg descr's ob_type (the
+///   dtypemeta)** (@0xe98e0/@0xe9a4c in PyArray_InitializeCasts;
+///   @0xe5f38/@0xe5f9c/@0xe60bc in PyArray_GetCastingImpl). NOT
+///   [meta+0x3c8]->+0x68 — the R84 CASTDICT walk_slots mint serves a
+///   word this route never reads.
+/// - Oracle census (live ctypes, venv numpy 2.4.3): every family meta
+///   carries a REAL PyDict at [meta+0x68] (float32: ma_used=22, keys =
+///   the sibling DTypeMeta classes, values = ArrayMethods).
+/// - Our live census (APX_CE_R88_CENSUS, all-faces-ON): [meta+0x68] =
+///   0x0 on ALL 24 static-band metas at both census seams — the NULL
+///   the dict exports answer, and the named source of the
+///   numeric_cast "Must provide unaligned strided inner loop" wall.
+///
+/// THE FACE (gated APX_CE_R88_CASTDICT, default-OFF): mint ONE
+/// layout-true PyDict per unwired meta (the R84 mint shape,
+/// mint_layout_dict) and probe-before-STORE it into [meta+0x68] (R77
+/// read-back idempotence + writability probe; never clobber a word
+/// numpy already stored). The dict starts EMPTY — the CPython-faithful
+/// miss posture; numpy's own registration (PyDict_SetItem @0xe9a54)
+/// populates it mid-import.
+pub fn wire_meta_casting_dicts() -> usize {
+    if std::env::var_os("APX_CE_R88_CASTDICT").is_none() {
+        return 0;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        return 0;
+    }
+    let mut wired = 0usize;
+    for k in 0..24usize {
+        let d = base + 0x2f4ed0 + 0x78 * k;
+        // PROBE-BEFORE-DEREF (the R52 rule): the static must carry the
+        // static-immortal tag.
+        let w0 = unsafe { std::ptr::read_unaligned(d as *const usize) };
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        let meta = unsafe { std::ptr::read_unaligned((d + 0x8) as *const usize) };
+        if meta <= 0x10000 || meta & 0x7 != 0 {
+            continue;
+        }
+        let cur = unsafe { std::ptr::read_unaligned((meta + 0x68) as *const usize) };
+        if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+            eprintln!("[r88] dict-wire probe: k={k} meta={meta:#x} cur={cur:#x}");
+        }
+        if cur > 0x10000 {
+            // Already wired (or numpy stored its own): never clobber.
+            continue;
+        }
+        let dd = crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new());
+        if (dd as usize) <= 0x10000 {
+            continue;
+        }
+        if probe_store_u64(meta + 0x68, dd as usize) {
+            wired += 1;
+            if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+                eprintln!(
+                    "[r88] meta casting dict wired: k={k} meta={meta:#x} dict={:#x}",
+                    dd as usize
+                );
+            }
+        } else if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+            eprintln!("[r88] meta casting dict store SKIPPED: k={k} meta={meta:#x}");
+        }
+    }
+    wired
+}
+
+/// gh #600 R88 — THE PER-META DT_SLOTS SEED (the slot-walk NULL repair).
+/// Ground truth (this round, first-hand):
+/// - Our live census (APX_CE_R88_CENSUS): [meta+0x3c8] = 0x0 on ALL 24
+///   static-band metas. numpy's GetCastFunc (@0xe6478) walks
+///   descr->ob_type->dt_slots (+0x3c8) + tnum*8 + 0x70 for every
+///   string-class cast leg; with the word at 0 the WSR fill calls inside
+///   InitializeCasts answer NULL and the numeric_cast spec's strided slot
+///   stays 0 -> the FromSpec_int unaligned check @0xd7908 raises the wall.
+/// - The R76 seventh face seeded walk_slots+0x3c8 (the SHELL), not the
+///   static metas' own words.
+///
+/// THE FACE (same gate APX_CE_R88_CASTDICT): for every static-band meta
+/// whose [meta+0x3c8] is 0/unplausible, probe-before-STORE the walk-shells
+/// word (the R76 floor dt_slots shape: the +0x00..+0x30 spec fns, the
+/// +0x28 pair word, the +0x70..+0xa0 cast-fn window). Never clobber a
+/// word numpy already stored.
+pub fn wire_meta_dt_slots_seed() -> usize {
+    if std::env::var_os("APX_CE_R88_CASTDICT").is_none() {
+        return 0;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        return 0;
+    }
+    let (_walk_meta, walk_slots) = numpy_walk_shells();
+    if walk_slots <= 0x10000 {
+        return 0;
+    }
+    let mut wired = 0usize;
+    for k in 0..24usize {
+        let d = base + 0x2f4ed0 + 0x78 * k;
+        let w0 = unsafe { std::ptr::read_unaligned(d as *const usize) };
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        let meta = unsafe { std::ptr::read_unaligned((d + 0x8) as *const usize) };
+        if meta <= 0x10000 || meta & 0x7 != 0 {
+            continue;
+        }
+        let cur = unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
+        if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+            eprintln!(
+                "[r88] seed probe: k={k} meta={meta:#x} cur={cur:#x} walk_slots={walk_slots:#x}"
+            );
+        }
+        if cur > 0x10000 {
+            continue;
+        }
+        if probe_store_u64(meta + 0x3c8, walk_slots) {
+            wired += 1;
+            if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+                eprintln!(
+                    "[r88] meta dt_slots seed: k={k} meta={meta:#x} <- walk_slots {walk_slots:#x}"
+                );
+            }
+        } else if std::env::var_os("APX_CE_R88_TRACE").is_some() {
+            eprintln!("[r88] meta dt_slots seed SKIPPED: k={k} meta={meta:#x}");
+        }
+    }
+    wired
+}
+
+/// gh #600 R88 (v2 — THE CORRECT WORD). Disasm re-read (first-hand):
+/// the numeric_cast dedupe + registration read the casting dict as
+/// `ldr x8,[x9,#0x3c8]; ldr x0,[x8,#0x68]` where x9 = method->dtypes[0]
+/// = THE DTYPE META itself (ArrayMethod dtypes entries are dtypemetas,
+/// not descrs) — i.e. **[meta->dt_slots(meta+0x3c8) -> +0x68]**, the
+/// oracle-verified dict home (live census: [dt_slots+0x68] = a real
+/// 22-entry PyDict; [meta+0x68] = an unrelated word). On our image the
+/// per-family metas' +0x3c8 reads unwired/garbage mid-exec (the v4
+/// census c8=0x0), so the export receives a non-dict receiver.
+///
+/// THE FACE: from the KEY (the to-leg dtype meta passed as x1), find
+/// meta = [key+0x8] (key is the dtypemeta — its +0x8 IS PyArrayDTypeMeta_Type? no:
+/// the KEY numpy passes is the META OBJECT itself; x1 = the to-leg dtype).
+/// So meta = key directly. Gate: key word0 carries the static immortal
+/// tag (the per-family metas are minted from the statics' wrap — word0
+/// tag preserved per the R87 census s0=TAG) and pointer-plausible.
+/// Then [meta+0x3c8] := walk_slots (probe-before-STORE; walk_slots+0x68
+/// is the R84 CASTDICT dict when that gate is ON — mint it first).
+pub fn r88_lazy_meta_cast_dict(key: usize) -> usize {
+    let trace = std::env::var_os("APX_CE_R88_TRACE").is_some();
+    if trace {
+        eprintln!("[r88] lazy entry: key={key:#x}");
+    }
+    if std::env::var_os("APX_CE_R88_CASTDICT").is_none() {
+        return 0;
+    }
+    if crate::state::numpy_image_base() < 0x10000 {
+        return 0;
+    }
+    if key <= 0x10000 {
+        return 0;
+    }
+    // PROBE-BEFORE-DEREF: the key must carry the static-immortal tag
+    // (the per-family metas keep the tag at word0 — the R87 census).
+    let w0 = unsafe { std::ptr::read_unaligned(key as *const usize) };
+    if trace {
+        eprintln!("[r88] lazy gate: key={key:#x} w0={w0:#x}");
+    }
+    if w0 != 0x50000c0000000 {
+        return 0;
+    }
+    let (_wm, walk_slots) = numpy_walk_shells();
+    if walk_slots <= 0x10000 {
+        return 0;
+    }
+    // Ensure walk_slots+0x68 carries the minted dict (the R84 face).
+    let dict = crate::exports_containers::wire_walk_slots_casting_dict();
+    if (dict as usize) <= 0x10000 {
+        return 0;
+    }
+    let cur = unsafe { std::ptr::read_unaligned((key + 0x3c8) as *const usize) };
+    if trace {
+        eprintln!("[r88] lazy cur: key={key:#x} +0x3c8={cur:#x} walk_slots={walk_slots:#x}");
+    }
+    if cur > 0x10000 && cur != walk_slots {
+        // Some other live dt_slots word: never clobber.
+        return 0;
+    }
+    if cur != walk_slots && !probe_store_u64(key + 0x3c8, walk_slots) {
+        return 0;
+    }
+    // gh #600 R88 — the +0x3b0 seed (see r88_seed_meta_tnum).
+    r88_seed_meta_tnum(key);
+    if trace {
+        eprintln!(
+            "[r88] lazy seeded: key={key:#x} +0x3c8 -> walk_slots {walk_slots:#x} dict={:#x}",
+            dict as usize
+        );
+    }
+    dict as usize
+}
+
+/// gh #600 R88 — THE +0x3b0 TYPE_NUM SEED (the NULL source, named this
+/// round): at InitializeCasts time the per-family metas' +0x3b0 words
+/// still read POINTER-CLASS garbage (the live census: tnum=0x10c2fxxxx)
+/// — PyArray_GetStridedNumericCastFn's entry guard (`cmp w3,#0x17;
+/// b.hi -> NULL` @0x3df14, disasm first-hand) declines every WSR fill
+/// for such a leg, the numeric_cast spec's strided slot stays 0, and
+/// FromSpec_int raises the "Must provide unaligned strided inner loop
+/// (in method: numeric_cast)" wall. Seed the word to an IN-RANGE value
+/// ONLY when the live u32 is pointer-class (> 0x17 and > 0x10000):
+/// never touch a settled small type_num. Gated APX_CE_R88_CASTDICT.
+pub fn r88_seed_meta_tnum(key: usize) {
+    if std::env::var_os("APX_CE_R88_CASTDICT").is_none() {
+        return;
+    }
+    let trace = std::env::var_os("APX_CE_R88_TRACE").is_some();
+    if key <= 0x10000 {
+        return;
+    }
+    // PROBE-BEFORE-DEREF: the meta must read as a pointer-plausible
+    // block. NOTE (the live census, this round): the wrap-mint
+    // per-family metas' word0 is an in-image ob_type-class POINTER
+    // (0x109e75039-class), NOT the static-immortal tag — the tag gate
+    // would reject every real meta. Gate on in-image plausibility +
+    // the store-side probe instead.
+    let w0 = unsafe { std::ptr::read_unaligned(key as *const usize) };
+    if !(w0 > 0x10000 && w0 < 0x1000000000000) {
+        return;
+    }
+    let cur_t = unsafe { std::ptr::read_unaligned((key + 0x3b0) as *const u32) };
+    if cur_t > 0x17 && (cur_t as usize) > 0x10000 {
+        // +0x3b0 is word-aligned; store the full u64 with the low half
+        // zeroed (bool's legitimate type_num; the R86 exec-fail census
+        // shows numpy settles these words to in-range values later).
+        let w64 = unsafe { std::ptr::read_unaligned((key + 0x3b0) as *const usize) };
+        if probe_store_u64(key + 0x3b0, w64 & 0xffff_ffff_0000_0000) {
+            if trace {
+                eprintln!("[r88] tnum seed: key={key:#x} +0x3b0 {cur_t:#x} -> 0");
+            }
+        }
+    }
+}
+
+/// gh #600 R88 — the wrap-prototype +0x3b0 seed at the PRE-EXEC-SLOT
+/// seam (the bulk wire runs before the image base is anchored; this
+/// face runs right before PyInit when the base is live). See the
+/// in-body comment at the bulk site for the mechanism.
+pub fn wire_proto_tnum_seed() -> bool {
+    if std::env::var_os("APX_CE_R88_CASTDICT").is_none() {
+        return false;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return false;
+    }
+    let src_tnum = base + (crate::numpy_image::wrap_proto()) + 0x80 + 0x3b0;
+    let cur_t = unsafe { std::ptr::read_unaligned(src_tnum as *const u32) };
+    let trace = std::env::var_os("APX_CE_R88_TRACE").is_some();
+    if trace {
+        eprintln!("[r88] proto+0x430 pre-exec: cur={cur_t:#x}");
+    }
+    if cur_t > 0x17 && (cur_t as usize) > 0x10000 {
+        let w64 = unsafe { std::ptr::read_unaligned(src_tnum as *const usize) };
+        if probe_store_u64(src_tnum, w64 & 0xffff_ffff_0000_0000) {
+            if trace {
+                eprintln!("[r88] proto+0x430 tnum seed: {cur_t:#x} -> 0");
+            }
+            return true;
+        }
+    }
+    false
 }
