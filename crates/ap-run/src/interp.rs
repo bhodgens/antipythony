@@ -144,6 +144,20 @@ pub fn run_module(
     *interp.self_rc.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&interp));
     builtins::install_builtins(&interp);
     crate::classes::install_exception_classes(&interp);
+    // gh #638: install the dict-key user-`__eq__` dispatch hook (the
+    // bc_display_key_hash / bytesfmt_hooks install pattern). First install
+    // wins; the closure captures NOTHING per-run — it re-fetches the
+    // current interpreter per call (the same thread-local discipline
+    // user_eq_public uses), so a fresh run_module on a fresh interpreter
+    // dispatches against THAT interpreter's classes.
+    ap_obj::dict::install_user_eq_hook(|a, b| crate::interp::dict_user_eq_face(a, b));
+    // gh #638: the KeyError repr renderer (CPython KeyError renders repr(key);
+    // ap-obj has no repr machinery, so the runtime supplies the face via the
+    // static ops::repr — the same face every Rust-level miss already uses).
+    ap_obj::dict::install_key_error_repr_hook(|k| match ap_obj::ops::repr(k) {
+        Ok(s) => s,
+        Err(_) => "<unreprable key>".to_string(),
+    });
     // 02.04 stage 1: wire the cycle collector (roots + bridges) BEFORE any
     // module body allocates.
     crate::gcsupport::install(&interp);
@@ -5284,37 +5298,55 @@ pub(crate) fn eval_expr(
                                 interp.exit_call();
                                 return Err(Flow::from_py(herr));
                             }
-                            // gh #639 follow-up: hash ONCE through the
-                            // product face (the fused arm's `d.get(&k)`
-                            // re-derives its own py_hash — for a USER
-                            // override key that fold diverges from the
-                            // user_hash_pub answer the STORE used (the
-                            // -1 → -2 sentinel remap in particular: the
-                            // store probed slot of -2, this probe runs
-                            // hash_int's fold of the raw -1 which lands
-                            // in the slot of -1) and the entry is
-                            // unreachable from this route. The fused arm
-                            // keeps the generic terminal (PyDict::get)
-                            // but hands it the pre-computed consult hash
-                            // via get_hashed — bit-identical to the
-                            // composed route's terminal.
-                            if matches!(&k, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance)
+                            // gh #639 follow-up (main) + gh #638 (this branch):
+                            // hash ONCE through the product face — the fused
+                            // arm's `d.get(&k)` re-derives its own py_hash,
+                            // which for a USER override key diverges from the
+                            // user_hash_pub answer the STORE used (the -1 →
+                            // -2 sentinel remap; the store probed slot -2,
+                            // the raw -1 fold lands in slot -1) and the entry
+                            // is unreachable from this route. The fused arm
+                            // keeps the generic terminal but hands it the
+                            // pre-computed consult hash via get_hashed — and
+                            // since gh #638 the probe is the CHECKED variant:
+                            // a user-__eq__ raise during the guard-released
+                            // replay aborts the read (CPython lookdict), not
+                            // answers as a miss.
+                            let got = if matches!(&k, Value::Obj(o)
+                                if o.kind == ap_obj::ObjKind::UserInstance)
                             {
-                                let fused = match crate::interp::user_hash_pub(interp, &k) {
-                                    Some(Ok(h)) => Some(h as u64),
-                                    Some(Err(f)) => {
-                                        interp.exit_call();
-                                        return Err(f);
-                                    }
-                                    None => None,
-                                };
-                                if let Some(h) = fused {
-                                    let r = d.get_hashed(&k, h).unwrap_or(dv);
-                                    interp.exit_call();
-                                    return Ok(r);
+                                match crate::interp::user_hash_pub(interp, &k) {
+                                    Some(Ok(h)) => d.get_hashed_checked(&k, h as u64),
+                                    // No product __hash__ face: the generic
+                                    // probe still compares against stored
+                                    // user instances, so its user-__eq__
+                                    // raise must carry too.
+                                    _ => match ap_obj::hash::py_hash(&k) {
+                                        Ok(h) => d.get_hashed_checked(&k, h as u64),
+                                        Err(e) => {
+                                            interp.exit_call();
+                                            return Err(Flow::from_py(e));
+                                        }
+                                    },
                                 }
-                            }
-                            let r = d.get(&k).unwrap_or(dv);
+                            } else {
+                                match ap_obj::hash::py_hash(&k) {
+                                    Ok(h) => d.get_hashed_checked(&k, h as u64),
+                                    Err(e) => {
+                                        interp.exit_call();
+                                        return Err(Flow::from_py(e));
+                                    }
+                                }
+                            };
+                            let r = match got {
+                                Ok(v) => v.unwrap_or(dv),
+                                Err(e) => {
+                                    interp.exit_call();
+                                    return Err(Flow::Raise(
+                                        crate::exc_hier::ExceptionValue::from_py(e),
+                                    ));
+                                }
+                            };
                             interp.exit_call();
                             return Ok(r);
                         }
@@ -14572,8 +14604,9 @@ fn call_value_inner_impl(
                                         ))
                                     }),
                                     _ => {
-                                        let gone = d.pop(&key);
-                                        if gone.is_some() {
+                                        let gone =
+                                            d.pop(&key).map(|r| r.is_some()).unwrap_or(false);
+                                        if gone {
                                             Ok(Value::None)
                                         } else {
                                             Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
@@ -32018,6 +32051,63 @@ pub fn user_lt_public(a: &Value, b: &Value) -> Option<Result<bool, Flow>> {
 pub fn user_eq_public(a: &Value, b: &Value) -> Option<Result<bool, Flow>> {
     let interp = current_interp_for_bindings();
     user_compare(&interp, CmpOp::Eq, a, b)
+}
+
+/// gh #638: the dict-key user `__eq__` dispatch face — the hook body behind
+/// `ap_obj::dict::user_key_eq` (installed at run_module startup). CPython's
+/// lookdict calls PyObject_RichCompare(startkey, key, Py_EQ) on every
+/// pointer-miss: the STORED key's slot runs first, the QUERY's slot is the
+/// reflected arm, and any raise PROPAGATES (uncaught inside dict ops —
+/// `d[bad_eq_instance]` surfaces the user error).
+///
+/// Semantics per CPython:
+/// - identity (Arc ptr_eq) is decided by the caller BEFORE this face (the
+///   `startkey == key` terminal answers without richcompare);
+/// - `NotImplemented` from the slot = "no verdict" — lookdict falls through
+///   to the next probe step (we answer false, CPython's lookdict result for
+///   both slots answering NotImplemented);
+/// - any truthy result is a HIT; False/untruthy continues the probe chain;
+/// - no slot on either side (object.__eq__ default) returns None here so the
+///   caller falls to `values_eq` (the identity default) verbatim.
+///
+/// Guard posture: called ONLY from the guard-released probe/replay paths —
+/// never with a dict `state` guard or attrs mutex held (gh #646). A slot
+/// that re-enters the dict mutates freely; the callers' existing snapshot
+/// re-validation makes that a benign linearization change.
+pub fn dict_user_eq_face(stored: &Value, query: &Value) -> Result<bool, ap_obj::PyException> {
+    // No interpreter on this thread: no user code can exist — no dispatch.
+    // user_eq_public re-fetches the thread-local interpreter itself.
+    // The stored key's __eq__ runs first; the query's is the reflected arm
+    // (CPython do_richcompare order for lookdict is exactly
+    // PyObject_RichCompare(startkey, key) — one call, reflected fallback
+    // included).
+    match crate::interp::user_eq_public(stored, query) {
+        Some(Ok(hit)) => Ok(hit),
+        // A raise inside the user slot propagates verbatim: render the
+        // in-flight ExceptionValue's class+message into the ap-obj payload
+        // (the inverse of ExceptionValue::from_py), so
+        // `d[bad_eq_instance]` surfaces the user's error (CPython lookdict
+        // bubbles the richcompare error out of the lookup).
+        Some(Err(Flow::Raise(e))) => {
+            // The USER exception propagates with its own class: PyException
+            // carries a &'static str class, so the dynamic name is leaked
+            // (bounded — one entry per distinct exception class raised from
+            // a dict-key __eq__ in the process lifetime; exception classes
+            // are a closed set per run). The message is str(exc) — CPython
+            // renders the error through its own __str__ chain.
+            let msg = e.py_str().unwrap_or_else(|_| String::new());
+            let class: &'static str = Box::leak(e.class.clone().into_boxed_str());
+            Err(ap_obj::PyException::new(class, msg))
+        }
+        Some(Err(_other)) => Err(ap_obj::PyException::new(
+            "SystemError",
+            "control flow out of dict-key __eq__",
+        )),
+        // No user slot at all (user_compare answers None when neither side
+        // has an __eq__ row): fall to the static values_eq terminal —
+        // byte-identical to the pre-#638 answer for builtin pairs.
+        None => Ok(ap_obj::dict::values_eq(stored, query)),
+    }
 }
 
 /// gh #506: does the class MRO of this dict-derived instance define a

@@ -124,6 +124,7 @@ fn issue172_self_keyed_dict_insert_get_contains_pop_complete() {
     {
         let (d2, c2) = (d.clone(), c.clone());
         let popped = no_deadlock("pop(self-key)", move || d2.pop(&obj(c2)));
+        let popped = popped.unwrap_or_else(|e| panic!("pop(self-key) raised {e:?}"));
         assert!(
             matches!(&popped, Some(Value::Int(n)) if n.to_i64() == Some(0)),
             "pop must return the stored 0, got {popped:?}"
@@ -202,6 +203,7 @@ fn issue172_tuple_keyed_recursion_completes() {
         let (e2, k2) = (e.clone(), k.clone());
         no_deadlock("pop tuple key", move || e2.pop(&tup1(k2)))
     };
+    let popped = popped.unwrap_or_else(|e| panic!("pop tuple key raised {e:?}"));
     assert!(popped.is_some());
     assert_eq!(e.len(), 1);
 }

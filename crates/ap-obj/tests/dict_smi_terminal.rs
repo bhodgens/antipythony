@@ -210,7 +210,7 @@ fn smi_arm_survives_delete_then_reinsert() {
     let d = PyDict::new();
     set(&d, smi(11), smi(1));
     set(&d, smi(19), smi(2)); // collides with 11 at small tables
-    assert!(d.pop(&smi(11)).is_some());
+    assert!(d.pop(&smi(11)).unwrap().is_some());
     assert!(is_int(&get(&d, &smi(19)), 2), "dummy skipped");
     assert!(get(&d, &smi(11)).is_none(), "deleted stays deleted");
     set(&d, smi(11), smi(3)); // re-insert appends (CPython probed shape)

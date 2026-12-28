@@ -1103,9 +1103,14 @@ pub unsafe extern "C" fn PyDict_DelItem(mp: PyObjPtr, key: PyObjPtr) -> c_int {
         return -1;
     }
     match d.pop(&kv) {
-        Some(_) => 0,
-        None => {
+        Ok(Some(_)) => 0,
+        Ok(None) => {
             err_set("KeyError", ap_obj::ops::repr(&kv).unwrap_or_default());
+            -1
+        }
+        // gh #638: a user __eq__ raise aborts the del (CPython surface).
+        Err(e) => {
+            err_set("SystemError", format!("{}: {}", e.class, e.message));
             -1
         }
     }
@@ -1295,17 +1300,24 @@ pub unsafe extern "C" fn PyDict_Pop(mp: PyObjPtr, key: PyObjPtr, result: *mut Py
         return -1;
     }
     match d.pop(&kv) {
-        Some(v) => {
+        Ok(Some(v)) => {
             if !result.is_null() {
                 *result = h_from_value(&v) as PyObjPtr;
             }
             1
         }
-        None => {
+        Ok(None) => {
             if !result.is_null() {
                 *result = std::ptr::null_mut();
             }
             0
+        }
+        // gh #638: a user __eq__ raise aborts the pop (CPython surface).
+        Err(_) => {
+            if !result.is_null() {
+                *result = std::ptr::null_mut();
+            }
+            -1
         }
     }
 }

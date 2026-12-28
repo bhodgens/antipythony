@@ -8568,7 +8568,8 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .pop(&Value::Str(PyString::new(name)))
-                .is_none()
+                .map(|r| r.is_none())
+                .unwrap_or(false)
             {
                 return Err(raise(
                     "AttributeError",
@@ -8678,7 +8679,8 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .pop(&Value::Str(PyString::new(name)))
-                            .is_some()
+                            .map(|r| r.is_some())
+                            .unwrap_or(false)
                     };
                     if !removed {
                         // gh #468 (3.14 oracle probe9): member_descriptor
@@ -8772,7 +8774,8 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .pop(&Value::Str(PyString::new(name)))
-                .is_none()
+                .map(|r| r.is_none())
+                .unwrap_or(false)
             {
                 return Err(raise(
                     "AttributeError",
@@ -8797,7 +8800,11 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
             if let Some(f) = name_slot_del_refusal(interp, &t, name) {
                 return Err(f);
             }
-            if t.dict.pop(&Value::Str(PyString::new(name))).is_none() {
+            if t.dict
+                .pop(&Value::Str(PyString::new(name)))
+                .map(|r| r.is_none())
+                .unwrap_or(false)
+            {
                 // gh #469(b): class delattr miss carries name + the class.
                 return Err(raise_attr_full(
                     format!(
@@ -8839,7 +8846,11 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                         Some(obj.clone()),
                     )
                 })?;
-            if ns.pop(&Value::Str(PyString::new(name))).is_none() {
+            if ns
+                .pop(&Value::Str(PyString::new(name)))
+                .map(|r| r.is_none())
+                .unwrap_or(false)
+            {
                 // gh #469(b): module delattr miss carries name + module.
                 return Err(raise_attr_full(
                     format!("'module' object has no attribute '{}'", name),
@@ -8867,10 +8878,16 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
         // keeps the plain AttributeError text (no name/obj — functions'
         // dictdescr_del keeps the bare dialect).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Function => {
+            // gh #638: pop is Result<Option<_>, _> — a user-__eq__ raise
+            // during the guard-released replay must abort the delete (it
+            // is not a miss); unwrap via ok().flatten() keeps the miss
+            // (Ok(None)) on the plain AttributeError path.
             if o.attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .pop(&Value::Str(PyString::new(name)))
+                .ok()
+                .flatten()
                 .is_none()
             {
                 return Err(raise(
