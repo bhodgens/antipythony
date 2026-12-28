@@ -1649,6 +1649,17 @@ impl PyDict {
         if pairs.is_empty() {
             return;
         }
+        // gh #638: an Obj key (UserInstance et al.) can dispatch a user
+        // __eq__ on collision — the bulk fast path dedupes by hash+payload
+        // only, so route ANY Obj-keyed fill through set_hashed (the generic
+        // per-store path with the guard-released __eq__ dispatch). Plain
+        // smi/str/float fills keep the bulk face unchanged.
+        if pairs.iter().any(|(k, _, _)| matches!(k, Value::Obj(_))) {
+            for (key, value, h) in pairs {
+                self.set_hashed(key, value, h as u64);
+            }
+            return;
+        }
         // Kill-switch (probe-cache/smi-terminal precedent):
         // APX_DICT_BULK_FACE=0 routes EVERY pair through the per-store
         // `set_hashed` verbatim — the exact pre-FB2 sequence (lock, probe,
