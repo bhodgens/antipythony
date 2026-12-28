@@ -4235,8 +4235,29 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
 
 pub fn builtin_hash(args: &[Value]) -> BResult {
     let v = one(args, "hash")?;
-    // User instances with __hash__/__eq__ would dispatch in 02.03; v0:
-    // identity hash falls out of py_hash's Obj arm.
+    // gh #639 follow-up: consult the product __hash__ face FIRST (the same
+    // tristate every dict/set lane runs since gh #569 family 7 / gh #635):
+    // a user override hashes through user_hash_pub (already normalized via
+    // hash_public_int / hash_i64: the 2^61-1 PyHash wrap + the -1 → -2
+    // avoid-sentinel rule), the None-slot face raises CPython's unhashable
+    // TypeError, and None (no user route) falls back to py_hash's identity
+    // arm below.
+    if let Some(iv) = crate::builtins_modules::current_interp() {
+        if matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+            match crate::interp::user_hash_pub(&iv, v) {
+                Some(Ok(h)) => return Ok(Value::Int(Int::from_i64(h))),
+                Some(Err(Flow::Raise(e))) => {
+                    // The consult raised the unhashable TypeError as a
+                    // Flow carrying an ExceptionValue; the builtin
+                    // BResult IS Result<Value, Flow>, so it propagates
+                    // verbatim (class + args preserved).
+                    return Err(Flow::Raise(e));
+                }
+                Some(Err(other)) => return Err(other),
+                None => {}
+            }
+        }
+    }
     let h = ap_obj::ops::hash(v).map_err(Flow::from_py)?;
     Ok(Value::Int(Int::from_i64(h)))
 }

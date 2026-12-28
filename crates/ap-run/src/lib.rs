@@ -137,6 +137,28 @@ pub use aot_runtime::AotFnEntry;
 pub fn hash_public_int(n: &ap_obj::Int) -> i64 {
     ap_obj::hash::hash_int(n).unwrap_or(-2)
 }
+
+/// gh #639 follow-up: normalize a USER __hash__ return (or any already
+/// computed product-hash candidate) through the CPython PyHash face —
+/// `hash_int`'s 2^61-1 modulo fold (a 2**70+5 override must NOT leak the
+/// raw bigint: CPython wraps tp_hash returns mod 2^61-1) and the -1 → -2
+/// avoid-sentinel rule. `hash_public_int` alone maps the -1 case only when
+/// the Int fits i64 through hash_int's own fold — for the raw-i64 lane
+/// (class_protocol_builtin's Ok(Value::Int) arm hands an already-materialized
+/// Int) the composite below is the single face every call site shares.
+pub fn wrap_user_hash_i64(h: i64) -> i64 {
+    ap_obj::hash::hash_i64(h)
+}
+
+/// gh #639 follow-up: the Value-shaped sibling — fold a user __hash__
+/// return Value (Int or Bool) to its Py_hash_t. Non-integer returns are the
+/// caller's TypeError face, not a hash.
+pub fn wrap_user_hash_value(n: &ap_obj::Int) -> i64 {
+    match n.to_i64() {
+        Some(x) => ap_obj::hash::hash_i64(x),
+        None => ap_obj::hash::hash_int(n).unwrap_or(-2),
+    }
+}
 use ap_obj::exc::PyException;
 pub use exc_hier::ExceptionValue;
 pub use frame::Interpreter;

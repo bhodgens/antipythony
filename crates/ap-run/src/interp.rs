@@ -5284,6 +5284,36 @@ pub(crate) fn eval_expr(
                                 interp.exit_call();
                                 return Err(Flow::from_py(herr));
                             }
+                            // gh #639 follow-up: hash ONCE through the
+                            // product face (the fused arm's `d.get(&k)`
+                            // re-derives its own py_hash — for a USER
+                            // override key that fold diverges from the
+                            // user_hash_pub answer the STORE used (the
+                            // -1 → -2 sentinel remap in particular: the
+                            // store probed slot of -2, this probe runs
+                            // hash_int's fold of the raw -1 which lands
+                            // in the slot of -1) and the entry is
+                            // unreachable from this route. The fused arm
+                            // keeps the generic terminal (PyDict::get)
+                            // but hands it the pre-computed consult hash
+                            // via get_hashed — bit-identical to the
+                            // composed route's terminal.
+                            if matches!(&k, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance)
+                            {
+                                let fused = match crate::interp::user_hash_pub(interp, &k) {
+                                    Some(Ok(h)) => Some(h as u64),
+                                    Some(Err(f)) => {
+                                        interp.exit_call();
+                                        return Err(f);
+                                    }
+                                    None => None,
+                                };
+                                if let Some(h) = fused {
+                                    let r = d.get_hashed(&k, h).unwrap_or(dv);
+                                    interp.exit_call();
+                                    return Ok(r);
+                                }
+                            }
                             let r = d.get(&k).unwrap_or(dv);
                             interp.exit_call();
                             return Ok(r);
@@ -23156,113 +23186,18 @@ fn class_protocol_builtin(
             // Between object/Enum (inheritance stays live) and a user
             // override, only a None-valued class-dict row takes this arm.
             let subj = subject.unwrap();
-            // gh #569 family 7 wording: CPython names the RECEIVER's class
-            // (type_name of the instance), never 'object'.
-            let subj_name = match subj {
-                Value::Obj(o) => o
-                    .class_ref
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-                    .map(|t| t.name.clone())
-                    .unwrap_or_else(|| o.name.clone()),
-                other => other.type_name().to_string(),
-            };
-            let (has_eq, is_obj_eq) = match crate::classes::special_lookup(interp, subj, "__eq__") {
-                Some((_, owner)) => (true, owner.name == "object"),
-                None => (false, false),
-            };
-            let hash_row = crate::classes::special_lookup(interp, subj, "__hash__");
-            let mut handled = true;
-            // The object row is ALWAYS reachable (our object type carries
-            // the virtual-hash marker), so the __eq__-without-__hash__
-            // implicit face keys on WHERE __hash__ resolves: owner ==
-            // object AND a real (non-object) __eq__ row exists.
-            let hash_owner_is_object =
-                matches!(&hash_row, Some((_, owner)) if owner.name == "object");
-            if hash_owner_is_object && has_eq && !is_obj_eq {
-                return Some(Err(raise(
-                    "TypeError",
-                    format!("unhashable type: '{}'", subj_name),
-                )));
-            }
-            match hash_row {
-                // __hash__ = None explicitly in the class dict (a subclass
-                // row, not the inherited object.__hash__ route) => unhashable.
-                Some((Value::None, owner)) if owner.name != "object" => {
-                    return Some(Err(raise(
-                        "TypeError",
-                        format!("unhashable type: '{}'", subj_name),
-                    )));
-                }
-                _ => handled = false,
-            }
-            let _ = handled;
-            // Normal route (below): inherited object.__hash__/Enum route or
-            // a user override.
-            match hash_row {
-                Some((f, owner)) if owner.name == "object" || owner.name == "Enum" => {
-                    // W111: inherited hash (object/Enum.__hash__) on an
-                    // int-derived instance (IntEnum members) hashes by the
-                    // numeric payload — CPython int.__hash__ wins the MRO
-                    // (int.__dict__['__hash__'] exists there; our native
-                    // int Type lacks it).
-                    let subj = subject.unwrap();
-                    if let Value::Obj(o) = subj {
-                        if let Some(Value::Int(n)) = o
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&Value::Str(PyString::new("__ap_int__")))
-                        {
-                            return Some(Ok(Value::Int(n.clone())));
-                        }
-                        // gh #312 (IntEnum semantics): _convert_-built
-                        // members (signal.Signals/Handlers) park only the
-                        // enum's own `_value_` int attr — no __ap_int__
-                        // payload. CPython's int mixin wins the MRO for
-                        // IntEnum, so hash(member) == hash(int value).
-                        // gh #569 family 7: gate on an int MIXIN base — a
-                        // PLAIN Enum member keeps object identity hash.
-                        if let Some(Value::Int(n)) = o
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&Value::Str(PyString::new("_value_")))
-                        {
-                            let int_mixin = o
-                                .class_ref
-                                .read()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .as_ref()
-                                .map(|t| {
-                                    t.mro
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .iter()
-                                        .any(|m| m.name == "int")
-                                })
-                                .unwrap_or(false);
-                            if int_mixin {
-                                return Some(Ok(Value::Int(n.clone())));
-                            }
-                        }
-                    }
-                    Some(call_value(
-                        interp,
-                        &module_frame_pub(),
-                        &f,
-                        &[subject.unwrap().clone()],
-                        &[],
-                    ))
-                }
-                Some((f, _)) => Some(call_value(
-                    interp,
-                    &module_frame_pub(),
-                    &f,
-                    &[subject.unwrap().clone()],
-                    &[],
-                )),
+            // gh #639 follow-up: the whole consult (special_lookup, the
+            // None-slot / __eq__-without-__hash__ unhashable faces, the
+            // W111 payload arms, the user override call) IS
+            // user_hash_pub — this arm duplicated it pre-#635 and returned
+            // the user override's int RAW (a 2**70+5 override leaked the
+            // bigint; a -1 override leaked -1 where CPython answers -2).
+            // Delegate; the wording dialects the consult already produces
+            // verbatim, and every Int answer is normalized through the
+            // PyHash fold (hash_i64 / hash_public_int) inside the consult.
+            match crate::interp::user_hash_pub(interp, subj) {
+                Some(Ok(h)) => Some(Ok(Value::Int(ap_obj::Int::from_i64(h)))),
+                Some(Err(f)) => Some(Err(f)),
                 None => match ap_obj::ops::hash(subject.unwrap()) {
                     Ok(h) => Some(Ok(Value::Int(ap_obj::Int::from_i64(h)))),
                     Err(e) => Some(Err(Flow::from_py(e))),
