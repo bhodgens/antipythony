@@ -27173,28 +27173,52 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 }
                 let (domain, ss, salen) = match addr {
                     std::net::IpAddr::V4(v4) => {
-                        let mut s4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                        // gh #338 posture (darwin): socket(2) with AF_INET
+                        // fails EAFNOSUPPORT(47) in this runtime (v6 works).
+                        // Dial v4 loopback through the v4-MAPPED v6 address
+                        // (::ffff:a.b.c.d) so real refusals/accepts report
+                        // the true errno dialect on every platform.
+                        #[cfg(target_os = "macos")]
+                        let (domain, host_eff) = (libc::AF_INET6, format!("::ffff:{v4}"));
+                        #[cfg(not(target_os = "macos"))]
+                        let (domain, host_eff) = (libc::AF_INET, v4.to_string());
+                        #[cfg(target_os = "macos")]
+                        let mut s6d: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
                         #[cfg(target_os = "macos")]
                         {
-                            s4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                        }
-                        #[cfg(target_os = "macos")]
-                        {
-                            s4.sin_family = libc::AF_INET as u8;
+                            s6d.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                            s6d.sin6_family = libc::AF_INET6 as u8;
+                            s6d.sin6_port = (port as u16).to_be();
+                            let pton_rc = unsafe {
+                                inet_pton(
+                                    libc::AF_INET6,
+                                    host_cstr(&host_eff)?.as_ptr(),
+                                    &mut s6d.sin6_addr as *mut _ as *mut libc::c_void,
+                                )
+                            };
+                            if pton_rc != 1 {
+                                return Err(gai_flow(libc::EAI_NONAME));
+                            }
+                            (
+                                domain,
+                                &s6d as *const _ as *const libc::sockaddr,
+                                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                            )
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
+                            let mut s4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
                             s4.sin_family = libc::AF_INET as u16;
+                            s4.sin_port = (port as u16).to_be();
+                            s4.sin_addr = libc::in_addr {
+                                s_addr: u32::from(v4).to_be(),
+                            };
+                            (
+                                domain,
+                                &s4 as *const _ as *const libc::sockaddr,
+                                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                            )
                         }
-                        s4.sin_port = (port as u16).to_be();
-                        s4.sin_addr = libc::in_addr {
-                            s_addr: u32::from(v4).to_be(),
-                        };
-                        (
-                            libc::AF_INET,
-                            &s4 as *const _ as *const libc::sockaddr,
-                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                        )
                     }
                     std::net::IpAddr::V6(v6) => {
                         let mut s6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
@@ -27411,28 +27435,52 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 }
                 let (domain, ss, salen) = match addr {
                     std::net::IpAddr::V4(v4) => {
-                        let mut s4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                        // gh #338 posture (darwin): socket(2) with AF_INET
+                        // fails EAFNOSUPPORT(47) in this runtime (v6 works).
+                        // Dial v4 loopback through the v4-MAPPED v6 address
+                        // (::ffff:a.b.c.d) so real refusals/accepts report
+                        // the true errno dialect on every platform.
+                        #[cfg(target_os = "macos")]
+                        let (domain, host_eff) = (libc::AF_INET6, format!("::ffff:{v4}"));
+                        #[cfg(not(target_os = "macos"))]
+                        let (domain, host_eff) = (libc::AF_INET, v4.to_string());
+                        #[cfg(target_os = "macos")]
+                        let mut s6d: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
                         #[cfg(target_os = "macos")]
                         {
-                            s4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                        }
-                        #[cfg(target_os = "macos")]
-                        {
-                            s4.sin_family = libc::AF_INET as u8;
+                            s6d.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                            s6d.sin6_family = libc::AF_INET6 as u8;
+                            s6d.sin6_port = (port as u16).to_be();
+                            let pton_rc = unsafe {
+                                inet_pton(
+                                    libc::AF_INET6,
+                                    host_cstr(&host_eff)?.as_ptr(),
+                                    &mut s6d.sin6_addr as *mut _ as *mut libc::c_void,
+                                )
+                            };
+                            if pton_rc != 1 {
+                                return Err(gai_flow(libc::EAI_NONAME));
+                            }
+                            (
+                                domain,
+                                &s6d as *const _ as *const libc::sockaddr,
+                                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                            )
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
+                            let mut s4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
                             s4.sin_family = libc::AF_INET as u16;
+                            s4.sin_port = (port as u16).to_be();
+                            s4.sin_addr = libc::in_addr {
+                                s_addr: u32::from(v4).to_be(),
+                            };
+                            (
+                                domain,
+                                &s4 as *const _ as *const libc::sockaddr,
+                                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                            )
                         }
-                        s4.sin_port = (port as u16).to_be();
-                        s4.sin_addr = libc::in_addr {
-                            s_addr: u32::from(v4).to_be(),
-                        };
-                        (
-                            libc::AF_INET,
-                            &s4 as *const _ as *const libc::sockaddr,
-                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                        )
                     }
                     std::net::IpAddr::V6(v6) => {
                         let mut s6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
@@ -27472,12 +27520,23 @@ pub fn call_socket_band(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
                 if fd < 0 {
                     let e = std::io::Error::last_os_error();
-                    return Err(raise("OSError", format!("{}", e)));
+                    let eno = e.raw_os_error().unwrap_or(0) as i64;
+                    // errno-carrying OSError so the shim's errno map (61/111
+                    // refusal, 60/110 timeout) can re-mint the CPython str
+                    // dialect; the rust io text stays as args[1].
+                    return Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                        "OSError",
+                        vec![i(eno), s(format!("{}", e))],
+                    )));
                 }
                 if unsafe { libc::connect(fd, ss, salen) } != 0 {
                     let e = std::io::Error::last_os_error();
+                    let eno = e.raw_os_error().unwrap_or(0) as i64;
                     unsafe { libc::close(fd) };
-                    return Err(raise("OSError", format!("{}", e)));
+                    return Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                        "OSError",
+                        vec![i(eno), s(format!("{}", e))],
+                    )));
                 }
                 Ok(i(fd as i64))
             }

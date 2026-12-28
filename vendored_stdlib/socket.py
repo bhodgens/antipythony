@@ -466,9 +466,11 @@ def create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT,
             err = getattr(_e, "errno", None)
             if err is None:
                 err = 61
-    if err == 8:
+    if err == 8 or err == -2:
         raise gaierror(8, "nodename nor servname provided, or not known")
     if err is not None:
+        # Pin the CPython str dialect per platform: errno 111 (linux
+        # ECONNREFUSED) keeps [Errno 111]; darwin keeps [Errno 61].
         raise ConnectionRefusedError(err, "Connection refused")
     raise ConnectionRefusedError(61, "Connection refused")
 
@@ -844,12 +846,17 @@ class socket:
             self._connfd = _ap_dial(host, _port)
         except OSError as _e:
             # Map the raw errno dialects exactly like the old probe face.
+            # ECONNREFUSED is 61 on darwin and 111 on linux; ETIMEDOUT is 60
+            # on darwin and 110 on linux — accept both so the CPython str
+            # dialect ("[Errno N] Connection refused") is byte-exact on
+            # every platform (the raw re-raise leaks the rust io::Error
+            # "os error N" text on linux).
             _c = _e.errno if _e.errno else 61
-            if _c == 8:
+            if _c == 8 or _c == -2:
                 raise gaierror(8, "nodename nor servname provided, or not known")
-            if _c == 61:
-                raise ConnectionRefusedError(61, "Connection refused")
-            if _c in (36, 60):
+            if _c in (61, 111):
+                raise ConnectionRefusedError(111 if _c == 111 else 61, "Connection refused")
+            if _c in (36, 60, 110):
                 raise TimeoutError("timed out")
             raise
         self._live = True
