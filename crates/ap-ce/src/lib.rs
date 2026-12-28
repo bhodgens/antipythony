@@ -47,6 +47,7 @@ pub mod r87_ftable;
 mod r88_census_face;
 mod r90_census_face;
 mod r90_cfloat_face;
+mod r91_note_face;
 pub mod runtime_ctx;
 pub mod slots;
 pub mod state;

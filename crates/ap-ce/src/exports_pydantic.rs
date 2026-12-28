@@ -812,6 +812,19 @@ pub unsafe extern "C" fn PyObject_IsSubclass(derived: PyObjPtr, cls: PyObjPtr) -
 /// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    // gh #600 R91 — the WATCHPOINT ANCHOR note (TRANSIENT, default OFF):
+    // records the run-specific broken-word address into the exported
+    // APX_R91_* statics for the lldb session. No stores into the image.
+    if std::env::var_os("APX_CE_R91_NOTE").is_some() {
+        crate::r91_note_face::note_broken_block();
+    }
+    // gh #600 R91 — THE WRITER-NAMED CFLOAT FIX (default OFF): clone the
+    // healthy cdouble sibling meta, patch cfloat identity, probe-before-
+    // STORE the clone pointer into the ONE shared word (cfloat stat+0x8
+    // == cell w=14 descr+0x8). The R85 writer is named in the source.
+    if std::env::var_os("APX_CE_R91_CFLOATFIX").is_some() {
+        crate::r91_note_face::repair_cfloat_cell();
+    }
     // gh #600 R90 — THE MID-EXEC CFLOAT REPAIR SEAM: numpy's wrap writes
     // the odd/broken meta pointer into [cfloat_stat+0x8] and the
     // DescrFromType cell w=14 DURING the exec slot, then InitializeCasts

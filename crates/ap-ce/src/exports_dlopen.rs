@@ -490,6 +490,13 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
                         if std::env::var_os("APX_CE_R88_TRACE").is_some() {
                             eprintln!("[r88] pre-exec casting-dict wire: {wired} metas");
                         }
+                        // gh #600 R91 — the WRITER-NAMED CFLOAT FIX at the
+                        // PRE-EXEC seam (slot >= 2: the wrap-mint metas
+                        // exist by then; the census proves the broken
+                        // block presents). Self-gates to one store.
+                        if std::env::var_os("APX_CE_R91_CFLOATFIX").is_some() {
+                            crate::r91_note_face::repair_cfloat_cell();
+                        }
                     }
                     let rc = f(h as PyObjPtr);
                     if rc != 0 {
@@ -573,6 +580,14 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
             if std::env::var_os("APX_CE_R88_TRACE").is_some() {
                 eprintln!("[r88] post-exec casting-dict wire: {wired} metas");
             }
+        }
+        // gh #600 R91 — THE WRITER-NAMED CFLOAT FIX at the POST-EXEC
+        // seam (the seam that runs between the wrap band and the NEXT
+        // exec slot's InitializeCasts; the R90 census proves the
+        // broken block presents here). The IsSubtype seam does NOT
+        // cross in the faces-ON posture (R91 live count: 0).
+        if std::env::var_os("APX_CE_R91_CFLOATFIX").is_some() {
+            crate::r91_note_face::repair_cfloat_cell();
         }
         crate::state::warm_all_family_descr_copies();
     }

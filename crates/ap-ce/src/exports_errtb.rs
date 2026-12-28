@@ -329,6 +329,11 @@ pub unsafe extern "C" fn apx_PyErr_Format_s(exc: PyObjPtr, msg: *const c_char) -
     // recoverable from this export — dump only the message + the static
     // band state at the exact raise moment).
     if m.contains("Must provide unaligned strided inner loop") {
+        // gh #600 R91 — the RAISE-SEAM TRACE (the IsSubtype seam does
+        // not cross in the all-faces posture — this hook fires in every
+        // posture at the exact raise). Full broken-block state + the
+        // datetime static + the cell, the watchpoint-anchor data.
+        crate::r91_note_face::note_broken_block();
         crate::r90_census_face::run();
         crate::r90_census_face::run_stack(0, &m);
     }

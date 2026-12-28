@@ -2789,7 +2789,16 @@ pub fn numpy_walk_shells() -> (usize, usize) {
                 let cur =
                     unsafe { std::ptr::read_unaligned((walk_meta + 0x3b0) as *const u32) };
                 if cur == 0 {
-                    if probe_store_u32(walk_meta + 0x3b0, 0x15) {
+                    // R91 A/B: the stored constant is env-selectable
+                    // (APX_CE_R85_TNUM, default 0x15 = the R86 control
+                    // value). PROBE-ONLY posture: default-OFF face, the
+                    // stored tnum routes GSCF's dispatch row for the
+                    // shell leg; 0xe = the cfloat row (the R91 A/B).
+                    let tnum: u32 = std::env::var("APX_CE_R85_TNUM")
+                        .ok()
+                        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(0x15);
+                    if probe_store_u32(walk_meta + 0x3b0, tnum) {
                         if std::env::var_os("APX_CE_R85_TRACE").is_some() {
                             eprintln!(
                                 "[r85] walk-shell type_num wire: walk_meta={walk_meta:#x} +0x3b0 0->0x15"
@@ -5158,6 +5167,14 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
     // walk descr+0x8 -> the meta, and wire the meta's flags byte @+0x3c0
     // := 0x9 probe-first (oracle-verified value; NPY_DT_is_legacy =
     // ldr [x0,#0x3c0], #0 test — disasm first-hand).
+    // gh #600 R91 — the WRITER-NAMED CFLOAT FIX rides this seam: the
+    // copy path runs mid-exec (17 crossings, the [r82] lines) INSIDE
+    // the failing exec slot, after the wrap band produced the 23
+    // healthy family metas — exactly the window the fix needs. The
+    // fix self-gates (one store; plausibility passes afterwards).
+    if std::env::var_os("APX_CE_R91_CFLOATFIX").is_some() {
+        crate::r91_note_face::repair_cfloat_cell();
+    }
     Some(dst)
 }
 
