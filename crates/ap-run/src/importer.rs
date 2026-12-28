@@ -2323,6 +2323,13 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
             "if_nametoindex",
             "if_indextoname",
             "_ap_connect",
+            // gh #603 (T8 httpx band): the loopback data-path faces.
+            "_ap_bind_listen",
+            "_ap_accept",
+            "_ap_send",
+            "_ap_recv",
+            "_ap_close",
+            "_ap_dial",
         ];
         if let Some(Value::Obj(mo)) = sys_modules_get(name) {
             if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {

@@ -841,6 +841,11 @@ class _SocketWriter(BufferedIOBase):
     def writable(self):
         return True
 
+    # gh #603 (T8 band): socketserver.finish() probes self.wfile.closed —
+    # CPython's _SocketWriter inherits `closed = False` from BufferedIOBase;
+    # the vendored stack needs the attribute too.
+    closed = False
+
     def write(self, b):
         self._sock.sendall(b)
         with memoryview(b) as view:
