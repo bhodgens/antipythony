@@ -3749,12 +3749,25 @@ fn run_frame(
     // propagated OUT of a bytecode handler chain) — the matching tb_frames
     // entries die with it (exec_try's unwind truncation discipline).
     let parked_at_exit = BC_PARKED_EXC.with(|c| c.borrow_mut().take());
-    if let Some((_parked_exc, _prev, tb_snapshot)) = parked_at_exit {
+    if let Some((_parked_exc, prev, tb_snapshot)) = parked_at_exit {
         // gh #441 (3) mirror (park-discard at frame exit): drain the FRONT
         // entries pushed since the snapshot, keep the older outer tail.
-        let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-        let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
-        d.drain(0..pushed);
+        {
+            let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
+            let pushed = d.len().saturating_sub(tb_snapshot.min(d.len()));
+            d.drain(0..pushed);
+        }
+        // gh #640: restore the pre-try current_exception (pop_exc's exact
+        // save/restore). A return from inside an except handler breaks out
+        // of the dispatch loop BEFORE the handler's PopExc runs, so the
+        // frame exits with the park still outstanding and the latch still
+        // holding the caught exception — CPython pops the frame's
+        // exc_info item on frame exit (the caller sees its own prior
+        // state, (None, None, None) when it had none).
+        *interp
+            .current_exception
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = prev.map(Arc::new);
     }
     // Frame exit: prune every iterator this frame registered (break /
     // return / unwind paths; exhaustion already pruned inside pull_iter).
