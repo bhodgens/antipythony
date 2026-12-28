@@ -649,12 +649,22 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
             // registered address (never the re-minted CeObject — its +0x38
             // slot is payload junk numpy blr's through).
             let d_addr = std::sync::Arc::as_ptr(&d) as usize;
-            if let Some(orig) = foreign_dict_values()
+            let kreg = foreign_dict_key(d_addr, &kv);
+            let hit = foreign_dict_values()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&foreign_dict_key(d_addr, &kv))
-            {
-                *result = *orig as PyObjPtr;
+                .get(&kreg)
+                .copied();
+            if std::env::var_os("APX_CE_R86_TRACE").is_some() {
+                eprintln!(
+                    "[r86] GetItemRef lookup: d={d_addr:#x} key={} hit={}",
+                    kreg.1,
+                    hit.map(|h| format!("{h:#x}"))
+                        .unwrap_or_else(|| "MISS".into())
+                );
+            }
+            if let Some(orig) = hit {
+                *result = orig as PyObjPtr;
                 return 1;
             }
             *result = h_from_value(&v) as PyObjPtr;
@@ -773,6 +783,12 @@ pub unsafe extern "C" fn PyDict_GetItemStringRef(
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObjPtr) -> c_int {
+    if std::env::var_os("APX_CE_R86_TRACE").is_some() {
+        eprintln!(
+            "[r86] SetItem entry: mp={:#x} key={:#x} item={:#x}",
+            mp as usize, key as usize, item as usize
+        );
+    }
     // t5-scalar R19 A/B RULING (that round): the SetItem null-receiver
     // SILENT-DROP face (answering 0 here) was TRIED and REVERTED — it
     // lets numpy's exec flow advance into the SCALAR-CTOR band with
@@ -841,12 +857,39 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
     // bound-arraymethod / ArrayMethod heap products), register the ORIGINAL
     // address so the getter faces answer the same block (the
     // identity-preserving dict contract; CPython dicts never re-mint).
-    if unsafe { apx_foreign_cpython_object(item) } == 1 {
+    // gh #600 R86 — THE CASTING-DICT IDENTITY EXTENSION: the AddLegacy-
+    // Wrapping impl (numpy's own FromSpec product, REAL fn slots at
+    // +0x30..+0x48) fails apx_foreign_cpython_object on this image (the
+    // R84 CASTDICT face minted the dict, but the impl itself crosses the
+    // bridge as a handle-shaped block), so the discriminator-only
+    // registration MISSED and the next GetCastingImpl lookup re-minted a
+    // fresh CeObject whose +0x38 fn-slot word is payload/stack junk —
+    // numpy blr's it (the SafeCast+0xd0 garbage-pc crash, deterministic
+    // 6/6). On the CASTING DICT receiver the value is identity-live by
+    // numpy's own contract (GetCastingImpl @e60bc stores, @e5f38 fetches,
+    // and blr's [+0x38]) — register UNCONDITIONALLY there.
+    let is_casting_dict_receiver = {
+        let (_, ws) = crate::state::numpy_walk_shells();
+        if ws > 0x10000 {
+            let cd = unsafe { std::ptr::read_unaligned((ws + 0x68) as *const usize) };
+            cd > 0x10000 && cd == mp as usize
+        } else {
+            false
+        }
+    };
+    if unsafe { apx_foreign_cpython_object(item) } == 1 || is_casting_dict_receiver {
         let d_addr = std::sync::Arc::as_ptr(&d) as usize;
+        let k = foreign_dict_key(d_addr, &kv);
+        if std::env::var_os("APX_CE_R86_TRACE").is_some() {
+            eprintln!(
+                "[r86] SetItem foreign register: d={d_addr:#x} key={} item={:#x}",
+                k.1, item as usize
+            );
+        }
         foreign_dict_values()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(foreign_dict_key(d_addr, &kv), item as usize);
+            .insert(k, item as usize);
     }
     match d.set(kv, vv) {
         Ok(()) => {
@@ -883,12 +926,22 @@ unsafe fn pydict_setitem_served(
     if dict_key_hash(&kv).is_err() {
         return -1;
     }
-    if unsafe { apx_foreign_cpython_object(item) } == 1 {
+    // gh #600 R86: the casting-dict served arm registers identity-
+    // UNCONDITIONALLY (the receiver here IS the minted casting dict by
+    // construction — see the extension comment in PyDict_SetItem).
+    {
         let d_addr = std::sync::Arc::as_ptr(&d) as usize;
+        let k = foreign_dict_key(d_addr, &kv);
+        if std::env::var_os("APX_CE_R86_TRACE").is_some() {
+            eprintln!(
+                "[r86] SetItem(served) register: d={d_addr:#x} key={} item={:#x}",
+                k.1, item as usize
+            );
+        }
         foreign_dict_values()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(foreign_dict_key(d_addr, &kv), item as usize);
+            .insert(k, item as usize);
     }
     match d.set(kv, vv) {
         Ok(()) => 0,
@@ -923,6 +976,10 @@ pub fn wire_walk_slots_casting_dict() -> CeHandle {
     if walk_slots <= 0x10000 {
         return std::ptr::null_mut();
     }
+    // gh #600 R86 — the +0x70 cast-fn window wire rides the proven-live
+    // casting-dict seam. Idempotent probe-before-STORE inside; takes the
+    // already-resolved walk_slots (never re-enters numpy_walk_shells).
+    crate::state::wire_castfn_window(walk_slots);
     // Already wired: answer the live word (idempotent; the caller's
     // receiver may equal this block — the SetItem arm compares it).
     let cur = unsafe { std::ptr::read_unaligned((walk_slots + 0x68) as *const usize) };

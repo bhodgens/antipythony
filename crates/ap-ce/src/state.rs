@@ -1849,6 +1849,12 @@ pub fn wire_numpy_walk_band_tails() {
     if trace {
         eprintln!("[descr-wire] walk-band indirection meta={walk_meta:#x} slots={walk_slots:#x}");
     }
+    // gh #600 R86 — the +0x70 cast-fn window wire on the dlopen seam
+    // (this is the site the earlier deadlocking no-arg form proved runs
+    // on every dlopen'd-extension import; the param form cannot
+    // re-enter the OnceLock). Idempotent, probe-before-STORE, gated
+    // APX_CE_R86_CASTFN.
+    wire_castfn_window(walk_slots);
     // The prototype's lazy-dict word must be 0 BEFORE the walk (cbnz
     // fires -> PyDict_New str's a real dict into it). Re-assert (the file
     // value IS 0; the wrap copies never store here).
@@ -2497,6 +2503,57 @@ fn repair_one_dt_slots_block(
 ///     heap words, never a strided-static word).
 /// Returns (0, 0) before the image base is known or on alloc failure —
 /// callers must gate on walk_meta > 0x10000.
+/// gh #600 R86 — THE +0x70 CAST-FN WINDOW WIRE (standalone, idempotent,
+/// called from the R84 casting-dict seam AND the FAULTPC census; gated
+/// APX_CE_R86_CASTFN, probe-before-STORE: rows wired only when they still
+/// read 0). See the closure comment block for the full ground truth:
+/// GetCastFunc @e6460 reads [slots + tnum*8 + 0x70] for tnum <= 0x14 and
+/// dtypemeta_wrap_legacy_descriptor @10878c fills that window as a
+/// verbatim 0x178-byte copy of the legacy descr's own tail — so the
+/// source words are numpy's OWN band statics in-file
+/// [static + 0x70 + tnum*8], keyed by the static's +0x1c type_num.
+pub fn wire_castfn_window(walk_slots: usize) {
+    if std::env::var_os("APX_CE_R86_CASTFN").is_none() {
+        return;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        return;
+    }
+    if walk_slots <= 0x10000 {
+        return;
+    }
+    let mut wired = 0usize;
+    for k in 0..24usize {
+        let stat = base + 0x2f4ed0 + 0x78 * k;
+        // shape-gate: word0 must be the static-immortal tag
+        let w0 = unsafe { std::ptr::read_unaligned(stat as *const u64) };
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        let tnum = unsafe { std::ptr::read_unaligned((stat + 0x1c) as *const u32) };
+        if tnum > 0x14 {
+            continue;
+        }
+        let dst = walk_slots + 0x70 + (tnum as usize) * 8;
+        let cur = unsafe { std::ptr::read_unaligned(dst as *const u64) };
+        if cur != 0 {
+            continue;
+        }
+        let src =
+            unsafe { std::ptr::read_unaligned((stat + 0x70 + (tnum as usize) * 8) as *const u64) };
+        if src > 0x10000 && src & 0x7 == 0 {
+            unsafe {
+                std::ptr::write_unaligned(dst as *mut u64, src);
+            }
+            wired += 1;
+        }
+    }
+    if wired > 0 || std::env::var_os("APX_CE_R86_TRACE").is_some() {
+        eprintln!("[r86] cast-fn window wire: walk_slots={walk_slots:#x} rows wired={wired}");
+    }
+}
+
 pub fn numpy_walk_shells() -> (usize, usize) {
     static SHELLS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     // gh #448: NEVER cache the (0,0) "base unknown" answer. The torch chain
@@ -2731,6 +2788,37 @@ pub fn numpy_walk_shells() -> (usize, usize) {
             if setitem > 0x10000 && setitem & 0x7 == 0 {
                 std::ptr::write_unaligned((walk_meta + 0x30) as *mut u64, setitem as u64);
             }
+            // gh #600 R86 — THE +0x70 CAST-FN WINDOW WIRE (the brief's
+            // lever, census-first, R77 probe-before-STORE). GROUND TRUTH
+            // (all first-hand this round): (a) GetCastFunc @e6460 reads
+            // [descr->ob_type + 0x3c8] then, for tnum <= 0x14,
+            // [slots + tnum*8 + 0x70]; (b) dtypemeta_wrap_legacy_descriptor
+            // @10878c fills that window as a VERBATIM 0x178-byte memcpy of
+            // the LEGACY descr's tail (src = the descr itself, dst =
+            // slots+0x70) — on a real image every legacy meta's dt_slots
+            // +0x70 row t IS the legacy descr's cast table row t; (c) the
+            // live fault-time census (the FAULTPC R86 arms) proves
+            // walk_slots+0x70..+0x90 read 0 on our image, the wrap-impl
+            // identity now round-trips (the R86 casting-dict extension),
+            // and the NULL fn slot blr inside raw_array_assign_array
+            // @d9b04 is the downstream reader of GetCastFunc's NULL answer
+            // (gldcf @10ead8 stores xzr into the out-fn slot and answers
+            // rc=0 — a SUCCESS-shaped NULL). THE WIRE: for every band
+            // static descr whose +0x1c type_num t is in GetCastFunc's
+            // range (t <= 0x14) and whose row still reads 0, copy
+            // [static + 0x70 + t*8] -> [walk_slots + 0x70 + t*8]
+            // (numpy's OWN in-file cast-fn words — the same bytes the real
+            // memcpy carries). Probe-first: only rows reading 0; the
+            // containing page is our own alloc_zeroed heap (writable by
+            // construction; the R77 posture's dest probe would be a
+            // self-check on our own block).
+            // (the +0x70 cast-fn window wire lives in the standalone
+            // wire_castfn_window(walk_slots) — called HERE with the local
+            // walk_slots so the OnceLock init never re-enters itself (the
+            // 2026-12-28 A/B run deadlocked exactly there: the no-arg form
+            // called numpy_walk_shells() inside the get_or_init closure),
+            // and re-invoked idempotently from the R84 casting-dict seam.)
+            wire_castfn_window(walk_slots);
             // t5-scalar R16 (InitializeCasts face): the wrap's f-copy is
             // DTYPEMETA-SHAPED — numpy's own code reads [+0x3a8] (the
             // singleton descr) off descr->f (live ground truth:

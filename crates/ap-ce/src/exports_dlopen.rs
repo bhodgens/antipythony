@@ -793,10 +793,114 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                         words[0], words[1], words[2], words[3],
                         words[4], words[5], words[6], words[7]
                     );
+                    // gh #600 R86 — dump the IMPL BLOCK (x0: the casting impl
+                    // whose +0x38 get_strided_loop slot the blr @e6700
+                    // transferred to) and x1 (the descr-pair out-struct the
+                    // get_strided_loop fills). Fault-free via apx_read_words
+                    // chained in 32-byte windows to cover 0x80 bytes.
+                    let mut words0 = [0u64; 16];
+                    let mut ok0: i32 = 0;
+                    let mut got0: u64 = 0;
+                    if !sym.is_null() && x0 > 0x1000 {
+                        let rw: unsafe extern "C" fn(u64, *mut u64, *mut u64, *mut i32) =
+                            unsafe { std::mem::transmute(sym) };
+                        for (i, chunk) in words0.chunks_exact_mut(4).enumerate() {
+                            let mut cok: i32 = 0;
+                            let mut cgot: u64 = 0;
+                            unsafe {
+                                rw(
+                                    x0 + (i * 32) as u64,
+                                    chunk.as_mut_ptr(),
+                                    &mut cgot,
+                                    &mut cok,
+                                )
+                            };
+                            got0 += cgot;
+                            if cok == 1 {
+                                ok0 = 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let d0 = format!(
+                        "[r86] X0 impl words: ok={ok0} got={got0} {}\n",
+                        words0
+                            .iter()
+                            .map(|w| format!("{w:#x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                    let mut words1 = [0u64; 16];
+                    let mut ok1: i32 = 0;
+                    let mut got1: u64 = 0;
+                    if !sym.is_null() && x1 > 0x1000 {
+                        let rw: unsafe extern "C" fn(u64, *mut u64, *mut u64, *mut i32) =
+                            unsafe { std::mem::transmute(sym) };
+                        for (i, chunk) in words1.chunks_exact_mut(4).enumerate() {
+                            let mut cok: i32 = 0;
+                            let mut cgot: u64 = 0;
+                            unsafe {
+                                rw(
+                                    x1 + (i * 32) as u64,
+                                    chunk.as_mut_ptr(),
+                                    &mut cgot,
+                                    &mut cok,
+                                )
+                            };
+                            got1 += cgot;
+                            if cok == 1 {
+                                ok1 = 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let d1 = format!(
+                        "[r86] X1 words: ok={ok1} got={got1} {}\n",
+                        words1
+                            .iter()
+                            .map(|w| format!("{w:#x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                    // gh #600 R86b — mint-origin identity of the impl block +
+                    // the wired-words census at fault time (print-only).
+                    let dorigin = {
+                        let org = crate::state::mint_origin_of(x0 as usize);
+                        format!(
+                            "[r86] impl mint-origin: {}\n",
+                            org.unwrap_or("<none — numpy's own allocation>")
+                        )
+                    };
+                    // gh #600 R86 — dump the walk_slots band (+0x60..+0x80:
+                    // the casting dict word + the +0x70 cast-fn window the
+                    // GetCastFunc @e6488 reads). walk_slots comes from
+                    // numpy_walk_shells (a Rust-side address, safe to read
+                    // fault-free via read_unaligned in the handler guard).
+                    let dws = {
+                        let mut s = String::from("[r86] walk_slots band:");
+                        let (_, ws) = crate::state::numpy_walk_shells();
+                        if ws > 0x10000 {
+                            for off in [0x60usize, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90] {
+                                let w =
+                                    unsafe { std::ptr::read_unaligned((ws + off) as *const u64) };
+                                s.push_str(&format!(" +{off:#x}={w:#x}"));
+                            }
+                        } else {
+                            s.push_str(" unavailable");
+                        }
+                        s.push('\n');
+                        s
+                    };
                     unsafe {
                         libc::write(2, head.as_ptr() as *const libc::c_void, head.len());
                         libc::write(2, head2.as_ptr() as *const libc::c_void, head2.len());
                         libc::write(2, dump.as_ptr() as *const libc::c_void, dump.len());
+                        libc::write(2, d0.as_ptr() as *const libc::c_void, d0.len());
+                        libc::write(2, d1.as_ptr() as *const libc::c_void, d1.len());
+                        libc::write(2, dorigin.as_ptr() as *const libc::c_void, dorigin.len());
+                        libc::write(2, dws.as_ptr() as *const libc::c_void, dws.len());
                     }
                     // gh #600 R80 — THE FP-CHAIN WALK: name the CALLER of the
                     // wrap instance that received the wrong-class descr arg.
