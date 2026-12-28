@@ -3874,7 +3874,7 @@ path = "socket.py"
 upstream_path = "socket.py"
 status = "deviated"
 upstream_sha256 = "4a8747dc77383df192b22bb95f4620cadafeffe6b621c61b1f3b8c386393643c"
-deviated_sha256 = "25b1005e597bfeef7c0df6ecbcf05c5e72c0bd9f3b2d0bd618dff00cf4139485"
+deviated_sha256 = "fa6aceaf0c7fd3081d7f444680160cfc08d4975cca3db768036319a2465b9634"
 note = "gh #338 deep band: REAL _socket face (getaddrinfo/getnameinfo/if_nametoindex/if_indextoname/connect over darwin libc via call_socket_band; __ap_cfn__ markers), the socket.socket TYPE face (repr/dup/detach/fileno/os-close/context-manager, CPython errno dialects ENOTCONN 57/EINVAL 22/EBADF 9, real loopback connect), create_connection over the native band (ConnectionRefusedError[61]/gaierror[8] byte-exact), socketpair over real socket-class instances. Prior band: full darwin constant surface + enum kinds (gh #338 first pass). getfqdn/gethostbyname shim (name-resolution face only)."
 
 [[file]]
