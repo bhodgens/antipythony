@@ -2539,6 +2539,17 @@ pub fn wire_castfn_window(walk_slots: usize) {
     if std::env::var_os("APX_CE_R86_CASTFN").is_none() {
         return;
     }
+    // gh #600 R92 — the +0x60 loop-fn wire rides this proven-live seam
+    // (the same-meta GetCastingImpl shortcut reads [dt_slots+0x60];
+    // gated APX_CE_R92_IMPLLOOP). NOTE: this fn can run INSIDE the
+    // numpy_walk_shells init closure — the wire here uses the RAW
+    // walk_slots argument and must never re-enter numpy_walk_shells
+    // (the gh #448 poisoned-singleton recursion; A/B-named live).
+    // B5 A/B LESSON: the band-static PRE-SEED here tripped numpy's own
+    // duplicate-add guard ("A cast was already added") — the +0x60
+    // word is numpy's lazy registration sentinel, so the ONLY correct
+    // fill is the REGISTRATION MIRROR (r92_implloop::mirror_registration
+    // from PyDict_SetItem's casting-dict arms). No pre-seed here.
     let base = numpy_image_base();
     if base <= 0x10000 {
         return;

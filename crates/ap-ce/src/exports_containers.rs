@@ -700,6 +700,11 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
                 );
             }
             if let Some(orig) = hit {
+                // gh #600 R92 — the impl loop-fn wire: the value crossing
+                // the casting dict IS the impl numpy's GetCastingImpl
+                // hands GDTS; wire its NULL +0x60 legacy loop fn here
+                // (gated APX_CE_R92_IMPLLOOP, probe-before-STORE inside).
+                crate::r92_implloop::wire_impl_loop_fn(orig);
                 *result = orig as PyObjPtr;
                 return 1;
             }
@@ -939,6 +944,17 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
             .unwrap_or_else(|p| p.into_inner())
             .insert(k, item as usize);
     }
+    // gh #600 R92 — THE REGISTRATION MIRROR: numpy's same-dtype
+    // GetCastingImpl shortcut reads the casting sentinel
+    // [dt_slots+0x60] (and its own duplicate-add guard @0xe8db4
+    // requires it to stay 0 until the FIRST registration completes).
+    // When a registration lands on the walk_slots casting dict,
+    // mirror the registered impl into [walk_slots+0x60] — numpy's own
+    // order, the dedup semantics intact (probe-before-STORE; gated
+    // APX_CE_R92_IMPLLOOP).
+    if std::env::var_os("APX_CE_R92_IMPLLOOP").is_some() && is_casting_dict_receiver {
+        crate::r92_implloop::mirror_registration(item as usize);
+    }
     match d.set(kv, vv) {
         Ok(()) => {
             // t5-scalar R10: keep the dict block's ma_used@0x10 in lockstep
@@ -990,6 +1006,12 @@ unsafe fn pydict_setitem_served(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(k, item as usize);
+    }
+    // gh #600 R92: the served arm registers identity-UNCONDITIONALLY,
+    // so mirror here too (the receiver IS the minted casting dict by
+    // construction — see the extension comment in PyDict_SetItem).
+    if std::env::var_os("APX_CE_R92_IMPLLOOP").is_some() {
+        crate::r92_implloop::mirror_registration(item as usize);
     }
     match d.set(kv, vv) {
         Ok(()) => 0,
