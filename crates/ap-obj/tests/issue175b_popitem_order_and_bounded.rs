@@ -180,12 +180,12 @@ print(out)";
         d.set(s(&format!("k{j}")), i(j)).expect("set");
     }
     for j in [3, 7, 11] {
-        assert!(d.pop(&s(&format!("k{j}"))).is_some());
+        assert!(d.pop(&s(&format!("k{j}"))).unwrap().is_some());
     }
     d.set(s("k3"), i(300)).expect("set k3");
     d.set(s("k7"), i(700)).expect("set k7");
-    assert!(d.pop(&s("k20")).is_some());
-    assert!(d.pop(&s("k21")).is_some());
+    assert!(d.pop(&s("k20")).unwrap().is_some());
+    assert!(d.pop(&s("k21")).unwrap().is_some());
     let mut items: Vec<(String, i64)> = Vec::new();
     for _ in 0..5 {
         let (k, v) = d.popitem().expect("churn popitem");
@@ -264,7 +264,7 @@ fn popitem_across_shrink_boundary() {
     }
     // Prune 950 via pop() → used*8 < cap fires → compaction resize(s).
     for &k in &keys[..950] {
-        assert!(d.pop(&i(k)).is_some(), "pop {k}");
+        assert!(d.pop(&i(k)).unwrap().is_some(), "pop {k}");
     }
     assert_eq!(d.len(), 50);
     // Drain the survivors via popitem: still exact reverse-live-order.
@@ -306,11 +306,11 @@ fn popitem_interleaved_with_pop_on_collision_chains() {
     for (pos, k) in cols.iter().enumerate() {
         d.set(i(*k), i(pos as i64)).expect("set");
     }
-    assert!(d.pop(&i(24)).is_some()); // leaves DKIX_DUMMY on the chain
+    assert!(d.pop(&i(24)).unwrap().is_some()); // leaves DKIX_DUMMY on the chain
     let (k, v) = d.popitem().expect("interleave popitem");
     assert_eq!(int_of(&k), 128, "LIFO tail");
     assert_eq!(int_of(&v), 6);
-    assert!(d.pop(&i(8)).is_some());
+    assert!(d.pop(&i(8)).unwrap().is_some());
     let (k, _) = d.popitem().expect("interleave popitem 2");
     assert_eq!(int_of(&k), 64);
     // 40/32/16 remain; re-adding the popped keys appends.

@@ -902,15 +902,21 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                 }
             }
-            match d.get_hashed(key, h) {
-                Some(v) => Ok(v),
-                None => {
-                    // KeyError: str is the repr of the key (handled in
-                    // ExceptionValue::py_str).
-                    Err(Flow::Raise(ExceptionValue::new(
-                        "KeyError",
-                        vec![key.clone()],
-                    )))
+            // gh #638: the checked probe carries a user-__eq__ raise out of
+            // the lookup (CPython lookdict aborts with the error).
+            match d.get_hashed_checked(key, h) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => Err(Flow::Raise(ExceptionValue::new(
+                    "KeyError",
+                    vec![key.clone()],
+                ))),
+                Err(e) => {
+                    let mut ev = ExceptionValue::new(&e.class, Vec::new());
+                    if !e.message.is_empty() {
+                        ev.args =
+                            vec![ap_obj::Value::Str(ap_obj::PyString::new(e.message.clone()))];
+                    }
+                    Err(Flow::Raise(ev))
                 }
             }
         }
@@ -2581,7 +2587,27 @@ pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
             Ok(())
         }
         Value::Dict(d) => {
-            let removed = d.pop(key);
+            // gh #638/#569: del must probe with the PRODUCT hash (the same
+            // face lookups use) — py_hash's identity fallback would del from
+            // a slot no lookup reaches for a user-__hash__ key.
+            let removed = if matches!(key, ap_obj::Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::UserInstance)
+            {
+                if let Some(iv) = crate::builtins_modules::current_interp() {
+                    match crate::interp::user_hash_pub(&iv, key) {
+                        Some(Ok(h)) => d.pop_hashed(key, h as u64),
+                        Some(Err(Flow::Raise(e))) => return Err(Flow::Raise(e)),
+                        Some(Err(other)) => return Err(other),
+                        None => d.pop(key),
+                    }
+                } else {
+                    d.pop(key)
+                }
+            } else {
+                d.pop(key)
+            }
+            .ok()
+            .flatten();
             if removed.is_none() {
                 return Err(Flow::Raise(ExceptionValue::new(
                     "KeyError",
@@ -3013,7 +3039,7 @@ pub fn call_method(
                             }
                         },
                         "__delitem__" => {
-                            let gone = d.pop(&k);
+                            let gone = d.pop(&k).ok().flatten();
                             if gone.is_some() {
                                 crate::weakrefs::fire_dict_watch(
                                     &Value::Dict(d.clone()),
@@ -4007,7 +4033,7 @@ pub fn call_method(
         }
         (Value::Dict(d), "__delitem__") => {
             let k = one_arg(args)?.clone();
-            let gone = d.pop(&k);
+            let gone = d.pop(&k).ok().flatten();
             if gone.is_some() {
                 crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), Some(&k), None, 2);
             }
@@ -4026,7 +4052,7 @@ pub fn call_method(
         }
         (Value::Dict(d), "clear") => {
             for k in d.keys() {
-                let _ = d.pop(&k);
+                let _ = d.pop(&k).ok().flatten();
             }
             // Plan 10 S2 slice 3: the CLEARED event (key=NULL), probed
             // event id 4.
@@ -4044,12 +4070,41 @@ pub fn call_method(
         (Value::Dict(d), "pop") => {
             let k = one_arg(args)?;
             let dv = args.get(1).cloned().unwrap_or(Value::None);
-            match d.pop(k) {
-                Some(v) => {
+            // gh #638/#569: the pop must hash through the PRODUCT __hash__
+            // face (the same face get/contains probe).
+            let popped = match k {
+                ap_obj::Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                    if let Some(iv) = crate::builtins_modules::current_interp() {
+                        match crate::interp::user_hash_pub(&iv, k) {
+                            Some(Ok(h)) => d.pop_hashed(k, h as u64),
+                            Some(Err(Flow::Raise(e))) => return Some(Err(Flow::Raise(e))),
+                            Some(Err(other)) => return Some(Err(other)),
+                            None => d.pop(k),
+                        }
+                    } else {
+                        d.pop(k)
+                    }
+                }
+                _ => d.pop(k),
+            };
+            match popped {
+                Ok(Some(v)) => {
                     crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), Some(k), None, 2);
                     Some(Ok(v))
                 }
-                None => Some(Ok(dv)),
+                Ok(None) => Some(Ok(dv)),
+                // gh #638: a user __eq__ raise aborts the pop — re-raise the
+                // USER exception (class + args), not a SystemError wrap
+                // (CPython lookdict bubbles the richcompare error out).
+                Err(e) => {
+                    let mut ev = ExceptionValue::new(&e.class, Vec::new());
+                    if !e.message.is_empty() {
+                        ev.args = vec![ap_obj::Value::Str(ap_obj::PyString::new(
+                            e.message.clone(),
+                        ))];
+                    }
+                    Some(Err(Flow::Raise(ev)))
+                }
             }
         }
         (Value::Dict(d), "popitem") => {
@@ -4203,7 +4258,7 @@ pub fn call_method(
                 }
                 // gh #384: bare-object payload (see the __getitem__ note).
                 "__delitem__" => match d.pop(k) {
-                    Some(_) => {
+                    Ok(Some(_)) => {
                         crate::weakrefs::fire_dict_watch(
                             &Value::Dict(d.clone()),
                             Some(k),
@@ -4212,9 +4267,17 @@ pub fn call_method(
                         );
                         Some(Ok(Value::None))
                     }
-                    None => Some(Err(Flow::Raise(ExceptionValue::new(
+                    Ok(None) => Some(Err(Flow::Raise(ExceptionValue::new(
                         "KeyError",
                         vec![k.clone()],
+                    )))),
+                    // gh #638: a user __eq__ raise aborts the del.
+                    Err(e) => Some(Err(Flow::Raise(ExceptionValue::new(
+                        "SystemError",
+                        vec![ap_obj::Value::Str(ap_obj::PyString::new(format!(
+                            "{}: {}",
+                            e.class, e.message
+                        )))],
                     )))),
                 },
                 _ => Some(crate::interp::contains(k, &Value::Dict(d.clone())).map(Value::Bool)),
@@ -5034,11 +5097,18 @@ pub fn dict_get_terminal(
     if matches!(key, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
         if let Some(iv) = crate::builtins_modules::current_interp() {
             match crate::interp::user_hash_pub(&iv, key) {
-                Some(Ok(h)) => {
-                    return Ok(d
-                        .get_hashed(key, h as u64)
-                        .unwrap_or_else(|| default.clone()));
-                }
+                Some(Ok(h)) => match d.get_hashed_checked(key, h as u64) {
+                    Ok(v) => return Ok(v.unwrap_or_else(|| default.clone())),
+                    // gh #638: a user-__eq__ raise aborts the read.
+                    Err(e) => {
+                        let mut ev = ExceptionValue::new(&e.class, Vec::new());
+                        if !e.message.is_empty() {
+                            ev.args =
+                                vec![ap_obj::Value::Str(ap_obj::PyString::new(e.message.clone()))];
+                        }
+                        return Err(Flow::Raise(ev));
+                    }
+                },
                 Some(Err(Flow::Raise(e2))) => return Err(Flow::Raise(e2)),
                 Some(Err(other)) => return Err(other),
                 None => {}
@@ -5046,9 +5116,17 @@ pub fn dict_get_terminal(
         }
     }
     match ap_obj::ops::hash(key) {
-        Ok(h) => Ok(d
-            .get_hashed(key, h as u64)
-            .unwrap_or_else(|| default.clone())),
+        Ok(h) => match d.get_hashed_checked(key, h as u64) {
+            Ok(v) => Ok(v.unwrap_or_else(|| default.clone())),
+            // gh #638: a user-__eq__ raise aborts the read.
+            Err(e) => {
+                let mut ev = ExceptionValue::new(&e.class, Vec::new());
+                if !e.message.is_empty() {
+                    ev.args = vec![ap_obj::Value::Str(ap_obj::PyString::new(e.message.clone()))];
+                }
+                Err(Flow::Raise(ev))
+            }
+        },
         Err(e) if e.class == "TypeError" => {
             // gh #569 family 7: user-instance keys consult the product
             // __hash__ face before the V043 wording (py_hash's identity

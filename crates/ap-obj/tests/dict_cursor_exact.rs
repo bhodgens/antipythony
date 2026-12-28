@@ -132,7 +132,7 @@ fn del_key_rejects_next_pull() {
     let d = mk(&[1, 2, 3]);
     let mut c = d.dict_cursor();
     assert_eq!(as_i64(&d.next_key(&mut c).unwrap()), 1);
-    assert!(d.pop(&smi(3)).is_some(), "del existing = mutation");
+    assert!(d.pop(&smi(3)).unwrap().is_some(), "del existing = mutation");
     assert!(d.next_key(&mut c).is_err());
 }
 
@@ -148,7 +148,10 @@ fn popitem_rejects_next_pull() {
 fn pop_absent_key_is_not_a_mutation() {
     let d = mk(&[1, 2, 3]);
     let mut c = d.dict_cursor();
-    assert!(d.pop(&smi(77)).is_none(), "absent pop returns None");
+    assert!(
+        d.pop(&smi(77)).unwrap().is_none(),
+        "absent pop returns None"
+    );
     // No epoch bump on a miss -> next pull succeeds.
     assert_eq!(as_i64(&d.next_key(&mut c).unwrap()), 1);
     let (rest, end) = drain(&d, &mut c);
@@ -164,7 +167,7 @@ fn del_then_reinsert_same_size_resumes() {
     let d = mk(&[1, 2, 3, 4]);
     let mut c = d.dict_cursor();
     assert_eq!(as_i64(&d.next_key(&mut c).unwrap()), 1);
-    assert!(d.pop(&smi(4)).is_some());
+    assert!(d.pop(&smi(4)).unwrap().is_some());
     d.set(smi(5), smi(50)).unwrap(); // count back to 4
                                      // CPython 3.14.7 probed: resumes (no error); remainder is the live
                                      // entries in position order with the re-appended entry at the end.
@@ -241,7 +244,7 @@ fn exhaustion_disarms_against_later_mutations() {
     let (got, end) = drain(&d, &mut c);
     assert_eq!(got, vec![1, 2, 3]);
     assert!(end.is_ok());
-    assert!(d.pop(&smi(1)).is_some());
+    assert!(d.pop(&smi(1)).unwrap().is_some());
     d.set(smi(9), smi(90)).unwrap();
     assert!(d.popitem().is_some());
     assert!(

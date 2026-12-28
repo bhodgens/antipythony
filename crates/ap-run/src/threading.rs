@@ -1570,7 +1570,7 @@ pub fn local_del(addr: usize, name: &str) -> bool {
     let mut l = LOCALS.lock().unwrap();
     l.get_mut(&addr)
         .and_then(|m| m.get_mut(&key))
-        .and_then(|d| d.pop(&s(name)))
+        .and_then(|d| d.pop(&s(name)).ok().flatten())
         .is_some()
 }
 

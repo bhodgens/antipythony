@@ -1504,8 +1504,9 @@ pub fn weakref_surface(cls: &str, op: &str, args: &[Value]) -> BResult {
             let k = arg(1).expect("key");
             let tok = make_token(&k)?;
             match d.pop(&tok) {
-                Some(_) => Ok(Value::None),
-                None => Err(key_error(&k)),
+                Ok(Some(_)) => Ok(Value::None),
+                Ok(None) => Err(key_error(&k)),
+                Err(_) => Err(key_error(&k)),
             }
         }
         (WKD, "__contains__") => {
@@ -1590,11 +1591,13 @@ pub fn weakref_surface(cls: &str, op: &str, args: &[Value]) -> BResult {
             let k = arg(1).expect("key");
             let tok = make_token(&k)?;
             match d.pop(&tok) {
-                Some(v) => Ok(v),
-                None => match arg(2) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => match arg(2) {
                     Some(default) => Ok(default),
                     None => Err(key_error(&k)),
                 },
+                // gh #638: a user __eq__ raise aborts the pop.
+                Err(_) => Err(key_error(&k)),
             }
         }
         (WKD, "update") => {
@@ -1724,12 +1727,14 @@ pub fn weakref_surface(cls: &str, op: &str, args: &[Value]) -> BResult {
         (WVD, "pop") => {
             let k = arg(1).expect("key");
             match d.pop(&k) {
-                Some(Value::Obj(tok)) => Ok(crate::gcsupport::weakref_call(&tok)),
-                Some(other) => Ok(other),
-                None => match arg(2) {
+                Ok(Some(Value::Obj(tok))) => Ok(crate::gcsupport::weakref_call(&tok)),
+                Ok(Some(other)) => Ok(other),
+                Ok(None) => match arg(2) {
                     Some(default) => Ok(default),
                     None => Err(key_error(&k)),
                 },
+                // gh #638: a user __eq__ raise aborts the pop.
+                Err(_) => Err(key_error(&k)),
             }
         }
         (WVD, "update") => {

@@ -30957,7 +30957,7 @@ fn fd_stream_fill(o: &ap_obj::PyObject) -> usize {
     }
     let n = n as usize;
     let mut attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-    let popped = attrs.pop(&s("<buf>"));
+    let popped = attrs.pop(&s("<buf>")).ok().flatten();
     let mut data = match popped {
         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
             Ok(v) => v,
@@ -31659,7 +31659,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // pos < len the write SPLICES at pos (overwriting,
                     // truncating any tail per CPython BytesIO semantics);
                     // append (extend) only when pos == len.
-                    let popped = attrs.pop(&s("<buf>"));
+                    let popped = attrs.pop(&s("<buf>")).ok().flatten();
                     let (total, pos) = match popped {
                         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
                             Ok(mut v) => {
@@ -33452,7 +33452,7 @@ pub fn alg_is_shake_pub(attrs: &ap_obj::dict::PyDict) -> bool {
 /// (the dict refcount drops — enabling the Arc::try_unwrap in-place append).
 fn attrs_pop_data(recv: &Gc<PyObject>) -> Option<Value> {
     let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
-    attrs.pop(&s("<data>"))
+    attrs.pop(&s("<data>")).ok().flatten()
 }
 
 /// Issue #5: bind a hasher-operation marker to the hash OBJECT itself (the
@@ -36756,28 +36756,56 @@ pub fn call_builtin_values(
                         }
                         return Err(Flow::from_py(herr));
                     }
-                    // gh #639 follow-up: a USER-INSTANCE key must probe
-                    // with the SAME consult hash the store used (the
+                    // gh #639 follow-up (main): a USER-INSTANCE key must
+                    // probe with the SAME consult hash the store used (the
                     // py_hash re-derivation here diverges from
                     // user_hash_pub for an override return — the -1 → -2
                     // remap and the 2^61-1 bigint fold both land in a
                     // different slot, and the hit answers as a miss).
-                    if matches!(&k, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+                    // gh #638 (this branch): the probe is the CHECKED
+                    // variant — a user-__eq__ raise during the guard-
+                    // released replay aborts the read (CPython lookdict),
+                    // it is not a miss; the raise-free generic path keeps
+                    // the checked face so a stored user-instance key's
+                    // __eq__ raise carries on plain (non-product-hash)
+                    // queries too.
+                    let got = if matches!(&k, Value::Obj(o)
+                        if o.kind == ap_obj::ObjKind::UserInstance)
+                    {
                         if let Some(iv) = crate::builtins_modules::current_interp() {
-                            if let Some(hr) = crate::interp::user_hash_pub(&iv, &k) {
-                                match hr {
-                                    Ok(h) => {
-                                        return Ok(d
-                                            .get_hashed(&k, h as u64)
-                                            .unwrap_or_else(|| a(2).unwrap_or(Value::None)));
-                                    }
-                                    Err(Flow::Raise(e)) => return Err(Flow::Raise(e)),
-                                    Err(other) => return Err(other),
-                                }
+                            match crate::interp::user_hash_pub(&iv, &k) {
+                                Some(Ok(h)) => d.get_hashed_checked(&k, h as u64),
+                                Some(Err(Flow::Raise(e))) => return Err(Flow::Raise(e)),
+                                Some(Err(other)) => return Err(other),
+                                // No product __hash__ face: the generic
+                                // probe still compares against stored user
+                                // instances — checked, raises carry.
+                                // No product __hash__ face: the generic
+                                // probe still compares against stored user
+                                // instances — checked, raises carry.
+                                None => match ap_obj::hash::py_hash(&k) {
+                                    Ok(h) => d.get_hashed_checked(&k, h as u64),
+                                    Err(e) => return Err(Flow::from_py(e)),
+                                },
+                            }
+                        } else {
+                            match ap_obj::hash::py_hash(&k) {
+                                Ok(h) => d.get_hashed_checked(&k, h as u64),
+                                Err(e) => return Err(Flow::from_py(e)),
                             }
                         }
-                    }
-                    return Ok(d.get(&k).unwrap_or_else(|| a(2).unwrap_or(Value::None)));
+                    } else {
+                        match ap_obj::hash::py_hash(&k) {
+                            Ok(h) => d.get_hashed_checked(&k, h as u64),
+                            Err(e) => return Err(Flow::from_py(e)),
+                        }
+                    };
+                    let v = match got {
+                        Ok(v) => v.unwrap_or_else(|| a(2).unwrap_or(Value::None)),
+                        // gh #638: a user-__eq__ raise aborts the read.
+                        Err(e) => return Err(Flow::from_py(e)),
+                    };
+                    return Ok(v);
                 }
                 Err(raise(
                     "SystemError",
@@ -36812,12 +36840,44 @@ pub fn call_builtin_values(
                 let k =
                     a(1).ok_or_else(|| raise("TypeError", "pop expected at least 1 argument"))?;
                 if let Value::Dict(d) = &recv {
-                    match d.pop(&k) {
-                        Some(v) => Ok(v),
-                        None => match a(2) {
+                    // gh #638/#569: the pop must hash through the PRODUCT
+                    // __hash__ face (the same face get/contains probe) —
+                    // py_hash's identity fallback would pop from a slot no
+                    // lookup can reach for a user-__hash__ key.
+                    let popped = if matches!(&k, ap_obj::Value::Obj(o)
+                        if o.kind == ap_obj::ObjKind::UserInstance)
+                    {
+                        if let Some(iv) = crate::builtins_modules::current_interp() {
+                            match crate::interp::user_hash_pub(&iv, &k) {
+                                Some(Ok(h)) => d.pop_hashed(&k, h as u64),
+                                Some(Err(Flow::Raise(e))) => return Err(Flow::Raise(e)),
+                                Some(Err(other)) => return Err(other),
+                                None => d.pop(&k),
+                            }
+                        } else {
+                            d.pop(&k)
+                        }
+                    } else {
+                        d.pop(&k)
+                    };
+                    match popped {
+                        Ok(Some(v)) => Ok(v),
+                        Ok(None) => match a(2) {
                             Some(dflt) => Ok(dflt),
                             None => Err(Flow::Raise(ExceptionValue::new("KeyError", vec![k]))),
                         },
+                        // gh #638: a user __eq__ raise aborts the pop — the
+                        // USER exception re-raises (CPython lookdict bubbles
+                        // the richcompare error out of the lookup).
+                        Err(e) => {
+                            let mut ev = ExceptionValue::new(&e.class, Vec::new());
+                            if !e.message.is_empty() {
+                                ev.args = vec![ap_obj::Value::Str(ap_obj::PyString::new(
+                                    e.message.clone(),
+                                ))];
+                            }
+                            Err(Flow::Raise(ev))
+                        }
                     }
                 } else {
                     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ScopeDebug) {

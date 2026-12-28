@@ -774,7 +774,8 @@ impl Frame {
             return self
                 .globals
                 .pop(&Value::Str(ap_obj::PyString::new(name)))
-                .is_some();
+                .map(|r| r.is_some())
+                .unwrap_or(false);
         }
         if let Some(cell) = self.free_cells.get(name) {
             *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -792,13 +793,18 @@ impl Frame {
             return false;
         }
         if let Some(cns) = &self.class_ns {
-            if cns.pop(&Value::Str(ap_obj::PyString::new(name))).is_some() {
+            if cns
+                .pop(&Value::Str(ap_obj::PyString::new(name)))
+                .map(|r| r.is_some())
+                .unwrap_or(false)
+            {
                 return true;
             }
         }
         self.globals
             .pop(&Value::Str(ap_obj::PyString::new(name)))
-            .is_some()
+            .map(|r| r.is_some())
+            .unwrap_or(false)
     }
 }
 

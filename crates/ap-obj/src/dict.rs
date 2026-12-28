@@ -90,6 +90,20 @@ pub enum RawI64Get {
 struct Probe {
     table_pos: usize,
     slot: Option<usize>,
+    /// gh #638: a user `__eq__` slot RAISED during this probe. The probe
+    /// still answers structurally (the raise is not a comparison verdict —
+    /// CPython's lookdict aborts the lookup with the error), so callers
+    /// MUST check this before consuming the answer: `Some(e)` turns the
+    /// whole get/contains/pop operation into `Err(e)` regardless of the
+    /// Probe's slot verdict.
+    raised: Option<PyException>,
+    /// gh #638: `probe_safe` ABSTAINED on this pair (a UserInstance
+    /// participates — the under-guard probe must not decide it). Only
+    /// `probe_safe` sets this; the blocking `probe` never abstains. Callers
+    /// that consumed a definitive-looking `slot: None` answer WITHOUT
+    /// running the replay must treat `abstained == true` as "answer not
+    /// decided — replay or route to the interpreter".
+    abstained: bool,
 }
 
 /// PC stage 2 sub-b (DISCOUNT-TIER-PLAN §3.2): the FULLY unboxed mono-key
@@ -918,6 +932,8 @@ impl PyDict {
                     return Some(Probe {
                         table_pos: i,
                         slot: None,
+                        raised: None,
+                        abstained: false,
                     });
                 }
                 ix if ix >= 0 => {
@@ -934,6 +950,23 @@ impl PyDict {
                             return Some(Probe {
                                 table_pos: i,
                                 slot: Some(slot),
+                                raised: None,
+                                abstained: false,
+                            });
+                        }
+                        // gh #638: a UserInstance on EITHER side must not be
+                        // decided under the guard — the product __eq__ slot
+                        // (which the blocking replay dispatches) would be
+                        // silently skipped. Abstain so the caller replays
+                        // (guard-released) and the user slot runs, exactly
+                        // like the gh #569 hash consult. Non-UserInstance
+                        // pairs keep the exact under-guard answers.
+                        if Self::pair_has_user_instance(&entry.key, key) {
+                            return Some(Probe {
+                                table_pos: i,
+                                slot: None,
+                                raised: None,
+                                abstained: true,
                             });
                         }
                         if Self::eq_pair_can_block(&entry.key, key) {
@@ -943,6 +976,8 @@ impl PyDict {
                             return Some(Probe {
                                 table_pos: i,
                                 slot: Some(slot),
+                                raised: None,
+                                abstained: false,
                             });
                         }
                     }
@@ -972,8 +1007,13 @@ impl PyDict {
         read: impl FnOnce(&DictState, &Probe) -> R,
     ) -> R {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // gh #638: probe_safe ABSTAINS on UserInstance pairs — an abstention
+        // answer must NOT be consumed as a miss; fall through to the
+        // guard-released replay (which runs the user __eq__ dispatch).
         if let Some(probe) = Self::probe_safe(&state, key, h, true) {
-            return read(&state, &probe);
+            if !probe.abstained {
+                return read(&state, &probe);
+            }
         }
         let snap = state.clone();
         drop(state); // guard released here — replay may lock payload dicts
@@ -1306,6 +1346,16 @@ impl PyDict {
         }
     }
 
+    /// gh #638: does either side of the eq pair carry a UserInstance (the
+    /// only kind that can own a product __eq__ slot)? The under-guard probe
+    /// abstains on such pairs so the guard-released replay runs the dispatch.
+    fn pair_has_user_instance(a: &Value, b: &Value) -> bool {
+        let is_user = |v: &Value| -> bool {
+            matches!(v, Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance)
+        };
+        is_user(a) || is_user(b)
+    }
+
     /// Issue #172: the Obj-kind/name gate — which
     /// `values_eq` / `py_hash` Obj arms lock anything:
     /// - `UserInstance`: `int_payload`/`str_payload`/`str_payload_of_obj`
@@ -1364,8 +1414,8 @@ impl PyDict {
         }
     }
 
-    /// Probe per CPython's recurrence. Returns the table position and, when
-    /// a live entry compared equal, its entry-vector slot.
+    /// Issue #172: probe per CPython's recurrence. Returns the table position
+    /// and, when a live entry compared equal, its entry-vector slot.
     /// Issue #172: the `values_eq` terminal CAN lock a key payload — this
     /// blocking probe must NOT run while the caller holds `self.state`.
     /// Guard-held callers use `probe_safe` and replay via
@@ -1381,6 +1431,8 @@ impl PyDict {
                     return Probe {
                         table_pos: i,
                         slot: None,
+                        raised: None,
+                        abstained: false,
                     };
                 }
                 ix if ix >= 0 => {
@@ -1397,14 +1449,51 @@ impl PyDict {
                         // here (values_eq's Float arm answers false for
                         // every NaN pair, so this only ADDS the identity
                         // hit and never changes a miss).
-                        if crate::dict::nan_identity_pair(&entry.key, key)
+                        // gh #638: an Obj-pair pointer hit answers the
+                        // lookup BEFORE the user __eq__ dispatch below —
+                        // CPython's lookdict returns the entry on the
+                        // `startkey == key` identity hit without ever
+                        // calling richcompare.
+                        let hit = crate::dict::nan_identity_pair(&entry.key, key)
                             .map(|(a, b)| a == b)
                             .unwrap_or(false)
-                            || values_eq(&entry.key, key)
-                        {
+                            || matches!((&entry.key, key), (Value::Obj(x), Value::Obj(y)) if std::sync::Arc::ptr_eq(x, y))
+                            || values_eq(&entry.key, key);
+                        let mut raised = None;
+                        let hit = if hit {
+                            true
+                        } else {
+                            // gh #638: the user __eq__ dispatch (guard-released
+                            // caller only). A Raise does NOT answer the probe —
+                            // it rides out on the Probe for the caller to turn
+                            // into the operation's error; the chain answers
+                            // structurally so the Probe stays total.
+                            match crate::dict::user_key_eq(&entry.key, key) {
+                                Some(Ok(true)) => true,
+                                Some(Ok(false)) => false,
+                                Some(Err(e)) => {
+                                    raised = Some(e);
+                                    false
+                                }
+                                None => false,
+                            }
+                        };
+                        if hit {
                             return Probe {
                                 table_pos: i,
                                 slot: Some(slot),
+                                raised,
+                                abstained: false,
+                            };
+                        }
+                        if raised.is_some() {
+                            // A raise aborts the LOOKUP (CPython lookdict
+                            // returns the error, not a miss): surface it.
+                            return Probe {
+                                table_pos: i,
+                                slot: None,
+                                raised,
+                                abstained: false,
                             };
                         }
                     }
@@ -1428,7 +1517,14 @@ impl PyDict {
         if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
             Self::resize(state);
         }
+        // gh #638: an ABSTAINED probe (a UserInstance pair — the user __eq__
+        // must run guard-released) must not CLAIM a fresh slot (that would
+        // append a duplicate for an equal stored key). Surface the abstention
+        // to the caller as None -> the caller runs the snapshot replay.
         let probe = Self::probe_safe(state, key, h as u64, false)?;
+        if probe.abstained {
+            return None;
+        }
         match probe.slot {
             Some(slot) => Some(slot),
             None => {
@@ -1926,6 +2022,16 @@ impl PyDict {
     /// shape hashed twice — hash_int's 2^61-1 modulo was a visible leaf).
     /// Bit-identical to `get` for the same (key, h) pair.
     pub fn get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
+        // gh #638: the raise-carrying checked variant runs the same probe;
+        // this payload face keeps the Option contract (a user-key raise
+        // cannot occur on builtin-only payload keys).
+        self.get_hashed_checked(key, h).unwrap_or(None)
+    }
+
+    /// gh #638: get with the user-`__eq__` RAISE carried — `Err(e)` when the
+    /// dispatch raised during the guard-released replay (CPython lookdict
+    /// aborts the lookup with the error, not a miss). `Ok(None)` = miss.
+    pub fn get_hashed_checked(&self, key: &Value, h: u64) -> Result<Option<Value>, PyException> {
         // D2 (P09-DICT-CORE-PRICING): the smi-key read terminal. Same
         // kill-switch contract as `set_hashed` (APX_DICT_SMI_TERMINAL=0
         // == the generic body verbatim). The smi arm runs the probe
@@ -1945,14 +2051,27 @@ impl PyDict {
         if Self::smi_terminal_enabled() {
             if let Value::Int(Int::Smi(v)) = key {
                 if Self::smi_hash_is(*v, h) {
-                    if let Ok(answer) = self.smi_get_arm(*v, h) {
-                        return answer;
+                    if let Ok(Some(answer)) = self.smi_get_arm(*v, h) {
+                        return Ok(Some(answer));
                     }
                 }
             }
         }
         // Issue #172: guard-safe probe + guard-released snapshot replay.
-        self.read_with_replay(key, h, value_at)
+        // gh #638: a raise out of the user __eq__ dispatch aborts the
+        // LOOKUP with the error (CPython lookdict), never a miss.
+        let mut raised = None;
+        let r = self.read_with_replay(key, h, |state, probe| {
+            if let Some(e) = &probe.raised {
+                raised = Some(e.clone());
+                return None;
+            }
+            value_at(state, probe)
+        });
+        match raised {
+            Some(e) => Err(e),
+            None => Ok(r),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2662,9 +2781,13 @@ impl PyDict {
                         // distinct NaN falls through (values_eq Float arm
                         // answers false — the probe stays decidable, and
                         // the DKIX_EMPTY continuation answers the miss).
+                        // gh #638: an Obj-pair pointer hit answers before
+                        // the user __eq__ dispatch (lookdict's
+                        // `startkey == key` terminal never richcompares).
                         if crate::dict::nan_identity_pair(&entry.key, key)
                             .map(|(a, b)| a == b)
                             .unwrap_or(false)
+                            || matches!((&entry.key, key), (Value::Obj(x), Value::Obj(y)) if std::sync::Arc::ptr_eq(x, y))
                         {
                             return Some(true);
                         }
@@ -2680,11 +2803,20 @@ impl PyDict {
                             // still recurse into (Obj, Obj) element
                             // pairs whose payload attrs IS the probed
                             // dict — the #172 hang through a tuple key.
-                            Value::Obj(_) if Self::eq_pair_can_block(&entry.key, key) => {
+                            // gh #638: a UserInstance on either side now
+                            // REQUIRES the abstain (the replay runs the
+                            // user __eq__ dispatch) even though the
+                            // payload terminal may be lock-free.
+                            Value::Obj(o)
+                                if o.kind == crate::object::ObjKind::UserInstance
+                                    || Self::eq_pair_can_block(&entry.key, key) =>
+                            {
                                 return None
                             }
                             other => {
-                                if Self::eq_pair_can_block(other, key) {
+                                let query_user = matches!(key, Value::Obj(o)
+                                    if o.kind == crate::object::ObjKind::UserInstance);
+                                if query_user || Self::eq_pair_can_block(other, key) {
                                     return None;
                                 }
                                 if values_eq(other, key) {
@@ -2779,26 +2911,93 @@ impl PyDict {
     }
 
     /// `d.pop(key)` — remove and return the value; `None` when absent.
-    pub fn pop(&self, key: &Value) -> Option<Value> {
-        let h = Self::hash_of(key).ok()?;
+    /// gh #638: `pop` returns the removed VALUE or the KeyError payload —
+    /// a user `__eq__` raise during the lookup surfaces as `Err` (CPython
+    /// lookdict aborts the del with the error, not a miss).
+    pub fn pop(&self, key: &Value) -> Result<Option<Value>, PyException> {
+        // gh #638/#569: hash_of is py_hash (identity for a UserInstance) —
+        // a product-__hash__ key was STORED under a different slot. The
+        // ap-run pop faces consult the product hash and call pop_hashed;
+        // this raw face stays the py_hash fallback for payload-internal
+        // callers (attrs dicts etc. — builtin keys only).
+        let h = match Self::hash_of(key) {
+            Ok(h) => h,
+            Err(_) => return Ok(None),
+        };
+        self.pop_hashed(key, h as u64)
+    }
+
+    /// gh #638: pre-hashed pop (the twin of get_hashed / set_hashed) — the
+    /// caller supplies the PRODUCT hash (the same face a lookup probes), so
+    /// a user-__hash__ key pops from the slot its lookups reach. Bit-identical
+    /// to `pop` for builtin keys (py_hash IS the product hash there).
+    pub fn pop_hashed(&self, key: &Value, h: u64) -> Result<Option<Value>, PyException> {
         // Issue #172: resolve the target WITHOUT letting the values_eq
         // terminal lock a key payload under the guard (same abstain +
         // guard-released replay shape as `set`), then tombstone under a
         // re-acquired guard after a slot-identity re-check.
-        loop {
+        'pop_resolve: loop {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             // Some(snapshot) when the answer came from the guard-released
             // replay; None when probe_safe answered under this same guard.
             let mut snap_opt: Option<DictState> = None;
             let (table_pos, slot) = match Self::probe_safe(&state, key, h as u64, true) {
-                Some(probe) => match probe.slot {
-                    Some(slot) => (probe.table_pos, slot),
-                    None => return None,
-                },
+                Some(probe) => {
+                    // gh #638: the under-guard probe ABSTAINED on a
+                    // UserInstance pair (the user __eq__ dispatch must run,
+                    // guard-released) -> replay on the snapshot.
+                    if probe.abstained {
+                        let snap = state.clone();
+                        drop(state);
+                        let probe = Self::probe(&snap, key, h as u64);
+                        if let Some(e) = probe.raised {
+                            return Err(e);
+                        }
+                        let answer = match probe.slot {
+                            Some(slot) => {
+                                state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                // Same structural re-check as the miss
+                                // replay: unchanged indices + entry length
+                                // proves (table_pos, slot) resolves to the
+                                // SAME entry the snapshot probe matched.
+                                if state.indices != snap.indices
+                                    || state.entries.len() != snap.entries.len()
+                                {
+                                    continue;
+                                }
+                                snap_opt = Some(snap);
+                                (probe.table_pos, slot)
+                            }
+                            None => {
+                                // Definitive miss on the snapshot (same
+                                // validation posture as the miss branch
+                                // below).
+                                state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                if state.indices == snap.indices
+                                    && state.entries.len() == snap.entries.len()
+                                {
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                        };
+                        answer
+                    } else if let Some(e) = probe.raised {
+                        return Err(e);
+                    } else {
+                        match probe.slot {
+                            Some(slot) => (probe.table_pos, slot),
+                            None => return Ok(None),
+                        }
+                    }
+                }
                 None => {
                     let snap = state.clone();
                     drop(state); // guard released — replay may lock payloads
                     let probe = Self::probe(&snap, key, h as u64);
+                    if let Some(e) = probe.raised {
+                        return Err(e);
+                    }
                     match probe.slot {
                         Some(slot) => {
                             state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2819,13 +3018,21 @@ impl PyDict {
                             if state.indices == snap.indices
                                 && state.entries.len() == snap.entries.len()
                             {
-                                return None;
+                                return Ok(None);
                             }
                             continue;
                         }
                     }
                 }
             };
+            // gh #638 RE-ENTRANCY: the replay's user __eq__ may have MUTATED
+            // this dict while the guard was released (an explicit pop /
+            // delitem inside the slot). The answer is only applied when the
+            // live table still structurally matches the snapshot (the same
+            // append-only argument the replay paths use); a mutated table
+            // retries the whole pop against the live state (where the
+            // mutated content — possibly the key already gone — decides).
+            // Applied under the RE-ACQUIRED guard below via snap_opt.
             // Fast path answered under THIS guard (nobody mutated since).
             // Replay path: the table may have moved in the release window.
             // Structural re-check: entries is APPEND-only between resizes
@@ -2854,7 +3061,7 @@ impl PyDict {
             Self::maybe_shrink(&mut state);
             // C3: invalidate the ap-gc root-seed cache slot.
             self.bump_epoch();
-            return entry.map(|e| e.value);
+            return Ok(entry.map(|e| e.value));
         }
     }
 
@@ -3507,6 +3714,71 @@ fn py_hash_sentinel_remap(h: i64) -> i64 {
         -2
     } else {
         h
+    }
+}
+
+/// gh #638: the dict-key user `__eq__` dispatch face. `None` = no user slot
+/// participates (caller falls to `values_eq` verbatim — byte-identical for
+/// every builtin pair); `Some(r)` = the user slot RAN (true/false, or an
+/// `Err` when the slot RAISED / returned a non-bool that is not truthy —
+/// CPython lookdict propagates a richcompare error and takes any truthy
+/// non-False result as a hit).
+///
+/// Guard posture (the gh #646 discipline): the callers run this ONLY from
+/// the guard-released replay paths — no `self.state` guard and no attrs
+/// mutex is held across the dispatch. Re-entrancy: the slot may mutate THIS
+/// dict (a `__del__`/explicit pop inside `__eq__`); every caller re-validates
+/// its slot answer against a re-acquired guard (the structural re-checks the
+/// #172 abstain/replay shape already owns) or reads from the point-in-time
+/// snapshot, so a mutating `__eq__` can at worst change which linearization
+/// the lookup observes — never crash or corrupt. A Raise inside the slot
+/// propagates to the caller exactly like CPython's lookdict error path.
+pub fn user_key_eq(stored: &Value, query: &Value) -> Option<Result<bool, PyException>> {
+    // Only a UserInstance on either side can own a product __eq__ slot.
+    // Builtin pairs (and Obj pairs of builtin kinds — Type/Function/Module)
+    // dispatch nothing; `values_eq` answers those exactly as before.
+    let user_side = |v: &Value| -> bool {
+        matches!(v, Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance)
+    };
+    if !user_side(stored) && !user_side(query) {
+        return None;
+    }
+    // The dispatch itself lives in ap-run (call_value + special_lookup);
+    // the hook is installed by the runtime at startup (see
+    // ap_run::interp::install_dict_user_eq_hook). Without it (ap-obj unit
+    // tests / non-runtime embeds) there is no user code to call.
+    let hook = DICT_USER_EQ_HOOK.get()?;
+    Some(hook(stored, query))
+}
+
+/// gh #638: the runtime-installed dispatch hook (ap-run owns the call
+/// machinery; ap-obj stays interpreter-free). Set once at startup.
+static DICT_USER_EQ_HOOK: std::sync::OnceLock<fn(&Value, &Value) -> Result<bool, PyException>> =
+    std::sync::OnceLock::new();
+
+/// gh #638: runtime install point (called from ap-run's startup).
+pub fn install_user_eq_hook(f: fn(&Value, &Value) -> Result<bool, PyException>) {
+    let _ = DICT_USER_EQ_HOOK.set(f);
+}
+
+/// gh #638: the KeyError PAYLOAD TEXT for `key_error_repr(key)` — CPython
+/// KeyError renders repr(key); ap-obj has the static str faces only, so
+/// the runtime-installed renderer (same OnceLock pattern as the __eq__
+/// hook) supplies the exact repr. Without the renderer (unit-test embeds)
+/// the class name carries the miss.
+static KEY_ERROR_REPR_HOOK: std::sync::OnceLock<fn(&Value) -> String> = std::sync::OnceLock::new();
+
+/// gh #638: runtime install point for the KeyError repr renderer.
+pub fn install_key_error_repr_hook(f: fn(&Value) -> String) {
+    let _ = KEY_ERROR_REPR_HOOK.set(f);
+}
+
+/// gh #638: the KeyError message for an ap-obj-native miss (the hook is
+/// installed by the runtime; unit-test embeds get a placeholder text).
+pub fn key_error_repr(key: &Value) -> String {
+    match KEY_ERROR_REPR_HOOK.get() {
+        Some(f) => f(key),
+        None => "key".to_string(),
     }
 }
 

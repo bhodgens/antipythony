@@ -9515,7 +9515,11 @@ pub fn builtin_delattr(_interp: &Interpreter, args: &[Value]) -> BResult {
                 // (oracle delattr-mod row: "'module' object has no
                 // attribute 'x'" + e.name + e.obj is the module) — the old
                 // silent-pop shape answered Ok for absent names.
-                if ns.pop(&Value::Str(PyString::new(name.clone()))).is_none() {
+                if ns
+                    .pop(&Value::Str(PyString::new(name.clone())))
+                    .map(|r| r.is_none())
+                    .unwrap_or(false)
+                {
                     return Err(crate::classes::raise_attr_full(
                         format!("'module' object has no attribute '{name}'"),
                         Some(Value::Str(PyString::new(name.clone()))),
