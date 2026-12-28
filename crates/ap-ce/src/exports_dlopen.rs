@@ -1062,6 +1062,14 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
             // numpy's own mid-exec mint products) now carries real
             // typeobj/ob_type words before any consumer walk runs.
             crate::state::wire_numpy_mint_products(false);
+            // gh #600 R82 — the wire seam census verdict (see the exports_dlopen
+            // census comment for the full trail): ALL 17 band family metas read
+            // flags=0x9 at the decline (wired=0/already=17 on the live pass).
+            // numpy's wrap product never leaves a 0 flags word on OUR metas, and
+            // the decline's descr is numpy's own heap-minted RESULT descr meta.
+            // R83's face must intercept numpy's OWN descr mint (the dtypemeta_wrap
+            // product built mid-call inside the dot ufunc), not the static band.
+            crate::state::wire_numpy_static_descr_tails();
         }
 
         if ret == 0 {

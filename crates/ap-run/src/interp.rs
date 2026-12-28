@@ -10368,6 +10368,13 @@ fn call_value_inner_impl(
                     // APX_CE_R71_ARRMETHODS (the walk arm's gate — no row
                     // exists without the walk).
                     if let Some(mname) = o.name.strip_prefix("numpy.method.") {
+                        // gh #600 R82 CENSUS: prove the marker route sees the
+                        // wire call (the RESULTFLAGS gate lives inside the
+                        // helper — this census line is the arm's presence
+                        // proof, R82_TRACE-gated).
+                        if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                            eprintln!("[r82] MARKER-ARM name={mname}");
+                        }
                         let (block, self_v) = {
                             let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
                             (
@@ -10421,6 +10428,53 @@ fn call_value_inner_impl(
                         };
                         let ret =
                             crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, &call_args);
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!(
+                                "[r71] METHOD-CALL RETURN name={} handled={}",
+                                mname,
+                                ret.is_some()
+                            );
+                        }
+                        // gh #600 R82 — THE UFUNC-RESULT DESCRIPTOR WIRE at the
+                        // marker-call boundary (the bound-method arm): the dot
+                        // result handle crosses to_value inside this arm's
+                        // `ret` — the fence-routed census proved the copy-mint
+                        // handout path NEVER sees the result descr (zero
+                        // RESULTFLAGS lines under a repro), so wire the meta
+                        // flags here, before the Value conversion hands the
+                        // descr back to numpy's own code. The wire is
+                        // probe-before-STORE + shape-gated inside the helper
+                        // (the R77 posture verbatim); on a real image the
+                        // flags byte is already 0x9 and the helper is inert.
+                        if ret.is_some() {
+                            if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                                ap_ce::state::seed_target_census();
+                                let rshape = match &ret {
+                                    Some(Ok(v)) => format!("ok:{}", v.type_name()),
+                                    Some(Err(Flow::Raise(ev))) => {
+                                        let msg = ev
+                                            .args
+                                            .first()
+                                            .map(|a| {
+                                                ap_obj::ops::repr(a)
+                                                    .map(|s| {
+                                                        s.chars().take(120).collect::<String>()
+                                                    })
+                                                    .unwrap_or_else(|_| "<repr-err>".to_string())
+                                            })
+                                            .unwrap_or_default();
+                                        format!("raise:{}:{}", ev.class, msg)
+                                    }
+                                    Some(Err(_)) => "flow".to_string(),
+                                    None => "none".to_string(),
+                                };
+                                eprintln!("[r82] MARKER-RET shape={rshape}");
+                            }
+                            ap_ce::state::marker_result_flags_wire_value(match &ret {
+                                Some(Ok(v)) => Some(v),
+                                _ => None,
+                            });
+                        }
                         return match ret {
                             Some(r) => r,
                             None => {

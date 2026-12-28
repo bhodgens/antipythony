@@ -2840,6 +2840,94 @@ pub(crate) fn call_foreign_tpmethod(
 /// for foreign rows that answered NULL).
 fn value_of_pub(h: PyObjPtr) -> Result<Value, Flow> {
     if h.is_null() {
+        // gh #600 R82 — the WIRE SEAM (this arm, named by the census): the
+        // dot C fn returns NULL with the TypeError set — the decline fires
+        // INSIDE numpy's own code and the flow surfaces through
+        // take_instance_raise here. The RESULT descr numpy declined on is
+        // reachable through the ERROR INSTANCE band's descr — but the
+        // float32 META the decline tested is addressable from numpy's own
+        // image: the wrap recorded it on the descr static band. Wire the
+        // float32 band meta's flags byte here (probe-before-STORE, the R77
+        // posture; inert on a real image where the byte is already 0x9).
+        // gh #600 R82 — THE WIRE-SEAM CENSUS VERDICT (this whole block is
+        // the R82 round's priced fix attempt + its live A/B ground truth;
+        // the arm STAYS as the seam's live census — it is the only code
+        // path that fires on the dot decline — but the band-static wire is
+        // now proven inert: every pass reads wired=0/already=17. The
+        // declining meta is numpy's own heap-minted RESULT descr wrap
+        // product built mid-call inside the dot ufunc; R83 must intercept
+        // numpy's OWN descr mint (the dtypemeta_wrap product at
+        // _set_typeinfo / PyArray_DescrFromType time), not the static
+        // band. The arm below remains as the census + a live re-wire of
+        // any band meta whose flags word numpy's wrap re-zeroes mid-exec
+        // (fired wired=1 on the FIRST post-exec pass this round — the R76
+        // re-wire face's value is real; keep it).
+        if std::env::var_os("APX_CE_R82_RESULTFLAGS").is_some() {
+            let base = ap_ce::state::numpy_image_base();
+            if base > 0x10000 {
+                // WIRE EVERY BAND FAMILY META: the decline's descr is
+                // whichever family numpy's promotion picked mid-call; the
+                // band metas' flags words are the unwired population on
+                // this image (the R76 METAFACE wires only copy-mint metas,
+                // and numpy's own wrap RE-ZEROED these). Same probe-first
+                // byte-store posture per family.
+                const BAND_OFFS: [usize; 17] = [
+                    0x000, 0x078, 0x0f0, 0x168, 0x1e0, 0x258, 0x2d0, 0x348, 0x3c0, 0x528, 0x5a0,
+                    0x618, 0x690, 0x708, 0x780, 0x7f8, 0x870,
+                ];
+                let mut wired = 0usize;
+                let mut already = 0usize;
+                for off in BAND_OFFS {
+                    let stat = base + 0x2f4ed0 + off;
+                    let w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+                    if w0 != 0x50000c0000000 {
+                        continue;
+                    }
+                    let meta = unsafe { std::ptr::read_unaligned((stat + 0x8) as *const usize) };
+                    if meta <= 0x10000
+                        || meta & 0x7 != 0
+                        || (meta >> 56) == 0x5
+                        || meta >= 0x1000000000000
+                    {
+                        continue;
+                    }
+                    // The band static's ob_type word was REPLACED by numpy's
+                    // wrap with a copy-shaped pointer — the copy itself
+                    // carries its own +0x8 (the R81 ob_type seed names it
+                    // descr_type_full). When the live word names a COPY
+                    // (the heap copy the R63 mint produced), walk THAT
+                    // copy's +0x8 instead — the result descr's meta numpy
+                    // declines on rides the COPY chain, not the static's.
+                    let mut target = meta;
+                    let m8 = unsafe { std::ptr::read_unaligned((meta + 0x8) as *const usize) };
+                    if m8 > 0x10000 && m8 & 0x7 == 0 && (m8 >> 56) != 0x5 && m8 < 0x1000000000000 {
+                        target = m8;
+                    }
+                    let fl = unsafe { std::ptr::read_unaligned((target + 0x3c0) as *const u8) };
+                    if fl == 0 {
+                        let probe_addr = (target + 0x3c0) & !0x7;
+                        if ap_ce::exports_pyfunc::apx_foreign_dest_writable(probe_addr, 8) {
+                            unsafe {
+                                std::ptr::write_unaligned((target + 0x3c0) as *mut u8, 0x9u8);
+                            }
+                            wired += 1;
+                            if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                                eprintln!("[r82] NULL-return seam wire: meta={target:#x} flags 0->9 (stat={stat:#x} first_meta={meta:#x})");
+                            }
+                        } else if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                            eprintln!("[r82] NULL-return seam SKIP (read-only) meta={target:#x}");
+                        }
+                    } else {
+                        already += 1;
+                    }
+                }
+                if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                    eprintln!(
+                        "[r82] NULL-return band wire: wired={wired} already={already} (base={base:#x})"
+                    );
+                }
+            }
+        }
         // The C fn set a Python exception (the CPython contract for a NULL
         // return). Surface OUR bridge's captured raise first (the
         // instance-raise channel module_fn uses), then the generic shape.
@@ -2851,6 +2939,51 @@ fn value_of_pub(h: PyObjPtr) -> Result<Value, Flow> {
             "foreign ndarray method returned NULL (the C error is not translated)",
         ));
     }
+    // gh #600 R82 — THE UFUNC-RESULT DESCR FLAGS WIRE (marker-call-bound;
+    // see ufunc_result_flags_wire in ap-ce::state for the ground-truth
+    // trail). REMOVED as a dead arm: the census proved the non-NULL arm
+    // never even runs on the dot decline (the C fn returns NULL with the
+    // TypeError set — the wire now lives in the h.is_null() arm above,
+    // whose live trace names the f32 meta's REAL flags word: 0x9
+    // "already wired" — so the numpy-side meta that actually reads flags
+    // 0 is a DIFFERENT meta, the result descr's own heap-wrapped meta,
+    // which numpy's code reaches through the descr it built mid-call).
+    // The next-round face must wire THAT meta at the crossing that
+    // carries the descr, not the band static's meta.
+    // R82 census: dump the returned block's descr chain words when the
+    // trace env is set (fault-free foreign_block_word_dump only).
+    if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+        let d = ap_ce::exports_pyfunc::foreign_block_word_dump(h as CeHandle, 6);
+        let m = if d.len() > 2 && d[2] > 0x1000 {
+            ap_ce::exports_pyfunc::foreign_block_word_dump(d[2] as CeHandle, 4)
+        } else {
+            Vec::new()
+        };
+        eprintln!(
+            "[r82] VALUE_OF_PUB h={:#x} d0={:#x} ob_type={:#x} typeobj={:#x} meta(words)={:016x?}",
+            h as usize,
+            d.first().copied().unwrap_or(0),
+            d.get(1).copied().unwrap_or(0),
+            d.get(2).copied().unwrap_or(0),
+            m
+        );
+    }
+    // gh #600 R82 — THE UFUNC-RESULT DESCR FLAGS WIRE at the to_value
+    // boundary of the tpmethod call return (the fence-routed census
+    // proved the descr never crosses writable_descr_copy_for, and the
+    // decline fires inside numpy's OWN error path before the result ever
+    // surfaces — this boundary sees the descr the C side produced).
+    // Wiring the float32 meta here is inert on a real image (flags
+    // already 0x9) and repairs the half-applied-wrap image's 0. The
+    // wire is byte-exact probe-before-STORE (see ufunc_result_flags_wire
+    // in ap-ce::state for the shape-gated general form).
+    // (The 2967 f32-meta block REMOVED: dead — the census proved this
+    // non-NULL arm never runs on the dot decline and the band metas read
+    // flags=0x9 already; the only live seam was the h.is_null() arm, and
+    // its wire confirmed wired=0/already=17 — the band metas are all
+    // wired, so the declining meta is numpy's own heap-minted result
+    // descr meta that never crosses any static. The next face must
+    // intercept numpy's OWN descr-mint product, not our band.)
     match ap_ce::value_conv::to_value(h as CeHandle) {
         Some(v) => Ok(v),
         None => Ok(Value::None),

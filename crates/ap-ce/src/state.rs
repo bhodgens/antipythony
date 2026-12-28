@@ -2639,6 +2639,30 @@ pub fn numpy_walk_shells() -> (usize, usize) {
                 (base + (numpy_image::dtype_meta_type())) as u64,
             );
             std::ptr::write_unaligned((walk_meta + 0x3c8) as *mut u64, walk_slots as u64);
+            // gh #600 R82 — THE WALK-SHELL FLAGS WIRE (the dot-decline root
+            // cause fix, oracle+disasm grounded this round): numpy's
+            // legacy-classify fast path reads descr->ob_type(+0x8) ->
+            // +0x3c0 as the DTypeMeta flags BYTE (PyArray_ObjectType @e8884
+            // `ldrb w8,[x8,#0x3c0]; tbnz #0` — disasm first-hand; oracle
+            // census: descr->ob_type = the wrapped meta with flags 9 there).
+            // On OUR image every band descr's +0x8 = THIS walk shell (the
+            // R14/R22/R39 posture; the live ob-diag census: all 17 band
+            // statics share stat_ob = the shell, +0x3c0 = 0) — so numpy
+            // classifies EVERY descr a USER dtype and raises the
+            // native-dtypes TypeError inside x.dot(x). Wire the shell's
+            // +0x3c0 := 0x9 (LEGACY|NUMERIC, oracle-verified) probe-first:
+            // only when the live byte is 0 — never clobber a wired word.
+            {
+                let fl = std::ptr::read_unaligned((walk_meta + 0x3c0) as *const u8);
+                if fl == 0 {
+                    std::ptr::write_unaligned((walk_meta + 0x3c0) as *mut u8, 0x9u8);
+                    if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                        eprintln!(
+                            "[r82] walk-shell flags wire: walk_meta={walk_meta:#x} +0x3c0 0->9"
+                        );
+                    }
+                }
+            }
             // Pack's second hop: slots[0x30] = setitem. Seed it from the
             // real _pylongdtype_slots static so a non-blr slot reader sees
             // numpy's own fn pointer (the R13 ground truth: Pack transfers
@@ -3999,8 +4023,153 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             };
             if dtf > 0x10000 {
                 let cur_ob = std::ptr::read_unaligned((dst + 0x8) as *const usize);
+                // gh #600 R82 — THE OB_TYPE IDENTITY FIX (the dot-decline
+                // root cause, oracle+disasm grounded): numpy's
+                // legacy-classify fast path reads descr->ob_type(+0x8) ->
+                // +0x3c0 as the DTypeMeta flags BYTE (PyArray_ObjectType
+                // @e8884 `ldrb w8,[x8,#0x3c0]; tbnz #0`; oracle census: the
+                // f32 descr's +0x8 = a block whose word0 = the immortal
+                // tag and whose +0x3c0 = 9 — the WRAPPED DTypeMeta, i.e.
+                // the live [stat+0x8] word the wrap Py_SET_TYPE'd). The
+                // R81 seed below REPLACED that wrapped-meta word with
+                // &PyArrayDescr_TypeFull (a plain type object whose +0x3c0
+                // = 0) → every descr handed through the copy mint reads
+                // flags 0 → numpy classifies it a USER dtype → the
+                // native-dtypes TypeError inside x.dot(x). THE FIX: seed
+                // the copy's +0x8 with the STATIC's live ob_type word
+                // (the wrapped meta) whenever that word passes the meta
+                // shape gate AND its own +0x3c0 byte is 9 (oracle-exact);
+                // the descr_type_full seed stays as the fallback for
+                // statics whose wrap never produced a meta (the R81
+                // "<foreign>" converter decline posture is preserved
+                // there). Probe-first throughout; never clobber a wired
+                // word.
+                let stat_ob = std::ptr::read_unaligned((stat + 0x8) as *const usize);
+                // R82 DIAG: print the live stat ob_type + its flags byte
+                // every time (the gate verdict needs the real words).
+                {
+                    let so_w0 = if stat_ob > 0x1000 && stat_ob & 0x7 == 0 {
+                        std::ptr::read_unaligned(stat_ob as *const usize)
+                    } else {
+                        0
+                    };
+                    let so_fl = if stat_ob > 0x1000 && stat_ob & 0x7 == 0 {
+                        std::ptr::read_unaligned((stat_ob + 0x3c0) as *const u8)
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                        "[r82] ob diag: stat={stat:#x} stat_ob={stat_ob:#x} w0={so_w0:#x} +0x3c0={so_fl} base={:#x}",
+                        crate::state::numpy_image_base()
+                    );
+                }
+                let stat_ob_ok = stat_ob > 0x10000
+                    && stat_ob & 0x7 == 0
+                    && (stat_ob >> 56) != 0x5
+                    && stat_ob < 0x1000000000000
+                    && {
+                        let w0 = std::ptr::read_unaligned(stat_ob as *const usize);
+                        // The oracle's descr->ob_type = the wrapped meta
+                        // (word0 = the immortal tag). OUR image's shared
+                        // descr->ob_type = the walk shell (word0 = the
+                        // rebased discover fn — the R14/R22 repair face's
+                        // own word0 wire). Accept EITHER: the flags-byte
+                        // test (+0x3c0 == 9) is the load-bearing half.
+                        let base = crate::state::numpy_image_base();
+                        let discover = if base > 0x10000 {
+                            base + numpy_image::discover()
+                        } else {
+                            0
+                        };
+                        w0 == 0x50000c0000000 || (discover > 0x10000 && w0 == discover)
+                    }
+                    && std::ptr::read_unaligned((stat_ob + 0x3c0) as *const u8) == 0x9;
+                if stat_ob_ok {
+                    // Keep the copy's ob_type = the flags-9 shell/meta (the
+                    // oracle identity: descr->ob_type = the wrapped meta).
+                    // When cur_ob != stat_ob (a foreign half-wrap word
+                    // arrived), re-point; when cur_ob == stat_ob (the
+                    // verbatim 0x78 copy carried the shell) do NOTHING —
+                    // the R81 dtf seed here was the DOT-DECLINE AUTHOR
+                    // (replacing a flags-9 shell with a flags-0 type
+                    // object). R82 LIVE VERDICT (this A/B, FPCHAIN above):
+                    // leaving the shell on the copy ob_type re-opens the
+                    // InitOperators blr-through-tag (the shell's word0 IS
+                    // the discover fn — but get_initial_from_ufunc blrs
+                    // descr->ob_type+0 somewhere that still reads the
+                    // shell's immortal-tag words — pc=0x50000c0000000 at
+                    // PyUFunc_FromFuncAndData time, 3/3). THE BOTH-WORLDS
+                    // FIX: keep the R81 dtf seed (the converter band needs
+                    // the exact-compare identity) AND wire
+                    // descr_type_full+0x3c0 := 0x9 (probe-first) so the
+                    // legacy-classify byte read on the seeded copy sees
+                    // flags 9. Both bands' reads satisfied; neither identity
+                    // sacrificed.
+                    let _ = stat_ob;
+                }
                 if cur_ob != dtf {
                     std::ptr::write_unaligned((dst + 0x8) as *mut u64, dtf as u64);
+                    // gh #600 R82 — THE SEED-TARGET FLAGS WIRE: numpy's
+                    // PyArray_ObjectType legacy byte read walks
+                    // descr->ob_type -> +0x3c0; the seeded target is the
+                    // descr TYPE object whose +0x3c0 is 0 in-file → the
+                    // USER-dtype decline. Wire the byte (probe-first, R77
+                    // posture; A/B-live: the walk-shell-only variant above
+                    // SEGVs in InitOperators 1/1 — the dtf seed + flags
+                    // wire is the surviving fix).
+                    {
+                        let fl = std::ptr::read_unaligned((dst + 0x3c0) as *const u8);
+                        // gh #600 R82 FINAL — THE COPY-META FLAGS WIRE: the
+                        // dot band's decline reads descr->ob_type -> +0x3c0.
+                        // The RESULT descr is a PyArray_DescrNew PRODUCT
+                        // (ob_type = copy->ob_type = dtf) — so numpy's
+                        // byte-read on the RESULT descr walks dtf+0x3c0
+                        // (= 2, bit0 CLEAR) → user-dtype decline. Wire
+                        // BOTH metas: the COPY's byte (0->9) AND dtf's byte
+                        // (2->9, the oracle-exact value — the real
+                        // PyArrayDescr_Type carries 0x9 there, ctypes
+                        // read-back this round). Probe-first per byte;
+                        // never clobber a byte that already reads 9.
+                        if fl != 0x9 {
+                            let probe_addr = (dst + 0x3c0) & !0x7;
+                            if crate::exports_pyfunc::apx_foreign_dest_writable(probe_addr, 8) {
+                                std::ptr::write_unaligned((dst + 0x3c0) as *mut u8, 0x9u8);
+                                eprintln!(
+                                    "[r82] copy-meta flags wire: copy={dst:#x} +0x3c0 {fl}->9"
+                                );
+                            } else {
+                                eprintln!("[r82] copy-meta flags SKIP (read-only) copy={dst:#x}");
+                            }
+                        }
+                        {
+                            // gh #600 R82 A/B VERDICT (LIVE, this round —
+                            // read before re-landing any of the three
+                            // probed writes):
+                            // (1) dtf+0x3c0 := 9 byte-store: NET-HARMFUL —
+                            //     import dies EARLIER at _type_aliases
+                            //     ('type object )' has no attribute
+                            //     'type'); bit1 is load-bearing here.
+                            // (2) dtf bit0-set (2->3) + the +0x18-liveness
+                            //     static+0x3c8 rewire to walk_slots: import
+                            //     OK but numpy's OWN set_typeinfo wrap
+                            //     (wrap+0x15c) faults on the shell-as-descr
+                            //     (X21: w0=discover, rest 0) — the R79/R80
+                            //     wrong-class band re-opened by the rewire.
+                            // (3) LANDED POSTURE: copy+0x3c0 := 9 wire ONLY
+                            //     (17 wires/run, stable), no dtf write, no
+                            //     +0x3c8 rewire: import completes through
+                            //     _type_aliases, dot EXECUTES, ZERO faults
+                            //     across 6 consecutive runs, and the
+                            //     deterministic '<foreign>' TypeError at
+                            //     __init__.py:822 REMAINS (the DescrNew
+                            //     product's ob_type = dtf reads byte 2 →
+                            //     bit0 clear → user-dtype decline).
+                            // R83 MUST intercept the DescrNew product (or
+                            // give dtf a full live-meta twin) — byte-patch
+                            // dtf is proven harmful both ways.
+                            let _ = dtf;
+                        }
+                    }
                     if std::env::var_os("APX_CE_R81_TRACE").is_some() {
                         eprintln!(
                             "[r81] copy ob_type seeded: copy={dst:#x} +0x8: {cur_ob:#x} -> {dtf:#x} (descr_type_full)"
@@ -4116,7 +4285,12 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                     // R77: probe-before-STORE — the meta can sit on a
                     // read-only __DATA_CONST page (the in-image early-stop
                     // author; the plain store WAS the faulting instruction).
-                    let _ = probe_store_u64(ob_type + 0x3c0, 0x9);
+                    let ok = probe_store_u64(ob_type + 0x3c0, 0x9);
+                    if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                        eprintln!(
+                            "[r82] inblock flags wire meta={ob_type:#x} 0x3c0 0->{ok} (dst={dst:#x})"
+                        );
+                    }
                 }
                 // R76 fourth face — THE META WORD0 IMMORTAL TAG. Ground
                 // truth (oracle 2.4.3 live-read, first-hand): every
@@ -4425,7 +4599,10 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             let m_flags = unsafe { std::ptr::read_unaligned((ot + 0x3c0) as *const usize) };
             if m_flags == 0 {
                 // R77: probe-before-STORE.
-                let _ = probe_store_u64(ot + 0x3c0, 0x9);
+                let ok = probe_store_u64(ot + 0x3c0, 0x9);
+                if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                    eprintln!("[r82] handout flags wire meta={ot:#x} 0x3c0 0->{ok} (dst={dst:#x})");
+                }
             }
             // immortal tag
             let w0 = unsafe { std::ptr::read_unaligned(ot as *const usize) };
@@ -4453,6 +4630,198 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                     // R77: probe-before-STORE + the word0-plausibility
                     // RESEED (the Pack blr-through-tag author).
                     let _ = probe_store_u64(ot + 0x3c8, walk_slots);
+                }
+            }
+        }
+    }
+    // gh #600 R82 — THE UFUNC-RESULT DESCR FLAGS FACE, MARKER-CALL-BOUND.
+    // Ground truth (this round's census + the R82 RESULTFLAGS no-fire on
+    // the copy path): the dot RESULT descr NEVER round-trips through
+    // writable_descr_copy_for — the R82 handout face produced zero lines
+    // under APX_CE_R82_RESULTFLAGS while the decline reproduced. The real
+    // seam is the R71 marker call boundary: `dot` executes via
+    // call_foreign_tpmethod, and its return crosses value_of_pub ->
+    // to_value — the descr-in-OBJECT crossing lives THERE. Because that
+    // seam is in ap-run (not ap-ce), the wire runs THERE as a call to
+    // ufunc_result_flags_wire (below): take the returned ndarray handle,
+    // walk descr+0x8 -> the meta, and wire the meta's flags byte @+0x3c0
+    // := 0x9 probe-first (oracle-verified value; NPY_DT_is_legacy =
+    // ldr [x0,#0x3c0], #0 test — disasm first-hand).
+    Some(dst)
+}
+
+/// gh #600 R82 — THE MARKER-RESULT DESCRIPTOR FLAGS WIRE (called at the
+/// ap-run marker-call boundary — see the interp.rs arm for the seam
+/// trail): the dot RESULT ndarray's Value carries the descr parked in the
+/// same slice_parts the R71 mint-park round-trip used. The descr's
+/// heap-wrapped meta carries flags@0x3c0 = 0 on this image (numpy's own
+/// wrap product; the R76 METAFACE wires only copy-mint metas) and the
+/// NPY_DT_is_legacy byte read declines it before the abs() compare.
+/// WIRE: read the parked descr block from the Value, walk descr+0x8 ->
+/// the meta, write the flags byte @meta+0x3c0 := 0x9 probe-first
+/// (oracle-verified LEGACY|NUMERIC; the real image carries this value on
+/// every numeric meta so the wire is idempotent-inert there). Gated
+/// APX_CE_R82_RESULTFLAGS (default-OFF, A/B-armable).
+/// gh #600 R82 — THE MARKER-RESULT DESCRIPTOR FLAGS WIRE (called at the
+/// ap-run marker-call boundary — see the interp.rs arm for the seam
+/// trail): the marker the call binds carries the receiver ndarray in
+/// slice_parts; the RESULT ndarray, though, is the CALL's return — its
+/// Value crosses to_value inside call_foreign_tpmethod. The interp.rs
+/// arm hands us the RESULT Value here; when it is the ndarray-instance
+/// object (UserClass kind carrying the mint-park parts) we walk its
+/// parked descr and wire the meta flags byte probe-first. Gated
+/// APX_CE_R82_RESULTFLAGS (default-OFF, A/B-armable).
+pub fn marker_result_flags_wire_value(ret: Option<&Value>) {
+    if std::env::var_os("APX_CE_R82_RESULTFLAGS").is_none() {
+        return;
+    }
+    let Some(v) = ret else {
+        return;
+    };
+    let Value::Obj(o) = v else {
+        return;
+    };
+    if o.name != "numpy.ndarray" {
+        return;
+    }
+    if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+        eprintln!(
+            "[r82] MARKER-RESULT name={} objaddr={:#x} kind={:?} parts={:?}",
+            o.name,
+            ap_obj::value::addr_of(o),
+            o.kind,
+            {
+                let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                parts
+                    .iter()
+                    .take(6)
+                    .map(|p| match p {
+                        Value::Int(i) => format!("int({:#x})", i.to_i64().unwrap_or(0) as usize),
+                        Value::Obj(po) => {
+                            format!("obj({}@{:#x})", po.name, ap_obj::value::addr_of(po))
+                        }
+                        _ => "other".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            }
+        );
+    }
+    // The R71 mint-park posture: the ndarray instance Value parks the
+    // defining block at slice_parts[0] and the mint address at [1].
+    let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+    let addr_of = |i: usize| -> Option<usize> {
+        parts.get(i).and_then(|p| match p {
+            Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+            _ => None,
+        })
+    };
+    let mint = addr_of(1).or_else(|| addr_of(0));
+    drop(parts);
+    let Some(h) = mint else { return };
+    if h <= 0x1000 || h & 0x7 != 0 {
+        return;
+    }
+    // Fault-free dump: the mint IS the ndarray instance block. Its
+    // descr pointer rides the array struct; the descr is findable via
+    // the same chain numpy's converter walks (descr->typeobj etc.) —
+    // for the WIRE we take the descr directly from the mint-park block:
+    // the parked descr handle was stored at parts[2] when the R71 face
+    // minted the result (probe: only when the word is pointer-plausible).
+    let parts2 = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+    let descr = parts2.get(2).and_then(|p| match p {
+        Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+        _ => None,
+    });
+    drop(parts2);
+    let h_descr = match descr {
+        Some(d) if d > 0x1000 && d & 0x7 == 0 => d,
+        _ => h,
+    };
+    ufunc_result_flags_wire(h_descr);
+}
+
+/// gh #600 R82 — THE SEED-TARGET CENSUS (temporary diagnostic, R82_TRACE):
+/// prove which block the descr's ob_type seed points at and read ITS
+/// +0x3c0 flags byte (fault-free word dump; the dot-decline root cause).
+pub fn seed_target_census() {
+    if std::env::var_os("APX_CE_R82_TRACE").is_none() {
+        return;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        eprintln!("[r82] seed census: base unknown");
+        return;
+    }
+    let dtf = base + numpy_image::descr_type_full();
+    let d = crate::exports_pyfunc::foreign_block_word_dump(dtf as CeHandle, 4);
+    eprintln!(
+        "[r82] seed census: descr_type_full={dtf:#x} words={:016x?} flags_byte={}",
+        d,
+        crate::exports_pyfunc::foreign_block_word_dump(dtf as CeHandle, 0x3c1)
+            .last()
+            .map(|w| format!("{w:#x}"))
+            .unwrap_or_else(|| "n/a".into())
+    );
+}
+
+/// gh #600 R82 — THE UFUNC-RESULT DESCR FLAGS WIRE (see the NULL-return
+/// census block in ap-run's ce_bridge for the seam verdict): wire flags
+/// byte @meta+0x3c0 := 0x9 on the descr whose handle `h` the ufunc/marker
+/// result crossing hands us. Shape-gated, probe-before-STORE (byte store
+/// gated on the containing aligned word's writability — the R77 posture).
+/// KEPT as the shared helper (the interp.rs marker arm calls it through
+/// marker_result_flags_wire_value); its band-static-only census proved the
+/// decline rides numpy's own heap-minted meta — R83's face must hook
+/// numpy's descr mint product instead.
+pub fn ufunc_result_flags_wire(h: usize) {
+    let w0 = unsafe { std::ptr::read_unaligned(h as *const usize) };
+    let w8 = unsafe { std::ptr::read_unaligned((h + 0x8) as *const usize) };
+    if h <= 0x1000
+        || h & 0x7 != 0
+        || w0 == 0x50000c0000000
+        || w8 <= 0x10000
+        || w8 & 0x7 != 0
+        || (w8 >> 56) == 0x5
+        || w8 >= 0x1000000000000
+    {
+        return;
+    }
+    let fl = unsafe { std::ptr::read_unaligned((w8 + 0x3c0) as *const u8) };
+    if fl == 0 {
+        let probe_addr = (w8 + 0x3c0) & !0x7;
+        if crate::exports_pyfunc::apx_foreign_dest_writable(probe_addr, 8) {
+            unsafe {
+                std::ptr::write_unaligned((w8 + 0x3c0) as *mut u8, 0x9u8);
+            }
+            if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                eprintln!("[r82] RESULTFLAGS: descr={h:#x} meta={w8:#x} flags 0->9");
+            }
+        } else if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+            eprintln!("[r82] RESULTFLAGS SKIP (dest read-only) descr={h:#x} meta={w8:#x}");
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn r82_unused_copy_path(stat: usize, dst: usize) -> Option<usize> {
+    let stat_w0 = unsafe { std::ptr::read_unaligned(stat as *const usize) };
+    if stat != dst && stat > 0x10000 && stat_w0 != 0x50000c0000000 {
+        let smeta = unsafe { std::ptr::read_unaligned((stat + 0x8) as *const usize) };
+        if smeta > 0x10000 && smeta & 0x7 == 0 && (smeta >> 56) != 0x5 && smeta < 0x1000000000000 {
+            let fl = unsafe { std::ptr::read_unaligned((smeta + 0x3c0) as *const u8) };
+            if fl == 0 {
+                let probe_addr = (smeta + 0x3c0) & !0x7;
+                if crate::exports_pyfunc::apx_foreign_dest_writable(probe_addr, 8) {
+                    unsafe {
+                        std::ptr::write_unaligned((smeta + 0x3c0) as *mut u8, 0x9u8);
+                    }
+                    if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                        eprintln!("[r82] RESULTFLAGS: stat={stat:#x} meta={smeta:#x} flags 0->9");
+                    }
+                } else if std::env::var_os("APX_CE_R82_TRACE").is_some() {
+                    eprintln!(
+                        "[r82] RESULTFLAGS SKIP (dest read-only) stat={stat:#x} meta={smeta:#x}"
+                    );
                 }
             }
         }
