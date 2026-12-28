@@ -752,6 +752,27 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                     let head = format!(
                         "[r79] FAULT: signum={signum} pc={pc:#x} far={far:#x} esr={esr:#x} x21={x21:#x} x8={x8:#x} x0={x0:#x} x1={x1:#x} lr={lr:#x}\n"
                     );
+                    // gh #600 R81 — dladdr the FAULTING pc itself (the fp chain
+                    // names the CALLER frames; the pc's own image+offset was
+                    // missing, and the 0x18a17xxxx pc class reads as a system
+                    // library without the image name).
+                    let mut pcinfo: libc::Dl_info = std::mem::zeroed();
+                    let pcimg = if unsafe { libc::dladdr(pc as *const libc::c_void, &mut pcinfo) }
+                        != 0
+                        && !pcinfo.dli_fname.is_null()
+                    {
+                        let f: String = unsafe { std::ffi::CStr::from_ptr(pcinfo.dli_fname) }
+                            .to_string_lossy()
+                            .into_owned();
+                        format!(
+                            "{}+{:#x}",
+                            f.rsplit('/').next().unwrap_or(&f),
+                            pc - pcinfo.dli_fbase as u64
+                        )
+                    } else {
+                        "nosym".to_string()
+                    };
+                    let head2 = format!("[r81] PCIMAGE: {pcimg}\n");
                     let dump = format!(
                         "[r79] X21 words: ok={ok} got={got} {}{:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}\n",
                         if ok == 1 { "" } else { "UNREADABLE " },
@@ -760,6 +781,7 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                     );
                     unsafe {
                         libc::write(2, head.as_ptr() as *const libc::c_void, head.len());
+                        libc::write(2, head2.as_ptr() as *const libc::c_void, head2.len());
                         libc::write(2, dump.as_ptr() as *const libc::c_void, dump.len());
                     }
                     // gh #600 R80 — THE FP-CHAIN WALK: name the CALLER of the

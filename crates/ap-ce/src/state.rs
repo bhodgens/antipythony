@@ -3974,6 +3974,41 @@ fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                 std::ptr::write_unaligned((dst + tail_off) as *mut u64, tw as u64);
             }
         }
+        // gh #600 R81 — THE COPY OB_TYPE SEED (the '<foreign>' converter
+        // decline at the _sanity_check empty() crossing). Ground truth (this
+        // round's live census): the copy's +0x8 carries the STATIC's LIVE
+        // word — which numpy's wrap Py_SET_TYPE'd to the heap walk-meta
+        // shell (census: copy ob_type=0x76e5fd400, word0=discover). CPython
+        // a descr instance's Py_TYPE IS &PyArrayDescr_Type (the
+        // _convert_from_any EXACT compare `ldr x0,[x0,#0x8];
+        // cmp x0,&PyArrayDescr_TypeFull; b.eq pass` — so disasm,
+        // first-hand); the wrap-rewritten word makes the exact compare
+        // fail, IsSubtype(shell, descr_type) declines, and numpy falls into
+        // the attr band that ends in "Cannot interpret '<foreign>' as a
+        // data type". Face: seed [copy+0x8] := &PyArrayDescr_TypeFull
+        // (probe-first: only when the live word is not already the descr
+        // type — never clobber a wired word). The +0x10 typeobj word (the
+        // DTypeMeta numpy's NPY_DTYPE reads) is untouched (the R78 seed
+        // owns it). Env: APX_CE_R81_DESCRTOKEN (default-OFF).
+        if std::env::var_os("APX_CE_R81_DESCRTOKEN").is_some() {
+            let base = crate::state::numpy_image_base();
+            let dtf = if base > 0x10000 {
+                base + crate::numpy_image::descr_type_full()
+            } else {
+                0
+            };
+            if dtf > 0x10000 {
+                let cur_ob = std::ptr::read_unaligned((dst + 0x8) as *const usize);
+                if cur_ob != dtf {
+                    std::ptr::write_unaligned((dst + 0x8) as *mut u64, dtf as u64);
+                    if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+                        eprintln!(
+                            "[r81] copy ob_type seeded: copy={dst:#x} +0x8: {cur_ob:#x} -> {dtf:#x} (descr_type_full)"
+                        );
+                    }
+                }
+            }
+        }
         // gh #600 R78 — THE COPY TYPEOBJ SEED (the wrap+0x15c fault fix).
         // lldb ground truth (A+D posture, this round): the descr numpy's
         // set_typeinfo wraps is a HEAP R63 copy (x21=0xb04898730) whose

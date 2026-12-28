@@ -233,6 +233,50 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             }
             return Some(v);
         }
+        // gh #600 R81 — THE UNMINTED-PAYLOAD-BORROW GUARD (the to_value_impl
+        // handle-word 0x4 wall at the array_empty converter crossing, ROOT
+        // CAUSE NAMED THIS ROUND). GROUND TRUTH (FAULTPC + dladdr(pc) +
+        // lr-into-source, 3/3 deterministic under the FULL all-faces-ON
+        // posture): numpy's _try_convert_from_dtype_attr calls
+        // PyObject_GetOptionalAttr(descr, "dtype") on a descr numpy MINTED
+        // ITSELF mid-exec — a HEAP block with ob_type=0 AND typeobj=0 (the
+        // R78 half-initialized-mint posture, live census: h=0x77475d200
+        // minted=false w0=0x10dca5038 ob_type=0x0). The fetch crosses into
+        // get_attr_impl -> value_of(o) -> THIS fn on that handle. Every
+        // classifier arm declines (not minted, ob_type=0 so not a foreign
+        // type, ob_type=0 so not a descr-instance, not a descr-instance
+        // token, word0 not the band tag) — and the handle then falls ALL THE
+        // WAY to the CeObject payload copy-out, which reads the FOREIGN
+        // block's +0x10 word as a PayloadSlot and clones it as a CePayload.
+        // The garbage payload's String/Vec fat pointer (0x4 — an align-4
+        // dangling word) is then READ as memcpy src by the clone machinery:
+        // faulting pc = libsystem_platform+0x351c (the byte-copy tail), lr =
+        // to_value_impl+0x1350 (the memcpy return site), far=0x4, 3/3. This
+        // is the G11 hole exactly: "aligned garbage still faults as CPython
+        // does" — but the payload borrow is OUR synthesis, not a C-contract
+        // deref, and the block IS classifiable by what it is NOT: unminted.
+        // THE FIX: an unminted handle that no classifier arm claimed must
+        // NEVER payload-borrow. Answer the existing opaque synthetic here —
+        // CPython's own semantics for an unknown object's attr fetch is a
+        // miss/exception, and the synthetic str keeps every consumer's
+        // miss path (the converter answers NotImplemented, CPython-exact).
+        // The descr's OWN attr face still runs below THIS seam on the next
+        // crossing once numpy finishes the wrap (ob_type wired) and the
+        // classifier arms claim it.
+        if !crate::state::is_minted(h) {
+            if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+                let w0 = unsafe { std::ptr::read_unaligned(h as *const usize) };
+                let ob = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+                eprintln!(
+                    "[r81] UNMINTED-PAYLOAD-GUARD h={:#x} w0={w0:#x} ob_type={ob:#x} -> synthetic (no payload borrow)",
+                    h as usize
+                );
+            }
+            return Some(Value::Str(PyString::new(format!(
+                "<foreign object at {:#x}>",
+                h as usize
+            ))));
+        }
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
             // T5 docstr (gh #185): identify the receiver — ob_type word, its
@@ -890,6 +934,62 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // one-node-queue eager-backlink walk faulted — the R67 named holder).
     // Every arm below clones out of the payload, so the copy-out is the
     // full conversion data: no alias into the guard escapes the block.
+    // gh #600 R81 — THE LAYOUT-DESCR-MINT TOKEN FACE. The R63 writable
+    // per-family descr copies (origin "r63_writable_descr") are LAYOUT
+    // PyArray_Descr blocks minted WITHOUT a co-allocated CeObject payload —
+    // their +0x10 word is the descr's TYPEOBJ pointer, not a PayloadSlot
+    // RwLock state. to_value's copy-out borrowed that word as a payload
+    // (live census: h=0x770010500 w0=0x50000c0000000 slot_word=0x10a342529
+    // origin=r63_writable_descr), the garbage CePayload clone's fat pointer
+    // (0x4) became a memcpy src, and the crossing died at
+    // libsystem_platform+0x351c via to_value_impl+0x1350 (far=0x4, 3/3).
+    // Face: descr-mint-origin handles answer an identity-cached Opaque token
+    // "numpy.descr_instance_{:#x}" — the R43 prefix, so from_value's
+    // descr-instance bridge round-trips to the SAME block and the interp.rs
+    // descr C-field attr face serves .dtype/kind/elsize reads off the real
+    // descr words (CPython: the descr IS the object; its attrs read its
+    // fields). Gate: APX_CE_R81_DESCRTOKEN (default-OFF).
+    if std::env::var_os("APX_CE_R81_DESCRTOKEN").is_some()
+        && crate::state::mint_origin_of(h as usize) == Some("r63_writable_descr")
+    {
+        let cached = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned();
+        if let Some(v) = cached {
+            return Some(v);
+        }
+        let v = ap_obj::Value::Obj(ap_obj::PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            format!("numpy.descr_instance_{:#x}", h as usize),
+        ));
+        crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(h as usize, v.clone());
+        if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+            eprintln!(
+                "[r81] DESCR-MINT-TOKEN h={:#x} -> descr_instance token",
+                h as usize
+            );
+        }
+        return Some(v);
+    }
+    // gh #600 R81 — COPY-OUT CENSUS (trace-gated): name the handle whose
+    // payload is about to be cloned so a garbage-payload clone (the memcpy
+    // from a dangling fat pointer, libsystem_platform+0x351c via
+    // to_value_impl+0x1350) names its mint origin in bytes.
+    if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+        let w0 = unsafe { std::ptr::read_unaligned(h as *const usize) };
+        let w1 = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+        let w2 = unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const usize) };
+        eprintln!(
+            "[r81] COPYOUT h={:#x} w0={w0:#x} ob_type={w1:#x} slot_word={w2:#x} origin={:?}",
+            h as usize,
+            crate::state::mint_origin_of(h as usize)
+        );
+    }
     let payload: Option<CePayload> = unsafe {
         let o = &*h;
         o.payload.borrow().clone()

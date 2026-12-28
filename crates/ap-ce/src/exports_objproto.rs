@@ -327,6 +327,70 @@ fn get_attr_impl(o: PyObjPtr, name: PyObjPtr, quiet: bool) -> PyObjPtr {
             return h as PyObjPtr;
         }
     }
+    // gh #600 R81 — THE DTYPE-CLASS `.dtype` ATTR FACE (the _sanity_check
+    // empty() converter crossing). CPython: np.float32.dtype == dtype
+    // ('float32') — the scalar CLASS answers its descr through the dtypemeta
+    // wrap's tp getset. Our class token (UserClass "numpy.float32") has no
+    // attr row, the fetch missed, and numpy's converter declined with
+    // "Cannot interpret '<foreign>' as a data type" (the R81 fix2 run).
+    // Face: a UserClass whose name resolves through the dtypemeta registry
+    // answers attr "dtype" with the SAME descr object
+    // dtypemeta_singleton_for_class answers (the registry's validated
+    // singleton — the warm R63 copy when the R63 face owns the posture;
+    // never a fresh mint). Gate: APX_CE_R81_DESCRTOKEN (default-OFF).
+    if std::env::var_os("APX_CE_R81_DESCRTOKEN").is_some() && attr == "dtype" {
+        // R81 second population: the RECEIVER is numpy's OWN scalar-CLASS
+        // static (unminted — the R53 ns park hands the original block back;
+        // to_value on it hits the R81 guard and answers the synthetic str,
+        // so the UserClass arm below never sees it). CPython:
+        // np.float32.dtype == dtype('float32') — answer the family descr
+        // through the registry/warm faces, keyed on the block address.
+        let fam = crate::state::scalar_family_name_for_block(o as usize)
+            .or_else(|| crate::exports_pyfunc::foreign_type_name(o as CeHandle));
+        if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+            eprintln!(
+                "[r81] DTYPE-ATTR-RECV o={:#x} minted={} fam={fam:?} mint_origin={:?}",
+                o as usize,
+                crate::state::is_minted(o as CeHandle),
+                crate::state::mint_origin_of(o as usize)
+            );
+        }
+        if let Some(full) = fam {
+            let singleton = crate::state::dtypemeta_singleton_for_class(&full).or_else(|| {
+                let last = full.rsplit('.').next().unwrap_or(&full).to_string();
+                crate::state::dtypemeta_singleton_for_class(&format!("numpy.{last}"))
+            });
+            if let Some(singleton) = singleton {
+                if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+                    eprintln!(
+                        "[r81] DTYPE-ATTR-RAW {full} block={:#x} -> singleton {:#x}",
+                        o as usize, singleton
+                    );
+                }
+                let h = singleton as CeHandle;
+                ce_newref(h);
+                return h as PyObjPtr;
+            }
+        }
+        if let Value::Obj(o) = &v {
+            if o.kind == ap_obj::ObjKind::UserClass {
+                let name = o.name.clone();
+                if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+                    let s = crate::state::dtypemeta_singleton_for_class(&name);
+                    let blk = crate::state::dtypemeta_class_block(&name);
+                    eprintln!("[r81] DTYPE-ATTR-TRY name={name} singleton={s:?} block={blk:?}");
+                }
+                if let Some(singleton) = crate::state::dtypemeta_singleton_for_class(&name) {
+                    if std::env::var_os("APX_CE_R81_TRACE").is_some() {
+                        eprintln!("[r81] DTYPE-ATTR {} -> singleton {:#x}", name, singleton);
+                    }
+                    let h = singleton as CeHandle;
+                    ce_newref(h);
+                    return h as PyObjPtr;
+                }
+            }
+        }
+    }
     match (t.attr_get)(&v, &attr) {
         r if !r.ok => {
             if std::env::var_os("APX_CE_TRACE").is_some() && attr == "_ARRAY_API" {
