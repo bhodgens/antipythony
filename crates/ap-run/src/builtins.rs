@@ -145,6 +145,12 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                 // the payload arms below answer CPython's base __str__
                 // (str.__str__ is the text, bytes/bytearray.__str__ is the
                 // repr spelling). Skip the marker dispatch for them.
+                // gh #650 RED-1 exception: an ENUM MEMBER (a _name_ instance
+                // attr) with a str payload is NOT a plain bytes-model value
+                // — CPython's StrEnum.__str__ is str.__str__ (the VALUE,
+                // 'apple'), not the payload-identity arm below. The
+                // payload_instance skip kept print(E.A) on the wrapper-repr
+                // path. Enum members route through the enum-member face.
                 let payload_instance = matches!(v, Value::Obj(io) if io.kind == ap_obj::ObjKind::UserInstance)
                     && {
                         let a = match &*v {
@@ -153,22 +159,50 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
                             }
                             _ => unreachable!(),
                         };
-                        a.get(&Value::Str(PyString::new("__ap_bytes__"))).is_some()
-                            || a.get(&Value::Str(PyString::new("__ap_str__"))).is_some()
+                        let is_enum_member = a.get(&Value::Str(PyString::new("_name_"))).is_some();
+                        !is_enum_member
+                            && (a.get(&Value::Str(PyString::new("__ap_bytes__"))).is_some()
+                                || a.get(&Value::Str(PyString::new("__ap_str__"))).is_some())
                     };
                 if (!owner_is_object || numeric_payload) && !payload_instance {
                     if let Value::Obj(fo) = &f {
-                        // 02.08 (s024 enum): int/str-derived members inherit
-                        // IntEnum/StrEnum.__str__ as an object-virtual MARKER
-                        // (BuiltinFn kind, "__object_virtual___str____").
-                        // The Function-only branch below skipped markers, so
-                        // print(member) fell to the repr fallback and printed
-                        // the wrapper repr instead of CPython's "1"/"'a'".
-                        // The marker call arm handles str/repr/hash/eq —
-                        // route BuiltinFn markers through call_value too.
+                        // gh #650 RED-1 (c03): a CLASS-DEFINED StrEnum member
+                        // (class E(StrEnum) — not the _simple_enum interning
+                        // band) resolves its inherited StrEnum.__str__ to the
+                        // object-virtual __str__ MARKER (owner object, no
+                        // __ap_int__ numeric payload for a str payload), so
+                        // the marker call below answered the default object
+                        // form and print(E.A) rendered the wrapper repr.
+                        // CPython str(member) is the VALUE (str.__str__ via
+                        // the str base) — the same face interp.rs's builtin_str
+                        // 1-arg arm carries. Answer the str _value_ payload
+                        // directly BEFORE the marker dispatch (print's only
+                        // diverging site; str()/f-strings already answer the
+                        // payload through the interp arm).
                         if fo.kind == ap_obj::ObjKind::BuiltinFn
                             && fo.name.starts_with("__object_virtual_")
                         {
+                            if let Value::Obj(io) = v {
+                                if io.kind == ap_obj::ObjKind::UserInstance {
+                                    let strenum_val = {
+                                        let a = io
+                                            .attrs
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone();
+                                        match a
+                                            .get(&Value::Str(PyString::new("_value_")))
+                                            .map(|s| s.clone())
+                                        {
+                                            Some(Value::Str(s)) => Some(s),
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some(sv) = strenum_val {
+                                        return Ok(sv.as_str_opt().unwrap_or_default().to_string());
+                                    }
+                                }
+                            }
                             let r = crate::interp::call_value_pub(
                                 &interp,
                                 &f,

@@ -50,7 +50,14 @@ except ImportError:
             return dict(self._mapping)
         def __repr__(self):
             return f"mappingproxy({self._mapping!r})"
-        # gh #501 remainder: CPython's mappingproxy rejects attribute SETS
+        # gh #650 RED-4 (c22): CPython's C mappingproxy_str answers
+        # str(self._mapping) — str(mp) is the DICT spelling ('{}'), repr(mp)
+        # keeps the mappingproxy(...) form (oracle-probed 3.14.7). The
+        # repr-only face made str(MappingProxyType({})) render
+        # 'mappingproxy({})' (enum's Base.__members__ print path).
+        def __str__(self):
+            return str(self._mapping)
+        # gh #650 remainder: CPython's mappingproxy rejects attribute SETS
         # (no instance dict): setattr(mp, "b", 2) raises
         # AttributeError "'mappingproxy' object has no attribute 'b' and no
         # __dict__ for setting new attributes". The pure-python face silently
@@ -68,6 +75,10 @@ except ImportError:
                 "for setting new attributes" % (name,)
             )
     MappingProxyType = mappingproxy
+    # gh #650: type(mp).__module__ is 'builtins' in CPython (the C
+    # mappingproxy type lives there); the pure-python face would resolve to
+    # its defining module 'types'. Pin it post-definition.
+    mappingproxy.__module__ = "builtins"
     # gh #320: keep the impl class OUT of the module dir() face (CPython has
     # no such name; MappingProxyType keeps the class alive).
     del mappingproxy

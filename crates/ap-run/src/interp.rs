@@ -8804,9 +8804,135 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
         // `IF.C | IF.A` composites) keep the instance dispatch (s024 pin).
         let b_obj = matches!(b, Value::Obj(_));
         let a_obj = matches!(a, Value::Obj(_));
-        if (a_int && !b_obj) || (b_int && !a_obj) {
+        // gh #650 RED-3 (c19): a FLAG member on either side must keep the
+        // enum slot dispatch for BITWISE ops (Flag.__or__ re-wrap / the
+        // enum-name refusal) — exclude flag members from the bare
+        // primitive-delegation gate below (a plain Flag member carries an
+        // int _value_ and would unwrap; IntFlag member + int would lose
+        // the plain-int delegation ONLY for bitwise, which the flag arm
+        // owns). Arithmetic on IntFlag keeps the delegation (CPython:
+        // `Q.R + 1` is a plain int 5 — int.__add__ has no Flag override).
+        let mro_has_flag = |v: &Value| -> bool {
+            if let Value::Obj(o) = v {
+                if o.kind != ap_obj::ObjKind::UserInstance {
+                    return false;
+                }
+                o.type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .map(|t| {
+                        t.mro
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .iter()
+                            .any(|m| m.name == "Flag")
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        };
+        let a_flag = mro_has_flag(a);
+        let b_flag = mro_has_flag(b);
+        let bitwise = matches!(op, BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor);
+        if !(a_flag && bitwise) && !(b_flag && bitwise) && ((a_int && !b_obj) || (b_int && !a_obj))
+        {
             let (a2, b2) = (unwrap_int(a), unwrap_int(b));
             return eval_binop(&a2, op, &b2);
+        }
+        // gh #650 RED-2 (c04) + RED-3 (c19): member-vs-member needs TWO
+        // refinement arms CPython's slot layout mandates.
+        //
+        // (a) IntEnum-vs-IntEnum (a NON-flag class): CPython int.__add__ has
+        //     NO Enum override — `E.A + E.B` delegates BOTH payloads to their
+        //     ints and answers a PLAIN int (3, not an E member; probed 3.14).
+        //     IntFlag-vs-IntFlag ARITHMETIC is the same delegation (Q.R - Q.W
+        //     == 2, plain int — only the BITWISE ops keep Flag.__or__/__and__/
+        //     __xor__ composite members). The old gate skipped every
+        //     member-vs-member pair for the IntFlag composite shape, so the
+        //     pair fell to the instance dispatch, found no __add__ on the
+        //     enum class, and raised the user-slot TypeError `unsupported
+        //     operand type(s) for +: 'E' and 'E'`. Distinguish: the operand's
+        //     class MRO carries "Flag" ⇔ IntFlag — plain IntEnum does not
+        //     (mro_has_flag computed above). BITWISE member-vs-member: a
+        //     PLAIN IntEnum pair keeps the int delegation (CPython:
+        //     `E.A | E.B` == 3, plain int — int.__or__ has no Enum override
+        //     and IntEnum is not Flag); only a FLAG-class pair keeps the
+        //     instance dispatch (the s024 composite pin: IF.C | IF.A).
+        if a_int && b_obj && (a_flag == b_flag) && (!bitwise || !a_flag) {
+            let (a2, b2) = (unwrap_int(a), unwrap_int(b));
+            return eval_binop(&a2, op, &b2);
+        }
+        if b_int && a_obj && (a_flag == b_flag) && (!bitwise || !a_flag) {
+            let (a2, b2) = (unwrap_int(a), unwrap_int(b));
+            return eval_binop(&a2, op, &b2);
+        }
+        // (b) Flag/IntFlag member BITWISE with a PRIMITIVE partner (c19:
+        //     `P.R | 0`, `Q.R | 3`) or with anything when a flag member is
+        //     present: CPython dispatches Flag.__or__ (the enum's OWN slot
+        //     wins over int's) — the result re-wraps as a MEMBER (in-range
+        //     values alias to canonical members: `Q.R | 0` is `<Q.R: 4>`;
+        //     composites mint `<Q.R|W: 6>`), and a non-Flag partner raises
+        //     the ENUM-named TypeError (`'P' and 'int'`, not `'int' and
+        //     'str'`). The old gate delegated member|primitive to the bare
+        //     int op and returned a raw int. Route the WHOLE expression
+        //     through Flag.__or__/__and__/__xor__ called on the member with
+        //     the ORIGINAL Values (the vendored slot unwraps int-wrapper
+        //     payloads itself via _get_value and re-wraps the result through
+        //     the class call face; Flag.__or__ answers NotImplemented for a
+        //     rejected partner, which re-raises with the ENUM class name).
+        //     Non-bitwise ops (+, -, ...) on flag members keep CPython's
+        //     plain refusal (int.__add__ does not apply to Flag).
+        if matches!(op, BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor) && (a_flag || b_flag) {
+            let slot = if matches!(op, BinOp::BitOr) {
+                "__or__"
+            } else if matches!(op, BinOp::BitAnd) {
+                "__and__"
+            } else {
+                "__xor__"
+            };
+            let member = if a_flag { a.clone() } else { b.clone() };
+            let interp2 = current_interp_for_bindings();
+            if let Some((f, _)) = crate::classes::special_lookup(&interp2, &member, slot) {
+                let ordered: Vec<Value> = if a_flag {
+                    vec![a.clone(), b.clone()]
+                } else {
+                    vec![b.clone(), a.clone()]
+                };
+                let r = crate::interp::call_value_pub(&interp2, &f, &ordered, &[]);
+                let r = match r {
+                    Ok(v) => v,
+                    Err(flow) => return Err(flow),
+                };
+                // Flag.__or__ answers NotImplemented for a rejected
+                // partner (plain Flag member | int) — CPython's slot
+                // machinery re-raises with the ENUM class name.
+                if matches!(&r, Value::Obj(rno)
+                    if rno.kind == ap_obj::ObjKind::Opaque && rno.name == "NotImplemented")
+                {
+                    let (la, lb) = if a_flag { (a, b) } else { (b, a) };
+                    let sym = match op {
+                        BinOp::BitOr => "|",
+                        BinOp::BitAnd => "&",
+                        _ => "^",
+                    };
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "unsupported operand type(s) for {}: '{}' and '{}'",
+                            sym,
+                            crate::classes::display_type_name(la),
+                            crate::classes::display_type_name(lb)
+                        ),
+                    ));
+                }
+                // The vendored slot ALREADY re-wraps (cls(value | other)
+                // through the class call face) — answer its result
+                // directly.
+                return Ok(r);
+            }
         }
     }
     // gh #249: bytes-SUBCLASS instances delegate binops to their payload
