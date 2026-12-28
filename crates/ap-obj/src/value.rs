@@ -1075,6 +1075,29 @@ impl PyList {
         )
     }
 
+    /// gh #600 R93: NON-BLOCKING twin of [`PyList::is_unboxed`] for the GC
+    /// edge scan. `is_unboxed()` takes the items Mutex BLOCKING — the exact
+    /// hazard the 02.09b L1 invariant (gcmod edges_of doc) forbids for the
+    /// collector: a mutator that holds the items guard across an allocating
+    /// call (list-slice subscript_get -> from_vec -> gc_register -> collect)
+    /// self-deadlocks the scan (the R92 all-faces-ON wedge: edges_of ->
+    /// PyList::is_unboxed frozen under collect_gen_inner). `None` = the lock
+    /// is contended — the caller (edges_of) sets SCAN_CONTENDED and aborts
+    /// the pass, exactly like the Obj arm's try_lock probes.
+    pub fn try_is_unboxed(&self) -> Option<bool> {
+        // See try_items: contention and poisoning both read as contention.
+        let guard = self.items.try_lock().ok()?;
+        matches!(&*guard, ListStorage::Smi(_)).into()
+    }
+
+    /// gh #600 R93: NON-BLOCKING twin of [`PyList::items`] for the GC edge
+    /// scan (same wedge rationale as [`PyList::try_is_unboxed`]). A failed
+    /// try_lock (contention OR a poisoned guard) reads as contention —
+    /// the scan never mutates, so poisoning recovery is not needed here.
+    pub fn try_items(&self) -> Option<ItemsRef<'_>> {
+        Some(ItemsRef::new(self.items.try_lock().ok()?))
+    }
+
     /// P08 sort lever: if the storage is UNBOXED Smi, clone the raw i64
     /// array (a memcpy — no per-element `Value` boxing). `None` on Boxed
     /// storage (caller falls back to the boxed snapshot path).

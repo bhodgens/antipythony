@@ -715,8 +715,18 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             if *step == 0 {
                 return Err(raise("ValueError", "slice step cannot be zero"));
             }
-            let items = l.items();
-            let out = slice_seq(&items, *lo, *hi, *step);
+            // gh #600 R93 (the R92 wedge fix, mutator side): the items
+            // guard MUST drop before from_vec — from_vec registers the
+            // mint, the flush ladder can fire a collect, and the
+            // collector's edges_of scans THIS list; a guard held across
+            // the mint self-wedged the scan on the (then-blocking)
+            // items lock (R92: frozen 33 min, CPU 0.0). Explicit inner
+            // block so the drop point is structural (release-optimizer-
+            // proof per the lock-discipline rule).
+            let out = {
+                let items = l.items();
+                slice_seq(&items, *lo, *hi, *step)
+            };
             Ok(Value::List(PyList::from_vec(out)))
         }
         (Value::Tuple(t), Key::Index(i)) => {

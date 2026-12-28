@@ -931,7 +931,12 @@ fn seed_root_dict(
     }
     let mut seen: FxAddrSet = FxAddrSet::default();
     let mut addrs: Vec<usize> = Vec::new();
-    d.foreach(|k, v| {
+    // gh #600 R93: foreach() blocked on the dict state Mutex while the
+    // collector holds REG_STATE — a mutator holding that guard across an
+    // allocating op self-wedges the pass (the R92 edges_of wedge class).
+    // Contention -> SCAN_CONTENDED abort; the root set is re-seeded at the
+    // next pass (the cache replay above makes that cheap).
+    let seeded = d.try_foreach(|k, v| {
         for val in [k, v] {
             let a = value_addr(val);
             if a == 0 || !seen.insert(a) {
@@ -941,6 +946,10 @@ fn seed_root_dict(
             in_and_push(a, queue, root_hits);
         }
     });
+    if !seeded {
+        SCAN_CONTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     ROOT_SEEDS.with(|c| c.borrow_mut().insert(key, (root_gen, epoch, addrs)));
 }
 
@@ -993,14 +1002,35 @@ fn edges_of(v: &Value, registry: &FxAddrMap<Tracked>, out: &mut Vec<usize>) {
             // the boxed-snapshot materialization `items()` performs per
             // scanned list per pass — the GC-scan twin of the SharedList
             // O(n²) pull fix (160k mint probe: 228 passes × full-heap scans
-            // were re-materializing every Smi list each pass). Contention
-            // semantics are preserved: is_unboxed takes the same items lock
-            // items() would; a contended lock there is transient (the pass
-            // abort path below covers mid-mutation hazards on boxed lists).
-            if l.is_unboxed() {
+            // were re-materializing every Smi list each pass).
+            //
+            // gh #600 R93 (the R92 all-faces-ON WEDGE): is_unboxed()/items()
+            // took the items Mutex BLOCKING. A mutator CAN hold that same
+            // guard across an allocating call — the live sample:
+            // subscript_get's list-slice arm holds `items()` across
+            // PyList::from_vec -> gc_register -> flush ladder ->
+            // collect_gen -> edges_of -> is_unboxed() on the SAME list,
+            // SAME thread = non-reentrant std::Mutex self-wedge (RSS frozen,
+            // CPU 0.0, minutes). This is the exact hazard the 02.09b L1
+            // invariant below documents for the Obj arm. So both probes are
+            // now NON-BLOCKING: contention sets SCAN_CONTENDED and aborts
+            // the pass (it retries at the next threshold; the contended
+            // object is reachable from the live frame — the Obj arm's own
+            // conservative argument). The mid-mutation hazard on boxed
+            // lists keeps identical semantics: the abort path already
+            // covers it.
+            let Some(unboxed) = l.try_is_unboxed() else {
+                SCAN_CONTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            };
+            if unboxed {
                 return;
             }
-            for item in l.items().iter() {
+            let Some(items) = l.try_items() else {
+                SCAN_CONTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            };
+            for item in items.iter() {
                 push_tracked(item, registry, out);
             }
         }
@@ -1010,15 +1040,27 @@ fn edges_of(v: &Value, registry: &FxAddrMap<Tracked>, out: &mut Vec<usize>) {
             }
         }
         Value::Dict(d) => {
-            d.foreach(|k, val| {
+            // gh #600 R93: foreach() blocked on the dict state Mutex — same
+            // self-wedge class as the List arm above (a mutator can hold the
+            // state guard across an allocating op that re-enters this
+            // collector on the same thread). try_foreach + SCAN_CONTENDED.
+            if !d.try_foreach(|k, val| {
                 push_tracked(k, registry, out);
                 push_tracked(val, registry, out);
-            });
+            }) {
+                SCAN_CONTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
         }
         Value::Set(s) | Value::Frozen(s) => {
-            s.foreach_ref(|e| {
+            // gh #600 R93: foreach_ref() blocked on the set state Mutex —
+            // same self-wedge class. try_foreach_ref + SCAN_CONTENDED.
+            if !s.try_foreach_ref(|e| {
                 push_tracked(e, registry, out);
-            });
+            }) {
+                SCAN_CONTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
         }
         Value::Obj(o) => {
             // attrs dict (identity per object) + payload values.
@@ -1045,11 +1087,18 @@ fn edges_of(v: &Value, registry: &FxAddrMap<Tracked>, out: &mut Vec<usize>) {
             if registry.contains_key(&a) {
                 out.push(a);
             }
-            attrs_guard.foreach(|k, v| {
+            // gh #600 R93: attrs.foreach() blocked on the attrs dict's own
+            // state Mutex (the cell try_lock above does NOT cover the inner
+            // guard) — same self-wedge class as the List/Dict arms (R92).
+            let attrs_ok = attrs_guard.try_foreach(|k, v| {
                 push_tracked(k, registry, out);
                 push_tracked(v, registry, out);
             });
             drop(attrs_guard);
+            if !attrs_ok {
+                SCAN_CONTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             // try_borrow: GC can trigger while another borrow is live
             // (class-body exec mid-__setitem__); contended => skip (the
             // object is reachable from a live frame anyway).
@@ -1074,11 +1123,17 @@ fn edges_of(v: &Value, registry: &FxAddrMap<Tracked>, out: &mut Vec<usize>) {
                 }
             }
             // UserClass method table (dunders dict).
+            // gh #600 R93: same inner-state-Mutex wedge class as attrs —
+            // try_foreach, contention aborts the pass.
             if let Ok(dunders) = o.dunders.try_lock() {
-                dunders.foreach(|k, v| {
+                let dunders_ok = dunders.try_foreach(|k, v| {
                     push_tracked(k, registry, out);
                     push_tracked(v, registry, out);
                 });
+                if !dunders_ok {
+                    SCAN_CONTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
             }
         }
         _ => {}

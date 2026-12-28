@@ -3144,6 +3144,27 @@ impl PyDict {
         }
     }
 
+    /// gh #600 R93: NON-BLOCKING twin of [`PyDict::foreach`] for the GC
+    /// edge scan. `foreach` takes the state Mutex BLOCKING; a mutator that
+    /// holds the state guard across an allocating call (any dict op whose
+    /// mint triggers gc_register -> collect) self-deadlocks the scan — the
+    /// R92 all-faces-ON wedge class (edges_of frozen under
+    /// collect_gen_inner). `false` = contended: the caller (edges_of) sets
+    /// SCAN_CONTENDED and aborts the pass, exactly like the Obj arm.
+    pub fn try_foreach<F: FnMut(&Value, &Value)>(&self, mut f: F) -> bool {
+        // A failed try_lock covers BOTH contention and a poisoned guard:
+        // the GC scan treats either as contention (abort + retry next pass)
+        // — it never mutates through this path, so poisoning recovery
+        // (into_inner) is not needed here.
+        let Ok(state) = self.state.try_lock() else {
+            return false;
+        };
+        for e in state.entries.iter().flatten() {
+            f(&e.key, &e.value);
+        }
+        true
+    }
+
     // ------------------------------------------------------------------
     // gh #196: VALUES-iteration live pull API (the D1 protocol applied
     // to the entry VALUE column).
@@ -4573,6 +4594,22 @@ impl PySet {
                 f(e);
             }
         }
+    }
+
+    /// gh #600 R93: NON-BLOCKING twin of [`PySet::foreach_ref`] for the GC
+    /// edge scan (same wedge rationale as [`PyDict::try_foreach`]).
+    /// `false` = contended: the caller sets SCAN_CONTENDED and aborts.
+    pub fn try_foreach_ref<F: FnMut(&Value)>(&self, mut f: F) -> bool {
+        // See try_foreach: contention and poisoning both read as contention.
+        let Ok(state) = self.state.try_lock() else {
+            return false;
+        };
+        for bucket in state.elements.values() {
+            for e in bucket.iter() {
+                f(e);
+            }
+        }
+        true
     }
 
     /// Sorted element view for corpus support (C-26: tests use `sorted`).
