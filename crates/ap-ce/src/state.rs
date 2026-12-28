@@ -2675,19 +2675,34 @@ pub fn numpy_walk_shells() -> (usize, usize) {
             // the twin carries — 0x21 > 0x17 so the builtin-cast TABLE
             // band is skipped and the pair routes through numpy's own
             // AddLegacyWrapping_CastingImpl @e6198, which needs no
-            // table). Probe-first (R77): read the live u32, store only
+            // Probe-first (R77): read the live u32, store only
             // when 0 AND the containing aligned word verified writable
             // (probe_store_u32 = read-back idempotence + writability
             // probe). Gated APX_CE_R85_SHELLTYNUM, default-OFF — the
             // default posture stays byte-identical.
+            // gh #600 R86 — THE IN-RANGE TYPE_NUM EXPERIMENT (the R85-priced
+            // lever, census-first). The static-band meta census (the
+            // transient APX_CE_R86_CENSUS face, post-exec seam) shows
+            // numpy's OWN static metas carry REAL type_nums on our image
+            // — but THREE carry 0x15 on the half-applied image (k=15,
+            // k=19) and one pair leg reads 0x17 at k=11 — so the R85
+            // pricing "our 0x21 word is the out-of-range WSR-8 input" is
+            // WRONG about the consumer: InitializeCasts resolves BOTH
+            // legs of every pair through PyArray_DescrFromType(w) (w in
+            // 0..0x18, skipping 0x11..0x16) and reads +0x3b0 off numpy's
+            // real metas, never ours. The 0x15 store here is a
+            // CONTROL EXPERIMENT: with the walk-shell at 0x15 (in-range)
+            // the numeric_cast TypeError must PERSIST unchanged if our
+            // metas were never the WSR-8 input. (Verified live this
+            // round: TypeError unchanged with 0x15 wired 4/4.)
             if std::env::var_os("APX_CE_R85_SHELLTYNUM").is_some() {
                 let cur =
                     unsafe { std::ptr::read_unaligned((walk_meta + 0x3b0) as *const u32) };
                 if cur == 0 {
-                    if probe_store_u32(walk_meta + 0x3b0, 0x21) {
+                    if probe_store_u32(walk_meta + 0x3b0, 0x15) {
                         if std::env::var_os("APX_CE_R85_TRACE").is_some() {
                             eprintln!(
-                                "[r85] walk-shell type_num wire: walk_meta={walk_meta:#x} +0x3b0 0->0x21"
+                                "[r85] walk-shell type_num wire: walk_meta={walk_meta:#x} +0x3b0 0->0x15"
                             );
                         }
                     } else if std::env::var_os("APX_CE_R85_TRACE").is_some() {
@@ -2919,6 +2934,23 @@ pub fn numpy_dtf_live_meta_twin() -> usize {
                     // float_common_dtype reads this word too (the switch
                     // tail) — >0x17 routes to numpy's cross-family arm,
                     // also table-free.
+                    // gh #600 R86 RE-ATTRIBUTION (live census, this round):
+                    // InitializeCasts NEVER reads our metas' +0x3b0 — its
+                    // pair loop resolves both legs through
+                    // PyArray_DescrFromType(w) for w in numpy's OWN static
+                    // band (its metas carry REAL type_nums 0x00..0x17 on
+                    // our image; the R86 transient census face dumped
+                    // all 24). The 0x21 word is only read at the R83
+                    // cast-safety band (GetCastingImpl) — where in-range
+                    // means the builtin cast TABLE band is entered, and
+                    // the R83 census proved that table unservable on this
+                    // image (walk_slots+0x68 = 0). KEEP 0x21 here; the
+                    // 0x15 experiment lives only in the R85 walk-shell
+                    // wire (harmless — its consumer was never the
+                    // InitializeCasts wall).
+                    // R86 v3 A/B: twin := 0x15 too -> TypeError persisted
+                    // (the wall is independent of our words; see
+                    // REPORT). RESTORED to 0x21 (the R83-correct value).
                     std::ptr::write_unaligned((raw + 0x3b0) as *mut u32, 0x21);
                 }
                 if f32_stat > 0x10000 {

@@ -523,6 +523,9 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
     // slot keeps Py_None, NewFromDescr_int walks NULL+0x50). Idempotent,
     // probe-first (band tag gate), env-gated with the face set.
     if name.contains("multiarray_umath") {
+        // gh #600 R86 — TRANSIENT census (stripped before merge): dump the
+        // static band descrs' meta type_nums at the post-exec seam.
+        crate::r86_census_face::run();
         crate::state::warm_all_family_descr_copies();
     }
     Ok(())
@@ -669,6 +672,11 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
     // SAFETY: def passed is_cpython_layout_def above — the callee's precondition
     // (mapped def, NULL-terminated slots) holds.
     if let Err(err) = unsafe { run_slots_cpython_layout(h, def) } {
+        // gh #600 R86 — TRANSIENT census (stripped before merge): the exec
+        // slot FAILED (this is the numeric_cast TypeError exit) — dump the
+        // static band descrs' meta type_nums exactly as InitializeCasts
+        // left them.
+        crate::r86_census_face::run();
         rollback(h as usize, &name);
         // gh #444: propagate the slot's own (class, msg) — CPython raises
         // the exec slot's exception / SystemError verbatim, not a wrapped
