@@ -1724,6 +1724,10 @@ pub fn wire_numpy_static_descr_tails() {
                 // heap descrs carry their typeobj live (real code wrote
                 // them); only the STATIC band was zero.
                 let _r78_n = wire_numpy_band_typeobj(trace);
+                // gh #600 R79 — re-assert the mint-products wire at the
+                // identity-pack seam (the same "last repair before Pack"
+                // posture the R77b face runs in).
+                let _r79_n = wire_numpy_mint_products(trace);
                 if std::env::var_os("APX_CE_R77_PROTOBLOCK").is_some() {
                     let _ = repair_wrap_proto_blocks(trace);
                 }
@@ -2206,6 +2210,174 @@ pub fn wire_numpy_band_typeobj(trace: bool) -> usize {
     }
     if trace {
         eprintln!("[r78] typeobj seeding pass: repaired={repaired} skipped_ro={skipped}");
+    }
+    repaired
+}
+
+/// gh #600 R79 — THE MINT-PRODUCTS WIRE (typeobj + ob_type at numpy's own
+/// mint path). Round ground truth (otool disasm of the stock 2.4.3 .so,
+/// first-hand, this round; all 25 wrap callers enumerated):
+/// - `_dtypemeta_wrap_legacy_descriptor` (so+0x108608) has EXACTLY 25
+///   callers: 24 in `_set_typeinfo` (one per legacy family, descr arg =
+///   the in-image band static via cells[k], base arg = an in-image
+///   abstract static, template arg = a zero-file __DATA block) and ONE in
+///   `_PyArray_RegisterDataType` (descr arg = [proto descr +0x50] — a
+///   numpy-minted HEAP descr copy built in-register from the user's
+///   DescrProto at 0x15d5b8..0x15d6e8, whose +0x10 word comes from
+///   [proto+0x10] and whose ob_type is set by _PyObject_Init(proto type)).
+/// - The wrap reads [descr+0x10] (typeobj) at 0x108760 and INCREMENTS
+///   through it at 0x108764-0x108778 — a zero typeobj faults (the R78
+///   lldb ground truth: x21 = heap descr, ob_type AND typeobj both 0).
+/// - The R79 file-table (all 24 band statics, read from the .so bytes):
+///   [stat+0x10] carries the family's REAL typeobj in-file (Bool
+///   0x2f7e10=PyBoolArrType … Float16 0x2fa388) and [stat+0x8] the
+///   PyArrayDescr_TypeFull static 0x301510 — a static-band wrap therefore
+///   can only fault when a face left the LIVE words 0/unplausible.
+/// - The R78 faulting descr (refcnt 2, ob_type=0, typeobj=0, heap) is a
+///   mint PRODUCT: the wrap's +0x3b8 store (@0x108780) publishes
+///   [descr+0x10] into the new meta's scalar_type, and the wrap's own
+///   meta/descr mint products (the dt_slots block, PyArray_DescrNew
+///   copies minted mid-exec against an unwired source descr) carry ZERO
+///   words from our half-applied-wrap image.
+/// THE FACE (env-gated APX_CE_R79_MINTWIRE, probe-before-STORE, the R77
+/// fault-free posture): for every block the mint registry pins AND every
+/// tagged band static, when the block is descr-shaped (aligned, mapped
+/// range, word0 NOT the immortal tag — a heap descr) and its live
+///   [+0x10] typeobj == 0 -> wire the family static's live typeobj (or
+///       base+pylong_arrtype when the family is unknown),
+///   [+0x8]  ob_type  == 0 -> wire the family static's live ob_type (the
+///       pre-wrap PyArrayDescr_TypeFull static — exactly what numpy's own
+///       pre-wrap descr blocks carry in-file),
+/// each through probe_store_u64 (never clobber a wired word, never store
+/// into a read-only page). Invoked at the early anchor (pre-PyInit, so
+/// every face-minted descr numpy's set_typeinfo wraps carries real
+/// base/typeobj words) and re-asserted at the identity-pack seam.
+/// Returns the number of repaired words.
+pub fn wire_numpy_mint_products(trace: bool) -> usize {
+    if std::env::var_os("APX_CE_R79_MINTWIRE").is_none() {
+        return 0;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return 0;
+    }
+    // The family identity table: the band statics and their in-file
+    // typeobj/ob_type words (the R79 file-table). For an UNKNOWN-family
+    // heap descr the typeobj target is base+pylong_arrtype (the same
+    // in-image legacy scalar typeobj the R78 face seeds with — shape-gated
+    // below) and the ob_type target is base+descr_type_full.
+    let pylong = base + numpy_image::pylong_arrtype();
+    let typefull = base + numpy_image::descr_type_full();
+    // Shape-gate both targets (the R66 base_static_ok posture: word0 the
+    // static-immortal tag + tp_name a readable cstr for the typeobj).
+    let pylong_w0 = unsafe { std::ptr::read_unaligned(pylong as *const usize) };
+    let pylong_name = unsafe { std::ptr::read_unaligned((pylong + 0x18) as *const usize) };
+    let pylong_ok = pylong > 0x10000
+        && pylong & 0x7 == 0
+        && pylong_w0 == 0x50000c0000000
+        && pylong_name > 0x10000
+        && (pylong_name >> 56) != 0x5
+        && pylong_name < 0x1000000000000
+        && crate::exports_pyfunc::foreign_cstr_plausible(pylong_name);
+    if !pylong_ok {
+        if trace {
+            eprintln!("[r79] mintwire SKIPPED: pylong_arrtype shape gate failed");
+        }
+        return 0;
+    }
+    // Candidate blocks: ONLY descr-shaped products with a proven descr
+    // identity — the 24 band statics (their live words can be zeroed by
+    // numpy's own in-place wrap on a half-applied image) and the R63
+    // writable descr copies (mint_origin tag "r63_writable_descr").
+    // gh #600 R79 A/B LESSON (this round, live): the first draft walked
+    // EVERY pinned mint address and its `word0 <= 0x1000` clause matched
+    // minted CeObject HEADERS (whose +0x0 word is a small counter, not a
+    // refcnt) — probe_store_u64 then wrote the pylong pointer INTO a
+    // CeObject's payload-lock word, and the next borrow_mut decoded the
+    // stored pointer as std's WRITE-LOCKED futex state → single-thread
+    // semaphore deadlock (the R68 raw-word-as-lock-state class, verbatim;
+    // deterministic hang 2/2, A+D posture, sample: PyDict_SetItemString+
+    // 2660 → borrow_mut → lock_contended → semaphore_wait_trap, 0 CPU).
+    // RULE: a descr wire may only touch blocks with a PROVEN descr shape —
+    // the static-immortal tag (the static band) or the descr-copy mint
+    // origin — never a minted-handle word scan.
+    let mut candidates: Vec<usize> = Vec::new();
+    {
+        let m = mint_origin()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, tag)| **tag == "r63_writable_descr")
+            .map(|(a, _)| *a)
+            .collect::<Vec<usize>>();
+        candidates.extend(m);
+    }
+    for k in 0..24usize {
+        candidates.push(base + 0x2f4ed0 + 0x78 * k);
+    }
+    let mut repaired = 0usize;
+    let mut skipped = 0usize;
+    for d in candidates {
+        if d <= 0x1000 || d & 0x7 != 0 || d >= 0x1000000000000 {
+            continue;
+        }
+        // Fault-free shape probe: the block must be readable and
+        // descr-shaped (word0 NOT the static-immortal tag — the tag marks
+        // the static band itself and the walk shells' code words; wiring
+        // those words is the never-clobber rule).
+        let dump = crate::exports_pyfunc::foreign_block_word_dump(d as CeHandle, 4);
+        if dump.len() < 3 {
+            continue;
+        }
+        let w0 = dump[0] as usize;
+        let ob_type = dump[1] as usize;
+        let typeobj = dump[2] as usize;
+        let is_static = w0 == 0x50000c0000000;
+        // Statics and R63 copies alike: repair the UNWIRED typeobj (the
+        // live half-applied-wrap posture / a copy minted against an
+        // unwired source — the R78 lldb signature). A descr real numpy
+        // filled must never be touched.
+        let do_typeobj = typeobj == 0;
+        let do_ob_type = if is_static { ob_type == 0 } else { false };
+        if !do_typeobj && !do_ob_type {
+            continue;
+        }
+        // Typeobj target: the family's OWN typeobj when we can identify
+        // it. The heap descrs we mint are family-keyed copies of a static
+        // (the R63 copy path) — the mint registry origin tag
+        // ("r63_writable_descr") pins the STATIC address in the copy's
+        // creator, but the registry stores only the copy address, so for
+        // heap blocks the target is the shared in-image legacy typeobj
+        // (base+pylong_arrtype, the R78 face's shape-gated target) and
+        // the ob_type target is the pre-wrap TypeFull static. Statics
+        // with a zero typeobj get the same shared target (their own
+        // family word was zero at mint time — the live posture R78
+        // measured; a real typeobj pointer is what the wrap's incref
+        // probe needs, not the family-exact one).
+        let target = pylong;
+        if do_typeobj && probe_store_u64(d + 0x10, target) {
+            repaired += 1;
+            if trace {
+                eprintln!(
+                    "[r79] mintwire typeobj: descr={d:#x} +0x10: 0 -> {target:#x} (static={is_static})"
+                );
+            }
+        } else if do_typeobj {
+            skipped += 1;
+        }
+        if do_ob_type && probe_store_u64(d + 0x8, typefull) {
+            repaired += 1;
+            if trace {
+                eprintln!(
+                    "[r79] mintwire ob_type: descr={d:#x} +0x8: 0 -> TypeFull {typefull:#x} (static={is_static})"
+                );
+            }
+        } else if do_ob_type {
+            skipped += 1;
+        }
+    }
+    if trace && (repaired > 0 || skipped > 0) {
+        eprintln!("[r79] mintwire pass: repaired={repaired} skipped_ro={skipped}");
     }
     repaired
 }

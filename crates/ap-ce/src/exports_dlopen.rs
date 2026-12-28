@@ -666,6 +666,108 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
 /// re-keys with `register_module_under`).
 /// Returns Ok(()) with the module registered, or Err(class, msg).
 pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (String, String)> {
+    // gh #600 R79 — THE EARLY FAULT CATCHER (env APX_CE_R79_FAULTPC). The
+    // R29/R30 catcher installs at the identity-pack seam — AFTER exec — so
+    // a wrap-band SIGSEGV inside set_typeinfo dies with NO handler output
+    // (the FULL-posture RC=139 produced zero diagnostics this round). This
+    // arm installs the same-shaped handler at the LAST SEAM BEFORE PyInit,
+    // prints pc/far/x21-class registers, and restores SIG_DFL (the process
+    // still dies with its true signal). One run names the faulting descr.
+    if module_name.contains("multiarray_umath") && std::env::var_os("APX_CE_R79_FAULTPC").is_some()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static INSTALLED: AtomicBool = AtomicBool::new(false);
+        if !INSTALLED.swap(true, Ordering::SeqCst) {
+            unsafe extern "C" fn r79_fault_handler(
+                signum: i32,
+                _info: *mut libc::siginfo_t,
+                uctx: *mut libc::c_void,
+            ) {
+                // The R30-pinned mcontext64 offsets: far@0x0 esr@0x8
+                // x[0]@0x10+i*8 fp@0xF8 lr@0x100 sp@0x108 pc@0x110.
+                let mc = unsafe {
+                    std::ptr::read_unaligned((uctx as *const u8).add(0x30) as *const u64)
+                };
+                if mc > 0x1000 {
+                    let m = mc as *const u8;
+                    let g = |off: u64| unsafe {
+                        std::ptr::read_unaligned(m.add(off as usize) as *const u64)
+                    };
+                    let far = g(0x0);
+                    let esr = g(0x8);
+                    let x21 = g(0x10 + 21 * 8);
+                    let x8 = g(0x10 + 8 * 8);
+                    let x0 = g(0x10);
+                    let x1 = g(0x10 + 1 * 8);
+                    let pc = g(0x110);
+                    let lr = g(0x100);
+                    // Fault-free word dumps around x21 (the descr arg) and
+                    // x8: through the shim's apx_read_words (dlsym).
+                    unsafe extern "C" {
+                        fn apx_read_words_r79(
+                            addr: u64,
+                            out: *mut u64,
+                            got: *mut u64,
+                            ok: *mut i32,
+                        );
+                    }
+                    let sym = unsafe {
+                        libc::dlsym(
+                            libc::RTLD_DEFAULT,
+                            b"apx_read_words\0".as_ptr() as *const libc::c_char,
+                        )
+                    };
+                    let mut words = [0u64; 8];
+                    let mut ok: i32 = 0;
+                    let mut got: u64 = 0;
+                    if !sym.is_null() && x21 > 0x1000 {
+                        let rw: unsafe extern "C" fn(u64, *mut u64, *mut u64, *mut i32) =
+                            unsafe { std::mem::transmute(sym) };
+                        unsafe { rw(x21, words.as_mut_ptr(), &mut got, &mut ok) };
+                    }
+                    let head = format!(
+                        "[r79] FAULT: signum={signum} pc={pc:#x} far={far:#x} esr={esr:#x} x21={x21:#x} x8={x8:#x} x0={x0:#x} x1={x1:#x} lr={lr:#x}\n"
+                    );
+                    let dump = format!(
+                        "[r79] X21 words: ok={ok} got={got} {}{:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}\n",
+                        if ok == 1 { "" } else { "UNREADABLE " },
+                        words[0], words[1], words[2], words[3],
+                        words[4], words[5], words[6], words[7]
+                    );
+                    unsafe {
+                        libc::write(2, head.as_ptr() as *const libc::c_void, head.len());
+                        libc::write(2, dump.as_ptr() as *const libc::c_void, dump.len());
+                    }
+                }
+                // Restore SIG_DFL and re-raise so the process dies with its
+                // true signal (the R29 signal-exit discipline; the
+                // sa_sigaction = SIG_DFL + SA_SIGINFO posture ce_bridge
+                // uses — libc's sigaction on this host has no
+                // __sigaction_u union field).
+                unsafe {
+                    let mut sa: libc::sigaction = std::mem::zeroed();
+                    sa.sa_sigaction = libc::SIG_DFL;
+                    sigaction(signum, &sa, std::ptr::null_mut());
+                    libc::kill(libc::getpid(), signum);
+                }
+            }
+            unsafe extern "C" {
+                fn sigaction(
+                    signum: i32,
+                    act: *const libc::sigaction,
+                    oldact: *mut libc::sigaction,
+                ) -> i32;
+            }
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = r79_fault_handler as usize;
+                sa.sa_flags = libc::SA_SIGINFO;
+                for s in [libc::SIGSEGV, libc::SIGBUS] {
+                    sigaction(s, &sa, std::ptr::null_mut());
+                }
+            }
+        }
+    }
     let sym = pyinit_symbol(module_name);
     let Ok(cpath) = CString::new(path) else {
         return Err((
@@ -759,6 +861,9 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 // the static band carries 0 there — an unwired band faults
                 // the wrap before any later seam is reached.
                 let _r78_early = crate::state::wire_numpy_band_typeobj(trace);
+                // gh #600 R79 — the mint-products wire (typeobj + ob_type
+                // on every descr-shaped block we pinned, pre-PyInit).
+                crate::state::wire_numpy_mint_products(trace);
                 crate::state::wire_numpy_walk_band_tails();
                 crate::state::wire_numpy_static_descr_tails();
                 crate::state::anchor_numpy_common_cache_early(base, trace);
@@ -822,6 +927,11 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
         // probe-first (band tag gate), env-gated with the face set.
         if ret != 0 && module_name.contains("multiarray_umath") {
             crate::state::warm_all_family_descr_copies();
+            // gh #600 R79 — re-assert the mint-products wire post-exec:
+            // every descr the exec minted (the R63 copies warmed above,
+            // numpy's own mid-exec mint products) now carries real
+            // typeobj/ob_type words before any consumer walk runs.
+            crate::state::wire_numpy_mint_products(false);
         }
 
         if ret == 0 {
