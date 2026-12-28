@@ -365,6 +365,11 @@ pub unsafe extern "C" fn _PyObject_New(_type: PyObjPtr) -> PyObjPtr {
     if !_type.is_null() && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle) {
         // 0x60: PyArrayMethodObject_tag head window (numpy writes through
         // +0x58; a 0x100 zeroed window covers every early-field write).
+        // gh #600 R84 v11: FromSpec_int's WRAP product (the AddLegacyWrapping
+        // ArrayMethod) is built through THIS arm and numpy writes the real
+        // fn slots (@d7588 stp resolve_descriptors/get_strided_loop into
+        // +0x38, disasm first-hand) — the R83 v7 SEGV's unwired +0x38 is
+        // served by construction once the casting-dict seams answer.
         let total = 0x100usize;
         let layout = std::alloc::Layout::from_size_align(total, 8)
             .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());

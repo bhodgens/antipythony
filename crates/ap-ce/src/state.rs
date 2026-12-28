@@ -2923,6 +2923,15 @@ pub fn numpy_dtf_live_meta_twin() -> usize {
                 }
                 if f32_stat > 0x10000 {
                     std::ptr::write_unaligned((raw + 0x3a8) as *mut u64, f32_stat as u64);
+                    // gh #600 R84 v13 RULING — THE CANCAST BYTES RETRACTED:
+                    // the A/B v10-v12 proved the twin +0x1a := '|' / +0x38 := 0
+                    // words BREAK the ones()->empty() dtype conversion (the
+                    // descr kind/byteorder/f words the converter band reads;
+                    // v12 reached _sanity_check :821 and died at
+                    // "Cannot interpret '<foreign>' as a data type" inside
+                    // empty(shape, dtype=float32)). The twin keeps the R83
+                    // landed shape verbatim (flags@0x3c0=9, type_num@0x3b0=
+                    // 0x21, +0x3c8 walk_slots, +0x3a8 the f32 static).
                 }
             }
             // THE +0x3c8 SLOT-BLOCK CHOICE: prefer numpy's REAL f32 meta
@@ -3006,6 +3015,18 @@ pub fn numpy_dtf_live_meta_twin() -> usize {
                     }
                 }
             }
+            // gh #600 R84 v12 RULING — THE SHELL USER-CLASS WIRE RETRACTED:
+            // the A/B v9-v11 proved the shell +0x3b0 := 0x21 word BREAKS
+            // numpy's InitializeCasts numeric_cast build (the four
+            // GetStridedNumericCastFn calls index their jump tables with
+            // [x23+0x3b0] where x23 = DescrFromType(...)->ob_type = THE
+            // SHELL; 0x21 > 0x17 hits the fn's w3>0x17 NULL decline ->
+            // slot5/6/7/8 all NULL -> the "Must provide unaligned strided
+            // inner loop" TypeError DURING PyInit). The wire is also
+            // REDUNDANT: GetCastingImpl's @e6158/@e6160 band takes EITHER
+            // side >0x17, and the TWIN already carries 0x21 (the R83
+            // landed shape) — the (shell, twin) pair routes table-free
+            // through the twin's word alone. The shell type_num stays 0.
             // THE +0x3c8 SECOND WIRE (fallback shape): walk_slots+0x18 must be the DTypeMeta
             // tail of common_dtype on THIS image. Ground truth (live census
             // this round, ctypes): float32's real meta's dt_slots+0x18 =

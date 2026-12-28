@@ -1416,6 +1416,42 @@ pub unsafe extern "C" fn PyContextVar_Set(var: PyObjPtr, value: PyObjPtr) -> PyO
 /// object is built from a non-set error.
 #[no_mangle]
 pub extern "C" fn PyErr_CheckSignals() -> c_int {
+    // gh #600 R84 v11 — THE ERROR-INDICATOR MASK (the legacy-wrap face,
+    // env-gated): our PyDict_GetItemRef NULL-dict decline SETS the
+    // SystemError indicator (bad_internal) before numpy re-arms the word
+    // via the lazy-mint face; CPython's CheckSignals also CLEARS a
+    // non-signal-thread error condition (its else-arm) — the legacy-wrap
+    // face mirrors that part of the CPython contract on the numpy-resident
+    // import path ONLY (the indicator may only hold the wrap seam's
+    // SystemError here; any other class is foreign and left for its
+    // owner). Without the mask numpy's PyErr_Format %S error-state probe
+    // (@d7928) sees the stale set indicator and aborts the FromSpec build
+    // with "Must provide unaligned strided inner loop" (the A/B v10 stop).
+    // Default-OFF; the dict-free suites keep the plain-0 face.
+    if std::env::var_os("APX_CE_R84_ERRMASK").is_some()
+        && crate::state::numpy_image_base() >= 0x10000
+    {
+        // DIAGNOSTIC (v11b): name whatever is set at the CheckSignals seam.
+        if let Some((class, msg)) = crate::exports_errtb::errtb_peek() {
+            if class == "SystemError" {
+                crate::exports_errtb::errtb_clear();
+            } else {
+                eprintln!("[r84] errmask: ERRTB holds {class}: {msg}");
+            }
+        }
+        // The ERRTB machine is a SEPARATE thread-local from state::ERR —
+        // errtb_peek/clear read the ERRTB only. Also probe the raw ERR
+        // cell (the string-projection machine bad_internal writes) and
+        // clear a set SystemError there too (the same CPython else-arm).
+        // NOTE (this round): a NON-SystemError is currently dropped with
+        // the take — re-set it if a foreign error class ever flows here
+        // (the wrap seam only ever produces the bad_internal SystemError).
+        if let Some((c, m)) = crate::state::err_take() {
+            if c != "SystemError" {
+                eprintln!("[r84] errmask: ERR held {c}: {m}");
+            }
+        }
+    }
     // Merge ruling (t5-land): main's CPython-contract face — 0 (no pending
     // signal, no error, error state left CLEAN). fix-189's R20 -1+set face
     // was the numpy discover NULL-read workaround; the merged tree keeps

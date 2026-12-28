@@ -614,6 +614,25 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
         return -1;
     }
     *result = std::ptr::null_mut();
+    // gh #600 R84 — THE CASTING-DICT LAZY MINT (GetCastingImpl @e5f38 seam):
+    // the SHELL meta's dt_slots is our synthetic walk_slots whose +0x68 is
+    // 0 on the fresh image. CPython contract: a NULL mp is a caller
+    // contract violation; numpy itself never passes one — on a real image
+    // [slots+0x68] is the live casting-impl dict (PyDict_New'd during
+    // import). So on the numpy-resident path the NULL dict is a HALF-WIRED
+    // WORD, not a real program state — mint + wire + retry (the R12/R13
+    // __common-cache anchor + the R20 SetItem re-arm pattern; the R23
+    // non-numpy gate: a dict-free process keeps the -1 dialect the suites
+    // pin). The v7 SEGV was the UNWIRED impl block (+0x38) of a wrap
+    // product built through the -1-declined lookups; with both seams
+    // served the product carries the real fn slots (@d7588 writes
+    // resolve_descriptors/get_strided_loop into +0x38, disasm first-hand).
+    if mp.is_null() {
+        let h = wire_walk_slots_casting_dict();
+        if !h.is_null() {
+            return PyDict_GetItemRef(h as PyObjPtr, key, result);
+        }
+    }
     let Some(d) = dict_of(mp as CeHandle) else {
         bad_internal("Objects/dictobject.c:2468");
         return -1;
@@ -770,6 +789,17 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
     // 2722 dialect (the measured contract, unchanged for correct programs).
     let d = match dict_of(mp as CeHandle) {
         Some(d) => d,
+        // gh #600 R84 — THE CASTING-DICT REGISTRATION SEAM: GetCastingImpl
+        // (@e60bc) stores the fresh AddLegacyWrapping impl into the SHELL's
+        // casting dict ([walk_slots+0x68]) after producing it. With the
+        // R84 lazy-mint face the word carries a REAL minted dict, so this
+        // SetItem proceeds normally through rearm-None -> dict_of hit.
+        // The explicit walk_slots arm below only fires when the word is
+        // still unwired (0) — e.g. an AddLegacyWrapping call racing the
+        // first GetItemRef — and keeps the R19 ruling (a null-receiver
+        // silent drop is FORBIDDEN; numpy must see SUCCESS here) while
+        // never touching the non-numpy dialect (the R23 gate inside the
+        // helper).
         None => match rearm_numpy_common_cache(mp) {
             Some(rearmed) => {
                 // SAFETY: rearmed is a live minted dict block (or the
@@ -784,6 +814,17 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
                 }
             }
             None => {
+                // R84: the receiver IS the shell's walk_slots (mp == the
+                // walk_slots block address) with an unwired +0x68 — serve
+                // the registration against the freshly minted casting dict.
+                if !mp.is_null() {
+                    let h = wire_walk_slots_casting_dict();
+                    if !h.is_null() && mp as usize == h as usize {
+                        if let Some(dd) = dict_of(h) {
+                            return pydict_setitem_served(dd, key, item);
+                        }
+                    }
+                }
                 bad_internal("Objects/dictobject.c:2722");
                 return -1;
             }
@@ -822,6 +863,91 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
             -1
         }
     }
+}
+
+/// gh #600 R84 — the PyDict_SetItem tail factored out so the walk_slots
+/// casting-dict arm can serve a registration against a freshly minted
+/// dict when the CALLER's receiver word was still unwired. Same body as
+/// PyDict_SetItem's post-`d` tail (R23 foreign-value registration + the
+/// ma_used lockstep keyed on the DICT BLOCK (not the caller's mp — here
+/// the block is the minted casting dict itself)).
+unsafe fn pydict_setitem_served(
+    d: std::sync::Arc<ap_obj::dict::PyDict>,
+    key: PyObjPtr,
+    item: PyObjPtr,
+) -> c_int {
+    let Some(kv) = v_of(key as CeHandle) else {
+        return -1;
+    };
+    let vv = v_of(item as CeHandle).unwrap_or(Value::None);
+    if dict_key_hash(&kv).is_err() {
+        return -1;
+    }
+    if unsafe { apx_foreign_cpython_object(item) } == 1 {
+        let d_addr = std::sync::Arc::as_ptr(&d) as usize;
+        foreign_dict_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(foreign_dict_key(d_addr, &kv), item as usize);
+    }
+    match d.set(kv, vv) {
+        Ok(()) => 0,
+        Err(e) => {
+            err_set(e.class, e.message);
+            -1
+        }
+    }
+}
+
+/// gh #600 R84 — THE CASTING-DICT LAZY MINT HELPER (the GetCastingImpl
+/// @e5f38/@e60bc seams): when numpy's legacy wrap path looks up or stores
+/// a casting impl through [walk_slots+0x68] and the word is still 0, mint
+/// ONE CPython-layout empty dict block, wire it into walk_slots+0x68, and
+/// answer the block handle. The R83 v7 A/B proved the UNWIRED variant of
+/// this word SEGVs only when the AddLegacyWrapping product was built
+/// through -1-declined lookups (its ArrayMethod +0x38 fn slots unwired);
+/// with the seams served (this face + the GetItemRef face) the product is
+/// built by numpy's own FromSpec code which writes the real fn slots
+/// (@d7588, disasm first-hand). Gated APX_CE_R84_CASTDICT (default-OFF);
+/// the R23 non-numpy gate (no image base => None) keeps the dict-free
+/// suites' CPython dialect untouched. Returns 0 when not served.
+pub fn wire_walk_slots_casting_dict() -> CeHandle {
+    if std::env::var_os("APX_CE_R84_CASTDICT").is_none() {
+        return std::ptr::null_mut();
+    }
+    if crate::state::numpy_image_base() < 0x10000 {
+        return std::ptr::null_mut();
+    }
+    let (walk_meta, walk_slots) = crate::state::numpy_walk_shells();
+    let _ = walk_meta;
+    if walk_slots <= 0x10000 {
+        return std::ptr::null_mut();
+    }
+    // Already wired: answer the live word (idempotent; the caller's
+    // receiver may equal this block — the SetItem arm compares it).
+    let cur = unsafe { std::ptr::read_unaligned((walk_slots + 0x68) as *const usize) };
+    if cur > 0x10000 && crate::exports_pyfunc::is_pydict_block(cur as CeHandle) {
+        return cur as CeHandle;
+    }
+    let d = crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new());
+    if (d as usize) <= 0x10000 {
+        return std::ptr::null_mut();
+    }
+    // R77 probe-before-STORE: only wire when the word still reads 0 (the
+    // unwired fresh shell); never clobber a word numpy already stored to.
+    if cur != 0 {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::write_unaligned((walk_slots + 0x68) as *mut u64, d as usize as u64);
+    }
+    if std::env::var_os("APX_CE_R84_TRACE").is_some() {
+        eprintln!(
+            "[r84] walk_slots+0x68 casting dict minted: walk_slots={walk_slots:#x} dict={:#x}",
+            d as usize
+        );
+    }
+    d
 }
 
 /// PyDict_DelItem: missing key => KeyError carrying the key's repr (the
