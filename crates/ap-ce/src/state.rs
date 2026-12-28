@@ -4320,7 +4320,7 @@ pub(crate) fn probe_store_u64(addr: usize, want: usize) -> bool {
 /// gh #600 R77 — THE U32 VARIANT (the type_num@0x3b0 store; the probe
 /// covers the 8-byte-aligned container word: probe at the containing
 /// aligned address, store through the u32 pointer only when writable).
-fn probe_store_u32(addr: usize, want: u32) -> bool {
+pub(crate) fn probe_store_u32(addr: usize, want: u32) -> bool {
     if addr <= 0x1000 {
         return false;
     }

@@ -472,6 +472,12 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), (Strin
                         // time a SECOND exec slot runs; on the first slot
                         // the census shows the shared shell — the face
                         // self-gates on pointer-class words and is inert).
+                        // gh #600 R90 A/B VERDICT: the cfloat repair is NOT
+                        // at this seam — the pre-exec repair replaced
+                        // numpy's PRE-WRAP word (an A/B-proven HARMFUL
+                        // store: the failure moved earlier). The repair
+                        // runs at the EXEC-FAIL seam only (numpy writes
+                        // the odd pointer DURING the exec slot).
                         let seeded_pre = crate::state::wire_meta_tnum_seeds();
                         if std::env::var_os("APX_CE_R89_TRACE").is_some() {
                             eprintln!("[r89] pre-exec tnum seed: {seeded_pre} metas");
@@ -741,6 +747,17 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
             let wired = crate::state::wire_meta_casting_dicts();
             if std::env::var_os("APX_CE_R88_TRACE").is_some() {
                 eprintln!("[r88] exec-fail casting-dict wire: {wired} metas");
+            }
+        }
+        // gh #600 R90 — THE CFLOAT-WRAP REPAIR at the EXEC-FAIL seam: kept
+        // as a diagnostic fallback (the live A/B: the wall persists — the
+        // second exec's wrap re-writes the odd pointer before its own
+        // InitializeCasts). The live repair moved to the mid-exec
+        // PyType_IsSubtype seam (below, R88's own hook pattern).
+        {
+            let r90 = crate::r90_cfloat_face::repair_cfloat_wrap();
+            if std::env::var_os("APX_CE_R90_TRACE").is_some() {
+                eprintln!("[r90] exec-fail cfloat repair: {r90} pointers");
             }
         }
         rollback(h as usize, &name);

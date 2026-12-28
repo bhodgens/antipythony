@@ -812,6 +812,19 @@ pub unsafe extern "C" fn PyObject_IsSubclass(derived: PyObjPtr, cls: PyObjPtr) -
 /// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    // gh #600 R90 — THE MID-EXEC CFLOAT REPAIR SEAM: numpy's wrap writes
+    // the odd/broken meta pointer into [cfloat_stat+0x8] and the
+    // DescrFromType cell w=14 DURING the exec slot, then InitializeCasts
+    // (in the SAME slot) reads it as the GSCF leg -> NULL -> the
+    // numeric_cast wall. The exec-fail repair is too late (the A/B); the
+    // pre-exec repair is harmful (replaces the pre-wrap word). THIS seam
+    // runs inside every FromSpec_int (the identity check) — after the
+    // wrap band, before/inside InitializeCasts: repair the broken word
+    // the moment it is live (the face self-gates on the plausibility
+    // test — a no-op when the wrap is intact or already repaired).
+    if std::env::var_os("APX_CE_R90_CFLOAT").is_some() {
+        crate::r90_cfloat_face::repair_cfloat_wrap();
+    }
     // gh #600 R88 — the MID-EXEC TYPE_NUM SEAM: FromSpec_int's identity
     // check (@0xd73f8 PyType_IsSubtype) runs INSIDE every
     // PyArrayMethod_FromSpec_int — i.e. INSIDE InitializeCasts' per-pair

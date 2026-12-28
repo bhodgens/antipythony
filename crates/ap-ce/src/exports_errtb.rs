@@ -320,6 +320,18 @@ pub unsafe extern "C" fn apx_PyErr_Format_s(exc: PyObjPtr, msg: *const c_char) -
     } else {
         std::ffi::CStr::from_ptr(msg).to_string_lossy().into_owned()
     };
+    // gh #600 R90 — the RAISE-MOMENT census (TRANSIENT, strip at merge):
+    // FromSpec_int's unaligned-strided raise @0xd7908 renders through this
+    // export. The numpy-side caller writes the FromSpec_int STACK spec
+    // address into the process global below (a one-instruction store at
+    // the raise seam is not available in-image; instead the census hook
+    // in the shim's %s converter... actually the stack address is NOT
+    // recoverable from this export — dump only the message + the static
+    // band state at the exact raise moment).
+    if m.contains("Must provide unaligned strided inner loop") {
+        crate::r90_census_face::run();
+        crate::r90_census_face::run_stack(0, &m);
+    }
     let class = exception_class_of_token(exc);
     errtb_set(&class, m);
     std::ptr::null_mut()
