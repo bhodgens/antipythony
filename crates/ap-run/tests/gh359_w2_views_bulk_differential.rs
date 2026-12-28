@@ -316,14 +316,15 @@ print("comp weird len:", len(dc))
 e = dict([(w1, 1), (w2, 2)])
 print("ctor weird len:", len(e))
 "#,
-        // DOCUMENTED PRE-EXISTING DIVERGENCE (probed on the unmodified
-        // baseline binary @ 8a7ba4d1, identical bytes there — NOT
-        // introduced by FB2): user-defined __eq__ is not consulted by
-        // values_eq for two distinct instances, so all-equal Weird keys
-        // stay separate (ours len 2) where CPython collapses to len 1.
-        // The FB2 kill-switch A/B + per-tier pins below lock OUR bytes so
-        // the bulk face cannot shift this (or any) shape.
-        "weird: True 2\ncomp weird len: 2\nctor weird len: 2\n",
+        // gh #638: user __eq__ now dispatches on every dict face (lookup,
+        // comprehension fill, ctor fill, literal build via the Obj-key
+        // bulk-face fallback) - all-equal Weird keys collapse to len 1,
+        // byte-identical to CPython. The old documented divergence is
+        // CLOSED (the pin was ours-len-2; see gh #638).
+        "weird: True 1
+comp weird len: 1
+ctor weird len: 1
+",
         0,
     ),
 ];
@@ -332,7 +333,7 @@ print("ctor weird len:", len(e))
 /// (pinned to OUR recorded bytes; excluded from the live-reference
 /// compare, same discipline as d4's unhashable_key mode in
 /// dict_build_region_differential).
-const DIVERGENT: &[&str] = &["bulk_abstain_shapes"];
+const DIVERGENT: &[&str] = &[];
 
 const TIERS: &[&str] = &["tree", "adaptive", "bytecode"];
 
