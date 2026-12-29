@@ -9670,6 +9670,45 @@ pub fn instantiate(
         && !args.is_empty()
         && matches!(cls, Value::Obj(vo) if ap_ce::state::is_foreign_type_class_value(vo));
     if is_foreign_class_token {
+        // gh #600 R106 — THE SCALAR-CTOR VALUE FACE (the :822 right
+        // operand). CPython's scalar-type call (`float32(2.0)` in
+        // _sanity_check) answers a numpy SCALAR whose numeric ops work;
+        // our Value model has no numpy-scalar kind, and the generic face
+        // below answers a UserInstance whose '-' display names 'object'.
+        // Mirror the C-side token face (ce_bridge scalar_type_ctor_value's
+        // "the scalar-construction arm answers the raw value"): when the
+        // token is a REGISTERED scalar family and the call carries exactly
+        // one numeric arg, answer that arg's numeric Value (Bool->Int, the
+        // same identity-economy the C bridge token face uses). Gated
+        // APX_CE_R106_SCALARRESULT (the same A/B arm as the crossing).
+        if std::env::var_os("APX_CE_R106_SCALARRESULT").is_some()
+            && args.len() == 1
+            && matches!(cls, Value::Obj(vo) if {
+                let n = vo.name.as_str();
+                crate::classes::scalar_family_spelling(&format!("numpy.{n}"))
+                    && ap_ce::state::is_scalar_family_token(n)
+            })
+        {
+            let numeric = match args.first() {
+                Some(v @ (Value::Int(_) | Value::Float(_))) => Some(v.clone()),
+                Some(Value::Bool(b)) => Some(Value::Int(ap_obj::int::Int::from_i64(if *b {
+                    1
+                } else {
+                    0
+                }))),
+                _ => None,
+            };
+            if let Some(v) = numeric {
+                if std::env::var_os("APX_CE_R106_TRACE").is_some() {
+                    let nm = match cls {
+                        Value::Obj(vo) => vo.name.clone(),
+                        _ => String::new(),
+                    };
+                    eprintln!("[r106] SCALAR-CTOR name={nm} -> numeric value");
+                }
+                return Ok(v);
+            }
+        }
         let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
         *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
             Some(std::sync::Arc::downgrade(t));

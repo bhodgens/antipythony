@@ -6105,6 +6105,208 @@ fn last_dtypemeta_block_cell() -> &'static std::sync::Mutex<Option<usize>> {
     T.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+// gh #600 R106 — THE SCALAR-RESULT CROSSING (the PyArray_Scalar raw-path
+// allocation). GROUND TRUTH (this round's census + the stock 700142ac
+// disasm): PyArray_Return (0x1504c0) for a 0-d float32 result calls
+// PyArray_Scalar (0x15012c), which for the numeric band allocates the
+// scalar block through `bl 0x2871fc` @0x150340 — a PLAIN malloc-family
+// alloc seam (imported, not our tp_new/GC_New faces), then copies the
+// REAL payload bytes (scalar_value @0x14f50c -> memcpy 0x288444 into
+// ret+0x10, elsize bytes). The block therefore arrives at value_of_pub
+// with a ZEROED head (no ob_refcnt/ob_type — the head words numpy's own
+// setType arm never reached on our image: the wrap/dtypemeta band wrote
+// only the static's words) and an UNREGISTERED address -> the R81
+// UNMINTED-PAYLOAD-GUARD correctly answers the synthetic str and
+// _sanity_check's `-` raises 'str' - 'object'.
+// THE FACE (APX_CE_R106_SCALARRESULT, default-OFF): at the tpmethod-call
+// return seam (ce_bridge::call_foreign_tpmethod), a returned handle that
+// (a) is NOT minted, (b) probes readable, (c) carries the zeroed-head
+// shape, is REGISTERED (note_minted_tag "r106_scalar_result") with the
+// scalar family taken from NUMPY'S OWN receiver descr ([self+0x38] =
+// PyArray_DESCR, type_num u32 @+0x1c, elsize u8 @+0x1a — the exact words
+// PyArray_Scalar itself reads: `ldr w26,[x1,#0x1c]` @0x150150). The
+// payload decode in to_value answers the REAL data numpy's scalar_value
+// already copied into +0x10 (no synthesis — the block's own bytes).
+// The registry: block address -> (type_num, elsize).
+
+/// The R106 scalar-result registry (block addr -> (type_num, elsize)).
+pub fn r106_scalar_results(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, (u32, u8, [u8; 16])>> {
+    static T: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, (u32, u8, [u8; 16])>>> =
+        OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The R106 seam registration (call at the tpmethod-call return seam,
+/// BEFORE the value conversion). Shape-gated, fault-free:
+/// - ret must be non-null, unminted, probe-readable;
+/// - the head words +0x0/+0x8 must read zero (the raw-alloc posture);
+/// - the receiver descr word [self+0x38] must be plausible and its
+///   type_num @+0x1c in the numeric band.
+/// Registers note_minted_tag(ret, "r106_scalar_result"). No writes into
+/// the foreign block (read-only classification; the payload stays
+/// numpy's own).
+pub fn r106_scalar_result_register(self_ptr: usize, ret: usize, type_num_hint: u32) {
+    if std::env::var_os("APX_CE_R106_SCALARRESULT").is_none() {
+        return;
+    }
+    if ret < 0x1000 || ret & 0x7 != 0 || is_minted(ret as CeHandle) {
+        return;
+    }
+    // Fault-free readability probe: the vm_read-backed word dump face
+    // (foreign_block_word_dump — a null resolution or an ok!=1 window
+    // answers the empty vec). One 2-word read covers the head.
+    if crate::exports_pyfunc::foreign_block_word_dump(ret as CeHandle, 2).len() < 2 {
+        return;
+    }
+    let w0 = unsafe { std::ptr::read_unaligned(ret as *const usize) };
+    let w8 = unsafe { std::ptr::read_unaligned((ret + 0x8) as *const usize) };
+    if w0 != 0 || w8 != 0 {
+        return;
+    }
+    // The receiver descr (numpy's own PyArray_DESCR word). Mapped-ness of
+    // the self block: the vm_read-backed dump face (fault-free).
+    if self_ptr < 0x1000
+        || crate::exports_pyfunc::foreign_block_word_dump(self_ptr as CeHandle, 8).len() < 8
+    {
+        return;
+    }
+    // The descr identity = NUMPY'S OWN receiver descr word (read live at
+    // the call boundary — the same read PyArray_Scalar itself makes on
+    // arg1; the R100 census proved the word live on this image).
+    let descr = unsafe { std::ptr::read_unaligned((self_ptr + 0x38) as *const usize) };
+    if descr < 0x1000
+        || descr & 0x7 != 0
+        || crate::exports_pyfunc::foreign_block_word_dump(descr as CeHandle, 4).len() < 4
+    {
+        return;
+    }
+    // Descr field layout (numpy 2.4 PyArray_Descr, the R105 census words
+    // + the PyArray_Scalar disasm): kind/type/byteorder/flags @+0x18..,
+    // type_num i32 @+0x1c (`ldr w26,[x1,#0x1c]` @0x150150), flags u64
+    // @+0x20, elsize i64 @+0x28 (`ldr x25,[x22,#0x28]` @0x150168).
+    let w1a = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const usize) };
+    let type_num = (w1a >> 32) as u32; // i32 @+0x1c
+    let elsize_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const usize) } as u64;
+    if elsize_q == 0 || elsize_q > 64 || type_num > 0x14 {
+        return;
+    }
+    let elsize = elsize_q as u8;
+    // FAMILY CROSS-CHECK (the honest-classification gate): the block's
+    // own family (numpy's descr the C fn actually used) must match the
+    // hint the bridge read off the receiver descr — the dot result descr
+    // IS the receiver descr for the 1-D dot. A mismatch declines (never
+    // misclassifies). The float64 result family (12) legitimately reads
+    // off a float32 receiver (upcast) — accept the pair.
+    if type_num != type_num_hint && !(type_num == 12 && type_num_hint == 11) {
+        if std::env::var_os("APX_CE_R106_TRACE").is_some() {
+            eprintln!(
+                "[r106] SCALAR-RESULT DECLINE ret={ret:#x} descr={descr:#x} type_num={type_num} hint={type_num_hint}"
+            );
+        }
+        return;
+    }
+    // THE PAYLOAD-SAVE: at register time numpy's scalar_value bytes are
+    // LIVE in +0x10.. (the block is between PyArray_Scalar's fill and
+    // PyArray_Return's DECREF of the array). Copy the REAL payload out —
+    // the block memory dies with the result array and everything after.
+    let mut saved = [0u8; 16];
+    let n = elsize.min(16) as usize;
+    for (i, b) in saved.iter_mut().take(n).enumerate() {
+        // SAFETY: inside the probed-readable payload window (elsize bytes
+        // past +0x10); byte-granular read_unaligned.
+        *b = unsafe { std::ptr::read_unaligned((ret + 0x10 + i) as *const u8) };
+    }
+    note_minted_tag(ret, "r106_scalar_result");
+    r106_scalar_results()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ret, (type_num, elsize, saved));
+    if std::env::var_os("APX_CE_R106_TRACE").is_some() {
+        let mut sv = [0u8; 4];
+        sv.copy_from_slice(&saved[..4]);
+        eprintln!(
+            "[r106] SCALAR-RESULT REGISTER ret={ret:#x} descr={descr:#x} type_num={type_num} elsize={elsize} saved={:08x} (f32={})",
+            u32::from_le_bytes(sv),
+            f32::from_le_bytes(sv)
+        );
+    }
+}
+
+/// The R106 payload decode: the REAL bytes numpy's scalar_value copied to
+/// block+0x10, read as the C type its own type_num names. None = decline
+/// (the caller keeps its existing posture; never a guessed answer).
+pub fn r106_scalar_payload_value(ret: usize) -> Option<ap_obj::value::Value> {
+    let (type_num, elsize, buf) = *r106_scalar_results()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&ret)?;
+    // The bytes come from the REGISTER-TIME save (the block memory is
+    // gone by conversion time — the payload-dead census named the loss).
+    let v = match (type_num, elsize) {
+        // bool
+        (0, 1) => ap_obj::value::Value::Bool(buf[0] != 0),
+        // int8..int64 / uint8..uint64 (type_num 1..8, little-endian two's
+        // complement; answer the runtime Int — the exact numeric value).
+        (1..=8, 1) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(buf[0] as i8 as i64)),
+        (1..=8, 2) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i16::from_le_bytes([
+            buf[0], buf[1],
+        ]) as i64)),
+        (1..=8, 4) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i32::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3],
+        ]) as i64)),
+        (1..=8, 8) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]))),
+        // float16: numpy's own half bits — decode via f32 widening (the
+        // exact value the scalar carries).
+        (10 | 11, 2) => {
+            let h = u16::from_le_bytes([buf[0], buf[1]]);
+            let f = half_bits_to_f32(h);
+            ap_obj::value::Value::Float(f as f64)
+        }
+        (11, 4) => {
+            let f = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            ap_obj::value::Value::Float(f as f64)
+        }
+        (12 | 13, 8) => {
+            let f = f64::from_le_bytes([
+                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+            ]);
+            ap_obj::value::Value::Float(f)
+        }
+        _ => return None,
+    };
+    Some(v)
+}
+
+/// IEEE-754 binary16 -> f32 (the exact widening; no approximation).
+fn half_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let man = (h & 0x3ff) as u32;
+    let bits = match exp {
+        0 => {
+            if man == 0 {
+                sign
+            } else {
+                // Subnormal half: normalize.
+                let mut m = man;
+                let mut e: i32 = -1;
+                while m & 0x400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3ff;
+                sign | ((113 + e as u32) << 23) | (m << 13)
+            }
+        }
+        0x1f => sign | 0x7f80_0000 | (man << 13), // inf/nan
+        e => sign | (((e as u32) + 112) << 23) | (man << 13),
+    };
+    f32::from_bits(bits)
+}
+
 pub fn dtypemeta_class_blocks(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
     static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =

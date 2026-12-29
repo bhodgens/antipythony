@@ -46,6 +46,24 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             }
         );
     }
+    // gh #600 R106 — THE SCALAR-RESULT CROSSING (the registered face).
+    // The PyArray_Scalar raw-path block (registered at the tpmethod-call
+    // return seam, origin "r106_scalar_result", family = numpy's own
+    // receiver descr words): answer the REAL payload numpy's scalar_value
+    // copied into block+0x10 — the exact numeric value CPython's
+    // PyArray_Return hands back. MUST run before the unminted-synthesis
+    // arms (the block head is zeroed; the R81 guard would answer the
+    // synthetic str).
+    if crate::state::mint_origin_of(h as usize) == Some("r106_scalar_result") {
+        if let Some(v) = crate::state::r106_scalar_payload_value(h as usize) {
+            if std::env::var_os("APX_CE_R106_TRACE").is_some() {
+                eprintln!("[r106] SCALAR-RESULT h={:#x} -> value", h as usize);
+            }
+            return Some(v);
+        }
+        // A registered block whose payload declined the decode: keep the
+        // guard's synthetic (never a guessed answer).
+    }
     if !is_plausible_handle(h) {
         return None;
     }

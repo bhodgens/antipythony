@@ -2784,6 +2784,31 @@ fn args_to_handle(args: &[Value]) -> CeHandle {
 /// method table: METH_VARARGS (+KEYWORDS) and METH_NOARGS / METH_O.
 /// SAFETY: the caller verified the row is a registered FOREIGN image fn
 /// (never blr'd with a synthetic self); self is the ndarray instance block.
+/// The R106 scalar-result family hint: the type_num of the RECEIVER's
+/// descr ([self+0x38] descr word, type_num u32 @+0x1c — the same live read
+/// the R100 census proved on this image). u32::MAX = unknown (the
+/// registration then declines — never guesses).
+fn r106_family_hint(self_ptr: usize) -> u32 {
+    if self_ptr < 0x1000 {
+        return u32::MAX;
+    }
+    let descr = unsafe { std::ptr::read_unaligned((self_ptr + 0x38) as *const usize) };
+    if descr < 0x1000
+        || descr & 0x7 != 0
+        || ap_ce::exports_pyfunc::foreign_block_word_dump(descr as ap_ce::state::CeHandle, 4).len()
+            < 4
+    {
+        return u32::MAX;
+    }
+    let w1a = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const usize) };
+    let tnum = (w1a >> 32) as u32;
+    if tnum <= 0x14 {
+        tnum
+    } else {
+        u32::MAX
+    }
+}
+
 pub(crate) fn call_foreign_tpmethod(
     f: ap_ce::ffi_types::PyCFunctionRaw,
     flags: i32,
@@ -2888,6 +2913,13 @@ pub(crate) fn call_foreign_tpmethod(
             let args_h = args_to_handle(args);
             let func: ap_ce::ffi_types::PyCFunctionRaw = f;
             let r = func(self_ptr, args_h as PyObjPtr);
+            // gh #600 R106 — the scalar-result seam registration (gated,
+            // no-op unless APX_CE_R106_SCALARRESULT).
+            ap_ce::state::r106_scalar_result_register(
+                self_ptr as usize,
+                r as usize,
+                r106_family_hint(self_ptr as usize),
+            );
             return Some(value_of_pub(r));
         }
         if flags & 0x4 != 0 {
@@ -2895,6 +2927,12 @@ pub(crate) fn call_foreign_tpmethod(
             // for a plain noargs def; ndarray's noargs rows ignore it).
             let func: ap_ce::ffi_types::PyCFunctionRaw = f;
             let r = func(self_ptr, std::ptr::null_mut());
+            // gh #600 R106 — the scalar-result seam registration (gated).
+            ap_ce::state::r106_scalar_result_register(
+                self_ptr as usize,
+                r as usize,
+                r106_family_hint(self_ptr as usize),
+            );
             return Some(value_of_pub(r));
         }
         if flags & 0x8 != 0 {
@@ -2903,6 +2941,12 @@ pub(crate) fn call_foreign_tpmethod(
             let arg_h = from_value(&arg_v);
             let func: ap_ce::ffi_types::PyCFunctionRaw = f;
             let r = func(self_ptr, arg_h as PyObjPtr);
+            // gh #600 R106 — the scalar-result seam registration (gated).
+            ap_ce::state::r106_scalar_result_register(
+                self_ptr as usize,
+                r as usize,
+                r106_family_hint(self_ptr as usize),
+            );
             return Some(value_of_pub(r));
         }
         if flags & 0x80 != 0 {
@@ -2917,6 +2961,12 @@ pub(crate) fn call_foreign_tpmethod(
                 vec.as_ptr() as *const PyObjPtr,
                 vec.len() as isize,
                 std::ptr::null_mut(),
+            );
+            // gh #600 R106 — the scalar-result seam registration (gated).
+            ap_ce::state::r106_scalar_result_register(
+                self_ptr as usize,
+                r as usize,
+                r106_family_hint(self_ptr as usize),
             );
             return Some(value_of_pub(r));
         }
