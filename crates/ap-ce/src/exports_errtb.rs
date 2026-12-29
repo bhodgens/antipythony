@@ -1729,6 +1729,17 @@ pub unsafe extern "C" fn apx_errtb_foreign_text(h: usize) -> *const c_char {
     if h < 0x1000 || !crate::exports_pyfunc::apx_foreign_type_probe(h as crate::state::CeHandle) {
         return b"<foreign>\0".as_ptr() as *const c_char;
     }
+    // gh #600 R102 — THE DESCR-IDENTITY REPR FACE (APX_CE_R102_DESCRREPR,
+    // default-OFF): a descr-shaped block renders the oracle-exact
+    // dtype('...') text from numpy's own identity fields (+0x18 kind byte,
+    // +0x1c type_num, +0x28 elsize) — the same mapping CPython's
+    // PyArrayDescr_Type.tp_repr chain performs through numpy._core._dtype.
+    if let Some(text) = crate::r102_descr_faces::descr_repr_text(h) {
+        let mut b = text.into_bytes();
+        b.push(0);
+        let leaked = b.leak();
+        return leaked.as_ptr() as *const c_char;
+    }
     match crate::exports_pyfunc::foreign_type_name(h as crate::state::CeHandle) {
         Some(n) => {
             let mut b = n.into_bytes();

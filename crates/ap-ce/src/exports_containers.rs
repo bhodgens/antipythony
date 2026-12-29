@@ -923,6 +923,19 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
                         key as usize,
                         std::env::var_os("APX_CE_R99_TRACE").is_some(),
                     );
+                    // gh #600 R102 — THE FLOAT-ROW RUNTIME-MIRROR FACE
+                    // (APX_CE_R102_FLOATROW, default-OFF): the R99 repair
+                    // seeds the OBJECT-family method; when the wrap product
+                    // serves a NUMERIC family the census-proven right
+                    // family row is numpy's own runtime InitializeCasts
+                    // product on the band static (float32: +0x38 =
+                    // legacy_same_dtype_resolve_descriptors @0xe8e90,
+                    // +0x40 = get_byteswap_loop @0xe9194). Mirror that row
+                    // over the wrong-family word (probe-before-STORE).
+                    crate::r102_descr_faces::mirror_family_cast(
+                        key as usize,
+                        std::env::var_os("APX_CE_R99_TRACE").is_some(),
+                    );
                     if std::env::var_os("APX_CE_R98_TRACE").is_some() {
                         static RSEEN: std::sync::atomic::AtomicUsize =
                             std::sync::atomic::AtomicUsize::new(0);

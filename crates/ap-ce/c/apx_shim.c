@@ -216,6 +216,29 @@ PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
         fprintf(stderr, "[r101fmt3] p1=%p p2=%p p3=%p p3bytes=%.16s\n", p1, p2, (const void*)p3, p3 ? p3 : "(null)");
         va_start(ap, fmt);
     }
+    if (getenv("APX_CE_R101_FMTDIAG") && strstr(fmt, "Cannot interpret") == fmt) {
+        /* R102 CENSUS (read-only): the %R arg's first words + the image base
+           so the decline names its block shape and the ob_type resolves to
+           an in-image static (descr-copy vs scalar-type meta vs mint). */
+        extern unsigned long long apx_np_image_base(void);
+        void *p1 = va_arg(ap, void*);
+        unsigned long long b0 = p1 ? *(unsigned long long *)p1 : 0ULL;
+        unsigned long long b1 = p1 ? *((unsigned long long *)p1 + 1) : 0ULL;
+        unsigned long long b3 = p1 ? *((unsigned long long *)p1 + 3) : 0ULL;
+        unsigned long long base = apx_np_image_base();
+        /* the ob_type block's own words (name the TYPE the arg carries) */
+        unsigned long long ot0 = b1 > 0x1000 ? *(unsigned long long *)b1 : 0ULL;
+        unsigned long long ot1 = b1 > 0x1000 ? *((unsigned long long *)b1 + 1) : 0ULL;
+        unsigned long long ot3 = b1 > 0x1000 ? *((unsigned long long *)b1 + 3) : 0ULL;
+        fprintf(stderr,
+                "[r102fmt] Cannot-interpret arg=%p words=[%llx %llx .. %llx] base=%llx "
+                "ob_off=%llx w3_off=%llx ob=[%llx %llx .. %llx]\n",
+                p1, b0, b1, b3, base,
+                (base && b1 > base) ? (unsigned long long)(b1 - base) : 0ULL,
+                (base && b3 > base) ? (unsigned long long)(b3 - base) : 0ULL,
+                ot0, ot1, ot3);
+        va_start(ap, fmt);
+    }
     size_t n = apx_fmt_walk(sbuf, sizeof(sbuf), fmt, ap);
     va_end(ap);
     apx_PyErr_Format_s(exc, sbuf);

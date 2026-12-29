@@ -228,5 +228,22 @@ pub fn repair_sweep(trace: bool) {
             continue;
         }
         repair_shortcut_shape(meta, trace);
+        // gh #600 R102 — THE FLOAT-ROW RUNTIME-MIRROR FACE (the same
+        // sweep seam; the census-proven Object-family wrong rows here are
+        // replaced with the band static's own runtime InitializeCasts
+        // product — right-family, numpy's own bytes).
+        crate::r102_descr_faces::mirror_family_cast(meta, trace);
     }
+}
+
+/// R102: the right-family row marker — +0x38 == base+off (an in-image
+/// resolve word) AND +0x40 a plausible in-image fn. Read-only.
+pub fn plausible_row_marker(p: usize, off: usize, base: usize) -> bool {
+    if p <= 0x10000 || base <= 0x10000 || p & 0x7 != 0 {
+        return false;
+    }
+    // SAFETY: pointer-shape-gated reads only.
+    let r38 = unsafe { std::ptr::read_unaligned((p + 0x38) as *const usize) };
+    let r40 = unsafe { std::ptr::read_unaligned((p + 0x40) as *const usize) };
+    r38 == base + off && plausible_fn(r40)
 }

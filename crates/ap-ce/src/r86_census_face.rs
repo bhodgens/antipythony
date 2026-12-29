@@ -54,8 +54,39 @@ pub fn run() {
                 s5w = format!("{:x}", sd[6]);
             }
         }
+        // gh #600 R102 census: the ds+0x60 same-dtype cast method row
+        // (the runtime fill the oracle carries; our half-applied image may
+        // carry the wrong-family word). Read fault-free; classify via the
+        // R99 ArrayMethod identity (+0x38 resolve / +0x40 fn pair).
+        let s60 = if c8 > 0x1000 {
+            unsafe { std::ptr::read_unaligned((c8 + 0x60) as *const usize) }
+        } else {
+            0
+        };
+        let s60_kind = if s60 <= 0x1000 {
+            "0".to_string()
+        } else if crate::r99_castmethod::is_cast_array_method(s60) {
+            "CASTMETHOD".to_string()
+        } else {
+            // R102: name the block — dump +0x0/+0x8/+0x38/+0x40 so the
+            // wrong-family (object_to_any_cast) vs right-family question
+            // is answered in bytes.
+            let a = unsafe { std::ptr::read_unaligned(s60 as *const usize) };
+            let b = unsafe { std::ptr::read_unaligned((s60 + 0x8) as *const usize) };
+            let c = unsafe { std::ptr::read_unaligned((s60 + 0x38) as *const usize) };
+            let e = unsafe { std::ptr::read_unaligned((s60 + 0x40) as *const usize) };
+            let base = numpy_image_base();
+            format!(
+                "{s60:#x}(w0={a:#x} ob={b:#x} r38={c:#x} r40={e:#x} r38o={:#x})",
+                if base > 0x10000 && c > base && c < base + 0x400000 {
+                    c - base
+                } else {
+                    0
+                }
+            )
+        };
         eprintln!(
-            "[r86census] k={k} descr={d:#x} meta={ob_type:#x} tnum={tnum:#x} a8={a8:#x} s0={s0:#x} s28(=+0x28)={s28:#x} c8={c8:#x} s6={s5w}"
+            "[r86census] k={k} descr={d:#x} meta={ob_type:#x} tnum={tnum:#x} a8={a8:#x} s0={s0:#x} s28(=+0x28)={s28:#x} c8={c8:#x} s6={s5w} ds60={s60_kind}"
         );
     }
     eprintln!("[r86census] done");

@@ -481,3 +481,9 @@ mod tests {
         assert_eq!(o.cell_lo, 0x2f5a18);
     }
 }
+
+/// R102 CENSUS (read-only): the live image base for the shim's fmt census.
+#[no_mangle]
+pub extern "C" fn apx_np_image_base() -> usize {
+    crate::state::numpy_image_base()
+}
