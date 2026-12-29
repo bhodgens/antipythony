@@ -1052,6 +1052,9 @@ pub fn wire_walk_slots_casting_dict() -> CeHandle {
     crate::state::wire_castfn_window(walk_slots);
     // gh #600 R94 — the ObjectDType getitem wire rides the same seam.
     crate::state::wire_objgetitem(walk_slots);
+    // gh #600 R96 — the ObjectDType legacy-setitem wire (+0x120; the
+    // object-cast temp WRITE path) rides the same seam.
+    crate::state::wire_objsetitem(walk_slots);
     let cur = unsafe { std::ptr::read_unaligned((walk_slots + 0x68) as *const usize) };
     if cur > 0x10000 && crate::exports_pyfunc::is_pydict_block(cur as CeHandle) {
         return cur as CeHandle;

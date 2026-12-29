@@ -1882,6 +1882,13 @@ pub fn wire_numpy_walk_band_tails() {
     // any->object auxdata+0x20 source). Same seam discipline: raw slots,
     // idempotent, probe-before-STORE, gated APX_CE_R94_OBJGETITEM.
     wire_objgetitem(walk_slots);
+    // gh #600 R96 — the ObjectDType dt_slots setitem wire (+0x120; the
+    // object-cast temp WRITE path — R95 proved the temp's elements are
+    // Py_None because the write callback never ran). R96 CENSUS
+    // CORRECTION: the real image carries setitem at +0x120 (=
+    // _OBJECT_legacy_setitem), NOT the WIP-premised +0x110 (which reads
+    // 0 on the oracle). Same seam discipline as the two wires above.
+    wire_objsetitem(walk_slots);
     unsafe {
         std::ptr::write_unaligned((proto + 0x1a8) as *mut u64, 0u64);
     }
@@ -2592,6 +2599,62 @@ pub fn wire_objgetitem(walk_slots: usize) {
     if crate::state::probe_store_u64(dst, src) {
         if std::env::var_os("APX_CE_R92_TRACE").is_some() {
             eprintln!("[r94] object getitem wire: walk_slots+0x118 0 -> {src:#x}");
+        }
+    }
+}
+
+/// gh #600 R96 — THE OBJECT SETITEM WIRE (APX_CE_R96_OBJSETITEM,
+/// default-OFF). The R95 round proved the NoneType*NoneType wall's
+/// upstream half: the object-cast TEMP's elements are Py_None — the
+/// object cast's WRITE path never ran. The read path is the R94 face
+/// (walk_slots+0x118 := base+_OBJECT_getitem).
+///
+/// R96 CENSUS (oracle ctypes first-hand, in-process dladdr, this round):
+/// on a REAL numpy 2.4.3 image the ObjectDType dt_slots carry
+///   +0x110 = 0x0 (UNUSED — the WIP's "+0x110 = _OBJECT_setitem" premise
+///          is DISPROVED; nm's _OBJECT_setitem 0xdc24 is the ndim-1
+///          SETITEM fallback fn and NEVER occupies a dt_slots word),
+///   +0x118 = _OBJECT_getitem (0x17ea4 — the R94-verified read),
+///   +0x120 = _OBJECT_legacy_setitem (0x17ed4 — the setitem word; the
+///          ArrFuncs mirror: getitem@+8, legacy_setitem@+0x10 past the
+///          +0x110 double-slot row).
+/// numpy's cast WRITE loop reads this word at auxdata+0x28 (disasm:
+/// strided_to_strided_any_to_object @0x10d27c `ldr x8,[x20,#0x28]; blr x8`
+/// — the callback auxdata block the get_loop builds), the exact sibling
+/// of the R94-decoded auxdata+0x20 getitem read. On OUR image that fill
+/// reads [descr ob_type -> meta +0x3c8 dt_slots -> +0x120] — the
+/// walk_slots shell — and lands 0, so the WRITE callback is skipped and
+/// the temp stays Py_None-filled.
+/// THE FIX: ONE WORD, the exact R94 shape — walk_slots+0x120 :=
+/// base+_OBJECT_legacy_setitem (per-image symtab re-derivation via
+/// `_OBJECT_legacy_setitem`; 700142ac fallback 0x17ed4). Probe-before-
+/// STORE; never clobber a wired word; raw walk_slots argument (rides
+/// the same two proven-live seams — the dlopen descr-wire seam and
+/// the R84 casting-dict seam).
+pub fn wire_objsetitem(walk_slots: usize) {
+    if std::env::var_os("APX_CE_R96_OBJSETITEM").is_none() {
+        return;
+    }
+    if walk_slots <= 0x10000 {
+        return;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return;
+    }
+    let src = base + crate::numpy_image::object_setitem();
+    if src <= 0x10000 {
+        return;
+    }
+    let dst = walk_slots + 0x120;
+    // SAFETY: pointer-shape-gated reads only (campaign posture).
+    let cur = unsafe { std::ptr::read_unaligned(dst as *const usize) };
+    if cur != 0 {
+        return; // never clobber a wired word
+    }
+    if crate::state::probe_store_u64(dst, src) {
+        if std::env::var_os("APX_CE_R96_TRACE").is_some() {
+            eprintln!("[r96] object setitem wire: walk_slots+0x120 0 -> {src:#x}");
         }
     }
 }

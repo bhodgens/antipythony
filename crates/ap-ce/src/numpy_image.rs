@@ -41,6 +41,14 @@ pub const V243_DISCOVER: usize = 0xd1038;
 pub const V243_OBJECT_ARRTYPE_CALL: usize = 0x8c4b8;
 /// The OBJECT DType's getitem (dt_slots+0x118; nm-verified on 700142ac).
 pub const V243_OBJECT_GETITEM: usize = 0x17ea4;
+/// The OBJECT DType's legacy setitem (nm-verified on 700142ac).
+/// R96 CENSUS CORRECTION (oracle ctypes first-hand, 2026-12-28): numpy
+/// 2.4.3's ObjectDType dt_slots carries setitem at **+0x120** =
+/// `_OBJECT_legacy_setitem` (0x17ed4), with **+0x110 = 0x0 (unused)** and
+/// +0x118 = getitem (0x17ea4 — the R94-verified read). The R96 WIP's
+/// "+0x110 = _OBJECT_setitem (0xdc24)" premise is DISPROVED on both
+/// counts (0xdc24 is the ndim-1 SETITEM fallback fn, never in dt_slots).
+pub const V243_OBJECT_LEGACY_SETITEM: usize = 0x17ed4;
 /// The FromSpec_int default +0x38 seed: `_boundarraymethod__simple_strided_call`
 /// + 0x2a0 (venv: 0xd81a8+0x2a0 == 0xd8448 — the PyErr_SetString
 /// "cannot perform method call with the given dtypes." epilogue return row,
@@ -75,6 +83,10 @@ pub struct Offsets {
     /// The OBJECT DType's getitem fn (dt_slots+0x118; the any->object
     /// auxdata+0x20 source — the R94 pc=0 wall).
     pub object_getitem: usize,
+    /// The OBJECT DType's legacy setitem fn (dt_slots+0x120; the object
+    /// cast WRITE path — the R96 face; census-corrected from the WIP's
+    /// +0x110/0xdc24 premise, oracle-verified).
+    pub object_setitem: usize,
     /// The cell-table lo (= __MergedGlobals(descr module) + 0x168).
     pub cell_lo: usize,
     /// band_lo = BOOL_Descr - 8.
@@ -100,6 +112,7 @@ const DEFAULTS: Offsets = Offsets {
     discover_extent: V243_DISCOVER_EXTENT,
     object_arrtype_call: V243_OBJECT_ARRTYPE_CALL,
     object_getitem: V243_OBJECT_GETITEM,
+    object_setitem: V243_OBJECT_LEGACY_SETITEM,
     fromspec_guard: V243_BOUND_SIMPLE_STRIDED + V243_FROMSPEC_GUARD_DELTA,
     cell_lo: V243_CELL_LO,
     band_lo: V243_BAND_LO,
@@ -165,11 +178,11 @@ fn parse_file(path: &str) -> Option<Offsets> {
 
     // Collect the wanted symbols + the nearest NEXT text symbol after the
     // discover fn (for the extent window).
-    let mut want: [Option<usize>; 11] = [None; 11];
+    let mut want: [Option<usize>; 12] = [None; 12];
     // names: 0 LONG_Descr 1 PyLongArrType_Type 2 PyArrayDTypeMeta_Type
     //        3 PyArrayDescr_TypeFull 4 wrap prototype 5 pylongdtype_slots
     //        6 __global_pytype_to_type_dict 7 discover 8 object_arrtype_call
-    //        9 BOOL_Descr
+    //        9 BOOL_Descr 10 OBJECT_getitem 11 OBJECT_legacy_setitem
     let mut merged_first: Option<usize> = None;
     let mut bound_simple: Option<usize> = None;
     let mut next_text_after_discover: Option<usize> = None;
@@ -215,6 +228,7 @@ fn parse_file(path: &str) -> Option<Offsets> {
             }
             "_object_arrtype_call" => want[8] = Some(value),
             "_OBJECT_getitem" => want[10] = Some(value),
+            "_OBJECT_legacy_setitem" => want[11] = Some(value),
             "_BOOL_Descr" => want[9] = Some(value),
             "_boundarraymethod__simple_strided_call" => bound_simple = Some(value),
             "__MergedGlobals" => {
@@ -269,6 +283,7 @@ fn parse_file(path: &str) -> Option<Offsets> {
         discover_extent,
         object_arrtype_call: get(8, V243_OBJECT_ARRTYPE_CALL),
         object_getitem: get(10, V243_OBJECT_GETITEM),
+        object_setitem: get(11, V243_OBJECT_LEGACY_SETITEM),
         fromspec_guard,
         cell_lo,
         band_lo: want[9].map_or(V243_BAND_LO, |b| b - 8),
@@ -341,6 +356,9 @@ pub fn object_arrtype_call() -> usize {
 }
 pub fn object_getitem() -> usize {
     offs().object_getitem
+}
+pub fn object_setitem() -> usize {
+    offs().object_setitem
 }
 pub fn fromspec_guard() -> usize {
     offs().fromspec_guard
