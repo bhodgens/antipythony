@@ -4772,6 +4772,59 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
     let map = COPIES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(guard) = map.lock() {
         if let Some(&c) = guard.get(&stat) {
+            // gh #600 R105 — THE WRAP-MIRROR (the MatrixProduct2 input-cast
+            // decline fix; census named with bytes this round, see
+            // .scratch/t5r105/REPORT.md). GROUND TRUTH (live [r105cast]/
+            // [r105d]/[r105m] census, release, fenced): the from-leg descr
+            // at the :822 raise IS the memoized R63 copy (minted pre-wrap,
+            // its +0x8 = THE WALK SHELL — w0 = discover+0x46, tnum@0x3b0 =
+            // 0, dt_slots+0x68 = 0 no casting dict), while the to-leg descr
+            // is numpy's OWN float32 static whose +0x8 numpy's OWN
+            // dtypemeta_wrap_legacy_descriptor later Py_SET_TYPE'd to the
+            // WRAPPED meta (w0 = discover+0x285, tnum = 0xb, casting dict +
+            // ArrayMethod wired, flags 9). The wrap wrote ONLY the static's
+            // word (the R64 one-word store `str x20,[descr+0x8]`) — the
+            // memoized copy never saw it, so GetCastingImpl's from-leg
+            // reads tnum 0 + a NULL casting dict, declines, and numpy
+            // raises 'Cannot cast array data from <foreign> to <foreign>
+            // according to the rule 'safe'' at __init__.py:822 (3/3
+            // deterministic; the %R render prints '<foreign>' for the same
+            // reason — the shell has no usable tp_name path).
+            // THE FIX: mirror numpy's OWN wrap store to the stale copy —
+            // when the static's live +0x8 has become a plausible wrapped
+            // meta (word0 NOT the walk shell's discover word, +0x3c0 flags
+            // byte = 0x9 oracle-exact) and the copy's +0x8 differs,
+            // re-point [copy+0x8] := [stat+0x8] (probe-before-STORE; never
+            // clobber an already-healthy or in-flight word; the value IS
+            // the word numpy itself stored — registration-mirror class,
+            // never an unwired answer, DNR-21).
+            // GATE: APX_CE_R105_WRAPMIRROR (default-OFF; the A/B arm).
+            if std::env::var_os("APX_CE_R105_WRAPMIRROR").is_some() {
+                let cur = unsafe { std::ptr::read_unaligned((c + 0x8) as *const usize) };
+                let live = unsafe { std::ptr::read_unaligned((stat + 0x8) as *const usize) };
+                if live > 0x10000
+                    && live & 0x7 == 0
+                    && (live >> 56) != 0x5
+                    && live < 0x1000000000000
+                    && live != cur
+                {
+                    let lw0 = unsafe { std::ptr::read_unaligned(live as *const usize) };
+                    let lfl = unsafe { std::ptr::read_unaligned((live + 0x3c0) as *const u8) };
+                    let discover = crate::numpy_image::discover();
+                    let base = numpy_image_base();
+                    let is_walk_shell_w0 =
+                        base > 0x10000 && lw0 >= base + discover && lw0 < base + discover + 0x200;
+                    if lw0 == 0x50000c0000000 || (!is_walk_shell_w0 && lfl == 0x9) {
+                        if crate::state::probe_store_u64(c + 0x8, live) {
+                            if std::env::var_os("APX_CE_R105_TRACE").is_some() {
+                                eprintln!(
+                                    "[r105] WRAP-MIRROR copy={c:#x} stat={stat:#x} +0x8 {cur:#x} -> {live:#x} (numpy's own wrap store mirrored)"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             return Some(c);
         }
     }
@@ -5557,6 +5610,38 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
 /// object (UserClass kind carrying the mint-park parts) we walk its
 /// parked descr and wire the meta flags byte probe-first. Gated
 /// APX_CE_R82_RESULTFLAGS (default-OFF, A/B-armable).
+/// gh #600 R105 — THE WRAP-MIRROR SWEEP (the deterministic seam): the
+/// memoized-return arm above only fires when a descr answer re-crosses
+/// writable_descr_copy_for AFTER numpy's wrap landed — an order-sensitive
+/// window that import-order changes close (A/B: fires on one build, zero
+/// times on the next). THIS sweep re-crosses every band static's memoized
+/// copy at the tpmethod-call boundary (the dot marker arm — the exact seam
+/// where the cast band is about to consume the pair), which is always
+/// AFTER PyInit's wrap band. The mirror body lives inside
+/// writable_descr_copy_for's memoized hit; crossing it here applies the
+/// same per-copy mirror. Gated APX_CE_R105_WRAPMIRROR (the same env as
+/// the answer-seam arm); a handful of sweeps per run is plenty.
+pub fn wrapmirror_sweep_all(_trace: bool) {
+    if std::env::var_os("APX_CE_R105_WRAPMIRROR").is_none() {
+        return;
+    }
+    static SWEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if SWEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 8 {
+        return;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return;
+    }
+    for k in 0..24usize {
+        let stat = base + 0x2f4ed0 + 0x78 * k;
+        let w0 = unsafe { std::ptr::read_unaligned(stat as *const u64) };
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        let _ = writable_descr_copy_for(stat);
+    }
+}
 pub fn marker_result_flags_wire_value(ret: Option<&Value>) {
     if std::env::var_os("APX_CE_R82_RESULTFLAGS").is_none() {
         return;

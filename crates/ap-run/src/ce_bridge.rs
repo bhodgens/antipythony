@@ -3066,6 +3066,18 @@ fn value_of_pub(h: PyObjPtr) -> Result<Value, Flow> {
             m
         );
     }
+    // gh #600 R105 — THE SCALAR-RESULT CENSUS (read-only, R105_TRACE):
+    // the dot's 0-d result crosses PyArray_Return -> PyArray_Scalar (the
+    // np.float32 SCALAR, not an ndarray). Name the returned block in
+    // bytes: 16 words + the C-array byte view (a float32 scalar's payload
+    // is a raw 4-byte float after the PyObject head).
+    if std::env::var_os("APX_CE_R105_TRACE").is_some() {
+        let d16 = ap_ce::exports_pyfunc::foreign_block_word_dump(h as CeHandle, 16);
+        eprintln!(
+            "[r105] SCALAR-RESULT h={:#x} words16={:016x?}",
+            h as usize, d16
+        );
+    }
     // gh #600 R82 — THE UFUNC-RESULT DESCR FLAGS WIRE at the to_value
     // boundary of the tpmethod call return (the fence-routed census
     // proved the descr never crosses writable_descr_copy_for, and the

@@ -10636,6 +10636,13 @@ fn call_value_inner_impl(
                         } else {
                             args[1..].to_vec()
                         };
+                        // gh #600 R105 — THE WRAP-MIRROR SWEEP at the
+                        // marker-call boundary (the deterministic seam; the
+                        // answer-seam arm's window is import-order sensitive).
+                        // Gated APX_CE_R105_WRAPMIRROR inside.
+                        ap_ce::state::wrapmirror_sweep_all(
+                            std::env::var_os("APX_CE_R105_TRACE").is_some(),
+                        );
                         let ret =
                             crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, &call_args);
                         if std::env::var_os("APX_CE_R71_TRACE").is_some() {

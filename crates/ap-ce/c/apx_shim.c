@@ -210,10 +210,96 @@ PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     if (getenv("APX_CE_R101_FMTDIAG") && strstr(fmt, "Cannot cast") == fmt) {
+        /* R105 CENSUS (read-only, fault-free word probes): name WHICH input
+           of 'Cannot cast array data from %R to %R according to the rule %s'
+           reads foreign-shaped. p1 = the FROM descr, p2 = the TO descr.
+           Dump each block's words 0/1/2 (+0x18 packed kind/type/byteorder,
+           +0x1c type_num, +0x28 elsize for descr-shaped blocks) plus the
+           image base so in-image words decode to offsets. vm_read-backed
+           probes only (never deref a non-mapped word inline). */
+        extern unsigned long long apx_np_image_base(void);
+        extern int apx_word_readable(unsigned long long addr);
+        extern int apx_is_minted_probe(void *);
         void *p1 = va_arg(ap, void*);
         void *p2 = va_arg(ap, void*);
         const char *p3 = va_arg(ap, const char*);
-        fprintf(stderr, "[r101fmt3] p1=%p p2=%p p3=%p p3bytes=%.16s\n", p1, p2, (const void*)p3, p3 ? p3 : "(null)");
+        unsigned long long base = apx_np_image_base();
+        unsigned long long w[6][3];
+        void *pp[2] = {p1, p2};
+        for (int b = 0; b < 2; b++)
+            for (int i = 0; i < 6; i++)
+                w[b][i] = (pp[b] && apx_word_readable((unsigned long long)pp[b] + (unsigned long long)i * 8))
+                    ? *(unsigned long long *)((char *)pp[b] + (unsigned long long)i * 8)
+                    : 0xdeadULL;
+        fprintf(stderr,
+                "[r105cast] base=%llx from=%p to=%p rule=%s\n"
+                "[r105cast] from w0-5=[%llx %llx %llx %llx %llx %llx]\n"
+                "[r105cast] to   w0-5=[%llx %llx %llx %llx %llx %llx]\n",
+                base, p1, p2, p3 ? p3 : "(null)",
+                w[0][0], w[0][1], w[0][2], w[0][3], w[0][4], w[0][5],
+                w[1][0], w[1][1], w[1][2], w[1][3], w[1][4], w[1][5]);
+        /* R105d: the full 0x78 struct side-by-side (15 words each). */
+        {
+            unsigned long long fw[15], tw[15];
+            for (int i = 0; i < 15; i++) {
+                fw[i] = (p1 && apx_word_readable((unsigned long long)p1 + (unsigned long long)i * 8))
+                    ? *(unsigned long long *)((char *)p1 + (unsigned long long)i * 8) : 0xdeadULL;
+                tw[i] = (p2 && apx_word_readable((unsigned long long)p2 + (unsigned long long)i * 8))
+                    ? *(unsigned long long *)((char *)p2 + (unsigned long long)i * 8) : 0xdeadULL;
+            }
+            fprintf(stderr,
+                    "[r105d] from0-14=[%llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx]\n",
+                    fw[0], fw[1], fw[2], fw[3], fw[4], fw[5], fw[6], fw[7], fw[8], fw[9], fw[10], fw[11], fw[12], fw[13], fw[14]);
+            fprintf(stderr,
+                    "[r105d] to0-14  =[%llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx]\n",
+                    tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6], tw[7], tw[8], tw[9], tw[10], tw[11], tw[12], tw[13], tw[14]);
+        }
+        /* R105c: the FROM block deep census — words 6..29, mint-origin,
+           tp_name (if the block is type-shaped), and the +0x18 packed
+           descr bytes. Names WHICH descr/meta word reads foreign-shaped. */
+        {
+            unsigned long long d[24];
+            for (int i = 0; i < 24; i++)
+                d[i] = (p1 && apx_word_readable((unsigned long long)p1 + (unsigned long long)(6 + i) * 8))
+                    ? *(unsigned long long *)((char *)p1 + (unsigned long long)(6 + i) * 8)
+                    : 0xdeadULL;
+            fprintf(stderr,
+                    "[r105c] from=%p minted=%d words6-29=[%llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx]\n",
+                    p1, p1 ? apx_is_minted_probe(p1) : -1,
+                    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+                    d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+                    d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23]);
+            if (p2 && apx_word_readable((unsigned long long)p2)) {
+                unsigned long long t1 = *(unsigned long long *)((char *)p2 + 0x8);
+                fprintf(stderr,
+                        "[r105c] to=%p minted=%d ob_type=%llx\n",
+                        p2, apx_is_minted_probe(p2), t1);
+            }
+            /* p1's ob_type block + the wrapped-meta block: word0, +0x3c0
+               flags byte, +0x3b0 type_num, +0x3c8 dt_slots, +0x3a8
+               singleton — names WHICH meta each descr carries and which
+               word is unwired/foreign. */
+            for (int b = 0; b < 2; b++) {
+                unsigned long long ob = w[b][1];
+                if (ob > 0x1000 && apx_word_readable(ob + 0x3c8)) {
+                    unsigned long long ow0 = *(unsigned long long *)ob;
+                    unsigned long long ow38 = *(unsigned long long *)(ob + 0x38);
+                    unsigned char flb = *(unsigned char *)(ob + 0x3c0);
+                    unsigned long long ob0 = *(unsigned long long *)(ob + 0x3b0);
+                    unsigned long long oc8 = *(unsigned long long *)(ob + 0x3c8);
+                    unsigned long long oa8 = *(unsigned long long *)(ob + 0x3a8);
+                    unsigned long long oc860 = (oc8 > 0x1000 && apx_word_readable(oc8 + 0x60))
+                        ? *(unsigned long long *)(oc8 + 0x60) : 0;
+                    unsigned long long oc868 = (oc8 > 0x1000 && apx_word_readable(oc8 + 0x68))
+                        ? *(unsigned long long *)(oc8 + 0x68) : 0;
+                    fprintf(stderr,
+                            "[r105m] block%d ob_type=%llx w0=%llx +0x3c0=%x +0x3b0=%llx dt_slots=%llx +0x3a8=%llx ds60=%llx ds68=%llx\n",
+                            b, ob, ow0, flb, ob0, oc8, oa8, oc860, oc868);
+                } else {
+                    fprintf(stderr, "[r105m] block%d ob_type=%llx unreadable\n", b, ob);
+                }
+            }
+        }
         va_start(ap, fmt);
     }
     if (getenv("APX_CE_R101_FMTDIAG") && strstr(fmt, "Cannot interpret") == fmt) {
@@ -703,6 +789,24 @@ int apx_foreign_cpython_type(const void *obj) {
  * (a struct return would cross a Rust-extern ABI shape; the pointer
  * form is plain and unambiguous). Byte value unspecified when *ok = 0. */
 void apx_read_byte(unsigned long addr, int *ok, unsigned char *out);
+
+/* gh #600 R105 — the fault-free single-WORD readability probe for the
+ * PyErr_Format census arms (the [r105cast] arm above). vm_read_overwrite
+ * answers KERN_INVALID_ADDRESS instead of faulting; 1 = the 8-byte word
+ * at addr is mapped-readable, 0 otherwise. */
+int apx_word_readable(unsigned long long addr);
+
+int apx_word_readable(unsigned long long addr) {
+    if (addr < 4096) {
+        return 0;
+    }
+    unsigned char buf[8];
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)(uintptr_t)addr, (vm_size_t)8,
+        (vm_address_t)(uintptr_t)buf, &got);
+    return (kr == KERN_SUCCESS && got >= 8) ? 1 : 0;
+}
 
 void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
     *ok = 0;
