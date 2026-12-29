@@ -614,6 +614,55 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
         return -1;
     }
     *result = std::ptr::null_mut();
+    // gh #600 R97 — THE GPTD-CROSSING CENSUS (read-only, APX_CE_R97_GPTD):
+    // _discover_dtype_from_pyobject's FALLBACK band (@0xd4c78-0xd4c90,
+    // stock-700142ac disasm first-hand) is
+    // PyDict_GetItemRef([base+0x32c9c8] -> +0x9c8, [obj+0x8], &out) —
+    // the __global_pytype_to_type_dict accept band for the dot walk.
+    // Our import registers the scalar-type rows through MapPyTypeToDType
+    // (the R20/R23 common-cache re-arm family). This census names every
+    // crossing: receiver, key handle/word/ob_type — with rows where
+    // numpy ASKS for a type row our answer (0/-1) IS the decline the
+    // dtype-resolution wall rides.
+    if std::env::var_os("APX_CE_R97_GPTD").is_some() && crate::state::numpy_image_base() > 0x10000 {
+        static GSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if GSEEN.load(std::sync::atomic::Ordering::Relaxed) < 40 {
+            GSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let kw = if key.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned(key as *const usize) }
+            };
+            let kot = if key.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned((key as usize + 0x8) as *const usize) }
+            };
+            let is_gptd = (mp as usize) == crate::state::gptd_dict_word();
+            let rw = if mp.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned(mp as *const usize) }
+            };
+            let rot = if mp.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned((mp as usize + 0x8) as *const usize) }
+            };
+            eprintln!(
+                "[r97] gptd gir recv={:#x} gptd={} rw0={rw:#x} rob={rot:#x} key={:#x} kw0={kw:#x} kob={kot:#x}",
+                mp as usize, is_gptd, key as usize
+            );
+            // verdict row (printed at the fn's return is impossible here —
+            // mark the lookup class by re-reading dict_of's shape)
+            let served = crate::exports_pyfunc::is_pydict_block(mp as crate::state::CeHandle);
+            let gw = crate::state::gptd_dict_word();
+            eprintln!(
+                "[r97] gptd gir class served_layout_dict={served} gptdword={gw:#x} recv={:#x}",
+                mp as usize
+            );
+        }
+    }
     // gh #600 R84 — THE CASTING-DICT LAZY MINT (GetCastingImpl @e5f38 seam):
     // the SHELL meta's dt_slots is our synthetic walk_slots whose +0x68 is
     // 0 on the fresh image. CPython contract: a NULL mp is a caller
@@ -643,6 +692,22 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
         }
     }
     let Some(d) = dict_of(mp as CeHandle) else {
+        // gh #600 R97 — the GPTD-DECLINE census row: the receiver never
+        // classified as OUR dict — the op is answered -1 (error) unless
+        // the r88 mint claims the key. THIS IS THE DTYPE-RESOLUTION
+        // DECLINE when the receiver is the gptd image static.
+        if std::env::var_os("APX_CE_R97_GPTD").is_some()
+            && crate::state::numpy_image_base() > 0x10000
+        {
+            static DSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if DSEEN.load(std::sync::atomic::Ordering::Relaxed) < 20 {
+                DSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "[r97] gptd gir DECLINE recv={:#x} key={:#x} — dict_of miss",
+                    mp as usize, key as usize
+                );
+            }
+        }
         // gh #600 R88 — the receiver word is unwired/garbage on the
         // half-applied image ([meta+0x3c8] = 0 mid-exec): seed the meta's
         // dt_slots word from the KEY (the to-leg dtype meta) and retry.
@@ -654,6 +719,26 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
         return -1;
     };
     let Some(kv) = v_of(key as CeHandle) else {
+        // gh #600 R97 — the KEY-UNMINTED decline row: the gptd crossing's
+        // key never classified (numpy's static type objects) — the lookup
+        // answers -1. This is the dtype-resolution accept band's MISS.
+        if std::env::var_os("APX_CE_R97_GPTD").is_some()
+            && crate::state::numpy_image_base() > 0x10000
+        {
+            static KSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if KSEEN.load(std::sync::atomic::Ordering::Relaxed) < 20 {
+                KSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let kw = if key.is_null() {
+                    0
+                } else {
+                    unsafe { std::ptr::read_unaligned(key as *const usize) }
+                };
+                eprintln!(
+                    "[r97] gptd gir KEY-MISS recv={:#x} key={:#x} kw0={kw:#x} rc=-1",
+                    mp as usize, key as usize
+                );
+            }
+        }
         return -1;
     };
     if dict_key_hash(&kv).is_err() {
@@ -708,10 +793,111 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
                 *result = orig as PyObjPtr;
                 return 1;
             }
+            if std::env::var_os("APX_CE_R97_GPTD").is_some()
+                && crate::state::numpy_image_base() > 0x10000
+            {
+                static HSEEN: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if HSEEN.load(std::sync::atomic::Ordering::Relaxed) < 20 {
+                    HSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("[r97] gptd gir HIT(1) key={:#x}", key as usize);
+                }
+            }
             *result = h_from_value(&v) as PyObjPtr;
             1
         }
-        None => 0,
+        None => {
+            // gh #600 R97/R98 — THE WRAP-PRODUCT META IDENTITY ANSWER
+            // (APX_CE_R97_GPTDIDENT, default-OFF): the wall-moment MISS key
+            // (census r97_gptd11) is a numpy HALF-APPLIED WRAP-PRODUCT
+            // dtypemeta: heap block, ob_type = base+PyArrayDTypeMeta_Type,
+            // word0 = base+discover+delta (a code-word INSIDE the discover
+            // fn body — the R79/R80 wrong-class shape), +0x3c8 = a heap
+            // dt_slots, +0x3b8 = a numpy band-static word. On a real image
+            // this lookup resolves [type] -> its registered meta; for a
+            // meta-key the identity answer (the key itself) is the dtype
+            // numpy's walk needs to ACCEPT (np.dtype classes answer their
+            // own meta per numpy's DType-as-object contract). Shape-gated:
+            // ob_type == base+dtypemeta_type AND word0 inside
+            // [discover, discover+0x200) — the exact census shape; no
+            // synthesis (the value IS numpy's own block handle).
+            if std::env::var_os("APX_CE_R97_GPTDIDENT").is_some()
+                && crate::state::numpy_image_base() > 0x10000
+                && !key.is_null()
+            {
+                let base = crate::state::numpy_image_base();
+                let kw = unsafe { std::ptr::read_unaligned(key as *const usize) };
+                let kot = unsafe { std::ptr::read_unaligned((key as usize + 0x8) as *const usize) };
+                if kot == base + crate::numpy_image::dtype_meta_type()
+                    && kw >= base + crate::numpy_image::discover()
+                    && kw < base + crate::numpy_image::discover() + 0x200
+                {
+                    if std::env::var_os("APX_CE_R97_GPTD").is_some() {
+                        static ISEEN: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if ISEEN.load(std::sync::atomic::Ordering::Relaxed) < 8 {
+                            ISEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            eprintln!(
+                                "[r97] gptd gir IDENT-ANSWER key={:#x} kw0={kw:#x} -> rc=1 (identity)",
+                                key as usize
+                            );
+                        }
+                    }
+                    // gh #600 R98 lever-1 (this round): answer the meta's
+                    // DTYPE, not the meta — the census-exact [key+0x3b8]
+                    // band-static word (the wrap product's own scalar-type
+                    // descr pointer; kb8 = base+0x2f91a8 decoded live).
+                    // Plausibility gate: the candidate must be a numpy
+                    // image pointer (not heap, not 0) — a descr-shaped
+                    // answer survives CheckCastSafety's dtype walk (the
+                    // ident face's pc=0 proved the RAW meta does not).
+                    let cand =
+                        unsafe { std::ptr::read_unaligned((key as usize + 0x3b8) as *const usize) };
+                    let cand_in_image = cand > base && cand < base + 0x400000 && cand & 0x7 == 0;
+                    if cand_in_image {
+                        if std::env::var_os("APX_CE_R97_GPTD").is_some() {
+                            static CSEEN: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            if CSEEN.load(std::sync::atomic::Ordering::Relaxed) < 8 {
+                                CSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                eprintln!(
+                                    "[r97] gptd gir DTYPE-ANSWER key={:#x} -> cand={cand:#x} rc=1",
+                                    key as usize
+                                );
+                            }
+                        }
+                        *result = cand as PyObjPtr;
+                        return 1;
+                    }
+                    *result = key;
+                    // the ref bump is numpy's contract on rc=1; our handles
+                    // are process-lifetime (the campaign mint posture), and
+                    // the key handle is numpy's own live block.
+                    return 1;
+                }
+            }
+            if std::env::var_os("APX_CE_R97_GPTD").is_some()
+                && crate::state::numpy_image_base() > 0x10000
+            {
+                static MSEEN: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if MSEEN.load(std::sync::atomic::Ordering::Relaxed) < 20 {
+                    MSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let kw = unsafe { std::ptr::read_unaligned(key as *const usize) };
+                    let kot =
+                        unsafe { std::ptr::read_unaligned((key as usize + 0x8) as *const usize) };
+                    let kc8 =
+                        unsafe { std::ptr::read_unaligned((key as usize + 0x3c8) as *const usize) };
+                    let kb8 =
+                        unsafe { std::ptr::read_unaligned((key as usize + 0x3b8) as *const usize) };
+                    eprintln!(
+                        "[r97] gptd gir MISS(0) key={:#x} kw0={kw:#x} kob={kot:#x} kc8={kc8:#x} kb8={kb8:#x}",
+                        key as usize
+                    );
+                }
+            }
+            0
+        }
     }
 }
 
@@ -844,6 +1030,47 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
     // BEFORE numpy's callables reach the unprimed scalar-ctor band (the
     // R19 A/B ordering constraint). Non-cache receivers keep the CPython
     // 2722 dialect (the measured contract, unchanged for correct programs).
+    // gh #600 R97 — the GPTD-REGISTRATION census (read-only,
+    // APX_CE_R97_GPTD): numpy's MapPyTypeToDType registers the scalar-type
+    // rows into __global_pytype_to_type_dict through THIS export (the
+    // PyDict_SetItem @0xd45e0 tail). Name receiver + key identity per row.
+    if std::env::var_os("APX_CE_R97_GPTD").is_some() && crate::state::numpy_image_base() > 0x10000 {
+        static SSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SSEEN.load(std::sync::atomic::Ordering::Relaxed) < 40 {
+            SSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let kw = if key.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned(key as *const usize) }
+            };
+            let kot = if key.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned((key as usize + 0x8) as *const usize) }
+            };
+            let is_gptd = (mp as usize) == crate::state::gptd_dict_word();
+            let rw = if mp.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned(mp as *const usize) }
+            };
+            let rot = if mp.is_null() {
+                0
+            } else {
+                unsafe { std::ptr::read_unaligned((mp as usize + 0x8) as *const usize) }
+            };
+            eprintln!(
+                "[r97] gptd si recv={:#x} gptd={} rw0={rw:#x} rob={rot:#x} key={:#x} kw0={kw:#x} kob={kot:#x}",
+                mp as usize, is_gptd, key as usize
+            );
+            let served = crate::exports_pyfunc::is_pydict_block(mp as crate::state::CeHandle);
+            let gw = crate::state::gptd_dict_word();
+            eprintln!(
+                "[r97] gptd si class served_layout_dict={served} gptdword={gw:#x} recv={:#x}",
+                mp as usize
+            );
+        }
+    }
     let d = match dict_of(mp as CeHandle) {
         Some(d) => d,
         // gh #600 R84 — THE CASTING-DICT REGISTRATION SEAM: GetCastingImpl
@@ -1055,6 +1282,10 @@ pub fn wire_walk_slots_casting_dict() -> CeHandle {
     // gh #600 R96 — the ObjectDType legacy-setitem wire (+0x120; the
     // object-cast temp WRITE path) rides the same seam.
     crate::state::wire_objsetitem(walk_slots);
+    // gh #600 R97 — the dt_slots+0x8 is_known_scalar_type wire (the
+    // _discover_dtype_from_pyobject FIRST probe; the OBJECT-dtype
+    // mis-resolution fix) rides the same seam.
+    crate::state::wire_is_known_scalar_type(walk_slots);
     let cur = unsafe { std::ptr::read_unaligned((walk_slots + 0x68) as *const usize) };
     if cur > 0x10000 && crate::exports_pyfunc::is_pydict_block(cur as CeHandle) {
         return cur as CeHandle;
