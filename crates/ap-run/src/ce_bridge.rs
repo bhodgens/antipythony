@@ -3513,8 +3513,44 @@ fn fastcall_abi(flags: i32) -> FastcallAbi {
     }
 }
 
+thread_local! {
+    /// gh #600 R109 — the kwargs handoff from call_native's ce dispatch arm
+    /// (the names/values of the CURRENT call's kwargs; set by call_native
+    /// when APX_CE_R109_KWARGS is armed, taken at the C call seam).
+    static KWARGS_NAMES: std::cell::RefCell<Vec<String>> =
+        std::cell::RefCell::new(Vec::new());
+    static KWARGS_VALUES: std::cell::RefCell<Vec<CeHandle>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// gh #600 R109 — stage the CURRENT call's kwargs for the C-call seam (the
+/// kwnames/values pass-through; consumed by the next FASTCALL|KEYWORDS call
+/// this thread makes, then cleared).
+pub fn set_pending_kwargs(kwargs: &[(String, Value)]) {
+    KWARGS_NAMES.with(|c| {
+        *c.borrow_mut() = kwargs.iter().map(|(k, _)| k.clone()).collect();
+    });
+    KWARGS_VALUES.with(|c| {
+        *c.borrow_mut() = kwargs.iter().map(|(_, v)| from_value(v)).collect();
+    });
+}
+
+/// gh #600 R109 — drop any staged kwarg set (the stale guard).
+pub fn clear_pending_kwargs() {
+    KWARGS_NAMES.with(|c| c.borrow_mut().clear());
+    KWARGS_VALUES.with(|c| c.borrow_mut().clear());
+}
+
 /// Route 2: dotted `mod.name` for registered module functions.
 pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Result<Value, Flow>> {
+    // (the stale-kwargs guard lives in call_native's ce arm: stage -> call ->
+    // clear_pending_kwargs; a set no consuming arm took dies there.)
+    // gh #600 R109 — the UNCAPPED wrap-mirror sweep at the numpy module-fn
+    // seams (the creation band: empty/zeros/array/ones flow through here).
+    // Gated APX_CE_R109_MIRROR inside.
+    if module == "_multiarray_umath" || module == "numpy" {
+        ap_ce::state::r109_mirror_sweep_all();
+    }
     // T5-R71 diag: who routes numpy.dot through the module bridge?
     if std::env::var_os("APX_CE_R71_TRACE").is_some() && module == "numpy" && fname == "dot" {
         let bt = std::backtrace::Backtrace::force_capture().to_string();
@@ -3989,15 +4025,53 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                     "METH_METHOD (PyCMethod) module functions are not supported on this backend",
                 ));
             }
-            let vec: Vec<ap_ce::ffi_types::PyObjPtr> = args
+            let mut vec: Vec<ap_ce::ffi_types::PyObjPtr> = args
                 .iter()
                 .map(|v| from_value(v) as ap_ce::ffi_types::PyObjPtr)
                 .collect();
+            // gh #600 R109 — THE KWARGS PASS-THROUGH FACE (APX_CE_R109_KWARGS,
+            // default-OFF). Census ground truth (this round, REPORT):
+            // np.empty(2, dtype=np.int64) reaches numpy's C empty with
+            // nargs=1 and kwnames NULL — the dtype kwarg never rides — so
+            // numpy's own parse takes dtype=None and builds THE FLOAT64
+            // descr for EVERY family (the assign-band decline's root,
+            // byte-proven: descr kind 'f','d','=', tn=12, es=8 for
+            // i64/i32/f64/f32/i8/u8/i16). CPython's
+            // _PyCFunctionFastWithKeywords contract: the kw VALUES are
+            // appended after the positionals in argsvector and kwnames is
+            // the TUPLE of the kw name strings. Mirror exactly that.
+            let mut kwnames_block: ap_ce::ffi_types::PyObjPtr = std::ptr::null_mut();
+            let n_pos = vec.len();
+            if abi == FastcallAbi::FastWithKw {
+                let kw_names: Vec<String> =
+                    KWARGS_NAMES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+                if !kw_names.is_empty() {
+                    let kv: Vec<CeHandle> =
+                        KWARGS_VALUES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+                    for h in kv {
+                        vec.push(h as ap_ce::ffi_types::PyObjPtr);
+                    }
+                    let name_handles: Vec<CeHandle> = kw_names
+                        .iter()
+                        .map(|n| from_value(&Value::Str(PyString::new(n.clone()))))
+                        .collect();
+                    kwnames_block = ap_ce::exports_pyfunc::mint_pytuple_block(&name_handles)
+                        as ap_ce::ffi_types::PyObjPtr;
+                    if std::env::var_os("APX_CE_R109_TRACE").is_some() {
+                        eprintln!(
+                            "[r109] KWARGS-PASS fn={fname} n_pos={n_pos} n_kw={} kwnames={:#x}",
+                            kw_names.len(),
+                            kwnames_block as usize
+                        );
+                    }
+                }
+            }
             // SAFETY: f is a registered C fn pointer whose def flags carry
             // METH_FASTCALL; CPython casts ml_meth to the flags-selected
             // prototype (WithKeywords for KEYWORDS, _PyCFunctionFast
-            // otherwise). The vector outlives the call and kwnames is NULL
-            // (no-kwargs call shape / folded-away kwargs).
+            // otherwise). The vector outlives the call; kwnames is NULL
+            // (no-kwargs call shape / folded-away kwargs) unless the R109
+            // kwargs face minted the names tuple above.
             let r = unsafe {
                 match abi {
                     FastcallAbi::FastWithKw => {
@@ -4005,12 +4079,25 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                             ap_ce::ffi_types::PyCFunctionRaw,
                             ap_ce::ffi_types::FastcallRaw,
                         >(f);
-                        fast(
-                            self_h as PyObjPtr,
-                            vec.as_ptr(),
-                            vec.len() as isize,
-                            std::ptr::null_mut(),
-                        )
+                        // CPython vectorcall contract: nargsf = the
+                        // POSITIONAL count (with PY_VECTORCALL_ARGUMENTS_OFFSET),
+                        // kw values ride args[nargs..]. Passing the total
+                        // made numpy's parser count the kw value as a
+                        // positional (the "given by name and position"
+                        // duplicate-parameter error, live this round).
+                        // When kwnames is NULL keep the historical exact
+                        // shape (total count, no offset flag) — the flag on
+                        // every kwarg-less call changed numpy's own
+                        // _array_fromobject band posture (import crash,
+                        // bisected this round; restored verbatim).
+                        // NO OFFSET FLAG: the flag promises args[-1] is
+                        // valid scratch (CPython's self slot) — our vector
+                        // has no such slot, and numpy's _npy_parse_arguments
+                        // walked args[-1] through it (far = garbage,
+                        // PyIntAsIntp, FPCHAIN this round). A plain
+                        // positional count is the contract-correct shape.
+                        let nargsf = n_pos as isize;
+                        fast(self_h as PyObjPtr, vec.as_ptr(), nargsf, kwnames_block)
                     }
                     _ => {
                         let fast: FastcallRawNoKw = std::mem::transmute::<

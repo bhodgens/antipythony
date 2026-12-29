@@ -33660,7 +33660,24 @@ pub fn call_native(
             } else {
                 args.to_vec()
             };
-            crate::ce_bridge::call_ce_module_fn(mod_name, fname, &call_args)
+            // gh #600 R109 — THE KWARGS HANDOFF (APX_CE_R109_KWARGS,
+            // default-OFF; gated in ce_bridge too). Hand the CURRENT call's
+            // kwargs to the bridge through the R109 thread-local (the names
+            // plus VALUE handles; the bridge appends the values after the
+            // positionals and mints the kwnames names tuple — the
+            // CPython _PyCFunctionFastWithKeywords contract). Census root:
+            // np.empty(2, dtype=np.int64) reached numpy's C empty nargs=1
+            // kwnames=NULL -> dtype=None -> the float64 descr for EVERY
+            // family (the assign-band decline root, byte-proven).
+            if std::env::var_os("APX_CE_R109_KWARGS").is_some() && !kwargs.is_empty() {
+                crate::ce_bridge::set_pending_kwargs(kwargs);
+            }
+            let r = crate::ce_bridge::call_ce_module_fn(mod_name, fname, &call_args);
+            // R109: clear whatever the consuming arm did not take (the
+            // stale-kwargs guard; a non-FASTCALL callee must not leak its
+            // staged kwargs into the next call).
+            crate::ce_bridge::clear_pending_kwargs();
+            r
         }
     }
 }

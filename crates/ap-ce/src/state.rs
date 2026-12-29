@@ -4853,6 +4853,10 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                     }
                 }
             }
+            // gh #600 R109 — the UNCAPPED generalized mirror (gated
+            // APX_CE_R109_MIRROR inside): every ANSWER re-checks the static's
+            // live wrap word against the copy's.
+            let _ = r109_mirror_wrap_store(stat, c);
             return Some(c);
         }
     }
@@ -5525,6 +5529,9 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             }
         }
     }
+    // gh #600 R109 — the mirror at the FRESH MINT seam too (a copy minted
+    // after numpy's wrap must not carry the pre-wrap shell word).
+    let _ = r109_mirror_wrap_store(stat, dst);
     note_minted_tag(dst, "r63_writable_descr");
     if let Ok(mut guard) = map.lock() {
         guard.insert(stat, dst);
@@ -5655,6 +5662,88 @@ pub fn wrapmirror_sweep_all(_trace: bool) {
     }
     static SWEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if SWEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 8 {
+        return;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return;
+    }
+    for k in 0..24usize {
+        let stat = base + 0x2f4ed0 + 0x78 * k;
+        let w0 = unsafe { std::ptr::read_unaligned(stat as *const u64) };
+        if w0 != 0x50000c0000000 {
+            continue;
+        }
+        let _ = writable_descr_copy_for(stat);
+    }
+}
+
+/// gh #600 R109 — THE GENERALIZED WRAP-MIRROR STORE (the brief's route 2,
+/// gated APX_CE_R109_MIRROR, default-OFF). THE CENSUS (REPORT this round,
+/// byte-exact): numpy's own dtype converter declines every R63 COPY as the
+/// dtype identity (empty(2, dtype=np.int64) → the array carries the FLOAT64
+/// copy identity descr, tn=12 'f','d','=', with the int64 copy trace-proven
+/// handed to the parser) and defaults to the walk-shell default_descr
+/// (DescrFromType(12)). The descr identity numpy ACCEPTS on this image is
+/// one whose ob_type = THE WRAPPED HEAP META — the f32 descr that WORKS
+/// (ones(f32) reads tn=11) carries ob_type = the static's live +0x8 word
+/// (numpy's own wrap product). THE FIX: mirror numpy's own wrap store into
+/// EVERY answered copy (the R105 body, uncapped): [copy+0x8] := [stat+0x8]
+/// behind the same probe gates (live word plausible-wrapped-meta: word0 =
+/// the immortal tag OR flags byte 9 non-shell; never clobber a wired word;
+/// probe-before-STORE; the value IS numpy's own store). R109_TRACE names
+/// each store.
+pub fn r109_mirror_wrap_store(stat: usize, copy: usize) -> bool {
+    if std::env::var_os("APX_CE_R109_MIRROR").is_none() {
+        return false;
+    }
+    let cur = unsafe { std::ptr::read_unaligned((copy + 0x8) as *const usize) };
+    let live = unsafe { std::ptr::read_unaligned((stat + 0x8) as *const usize) };
+    if live <= 0x10000
+        || live & 0x7 != 0
+        || (live >> 56) == 0x5
+        || live >= 0x1000000000000
+        || live == cur
+    {
+        return false;
+    }
+    let lw0 = unsafe { std::ptr::read_unaligned(live as *const usize) };
+    let lfl = unsafe { std::ptr::read_unaligned((live + 0x3c0) as *const u8) };
+    let base = numpy_image_base();
+    let discover = crate::numpy_image::discover();
+    let is_walk_shell_w0 =
+        base > 0x10000 && lw0 >= base + discover && lw0 < base + discover + 0x200;
+    // R109 gate widening (census-named): the mid-band families' wrapped
+    // metas carry the discover-shell WORD0 with a live flags byte 9 — the
+    // R105 word0 clauses rejected them, so their copies kept the pre-wrap
+    // shell and Empty_int NULL-walked [copy+0x8]->+0x50 (far=0x50, FPCHAIN
+    // first-hand this round). Accept a flags-9 meta that is NOT our own
+    // walk-shell meta BLOCK (numpy's own wrapped product, whatever its
+    // word0); keep refusing the raw shell block address.
+    let (walk_meta, _) = crate::state::numpy_walk_shells();
+    let not_our_shell_block = walk_meta <= 0x10000 || live != walk_meta;
+    if !(lw0 == 0x50000c0000000
+        || (!is_walk_shell_w0 && lfl == 0x9)
+        || (lfl == 0x9 && not_our_shell_block))
+    {
+        return false;
+    }
+    let ok = crate::state::probe_store_u64(copy + 0x8, live);
+    if ok && std::env::var_os("APX_CE_R109_TRACE").is_some() {
+        eprintln!(
+            "[r109] MIRROR copy={copy:#x} stat={stat:#x} +0x8 {cur:#x} -> {live:#x} (numpy's own wrap store mirrored)"
+        );
+    }
+    ok
+}
+
+/// gh #600 R109 — THE UNCAPPED FULL-BAND MIRROR SWEEP. Run at the numpy
+/// module-fn call seams (empty/zeros/array/ones creation band): every band
+/// static's memoized copy is re-crossed (the memoized arm applies the same
+/// mirror via r109_mirror_wrap_store). Capped sweep removed — the R105
+/// 9-crossing cap was the window that closed on the ones() seam.
+pub fn r109_mirror_sweep_all() {
+    if std::env::var_os("APX_CE_R109_MIRROR").is_none() {
         return;
     }
     let base = numpy_image_base();
