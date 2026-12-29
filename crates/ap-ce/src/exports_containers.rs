@@ -807,6 +807,38 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
             1
         }
         None => {
+            // gh #600 R98 — THE GPTD MIRROR-SHAPE LOOKUP (the census-named
+            // second half, gated APX_CE_R98_GPTDMIRROR): the wall-moment
+            // MISS key is a wrap-product meta whose ob_type SHOULD be the
+            // wrapped scalar-type static (numpy.object_ on this wall —
+            // the +0x3b8 word). On a healthy image the SAME walk code
+            // reads ob_type and lands INSIDE this dict — a HIT with the
+            // registered row. Serve the mirrored row for the static the
+            // product wraps: the row VALUE is numpy's own registered
+            // meta (fully wired — never an unwired product, DNR-21).
+            // Shape-gated to the census-exact wrap-product bytes; no
+            // mirror row => keep the decline (0) exactly as before.
+            if std::env::var_os("APX_CE_R98_GPTDMIRROR").is_some()
+                && crate::state::numpy_image_base() > 0x10000
+                && !key.is_null()
+            {
+                let row = crate::r98_gptdmirror::gptd_lookup_for_wrap_product(key as usize);
+                if row > 0x10000 {
+                    if std::env::var_os("APX_CE_R98_TRACE").is_some() {
+                        static RSEEN: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if RSEEN.load(std::sync::atomic::Ordering::Relaxed) < 8 {
+                            RSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            eprintln!(
+                                "[r98] gptd gir MIRROR-HIT key={:#x} -> row={row:#x}",
+                                key as usize
+                            );
+                        }
+                    }
+                    *result = row as PyObjPtr;
+                    return 1;
+                }
+            }
             // gh #600 R97/R98 — THE WRAP-PRODUCT META IDENTITY ANSWER
             // (APX_CE_R97_GPTDIDENT, default-OFF): the wall-moment MISS key
             // (census r97_gptd11) is a numpy HALF-APPLIED WRAP-PRODUCT
@@ -1182,6 +1214,15 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
     if std::env::var_os("APX_CE_R92_IMPLLOOP").is_some() && is_casting_dict_receiver {
         crate::r92_implloop::mirror_registration(item as usize);
     }
+    // gh #600 R98 — THE GPTD REGISTRATION MIRROR (the R92 rule shape,
+    // gated APX_CE_R98_GPTDMIRROR default-OFF): when the receiver IS
+    // the __global_pytype_to_type_dict dict (numpy's MapPyTypeToDType
+    // tail @0xd45e0 serves through THIS export), mirror the row
+    // (scalar-type static -> registered meta) into the gptd mirror
+    // registry — numpy's own row, numpy's own order, never-clobber.
+    if std::env::var_os("APX_CE_R98_GPTDMIRROR").is_some() && !mp.is_null() {
+        crate::r98_gptdmirror::mirror_gptd_registration(mp as usize, key as usize, item as usize);
+    }
     match d.set(kv, vv) {
         Ok(()) => {
             // t5-scalar R10: keep the dict block's ma_used@0x10 in lockstep
@@ -1240,6 +1281,10 @@ unsafe fn pydict_setitem_served(
     if std::env::var_os("APX_CE_R92_IMPLLOOP").is_some() {
         crate::r92_implloop::mirror_registration(item as usize);
     }
+    // gh #600 R98 — the served-arm GPTD mirror: the served arm's
+    // receiver is a MINTED dict (walk_slots casting route), never the
+    // gptd image static — the main arm owns the gptd receiver identity.
+    // No mirror call here (documented seam decision, not a gap).
     match d.set(kv, vv) {
         Ok(()) => 0,
         Err(e) => {

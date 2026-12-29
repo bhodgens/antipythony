@@ -49,9 +49,12 @@ mod r90_census_face;
 mod r90_cfloat_face;
 mod r91_note_face;
 mod r92_implloop;
+mod r98_gptdmirror;
 pub mod runtime_ctx;
 pub mod slots;
 pub mod state;
+#[path = "state_r98_gptdmirror.rs"]
+mod state_r98_gptdmirror;
 pub mod unicode_classify;
 pub mod value_conv;
 pub mod value_map;
