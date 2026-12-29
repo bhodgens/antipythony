@@ -17,30 +17,70 @@
 //! Reference: /opt/homebrew/bin/python3.14 (see common::reference_or_skip).
 //! stdout bytes must match the reference.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 mod common;
 
+/// Sequence counter for unique script-path labels across a process.
+static CASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Run `src` under both interpreters; assert identical stdout + exit code 0.
+///
+/// In-band source delivery (CI flake band, run 52387677916): `src` is PIPED
+/// to both children (`--stdin-source` seam on ap-run-eval, `stdin=PIPE` on
+/// the reference) instead of staged at a shared /tmp path. The old
+/// write→spawn→read→remove lifecycle left a window where the file could be
+/// gone by the time the child opened it ("cannot read /tmp/ap_uneq_*.py:
+/// No such file or directory", uneq_493, 13 passed/1 failed) — the stamp is
+/// nanos-based, so a same-second invocation in a PARALLEL cargo-test
+/// process (a second gate lane overlapping this suite on the same runner)
+/// produced the identical pid+stamp collision (pid differs, stamp doesn't;
+/// the second writer truncates, the first reader wins the race only when
+/// the scheduler permits). Piping removes the shared filesystem artifact
+/// entirely: nothing to collide across processes, nothing to clean early.
+/// Script-path labeling is preserved (both children still receive a real
+/// .py path argument), so traceback bytes are unchanged.
 fn assert_differential(src: &str) {
     let py = match common::reference_or_skip() {
         Some(py) => py,
         None => return, // no reference + AP_REQUIRE_REFERENCE unset: skip
     };
-    static CASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("union_equality_differential.rs:37")
-        .as_nanos() as u64;
-    let stamp = nanos ^ CASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!("ap_uneq_{}_{}.py", std::process::id(), stamp));
-    std::fs::write(&tmp, src).expect("write temp case");
-    let expected = Command::new(py)
-        .arg(&tmp)
-        .output()
+    // Script-path label for the eval leg (unique per invocation; argv-only
+    // now — no file is ever created at this path).
+    let stamp = CASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let label = std::env::temp_dir().join(format!("ap_uneq_{}_{}.py", std::process::id(), stamp));
+    // The reference child reads the source from stdin in-band too (same
+    // no-shared-artifact posture; these pins assert stdout bytes, not
+    // traceback paths). `Stdio::piped` + explicit write + drop-of-handle
+    // gives the child EOF; `output()` then collects the rest.
+    let mut expected = Command::new(py)
+        .arg("-c")
+        .arg("import sys; exec(sys.stdin.read())")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("spawn python3.14");
-    let actual = common::fenced_output(Command::new(common::ap_run_eval_bin()).arg(&tmp));
-    std::fs::remove_file(&tmp).ok();
+    {
+        use std::io::Write as _;
+        let mut handle = expected
+            .stdin
+            .take()
+            .expect("python3.14 stdin pipe present");
+        handle
+            .write_all(src.as_bytes())
+            .expect("write reference stdin");
+        // handle drops here -> EOF for the reference child.
+    }
+    let expected = expected
+        .wait_with_output()
+        .expect("collect python3.14 output");
+    let mut eval_cmd = Command::new(common::ap_run_eval_bin());
+    eval_cmd
+        .arg(&label)
+        .arg("--stdin-source")
+        .stdin(std::process::Stdio::piped());
+    let actual = common::fenced_output_with_stdin(&mut eval_cmd, Some(src.as_bytes()));
     assert!(
         actual.status.success(),
         "ap-run-eval failed: {}",

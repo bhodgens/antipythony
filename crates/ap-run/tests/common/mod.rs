@@ -107,6 +107,15 @@ pub fn reference_or_skip() -> Option<&'static str> {
 /// Sequence counter for unique temp probe filenames across a process.
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+// In-band stdin payload staged by `fenced_output_with_stdin` for the child
+// spawned in the SAME test thread immediately after (see that fn). A
+// thread_local because the spawn is on the caller's thread, one payload
+// per call; `fenced_output` (payload None) never touches it.
+thread_local! {
+    static STDIN_PAYLOAD: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Unique temp probe path for suites that stage their OWN probe files
 /// (not through run_aprun_eval_with_env): pid + a process-wide sequence
 /// counter, so parallel test threads in the same cargo-test process never
@@ -244,6 +253,26 @@ fn engine_serial_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
 /// RAM) also covers these spawns; this fence adds the tighter 6 GB test cap
 /// + deadline + the cross-process lock.
 pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
+    fenced_output_with_stdin(cmd, None)
+}
+
+/// Same fence, with an optional IN-BAND stdin payload for the child.
+///
+/// CI flake band (run 52387677916): differential suites that previously
+/// staged a shared /tmp source file for the child to read now pipe the
+/// bytes in-band (`Some(bytes)`), removing the shared filesystem artifact
+/// the "cannot read /tmp/....py: No such file or directory" flake class
+/// raced against. `None` keeps the historical null stdin — every existing
+/// caller is byte-identical. The fence loop itself is untouched: this only
+/// swaps the child's stdin Stdio and writes the payload right after spawn,
+/// then closes the write handle so the child sees EOF (it reads to end of
+/// input before interpreting). On the fence-kill path the handle drops with
+/// the panic, closing the pipe — a blocked reader dies with the kill it is
+/// already being given, so no new hang surface.
+pub fn fenced_output_with_stdin(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+) -> std::process::Output {
     // Diagnostic env keys must not leak from the invoking shell into a
     // probe: an inherited APX_TIER_STATS stats line can become stderr's
     // last line and break exception-tail byte pins (false RED).
@@ -252,12 +281,34 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
     // gh #591 GLOBAL engine serialization (see engine_serial_lock).
     let _serial_engines = engine_serial_lock();
     let _lock = HeavyGateLock::acquire();
+    match stdin_bytes {
+        None => {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        Some(bytes) => {
+            cmd.stdin(std::process::Stdio::piped());
+            STDIN_PAYLOAD.with(|slot| *slot.borrow_mut() = Some(bytes.to_vec()));
+        }
+    }
     let mut child = cmd
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("spawn fenced cmd: {e}"));
+    // In-band stdin: write the payload right after spawn, then DROP the
+    // write half so the child sees EOF (it reads to end of input). A
+    // single write of a few hundred bytes never fills the 64KB pipe
+    // buffer, so this cannot block even before the child reads.
+    let stdin_payload = STDIN_PAYLOAD.with(|slot| slot.borrow_mut().take());
+    if let Some(bytes) = stdin_payload {
+        if let Some(mut handle) = child.stdin.take() {
+            use std::io::Write as _;
+            handle
+                .write_all(&bytes)
+                .unwrap_or_else(|e| panic!("write fenced stdin: {e}"));
+            // handle drops here -> EOF for the child.
+        }
+    }
 
     let timeout_secs: u64 = std::env::var("AP_PROBE_TIMEOUT_SECS")
         .ok()

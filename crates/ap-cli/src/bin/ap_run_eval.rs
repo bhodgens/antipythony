@@ -38,6 +38,17 @@ struct Args {
 
     /// Python source file to execute.
     file: String,
+
+    /// Read the program from STDIN instead of opening `file`. The `file`
+    /// positional is still required and is used ONLY as the script-path
+    /// label (traceback display). Additive test seam (CI flake band
+    /// 2026-12-28, run 52387677916): differential suites pipe the source
+    /// in-band so no temp file exists on disk for the child to race
+    /// against — the `/tmp/ap_uneq_*.py` "cannot read ... No such file"
+    /// flake class is eliminated at the root, not retried around.
+    /// Existing invocations (no flag) are byte-identical.
+    #[arg(long)]
+    stdin_source: bool,
 }
 
 fn main() {
@@ -48,6 +59,7 @@ fn main() {
         tier,
         tier_seam,
         file: path,
+        stdin_source,
     } = Args::parse();
 
     if let Some(mode) = &tier {
@@ -61,11 +73,27 @@ fn main() {
         }
     }
 
-    let source = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("ap-run-eval: cannot read {path}: {e}");
-            std::process::exit(2);
+    // --stdin-source: the program comes from STDIN in-band; `file` names the
+    // script path only (traceback label). Reads exactly to EOF — the writer
+    // must close stdin (Command::Stdio::piped + drop of the write handle,
+    // which std's wait_with_output does after the child drains it).
+    let source = if stdin_source {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .unwrap_or_else(|e| {
+                eprintln!("ap-run-eval: cannot read stdin: {e}");
+                std::process::exit(2);
+            });
+        buf
+    } else {
+        match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ap-run-eval: cannot read {path}: {e}");
+                std::process::exit(2);
+            }
         }
     };
     let script_path = path.clone();
