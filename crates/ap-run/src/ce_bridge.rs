@@ -2839,6 +2839,14 @@ pub(crate) fn call_foreign_tpmethod(
 /// generic RuntimeError-shaped failure, the same posture module_fn uses
 /// for foreign rows that answered NULL).
 fn value_of_pub(h: PyObjPtr) -> Result<Value, Flow> {
+    // gh #600 R95 — VOP census: the marker-call return seam (call_foreign_
+    // tpmethod -> here). Names the RAW handle BEFORE any arm: if the dot
+    // result never prints, the C fn answered NULL (the is_null arm below
+    // took the raise); if it prints with h == the tp_new PARK mint but no
+    // [r95] TV line follows, to_value was never reached.
+    if std::env::var_os("APX_CE_R95_TRACE").is_some() {
+        eprintln!("[r95] VOP h={:#x} null={}", h as usize, h.is_null());
+    }
     if h.is_null() {
         // gh #600 R82 — the WIRE SEAM (this arm, named by the census): the
         // dot C fn returns NULL with the TypeError set — the decline fires

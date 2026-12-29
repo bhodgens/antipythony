@@ -82,9 +82,23 @@ unsafe fn np_number_binop(a: PyObjPtr, b: PyObjPtr, op: ap_obj::ops::BinOp, api:
         err_set("SystemError", format!("{api}: NULL operand"));
         return std::ptr::null_mut();
     };
+    // gh #600 R95 — binop census (trace-gated): name the operand VALUES and
+    // the raw handles when a binop errs, so the None*None inside numpy's
+    // loop names its crossing in bytes.
     match ap_obj::ops::binop(&x, op, &y) {
         Ok(v) => new_ref(&v),
         Err(e) => {
+            if std::env::var_os("APX_CE_R95_TRACE").is_some() {
+                eprintln!(
+                    "[r95] BINOP-ERR api={api} a={:#x}->{} b={:#x}->{} class={} msg={}",
+                    a as usize,
+                    x.type_name(),
+                    b as usize,
+                    y.type_name(),
+                    e.class,
+                    e.message
+                );
+            }
             err_set(&e.class, e.message.clone());
             std::ptr::null_mut()
         }

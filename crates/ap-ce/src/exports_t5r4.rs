@@ -2023,6 +2023,20 @@ unsafe fn number_binop(a: PyObjPtr, b: PyObjPtr, op: ap_obj::ops::BinOp, api: &s
     match ap_obj::ops::binop(&x, op, &y) {
         Ok(v) => new_ref(&v),
         Err(e) => {
+            // gh #600 R95 — binop census (trace-gated): name the failing
+            // operands in bytes (the t5r4 band is numpy's dladdr-resolved
+            // PyNumber_* — its errors ARE the captured instance-raise).
+            if std::env::var_os("APX_CE_R95_TRACE").is_some() {
+                eprintln!(
+                    "[r95] BINOP4-ERR api={api} a={:#x}->{} b={:#x}->{} class={} msg={}",
+                    a as usize,
+                    x.type_name(),
+                    b as usize,
+                    y.type_name(),
+                    e.class,
+                    e.message
+                );
+            }
             err_set(&e.class, e.message.clone());
             std::ptr::null_mut()
         }

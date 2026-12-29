@@ -24,6 +24,28 @@ pub fn to_value(h: crate::state::CeHandle) -> Option<Value> {
 /// caller already turns into a Python exception). See the divergence list in
 /// tests/ce-s1/ce03-conversion-probes.md.
 fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
+    // gh #600 R95 — CROSSING CENSUS (face-gated): every to_value entry
+    // prints one line naming the handle + mint origin so the dot-result
+    // None answer names its arm by elimination.
+    if std::env::var_os("APX_CE_R95_TRACE").is_some() {
+        let minted = crate::state::is_minted(h);
+        let cached = minted
+            && crate::state::block_class_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&(h as usize));
+        eprintln!(
+            "[r95] TV h={:#x} minted={} cached={} origin={:?}",
+            h as usize,
+            minted,
+            cached,
+            if minted {
+                crate::state::mint_origin_of(h as usize)
+            } else {
+                None
+            }
+        );
+    }
     if !is_plausible_handle(h) {
         return None;
     }
@@ -989,6 +1011,44 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             h as usize,
             crate::state::mint_origin_of(h as usize)
         );
+    }
+    // gh #600 R95 — THE DOT-RESULT BLOCK FACE (the _sanity_check
+    // NoneType*NoneType wall, the R72-era result round-trip class).
+    // GROUND TRUTH (live APX_CE_R81_TRACE + APX_CE_R71_TRACE, this
+    // round): array_dot's result is a REAL minted tp_new-park block
+    // ([r71] tp_new PARK mint=0x833216800 caller_type=0x10a2f4408) with
+    // NO CeObject payload — the R71 mint-park face parks the block
+    // address in the VALUE's slice_parts, never in the block's payload
+    // slot. The FIRST to_value crossing takes the is_heaptype_block
+    // R71 HEAPTYPE-CLASS face above (answers the UserClass "numpy.ndarray"
+    // AND caches it in block_class_values keyed by THIS block address,
+    // value_conv.rs:740). The SECOND crossing of the SAME block (numpy's
+    // multiarray getitem band reading the result's data for the abs()
+    // compare) declines every earlier arm (not unminted; ob_type is OUR
+    // heaptype face so apx_foreign_type_probe is FALSE; mint origin is
+    // the tp_new park, not r63_writable_descr) and falls HERE — the
+    // payload copy-out on a payload-less block answers None
+    // (`payload.as_ref()?` below), value_of_pub turns that into
+    // Value::None, and _sanity_check does None * None.
+    // FACE: a minted handle carrying an identity-cached block_class_values
+    // entry answers THAT cached value here, BEFORE the payload borrow —
+    // identity-keyed (the cache entry exists only because a classifier arm
+    // minted it on an earlier crossing), no payload borrow, no synthesis.
+    // Gate: APX_CE_R95_RESULTBLOCK (default-OFF, A/B-armable).
+    if std::env::var_os("APX_CE_R95_RESULTBLOCK").is_some() && crate::state::is_minted(h) {
+        if let Some(v) = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned()
+        {
+            eprintln!(
+                "[r95] RESULT-BLOCK h={:#x} origin={:?} -> cached class value (payload-less second crossing)",
+                h as usize,
+                crate::state::mint_origin_of(h as usize)
+            );
+            return Some(v);
+        }
     }
     let payload: Option<CePayload> = unsafe {
         let o = &*h;

@@ -6413,10 +6413,25 @@ pub fn from_value(v: &Value) -> CeHandle {
             // The exact MINT address (parts[1]) wins — multiple ndarrays
             // share one defining block, so the defining-keyed reverse scan
             // cannot pick the receiver. The mint IS the instance allocation.
+            // gh #600 R95 — the DOT-RESULT crossing: the result Value is
+            // minted fresh INSIDE call_foreign_tpmethod (value_of_pub ->
+            // to_value -> the R71 HEAPTYPE-CLASS face), which parks the
+            // mint block in parts[1]; the from_value call side MUST park
+            // the exact address even when the raw address differs from the
+            // live registry row (the R95 [fv-address] A/B: a value-level
+            // registry miss was answering the WRONG ndarray — the scalar
+            // park — as self, so array_dot received a 0-d float32 and
+            // declined NULL; the park IS the identity for the crossing).
             if let Some(m) = mint_part {
-                if m > 0x1000 && crate::state::is_minted(m as CeHandle) {
-                    if std::env::var_os("APX_CE_R71_TRACE").is_some() {
-                        eprintln!("[r71] INSTANCE-ROUNDTRIP token->{m:#x} (mint park)");
+                if m > 0x1000 {
+                    if crate::state::is_minted(m as CeHandle) {
+                        if std::env::var_os("APX_CE_R71_TRACE").is_some() {
+                            eprintln!("[r71] INSTANCE-ROUNDTRIP token->{m:#x} (mint park)");
+                        }
+                    } else if std::env::var_os("APX_CE_R95_TRACE").is_some() {
+                        eprintln!(
+                            "[r95] [fv-address] UNMINTED mint park token->{m:#x} -> raw address"
+                        );
                     }
                     return m as CeHandle;
                 }
