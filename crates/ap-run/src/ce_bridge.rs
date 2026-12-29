@@ -2790,6 +2790,96 @@ pub(crate) fn call_foreign_tpmethod(
     self_ptr: PyObjPtr,
     args: &[Value],
 ) -> Option<Result<Value, Flow>> {
+    // gh #600 R100 — THE RECEIVER-DESCR CENSUS (gated APX_CE_R100_TRACE,
+    // read-only): the dot wall's dtype resolution reads [self+0x38]
+    // (PyArray_DESCR — find_descriptor_from_array @0xd5120 disasm
+    // first-hand). Name the receiver block's descr word + its ob_type +
+    // meta flags at the call boundary so the OBJECT-dtype mis-resolution
+    // names its input in bytes.
+    if std::env::var_os("APX_CE_R100_TRACE").is_some() && !self_ptr.is_null() {
+        static CSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if CSEEN.load(std::sync::atomic::Ordering::Relaxed) < 8 {
+            CSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: pointer-shape-gated reads only (campaign posture).
+            let w38 =
+                unsafe { std::ptr::read_unaligned((self_ptr as usize + 0x38) as *const usize) };
+            let w40 =
+                unsafe { std::ptr::read_unaligned((self_ptr as usize + 0x40) as *const usize) };
+            let (d8, d1c) = if w38 > 0x1000 {
+                (
+                    unsafe { std::ptr::read_unaligned((w38 + 0x8) as *const usize) },
+                    unsafe { std::ptr::read_unaligned((w38 + 0x1c) as *const u32) as usize },
+                )
+            } else {
+                (0, 0)
+            };
+            let (m3b0, m3b8, m3c0, m3c8) = if d8 > 0x1000 {
+                (
+                    unsafe { std::ptr::read_unaligned((d8 + 0x3b0) as *const u32) as usize },
+                    unsafe { std::ptr::read_unaligned((d8 + 0x3b8) as *const usize) },
+                    unsafe { std::ptr::read_unaligned((d8 + 0x3c0) as *const usize) },
+                    unsafe { std::ptr::read_unaligned((d8 + 0x3c8) as *const usize) },
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+            let w08 =
+                unsafe { std::ptr::read_unaligned((self_ptr as usize + 0x8) as *const usize) };
+            eprintln!(
+                "[r100] tpmethod-recv self={:#x} +08={w08:#x} +38={w38:#x} +40={w40:#x} descr_ob={d8:#x} descr_type_num={d1c:#x} meta_3b0={m3b0:#x} meta_3b8={m3b8:#x} meta_3c0={m3c0:#x} meta_3c8={m3c8:#x}",
+                self_ptr as usize
+            );
+        }
+    }
+    // gh #600 R100 — THE WRAP-META TNUM FIX (gated APX_CE_R100_TNUMFIX,
+    // default-OFF; the census-named loss point behind A/B proof).
+    // GROUND TRUTH (this round's [r100] tpmethod-recv census + disasm):
+    // x.dot(x) loses the float32 lane because numpy's dtype walk reads
+    // the descr's ob_type META and the half-applied wrap product carries
+    // tnum [+0x3b0] = 0x21 — OUT OF the in-range numeric band the
+    // discovery/GetCastingImpl tnum compares expect (0x0..0x14; the
+    // oracle float32 meta carries 0xb) — while the descr itself is REAL
+    // (type_num [+0x1c] = 0xb verified live in the same census). The
+    // walk falls to the OBJECT default, the None-filled object temp is
+    // built, the object dot loop multiplies Py_None*Py_None (our export
+    // errs TypeError), array_dot answers NULL (the [r95] VOP h=0 shape).
+    // THE FIX: numpy's OWN value mirrored from ITS OWN descr — when the
+    // method-call boundary hands us an ndarray receiver whose descr meta
+    // tnum is out-of-range (or 0) while the descr's type_num is a valid
+    // numeric type_num (<= 0x14), store the descr's type_num into
+    // [meta+0x3b0] (probe-before-STORE; never clobbers an in-range word;
+    // no synthesis — the value IS numpy's own descr field).
+    if std::env::var_os("APX_CE_R100_TNUMFIX").is_some() && !self_ptr.is_null() {
+        static FSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if FSEEN.load(std::sync::atomic::Ordering::Relaxed) < 32 {
+            FSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: pointer-shape-gated reads only (campaign posture).
+            let w38 =
+                unsafe { std::ptr::read_unaligned((self_ptr as usize + 0x38) as *const usize) };
+            if w38 > 0x1000 && w38 & 0x7 == 0 {
+                let tnum = unsafe { std::ptr::read_unaligned((w38 + 0x1c) as *const u32) };
+                let dmeta = unsafe { std::ptr::read_unaligned((w38 + 0x8) as *const usize) };
+                if tnum <= 0x14 && dmeta > 0x1000 && dmeta & 0x7 == 0 {
+                    let cur = unsafe { std::ptr::read_unaligned((dmeta + 0x3b0) as *const u32) };
+                    if u32::from(cur) != tnum && (cur == 0 || cur > 0x14) {
+                        // byte-precise store inside the aligned word (the
+                        // R77 posture: probe the containing word first).
+                        let aligned = (dmeta + 0x3b0) & !0x7;
+                        if ap_ce::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+                            unsafe {
+                                std::ptr::write_unaligned((dmeta + 0x3b0) as *mut u32, tnum);
+                            }
+                            if std::env::var_os("APX_CE_R100_TRACE").is_some() {
+                                eprintln!(
+                                    "[r100] TNUMFIX descr={w38:#x} meta={dmeta:#x} 3b0 {cur:#x}->{tnum:#x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     unsafe {
         if flags & 0x1 != 0 {
             // METH_VARARGS (+KEYWORDS: kw always NULL — ndarray rows

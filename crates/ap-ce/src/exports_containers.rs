@@ -866,6 +866,44 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
             // ds+0x60 repairs landed). The gptd row value is a dtype
             // (correct for the dtype walk); the casting dict's value
             // must be an IMPL — never a meta.
+            // gh #600 R100 — THE WALL-MOMENT GATE CENSUS (gated
+            // APX_CE_R100_TRACE, read-only): the R99-gated mirror arm
+            // stopped answering at the wall (2 MISS rows in every R99/R100
+            // ON run). Name WHICH clause declines: receiver match, shape
+            // gate, or row presence — before changing any gate.
+            let r100_trace = std::env::var_os("APX_CE_R100_TRACE").is_some();
+            if r100_trace && !key.is_null() {
+                let base = crate::state::numpy_image_base();
+                if base > 0x10000 {
+                    let kw = unsafe { std::ptr::read_unaligned(key as *const usize) };
+                    let kot =
+                        unsafe { std::ptr::read_unaligned((key as usize + 0x8) as *const usize) };
+                    let kb8 =
+                        unsafe { std::ptr::read_unaligned((key as usize + 0x3b8) as *const usize) };
+                    let disc = crate::numpy_image::discover();
+                    let in_window = kw >= base + disc && kw < base + disc + 0x200;
+                    let ob_match = kot == base + crate::numpy_image::dtype_meta_type();
+                    let b8_ok = kb8 > base && kb8 < base + 0x400000 && kb8 & 0x7 == 0;
+                    static TSEEN: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if TSEEN.load(std::sync::atomic::Ordering::Relaxed) < 12
+                        && (in_window && ob_match && b8_ok)
+                    {
+                        TSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let gw = crate::state::gptd_dict_word();
+                        let row = crate::r98_gptdmirror::gptd_lookup_for_wrap_product(key as usize);
+                        let mp_served =
+                            crate::exports_pyfunc::is_pydict_block(mp as crate::state::CeHandle);
+                        let mp_minted = crate::state::is_minted(mp as crate::state::CeHandle);
+                        let mp_w0 = unsafe { std::ptr::read_unaligned(mp as *const usize) };
+                        eprintln!(
+                            "[r100] wall-gate mp={:#x} gw={gw:#x} recv_match={} served={mp_served} minted={mp_minted} mpw0={mp_w0:#x} shape=(w{in_window}/o{ob_match}/b{b8_ok}) row={row:#x}",
+                            mp as usize,
+                            mp as usize == crate::state::gptd_dict_word()
+                        );
+                    }
+                }
+            }
             if std::env::var_os("APX_CE_R98_GPTDMIRROR").is_some()
                 && crate::state::numpy_image_base() > 0x10000
                 && !key.is_null()
