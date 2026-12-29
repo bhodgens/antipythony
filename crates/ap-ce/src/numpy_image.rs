@@ -487,3 +487,10 @@ mod tests {
 pub extern "C" fn apx_np_image_base() -> usize {
     crate::state::numpy_image_base()
 }
+
+/// R103 CENSUS (read-only): is this handle one of OUR mints (the shim's
+/// Cannot-interpret census names who owns the %R arg).
+#[no_mangle]
+pub extern "C" fn apx_is_minted_probe(h: usize) -> i32 {
+    crate::state::is_minted(h as crate::state::CeHandle) as i32
+}

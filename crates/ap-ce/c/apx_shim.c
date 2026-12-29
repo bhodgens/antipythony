@@ -239,6 +239,17 @@ PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
                 ot0, ot1, ot3);
         va_start(ap, fmt);
     }
+    if (getenv("APX_CE_R103_FMTDIAG") && strstr(fmt, "Cannot interpret") == fmt) {
+        /* R103 CENSUS (read-only): name WHO minted the %R arg — is_minted
+           probes our registry; the tp_name text names the family. */
+        extern int apx_is_minted_probe(void *);
+        void *p1 = va_arg(ap, void*);
+        const char *tp = p1 ? *(const char **)((char *)p1 + 0x18) : NULL;
+        fprintf(stderr, "[r103fmt] Cannot-interpret arg=%p minted=%d tp_name=%s\n",
+                p1, p1 ? apx_is_minted_probe(p1) : -1,
+                (tp && (unsigned long)tp > 0x1000) ? tp : "(none)");
+        va_start(ap, fmt);
+    }
     size_t n = apx_fmt_walk(sbuf, sizeof(sbuf), fmt, ap);
     va_end(ap);
     apx_PyErr_Format_s(exc, sbuf);

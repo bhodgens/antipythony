@@ -42,6 +42,8 @@ pub mod ffi_types;
 pub mod numpy_image;
 pub mod payloads;
 pub mod r102_descr_faces;
+pub mod r103_ab_notes;
+pub mod r103_scalarclass;
 #[doc(hidden)]
 pub mod r86_census_face;
 pub mod r87_ftable;

@@ -4682,7 +4682,7 @@ fn dt_slots_word0_plausible(c8: usize) -> bool {
 /// is_minted never misclassifies it, and memoized per static so every
 /// answer for a family hands THE SAME block (numpy's wrap expects one
 /// descr identity per family).
-fn writable_descr_copy_for(stat: usize) -> Option<usize> {
+pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
     static COPIES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         std::sync::OnceLock::new();
     let map = COPIES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -6658,6 +6658,30 @@ pub fn from_value(v: &Value) -> CeHandle {
             // block_class_values cache (the to_value heaptype arm's cache).
             if let Some(block) = heaptype_block_for_class_value(o) {
                 return block;
+            }
+            // gh #600 R103 — THE SCALAR-CLASS IDENTITY ANSWER (the ones()
+            // wall face, gated APX_CE_R103_SCALARCLASS, default-OFF): a
+            // MINTED scalar-class token (tp_name 'numpy.float32', w0=1 —
+            // NOT the oracle's immortal-tag static) crossing BACK to C as
+            // a dtype arg rides the same identity economy: the token is
+            // the PYTHON-LEVEL identity of numpy's OWN family dtypemeta
+            // (the R53 SCALAR-NSSTORE-SEED registry), so its round-trip
+            // answers the family's +0x3a8 singleton descr — the identical
+            // object the dtypemeta CLASS-call face already serves (the
+            // R58 trace row; the same bytes numpy's own converter
+            // consumes on a healthy image). No synthesis: the answer IS
+            // numpy's registered descr (probe-gated shape, R61).
+            if std::env::var_os("APX_CE_R103_SCALARCLASS").is_some() {
+                let s = crate::r103_scalarclass::scalar_class_singleton(&o.name.clone());
+                if s > 0x1000 {
+                    if std::env::var_os("APX_CE_R103_TRACE").is_some() {
+                        eprintln!(
+                            "[r103] from_value SCALARCLASS-ANSWER name={:?} -> {s:#x}",
+                            o.name
+                        );
+                    }
+                    return s as CeHandle;
+                }
             }
             // t5-scalar round 4 (live-lldb grounded 2026-12-06): a REGISTERED
             // numpy DType class answers ITS SINGLETON DESCR, never a token.
