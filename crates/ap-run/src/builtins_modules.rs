@@ -36224,6 +36224,38 @@ pub fn call_native_marker_impl(
                             .unwrap_or_else(|p| p.into_inner())
                             .get_str("_implementation")
                     };
+                    // gh #600 R112 - the dispatcher-call census (gated
+                    // APX_CE_R112_TRACE, read-only, capped 40): name every
+                    // _implementation marker crossing this delegation seam +
+                    // the arg kinds. The copyto-band census says
+                    // multiarray.copyto(a, 1) NEVER crosses call_ce_module_fn
+                    // (the C-to-C invisibility), so THIS arm is the only
+                    // our-side seam the ones() fill can ride.
+                    if std::env::var_os("APX_CE_R112_TRACE").is_some() {
+                        static D112: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if D112.load(std::sync::atomic::Ordering::Relaxed) < 40 {
+                            D112.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let impname = match &imp {
+                                Some(Value::Obj(io)) => io.name.clone(),
+                                Some(v) => format!("{:?}", v.type_name()),
+                                None => "<none>".to_string(),
+                            };
+                            let argkinds: Vec<String> = args
+                                .iter()
+                                .map(|a| match a {
+                                    Value::Obj(o) => format!("obj:{}", o.name),
+                                    v => format!("{}", v.type_name()),
+                                })
+                                .collect();
+                            eprintln!(
+                                "[r112] DISPATCHER-CALL imp={} nargs={} args={}",
+                                impname,
+                                args.len(),
+                                argkinds.join(",")
+                            );
+                        }
+                    }
                     if let Some(imp) = imp {
                         let call_args: Vec<Value> = if args.first().iter().any(
                             |a| matches!(a, Value::Obj(ao) if std::sync::Arc::ptr_eq(ao, &inst)),

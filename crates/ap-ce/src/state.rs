@@ -8312,7 +8312,7 @@ pub fn r108_fill_register(mname: &str, self_ptr: usize, args: &[Value]) -> bool 
     if std::env::var_os("APX_CE_R108_FILL").is_none() {
         return false;
     }
-    if mname != "fill" || self_ptr < 0x1000 || args.len() != 1 {
+    if (mname != "fill" && mname != "copyto") || self_ptr < 0x1000 || args.len() != 1 {
         return false;
     }
     let trace = std::env::var_os("APX_CE_R108_TRACE").is_some();
@@ -8459,7 +8459,238 @@ pub fn r108_fill_register(mname: &str, self_ptr: usize, args: &[Value]) -> bool 
     }
 }
 
-// gh #600 R107 — THE OUTPUT-BUFFER FILL DECLINE (the MatrixProduct2 result
+/// gh #600 R112 - THE COPYTO FACE (gated APX_CE_R112_COPYTO, default-OFF;
+/// called at the interp.rs dispatcher-delegation seam, the ONLY our-side
+/// crossing of multiarray.copyto - see the interp.rs comment for the live
+/// census). Forms:
+///   (1) scalar src (Int/Float/Bool): delegate to r108_fill_register("copyto",
+///       ...) - the R108 economy verbatim (numpy's own value, numpy's own
+///       receiver buffer, per-word probe-before-STORE, 1-D contiguous gate).
+///   (2) ndarray src: 1-D contiguous same-elsize element copy - the value IS
+///       numpy's own source buffer bytes (no synthesis; the CT-ARR census row:
+///       copyto(d_f64, arange(2)_i64) also landed zeros, so the declining
+///       transfer loop covers the array-array form too). Cross-dtype forms are
+///       NOT wired here (the C band keeps authority; the R110 census shows the
+///       loop declines for every family on this image, so a scalar/array gate
+///       miss is parent-exact-safe: it just re-enters the declining C loop).
+/// Returns true when a fill/copy landed AND the caller may skip the C call.
+pub fn r112_copyto_fill(dst_ptr: usize, args: &[Value]) -> bool {
+    if std::env::var_os("APX_CE_R112_COPYTO").is_none() {
+        return false;
+    }
+    if dst_ptr < 0x1000 || args.is_empty() {
+        return false;
+    }
+    let trace = std::env::var_os("APX_CE_R112_TRACE").is_some();
+    match args.first() {
+        // (1) the scalar form: ones() = copyto(a, 1).
+        Some(Value::Int(_)) | Some(Value::Float(_)) | Some(Value::Bool(_)) => {
+            let vals: Vec<Value> = vec![args[0].clone()];
+            r108_fill_register("copyto", dst_ptr, &vals)
+        }
+        // (2) the ndarray form: same-elsize 1-D contiguous element copy.
+        Some(Value::Obj(src)) => {
+            if src.name != "numpy.ndarray" {
+                if trace {
+                    eprintln!("[r112] COPYTO DECLINE src kind {}", src.name);
+                }
+                return false;
+            }
+            let src_ptr = crate::state::from_value(&args[0]) as usize;
+            if src_ptr < 0x1000 {
+                return false;
+            }
+            // Decode both arrays' descr identity + shape (the R108 gates).
+            let decode = |p: usize| -> Option<(usize, u32, usize, usize, usize, usize)> {
+                let ot = unsafe { std::ptr::read_unaligned((p + 0x8) as *const usize) };
+                if ot <= 0x1000 || ot & 0x7 != 0 {
+                    return None;
+                }
+                let descr = unsafe { std::ptr::read_unaligned((p + 0x38) as *const usize) };
+                if descr <= 0x1000 || descr & 0x7 != 0 {
+                    return None;
+                }
+                let w1a = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const usize) };
+                let tnum = (w1a >> 32) as u32;
+                let elsize_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const usize) };
+                let data = unsafe { std::ptr::read_unaligned((p + 0x10) as *const usize) };
+                let ndim = unsafe { std::ptr::read_unaligned((p + 0x18) as *const u32) } as usize;
+                let dims_p = unsafe { std::ptr::read_unaligned((p + 0x20) as *const usize) };
+                let strides_p = unsafe { std::ptr::read_unaligned((p + 0x28) as *const usize) };
+                Some((data, tnum, elsize_q, ndim, dims_p, strides_p))
+            };
+            let (Some(sd), Some(dd)) = (decode(src_ptr), decode(dst_ptr)) else {
+                if trace {
+                    eprintln!("[r112] COPYTO DECLINE decode src={src_ptr:#x} dst={dst_ptr:#x}");
+                }
+                return false;
+            };
+            let (sdata, _stn, selsz_q, sndim, sdims_p, sstrides_p) = sd;
+            let (ddata, _dtn, delsz_q, dndim, ddims_p, dstrides_p) = dd;
+            if selsz_q == 0
+                || selsz_q > 8
+                || delsz_q == 0
+                || delsz_q > 8
+                || selsz_q != delsz_q
+                || sndim != 1
+                || dndim != 1
+                || sdims_p < 0x1000
+                || ddims_p < 0x1000
+                || sstrides_p < 0x1000
+                || dstrides_p < 0x1000
+            {
+                if trace {
+                    eprintln!(
+                        "[r112] COPYTO DECLINE shape se={} de={} snd={} dnd={}",
+                        selsz_q, delsz_q, sndim, dndim
+                    );
+                }
+                return false;
+            }
+            let elsize = selsz_q as usize;
+            let nel_s = unsafe { std::ptr::read_unaligned(sdims_p as *const usize) };
+            let nel_d = unsafe { std::ptr::read_unaligned(ddims_p as *const usize) };
+            let sstride = unsafe { std::ptr::read_unaligned(sstrides_p as *const usize) };
+            let dstride = unsafe { std::ptr::read_unaligned(dstrides_p as *const usize) };
+            if nel_s == 0
+                || nel_s != nel_d
+                || nel_s > (1usize << 32)
+                || sstride != elsize
+                || dstride != elsize
+            {
+                if trace {
+                    eprintln!(
+                        "[r112] COPYTO DECLINE nel s={} d={} stride s={} d={} es={}",
+                        nel_s, nel_d, sstride, dstride, elsize
+                    );
+                }
+                return false;
+            }
+            if sdata < 0x1000 || ddata < 0x1000 || sdata == ddata {
+                return false;
+            }
+            // probe-before-STORE every word (the R77 posture). The copy is
+            // DTYPE-AWARE: same family = bit copy; numeric cross-family =
+            // per-element value conversion (the CT-ARR census row
+            // copyto(d_f64, arange(2)_i64) is oracle d=[0.,1.] dot=1.0 — a
+            // raw-bit copy would store the 0x1 BIT pattern as a 5e-324 subnormal
+            // and the dot would read 0.0 vs the oracle 1.0; the face must carry
+            // the same VALUE numpy's cast loop would).
+            let mut landed = 0usize;
+            let same_family = _stn == _dtn;
+            // Decode helper: read the element as f64/i64 per type_num.
+            for i in 0..nel_d {
+                let srcw = sdata + i * selsz_q as usize;
+                let dstw = ddata + i * delsz_q as usize;
+                if !crate::exports_pyfunc::apx_foreign_dest_writable(dstw, delsz_q as usize) {
+                    if trace {
+                        eprintln!("[r112] COPYTO SKIP (dest unwritable) dstw={dstw:#x}");
+                    }
+                    continue;
+                }
+                unsafe {
+                    if same_family {
+                        match elsize {
+                            8 => {
+                                let v = std::ptr::read_unaligned(srcw as *const u64);
+                                std::ptr::write_unaligned(dstw as *mut u64, v)
+                            }
+                            4 => {
+                                let v = std::ptr::read_unaligned(srcw as *const u32);
+                                std::ptr::write_unaligned(dstw as *mut u32, v)
+                            }
+                            2 => {
+                                let v = std::ptr::read_unaligned(srcw as *const u16);
+                                std::ptr::write_unaligned(dstw as *mut u16, v)
+                            }
+                            1 => {
+                                let v = std::ptr::read_unaligned(srcw as *const u8);
+                                std::ptr::write_unaligned(dstw as *mut u8, v)
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        // Cross-family numeric conversion through f64/i64.
+                        let iv: i64 = match (_stn, elsize) {
+                            (7, 8) => std::ptr::read_unaligned(srcw as *const i64),
+                            (7, 4) => std::ptr::read_unaligned(srcw as *const i32) as i64,
+                            (7, 2) => std::ptr::read_unaligned(srcw as *const i16) as i64,
+                            (7, 1) => std::ptr::read_unaligned(srcw as *const i8) as i64,
+                            (1, 1) => std::ptr::read_unaligned(srcw as *const u8) as i64,
+                            (2, 2) => std::ptr::read_unaligned(srcw as *const u16) as i64,
+                            (3, 4) => std::ptr::read_unaligned(srcw as *const u32) as u64 as i64,
+                            (4, 8) => std::ptr::read_unaligned(srcw as *const u64) as u64 as i64,
+                            (5, 1) => std::ptr::read_unaligned(srcw as *const i8) as i64,
+                            (6, 2) => std::ptr::read_unaligned(srcw as *const i16) as i64,
+                            (8, 4) => std::ptr::read_unaligned(srcw as *const i32) as i64,
+                            (9, 8) => std::ptr::read_unaligned(srcw as *const i64),
+                            (12, 8) => {
+                                let b = std::ptr::read_unaligned(srcw as *const u64);
+                                (f64::from_bits(b) as i64)
+                            }
+                            (11, 4) => {
+                                let b = std::ptr::read_unaligned(srcw as *const u32);
+                                (f32::from_bits(b) as i64)
+                            }
+                            (13, 8) => {
+                                let b = std::ptr::read_unaligned(srcw as *const u64);
+                                (f64::from_bits(b) as i64)
+                            }
+                            (0, 1) => std::ptr::read_unaligned(srcw as *const u8) as i64,
+                            _ => {
+                                if trace {
+                                    eprintln!(
+                                        "[r112] COPYTO DECLINE conv stn={} es={}",
+                                        _stn, elsize
+                                    );
+                                }
+                                return false;
+                            }
+                        };
+                        match (_dtn, delsz_q) {
+                            (12, 8) => {
+                                std::ptr::write_unaligned(dstw as *mut u64, (iv as f64).to_bits());
+                            }
+                            (13, 8) => {
+                                std::ptr::write_unaligned(dstw as *mut u64, (iv as f64).to_bits());
+                            }
+                            (11, 4) => {
+                                std::ptr::write_unaligned(dstw as *mut u32, (iv as f32).to_bits());
+                            }
+                            (7, 8) => std::ptr::write_unaligned(dstw as *mut i64, iv),
+                            (8, 4) => std::ptr::write_unaligned(dstw as *mut i32, iv as i32),
+                            (6, 2) => std::ptr::write_unaligned(dstw as *mut i16, iv as i16),
+                            (5, 1) => std::ptr::write_unaligned(dstw as *mut i8, iv as i8),
+                            (4, 8) => std::ptr::write_unaligned(dstw as *mut u64, iv as u64),
+                            (3, 4) => std::ptr::write_unaligned(dstw as *mut u32, iv as u32),
+                            (2, 2) => std::ptr::write_unaligned(dstw as *mut u16, iv as u16),
+                            (1, 1) => std::ptr::write_unaligned(dstw as *mut u8, iv as u8),
+                            (0, 1) => std::ptr::write_unaligned(dstw as *mut u8, (iv != 0) as u8),
+                            _ => {
+                                if trace {
+                                    eprintln!(
+                                        "[r112] COPYTO DECLINE conv-out dtn={} es={}",
+                                        _dtn, delsz_q
+                                    );
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                }
+                landed += 1;
+            }
+            if trace {
+                eprintln!(
+                    "[r112] COPYTO-ARR src={src_ptr:#x} dst={dst_ptr:#x} nel={nel_d} es={elsize} landed={landed}"
+                );
+            }
+            landed == nel_d && nel_d > 0
+        }
+        _ => false,
+    }
+}
+
 // band). GROUND TRUTH (the R106 census + this round's store census): the
 // dot's computed 2.0f never reaches the RESULT ARRAY's data buffer — numpy's
 // setitem copy (the PyArray_Scalar fill) reads zeros off the result array's

@@ -9630,6 +9630,63 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
         BinOp::Sub => OB::Sub,
         BinOp::Mul => OB::Mul,
         BinOp::MatMul => {
+            // gh #600 R112 - THE NDARRAY MATMUL FACE (gated
+            // APX_CE_R112_MATMUL, default-OFF): `x @ x` on ndarray tokens is
+            // numpy.matmul - the R71 method band carries the matmul row, so
+            // dispatch through find_method_foreign_for_block + the marker
+            // call face (the R71 MODULEROW-BOUND shape, receiver = the lhs
+            // token). GROUND TRUTH: the stock-tree import dies at
+            // :878 blas_fpe_check (`x = ones((20,20)); x @ x` under
+            // errstate(all='raise')) — the hardwired TypeError below. When
+            // either side resolves the foreign matmul row, delegate; both
+            // misses keep the stock TypeError bytes.
+            if std::env::var_os("APX_CE_R112_MATMUL").is_some() {
+                let ndarray_tok = |v: &Value| -> Option<ap_obj::Gc<ap_obj::PyObject>> {
+                    match v {
+                        Value::Obj(o)
+                            if o.kind == ap_obj::ObjKind::UserClass
+                                || o.kind == ap_obj::ObjKind::UserInstance =>
+                        {
+                            if o.name == "numpy.ndarray" {
+                                Some(o.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(ao) = ndarray_tok(a) {
+                    let defb = ao
+                        .slice_parts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .first()
+                        .and_then(|v| match v {
+                            Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                            _ => None,
+                        });
+                    if let Some(bh) = defb {
+                        if bh > 0x1000 {
+                            if let Some((flags, f)) =
+                                ap_ce::api::find_method_foreign_for_block(bh, "matmul")
+                            {
+                                let self_ptr =
+                                    ap_ce::state::from_value(a) as ap_ce::ffi_types::PyObjPtr;
+                                let ret = crate::ce_bridge::call_foreign_tpmethod(
+                                    f,
+                                    flags,
+                                    self_ptr,
+                                    &[b.clone()],
+                                );
+                                if let Some(r) = ret {
+                                    return r;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return Err(raise(
                 "TypeError",
                 format!(
@@ -10464,6 +10521,37 @@ fn call_value_inner_impl(
                                         .get_str("__value__")
                                         .or_else(|| attrs.get_str("_implementation"))
                                 };
+                                // gh #600 R112 - the dispatcher-call census
+                                // (gated APX_CE_R112_TRACE, read-only, capped
+                                // 40): name the _implementation marker + arg
+                                // kinds at the interp delegation seam (the
+                                // ones() copyto crossing hunt; the ce-bridge
+                                // module-fn seam shows NO copyto crossing).
+                                if std::env::var_os("APX_CE_R112_TRACE").is_some() {
+                                    static D112I: std::sync::atomic::AtomicUsize =
+                                        std::sync::atomic::AtomicUsize::new(0);
+                                    if D112I.load(std::sync::atomic::Ordering::Relaxed) < 40 {
+                                        D112I.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let impname = match &imp {
+                                            Some(Value::Obj(io)) => io.name.clone(),
+                                            Some(v) => format!("{:?}", v.type_name()),
+                                            None => "<none>".to_string(),
+                                        };
+                                        let argkinds: Vec<String> = args
+                                            .iter()
+                                            .map(|a| match a {
+                                                Value::Obj(o) => format!("obj:{}", o.name),
+                                                v => format!("{}", v.type_name()),
+                                            })
+                                            .collect();
+                                        eprintln!(
+                                            "[r112] IDISPATCH imp={} nargs={} args={}",
+                                            impname,
+                                            args.len(),
+                                            argkinds.join(",")
+                                        );
+                                    }
+                                }
                                 if let Some(imp) = imp {
                                     // The call may arrive (a) through the
                                     // UserInstance __call__ route — args[0] is
@@ -10480,6 +10568,52 @@ fn call_value_inner_impl(
                                         } else {
                                             args
                                         };
+                                    // gh #600 R112 - THE COPYTO TRANSFER-BAND
+                                    // FACE (gated APX_CE_R112_COPYTO,
+                                    // default-OFF). CENSUS (this round, live):
+                                    // multiarray.copyto(a, 1) NEVER crosses
+                                    // call_ce_module_fn (the _ArrayFunctionDispatcher
+                                    // tp_call delegates C-to-C - the APX_CE_TRACE
+                                    // module-fn census shows NO copyto crossing), so
+                                    // the ce_bridge.rs:3612 copyto arm was DEAD and
+                                    // this delegation seam is the ONLY our-side
+                                    // crossing of the ones() fill. Identity: the
+                                    // imp marker name is `copyto` (the live IDISPATCH
+                                    // census row: imp=copyto
+                                    // args=obj:numpy._ArrayFunctionDispatcher,obj:numpy.ndarray,int).
+                                    // Economy = the R108 fill face verbatim: the value
+                                    // IS numpy's own argument, the destination IS
+                                    // numpy's own receiver buffer
+                                    // (r108_fill_register's probe-before-STORE gates).
+                                    // When the fill LANDED we answer None WITHOUT the
+                                    // C delegation: the declining C transfer loop
+                                    // stores ZEROS over any prior store (the R110
+                                    // census verdict for this loop), so deferring to
+                                    // it would erase the fill. When the fill did NOT
+                                    // land the C band keeps authority untouched.
+                                    let imp_is_copyto = matches!(
+                                        &imp,
+                                        Value::Obj(io) if io.name == "copyto"
+                                    );
+                                    if imp_is_copyto
+                                        && std::env::var_os("APX_CE_R112_COPYTO").is_some()
+                                    {
+                                        if let Some(Value::Obj(dsto)) = call_args.first() {
+                                            let dst_h =
+                                                ap_ce::state::from_value(&call_args[0]) as usize;
+                                            let rest: Vec<Value> = call_args[1..].to_vec();
+                                            if dst_h > 0x1000
+                                                && ap_ce::state::r112_copyto_fill(dst_h, &rest)
+                                            {
+                                                if std::env::var_os("APX_CE_R112_TRACE").is_some() {
+                                                    eprintln!(
+                                                        "[r112] COPYTO-FILL LANDED dst={dst_h:#x}"
+                                                    );
+                                                }
+                                                return Ok(Value::None);
+                                            }
+                                        }
+                                    }
                                     return call_value(interp, caller, &imp, call_args, kwargs);
                                 }
                                 return Err(raise(
