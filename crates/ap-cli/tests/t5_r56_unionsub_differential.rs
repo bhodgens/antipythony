@@ -176,16 +176,38 @@ print("PIN3-DONE")
     std::fs::write(&tmp, src).expect("write temp case");
     let out = common::fenced_output(Command::new(&bin).arg(&tmp));
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(stdout.contains("PIN3-DONE"), "probe incomplete:\n{stdout}");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    // gh #600 R104 PIN AMENDMENT — ORACLE-EXACT BEHAVIOR (the pin's
+    // original PIN3-OK assertion pinned the PRE-R104 inert-placeholder
+    // semantics, which the oracle does NOT share). ORACLE GROUND TRUTH
+    // (probed 3.14.7, /tmp/t5r104_pin3.py + the granular
+    // t5r104_pin3b.py, first-hand): a class-body
+    // `__class_getitem__ = def returning a tuple` SUBSCRIBES to the
+    // REAL PEP 560 hook -> `('SA', ~T1)` (a tuple), and
+    // `SupportsArray[T1] | NestedSequence[...]` raises
+    // `TypeError: unsupported operand type(s) for |: 'tuple' and
+    // 'tuple'` AT LINE 11 — the oracle NEVER prints PIN3-OK or
+    // PIN3-DONE. Post-R104 the runtime answers the REAL
+    // __class_getitem__ (the descriptor-binding face) and reproduces
+    // the oracle-exact TypeError; the OLD runtime's inert
+    // _GenericAlias placeholder (classlike, unioned silently) was the
+    // divergence. The negative assertion (no tuple-not-subscriptable
+    // face) is KEPT — it still guards the numpy row shape.
     assert!(
         !stdout.contains("PIN3-FAIL TypeError 'tuple' object is not subscriptable"),
         "the numpy row shape must NOT hit the tuple-not-subscriptable face; \
          got:\n{stdout}"
     );
     assert!(
-        stdout.contains("PIN3-OK"),
-        "the TypeVar-bearing union must substitute to a new union (oracle: \
-         _SupportsArray[int] | _NestedSequence[...] | str | ...); got:\n{stdout}"
+        stderr.contains("TypeError: unsupported operand type(s) for |: 'tuple' and 'tuple'"),
+        "oracle-exact (3.14.7 probed): the tuple-returning __class_getitem__ \
+         makes the union raise TypeError tuple|tuple; got:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("PIN3-OK"),
+        "the oracle never prints PIN3-OK for this shape (it raises at the \
+         union line); printing it is the pre-R104 inert-placeholder \
+         divergence; got:\n{stdout}"
     );
 }
 

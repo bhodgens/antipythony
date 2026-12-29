@@ -1221,6 +1221,42 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 // `y: InitVar[int]` annotation fall through as a REAL field
                 // (c08/c09 regression through the __annotations__ eval arm).
                 if let Some((cgi, _)) = t.lookup_with_owner("__class_getitem__") {
+                    // gh #600 R104 (the numpy numpy/_typing wall): a class-body
+                    // `__class_getitem__ = classmethod(GenericAlias)` row is a
+                    // DESCRIPTOR-kind value (descr_kind "classmethod", the
+                    // make_descr mint). The pre-fix arm called the descriptor
+                    // OBJECT itself — `TypeError: 'object' object is not
+                    // callable` (the collections.abc Iterable/Container/...
+                    // PEP 585 rows all store this shape; numpy/_typing
+                    // `_shape.py:8 SupportsIndex | Sequence[SupportsIndex]`
+                    // hit it mid-import). CPython: type.__getitem__ binds the
+                    // descriptor (classmethod __get__ on class access ->
+                    // func(cls)) then calls — so unwrap func and prepend the
+                    // class. statickind: func is the bare callable (no cls).
+                    if let Value::Obj(do_) = &cgi {
+                        if do_.kind == ap_obj::ObjKind::Descriptor {
+                            let dkind = do_
+                                .descr_kind
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            let f = do_.func.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                            if let Some(f) = f {
+                                match dkind.as_deref() {
+                                    Some("classmethod") => {
+                                        return crate::interp::call_value_pub3(
+                                            &f,
+                                            &[obj.clone(), key.clone()],
+                                        );
+                                    }
+                                    Some("staticmethod") => {
+                                        return crate::interp::call_value_pub3(&f, &[key.clone()]);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     if matches!(cgi, Value::Obj(_)) {
                         return crate::interp::call_value_pub3(&cgi, &[obj.clone(), key.clone()]);
                     }

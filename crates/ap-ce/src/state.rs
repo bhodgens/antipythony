@@ -2767,6 +2767,66 @@ pub fn gptd_dict_word() -> usize {
     }
 }
 
+/// gh #600 R104 — the SLOTS-BRIDGE RE-ARM body (APX_CE_R104_SLOTSBRIDGE,
+/// see numpy_walk_shells' comment block). Re-reads the float32 family's
+/// LIVE dt_slots and fills any still-zero shell word (+0x10/+0x18/+0x00/
+/// +0x08/+0x30 — the same five words the init bridge wires). Runs AFTER
+/// the OnceLock is populated (never re-enters the init closure — the
+/// gh #448 recursion rule). Probe-before-STORE on every word.
+fn rebridge_walk_slots(walk_meta: usize, walk_slots: usize) {
+    let base = numpy_image_base();
+    if base <= 0x10000 || base & 0xfff != 0 {
+        return;
+    }
+    if walk_slots <= 0x10000 || walk_meta <= 0x10000 {
+        return;
+    }
+    // SAFETY: pointer-shape-gated reads of numpy's mapped image only.
+    let f32_stat = base + 0x2f4ed0 + 0x5a0; // FLOAT_Descr (the R63 band base)
+    let w0 = unsafe { std::ptr::read_unaligned(f32_stat as *const u64) };
+    if w0 != 0x50000c0000000 {
+        return; // not the mapped band static (never a blind write)
+    }
+    let f32_meta = unsafe { std::ptr::read_unaligned((f32_stat + 0x8) as *const usize) };
+    if f32_meta <= 0x10000
+        || f32_meta & 0x7 != 0
+        || (f32_meta >> 56) == 0x5
+        || f32_meta >= 0x1000000000000
+    {
+        return;
+    }
+    let f32_slots = unsafe { std::ptr::read_unaligned((f32_meta + 0x3c8) as *const usize) };
+    if f32_slots <= 0x10000
+        || f32_slots & 0x7 != 0
+        || (f32_slots >> 56) == 0x5
+        || f32_slots >= 0x1000000000000
+    {
+        return;
+    }
+    let mut wired = 0usize;
+    for off in [0x10usize, 0x18, 0x00, 0x08, 0x30] {
+        let dst = walk_slots + off;
+        // SAFETY: walk_slots is our own leaked alloc; the read is aligned.
+        let cur = unsafe { std::ptr::read_unaligned(dst as *const u64) };
+        if cur != 0 {
+            continue; // never clobber a wired word
+        }
+        let src = unsafe { std::ptr::read_unaligned((f32_slots + off) as *const usize) };
+        if src > 0x10000 && src & 0x7 == 0 && (src >> 56) != 0x5 && src < 0x1000000000000 {
+            if probe_store_u64(dst, src) {
+                wired += 1;
+            }
+        }
+    }
+    if wired > 0 {
+        if std::env::var_os("APX_CE_R104_TRACE").is_some() {
+            eprintln!(
+                "[r104] SLOTSBRIDGE re-wire walk_slots={walk_slots:#x} rows={wired} (f32_slots={f32_slots:#x})"
+            );
+        }
+    }
+}
+
 pub fn wire_castfn_window(walk_slots: usize) {
     if std::env::var_os("APX_CE_R86_CASTFN").is_none() {
         return;
@@ -2822,6 +2882,30 @@ pub fn wire_castfn_window(walk_slots: usize) {
 
 pub fn numpy_walk_shells() -> (usize, usize) {
     static SHELLS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    // gh #600 R104 — THE SLOTS-BRIDGE RE-ARM (APX_CE_R104_SLOTSBRIDGE,
+    // default-OFF). GROUND TRUTH (this round's A/B, live): on the R103
+    // advancing posture (APX_CE_R103_SCALARCLASS + R63_WRITABLE_DESCR +
+    // R71_ARRMETHODS), x.dot(x) dies pc=0 at PyArray_PromoteTypes+0x4c's
+    // CommonDType blr (FAULTPC fp-chain, 3/3) — the dt_slots[+0x18]
+    // common-dtype word is STILL 0 in the walk shell at the dot. The
+    // init-time +0x10/+0x18 bridge below declines when its FIRST call
+    // lands before numpy's PyInit band has wrapped the float32 static
+    // (f32_stat+0x8 still 0 -> f32_meta implausible -> no wiring); the
+    // OnceLock then serves the half-wired shell for the whole process.
+    // On the historical R93-era stack the R76_METAFACE wrap-seed faces
+    // pulled the first numpy_walk_shells call LATER (post-wrap), so the
+    // bridge saw numpy's real words — the R103 posture's call order
+    // exposes the early-init window. THE FIX: re-run the SAME bridge at
+    // the tpmethod-call boundary, probe-before-STORE, never clobber a
+    // wired word (cur != 0 skip), no synthesis (the words ARE numpy's
+    // own float32 family slots, the identical source the init bridge
+    // reads). Idempotent: the second pass is a no-op when the first
+    // succeeded.
+    if std::env::var_os("APX_CE_R104_SLOTSBRIDGE").is_some() {
+        if let Some((wm, ws)) = SHELLS.get() {
+            rebridge_walk_slots(*wm, *ws);
+        }
+    }
     // gh #448: NEVER cache the (0,0) "base unknown" answer. The torch chain
     // reaches this face before the numpy image base is anchored (the t3
     // trace: every pre-PyInit call saw "walk shells unavailable"); the old
