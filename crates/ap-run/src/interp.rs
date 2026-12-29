@@ -13235,6 +13235,10 @@ fn call_value_inner_impl(
                             "__ap_dict_setdefault__" => {
                                 let k = args.first().cloned().unwrap_or(Value::None);
                                 let dv = args.get(1).cloned().unwrap_or(Value::None);
+                                // gh #661 co09: RAW backing semantics — CPython's
+                                // dict.setdefault BYPASSES __missing__ (the
+                                // defaultdict fix routes the vendored override to
+                                // this face), so no __missing__ consult here.
                                 if let Some(v) = d.get(&k) {
                                     return Ok(v);
                                 }
@@ -17386,16 +17390,21 @@ fn call_value_inner_impl(
                 // CPython's _GenericAlias.__call__ constructs the ORIGIN
                 // class. slice_parts = [origin, key].
                 ap_obj::ObjKind::Opaque if o.name == "typing._GenericAlias" => {
-                    let origin = o
-                        .slice_parts
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .first()
-                        .cloned()
-                        .unwrap_or(Value::None);
+                    let (origin, alias_self) = {
+                        let sp = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                        (
+                            sp.first().cloned().unwrap_or(Value::None),
+                            // gh #663 t08: the ALIAS object itself rides
+                            // slice_parts[2] (minted below) so __call__ can
+                            // park result.__orig_class__ = self (vendored
+                            // typing.py:1257's setattr died silently on the
+                            // instance store).
+                            sp.get(2).cloned().unwrap_or(Value::None),
+                        )
+                    };
                     if let Value::Obj(_) = origin {
                         let interp_rc = current_interp_for_bindings();
-                        return crate::classes::instantiate(
+                        let r = crate::classes::instantiate(
                             &interp_rc,
                             &origin,
                             &crate::classes::type_of(&interp_rc, &origin).ok_or_else(|| {
@@ -17404,6 +17413,18 @@ fn call_value_inner_impl(
                             args,
                             kwargs,
                         );
+                        // gh #663 t08: park __orig_class__ on the constructed
+                        // instance (CPython: the alias CALL face). Only for
+                        // real instances; a non-Obj result stays untouched.
+                        if let Ok(Value::Obj(inst)) = &r {
+                            if let Value::Obj(av) = &alias_self {
+                                let _ = inst.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    Value::Str(PyString::new("__orig_class__")),
+                                    Value::Obj(av.clone()),
+                                );
+                            }
+                        }
+                        return r;
                     }
                     Err(raise("TypeError", "'_GenericAlias' object is not callable"))
                 }
@@ -22410,6 +22431,39 @@ pub fn aug_binop_value(
             ),
         ));
     }
+    // gh #661 co14: deque `+=` — CPython's nb_inplace_add slot extends the
+    // deque in place (maxlen trim honored, aliases observe) and returns
+    // SELF. Non-iterable RHS raises the CPython augmented TypeError.
+    if matches!(op, BinOp::Add) {
+        if let Value::Obj(o) = cur {
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "deque" {
+                let items: Vec<Value> = match crate::interp::iterable_of_public(rhs) {
+                    Ok(it) => crate::iter::collect_result(&it)?,
+                    Err(f) => return Err(f),
+                };
+                let l = crate::builtins_modules::deque_items_list_pub(cur)
+                    .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                let maxlen = {
+                    o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<maxlen>")))
+                        .and_then(|m| m.as_int())
+                        .and_then(|n| n.to_i64())
+                };
+                for item in items {
+                    l.append(item);
+                }
+                // Trim from the LEFT (append/extend overflow drops oldest).
+                if let Some(ml) = maxlen {
+                    while ml >= 0 && l.len() as i64 > ml {
+                        l.remove_take(0);
+                    }
+                }
+                return Ok(cur.clone());
+            }
+        }
+    }
     // gh #450 (S-03-26 family sweep): set/frozenset in-place ops.
     // CPython 3.14 truth table (live-probed): a `set` LHS MUTATES its own
     // storage and rebinds the SAME object (id stable — `__ior__` etc.
@@ -25012,6 +25066,45 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
             }
         }
     }
+    // gh #663 t26: a _typing TypeVar/ParamSpec/TypeVarTuple INSTANCE
+    // isinstance its own marker class (CPython: real classes; the vendored
+    // typing.py _is_param_expr's isinstance(P, ParamSpec) gate drives the
+    // Callable ParamSpec repr flattening). Marker INSTANCE carries the
+    // `__ap_typevar__` slice_parts flag; the class is the bare
+    // `_typing.<Name>` marker fn.
+    if let (Value::Obj(vo), Value::Obj(to)) = (v, t) {
+        let v_is_typevar_inst = vo.kind == ap_obj::ObjKind::Opaque
+            && vo
+                .slice_parts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .first()
+                .map(|p| matches!(p, Value::Str(ps) if ps.as_str() == "__ap_typevar__"))
+                .unwrap_or(false);
+        let t_is_marker = to.kind == ap_obj::ObjKind::BuiltinFn
+            && matches!(
+                to.name.as_str(),
+                "TypeVar"
+                    | "ParamSpec"
+                    | "TypeVarTuple"
+                    | "_typing.TypeVar"
+                    | "_typing.ParamSpec"
+                    | "_typing.TypeVarTuple"
+            );
+        if v_is_typevar_inst && t_is_marker {
+            // Family-gated: a TypeVar instance is NOT a ParamSpec instance
+            // (the _is_param_expr gate must distinguish them).
+            let fam = vo.name.as_str();
+            let cls = to.name.trim_start_matches("_typing.");
+            let same = match (fam, cls) {
+                ("_typing.TypeVar instance", "TypeVar")
+                | ("_typing.ParamSpec instance", "ParamSpec")
+                | ("_typing.TypeVarTuple instance", "TypeVarTuple") => true,
+                _ => false,
+            };
+            return Ok(Value::Bool(same));
+        }
+    }
     // 02.08f (s026): Union-marker VALUE isinstance Union-marker — the
     // vendored get_origin/get_args isinstance(tp, Union) probe requires
     // True here (CPython _UnionGenericAlias.__instancecheck__).
@@ -26426,6 +26519,125 @@ fn user_compare_value(
         if let Some(pv) = bp(b) {
             if matches!(a, Value::Bytes(_)) {
                 return Some(Ok(Value::Bool(ap_obj::ops::eq(a, &pv))));
+            }
+        }
+    }
+    // gh #661 co18: DICT-SUBCLASS instance equality — CPython's dict.__eq__
+    // compares the dict PAYLOAD and ignores the subclass, so an
+    // OrderedDict/plain dict-subclass instance compares content-equal
+    // against any dict-shaped value (another subclass instance or a plain
+    // dict). The engine's UserInstance fallthrough answered identity; when
+    // neither side defines a user __eq__ and BOTH sides resolve to a dict
+    // backing, compare the backings elementwise (order-sensitive like the
+    // dict == semantics, via interp-level == on values so member compares
+    // keep their dispatch).
+    if slot == "__eq__" {
+        let dict_derived = |v: &Value| -> bool {
+            matches!(v, Value::Obj(o) if {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    // gh #661 co18: try BOTH handles — some dict-derived
+                    // instances carry only type_ref (the class_ref seed is
+                    // optional on pure-Python-class instances).
+                    let tr = o
+                        .type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade());
+                    if let Some(t) = tr {
+                        return crate::classes::is_dict_derived(&t);
+                    }
+                    o.class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(crate::classes::is_dict_derived)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            })
+        };
+        let side_dict = |v: &Value| -> Option<Value> {
+            if dict_derived(v) {
+                crate::classes::dict_backing(v).map(|d| Value::Dict(d))
+            } else {
+                // A plain Value::Dict other side compares through its own
+                // payload (CPython dict.__eq__ ignores the subclass).
+                match v {
+                    Value::Dict(d) => Some(Value::Dict(d.clone())),
+                    _ => None,
+                }
+            }
+        };
+        if dict_derived(a) || dict_derived(b) {
+            let ab = side_dict(a);
+            let bb = side_dict(b);
+            // dict.__eq__ vs a non-dict other is NotImplemented (object
+            // identity) — fall through unchanged.
+            if let (Some(Value::Dict(da)), Some(Value::Dict(db))) = (&ab, &bb) {
+                // gh #661 co18: CPython OrderedDict.__eq__ is ORDER-SENSITIVE
+                // when BOTH sides are dict-subclass instances (OrderedDict ==
+                // OrderedDict with different insertion orders is False) and
+                // order-INSENSITIVE against a plain dict (dict.__eq__
+                // semantics). Implement both faces.
+                let eq = if dict_derived(a) && dict_derived(b) {
+                    // BOTH dict-subclass instances: ORDER-SENSITIVE zip of
+                    // the insertion-ordered entries (CPython OrderedDict.__eq__).
+                    da.len() == db.len() && {
+                        let mut all = true;
+                        let mut b_iter = db.items().into_iter();
+                        da.foreach(|k, v| {
+                            if all {
+                                match b_iter.next() {
+                                    Some((bk, bv))
+                                        if ap_obj::dict::values_eq(k, &bk)
+                                            && crate::interp::compare_values_pub(
+                                                interp,
+                                                v,
+                                                CmpOp::Eq,
+                                                &bv,
+                                            )
+                                            .unwrap_or(false) =>
+                                    {
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                                all = false;
+                            }
+                        });
+                        all
+                    }
+                } else {
+                    // dict-subclass vs plain dict: order-INSENSITIVE dict.__eq__.
+                    da.len() == db.len() && {
+                        let mut all = true;
+                        da.foreach(|k, v| {
+                            if all {
+                                match db.get(k) {
+                                    Some(ov) => {
+                                        if let Ok(true) = crate::interp::compare_values_pub(
+                                            interp,
+                                            v,
+                                            CmpOp::Eq,
+                                            &ov,
+                                        ) {
+                                            return;
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                all = false;
+                            }
+                        });
+                        all
+                    }
+                };
+                return Some(Ok(Value::Bool(match op {
+                    CmpOp::NotEq => !eq,
+                    _ => eq,
+                })));
             }
         }
     }

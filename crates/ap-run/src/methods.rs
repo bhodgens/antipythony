@@ -247,7 +247,43 @@ pub fn park_generic_alias_repr(g: &ap_obj::PyObject, origin: &Value, key: &Value
     };
     let args_txt = match key {
         Value::Tuple(tp) => {
-            tp.0.iter()
+            // gh #663 t26: a Callable[ParamSpec, int] subscription parks the
+            // params wrapped ([P], int); CPython's _CallableGenericAlias.__repr__
+            // renders a param-expr first arg FLAT (`typing.Callable[~P, int]`)
+            // while a 1-elem list of a TYPE keeps the bracketed shape
+            // (`typing.Callable[[int], str]`). Unwrap a single-element
+            // list/tuple whose sole member is a TypeVar/ParamSpec marker.
+            let mut elems: &[Value] = &tp.0;
+            let unwrapped;
+            if elems.len() == 2 {
+                let unwrap_single = |v: &Value| -> Option<Value> {
+                    match v {
+                        Value::List(l) if l.len() == 1 => {
+                            let e = &l.items()[0];
+                            if crate::methods::is_typevar_marker(e) {
+                                Some(e.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        Value::Tuple(t) if t.0.len() == 1 => {
+                            let e = &t.0[0];
+                            if crate::methods::is_typevar_marker(e) {
+                                Some(e.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(flat0) = unwrap_single(&elems[0]) {
+                    unwrapped = vec![flat0, elems[1].clone()];
+                    elems = &unwrapped;
+                }
+            }
+            elems
+                .iter()
                 .map(|a| arg_type_repr(a))
                 .collect::<Result<Vec<_>, _>>()
                 .map(|v| v.join(", "))
@@ -285,6 +321,63 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
                 .clone()
                 .unwrap_or_default();
             return Ok(txt.trim_end_matches("[]").to_string());
+        }
+        // gh #663 t20: a nested typing alias arg (type[List[int]] — the PEP
+        // 585 mint's origin is the builtin `type`, the arg is the Opaque
+        // `typing._GenericAlias` placeholder for List[int]) renders as its
+        // PARKED alias repr (`typing.List[int]`), not the object-at-0x
+        // default form. CPython _type_repr delegates to repr(alias).
+        // Namespace-kind GenericAlias mints (the PEP 585 face) carry the
+        // same parked repr_text — answer both.
+        if (o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias")
+            || (o.kind == ap_obj::ObjKind::Namespace
+                && (o.name == "_GenericAlias" || o.name == "GenericAlias"))
+        {
+            if let Some(txt) = o
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                return Ok(txt);
+            }
+        }
+        // gh #663 t20 (wide net): ANY Obj arg whose repr is the object-at-0x
+        // default but which carries __origin__/__args__ is a typing alias —
+        // render the CPython _GenericAlias.__repr__ shape from those attrs.
+        if let Value::Obj(o) = v {
+            let r = ap_obj::ops::repr(v).unwrap_or_default();
+            if r.contains(" object at 0x") {
+                // Prefer a real __repr__ face on the alias (the PEP 585 mint
+                // carries one that renders typing.Type[int] etc.) — call it
+                // and use the exact bytes.
+                let rep = {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    attrs
+                        .get(&Value::Str(PyString::new("__repr__")))
+                        .map(|x| x.clone())
+                };
+                if let Some(rf) = rep {
+                    if let Ok(rv) = crate::interp::call_value_pub3(&rf, &[v.clone()]) {
+                        if let Value::Str(sv) = &rv {
+                            return Ok(sv.as_str().to_string());
+                        }
+                    }
+                }
+                let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let (Some(origin), Some(Value::Tuple(args))) = (
+                    attrs.get(&Value::Str(PyString::new("__origin__"))),
+                    attrs.get(&Value::Str(PyString::new("__args__"))),
+                ) {
+                    let args_txt = args
+                        .0
+                        .iter()
+                        .map(arg_type_repr)
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join(", ");
+                    return Ok(format!("{}[{}]", arg_type_repr(&origin)?, args_txt));
+                }
+            }
         }
     }
     ap_obj::ops::repr(v)
@@ -451,6 +544,12 @@ fn r56_is_typevar(v: &Value) -> bool {
             .map(|p| matches!(p, Value::Str(ps) if ps.as_str() == "__ap_typevar__"))
             .unwrap_or(false)
     })
+}
+
+/// gh #663 t26: public face of the `__ap_typevar__` marker probe (the
+/// Callable repr unwrap in park_generic_alias_repr uses it).
+pub fn is_typevar_marker(v: &Value) -> bool {
+    r56_is_typevar(v)
 }
 
 /// R56: collect the DISTINCT free TypeVars inside one arm in encounter
@@ -1374,7 +1473,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     crate::methods::park_generic_alias_repr(&g, &obj, &key);
                 }
                 *g.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
-                    vec![obj.clone(), key.clone()];
+                    vec![obj.clone(), key.clone(), Value::Obj(g.clone())];
                 return Ok(Value::Obj(g));
             }
             Err(raise(
@@ -2050,6 +2149,31 @@ fn normalize_index(i: i64, len: i64) -> Option<i64> {
 /// obj[key] = v store.
 pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
     match obj {
+        // gh #661 co15: deque index assignment — CPython __setitem__:
+        // range-checked item write into the deque (negative indexes wrap;
+        // out-of-range raises IndexError 'deque assignment index out of
+        // range'; a str key raises the deque's own TypeError dialect). The
+        // write goes through the LIVE backing <items> list (deque_items_list)
+        // so iterators over the same deque observe it.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "deque" => {
+            let k = subscript_key(key)?;
+            match k {
+                Key::Index(i) => {
+                    let (items, maxlen) = crate::builtins_modules::deque_state_pub(obj)?;
+                    let idx = normalize_index(i, items.len() as i64)
+                        .ok_or_else(|| raise("IndexError", "deque index out of range"))?;
+                    let l = crate::builtins_modules::deque_items_list_pub(obj)
+                        .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                    let _ = maxlen;
+                    l.set_at(idx as usize, v);
+                    Ok(())
+                }
+                _ => Err(raise(
+                    "TypeError",
+                    "sequence index must be integer, not 'str'",
+                )),
+            }
+        }
         // gh #483: array item/slice assignment (array.rs ops; CPython
         // coercion + dialects).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "array.array" => {

@@ -11092,6 +11092,12 @@ fn deque_items_list(v: &Value) -> Option<Gc<ap_obj::value::PyList>> {
     }
 }
 
+/// gh #661 co15: public face for the store-subscript arm in methods.rs
+/// (same live-handle contract as `deque_items_list`).
+pub fn deque_items_list_pub(v: &Value) -> Option<Gc<ap_obj::value::PyList>> {
+    deque_items_list(v)
+}
+
 /// The stored `<maxlen>` bound (None = unbounded).
 fn deque_maxlen_of(v: &Value) -> Option<i64> {
     match v {
@@ -12084,6 +12090,24 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 let (items, _) = deque_state(recv)?;
                 Ok(make_iter(NativeIterState::Seq(items.into_iter())))
             }
+            // gh #661 co14: `d += iterable` — CPython's nb_inplace_add slot:
+            // extend in place (maxlen honored) and return SELF (not None).
+            "deque.__iadd__" => {
+                let recv = args
+                    .first()
+                    .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
+                let v = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "missing argument"))?;
+                let l = deque_items_list(recv)
+                    .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                let maxlen = deque_maxlen_of(recv);
+                for item in snapshot(v)? {
+                    l.append(item);
+                }
+                deque_trim_maxlen(&l, maxlen, true);
+                Ok(recv.clone())
+            }
             _ => Err(Flow::Next),
         }
     })();
@@ -12462,6 +12486,12 @@ struct JsonParser<'a> {
     pos: usize,
     parse_float: Option<String>,
     object_pairs_hook: Option<String>,
+    /// gh #662 js08: object_hook — applied to every FINISHED object dict,
+    /// inner-most first (CPython scanner memo contract).
+    object_hook: Option<String>,
+    /// gh #662 js09: parse_int — wraps every integer literal token (the
+    /// decimal token text as a str rides the call; the result stored).
+    parse_int: Option<String>,
     /// ppfix-json: CPython's `_json` scanner memo-dict equivalent —
     /// object keys recur massively in real documents (one `"name"` key
     /// per record); re-serving the SAME PyString handle keeps its
@@ -12824,8 +12854,13 @@ impl<'a> JsonParser<'a> {
             Some(b'N') => self.parse_lit("NaN", f(f64::NAN)),
             Some(b'I') => self.parse_lit("Infinity", f(f64::INFINITY)),
             Some(c) if c == b'-' && self.bytes.get(self.pos + 1) == Some(&b'I') => {
+                // gh #662 js11: pos is ALREADY past the '-' here — parse_lit
+                // probes the literal AT self.pos, so the literal must be
+                // "Infinity" (the old "-Infinity" literal could never match
+                // and every negative-infinity doc raised "Expecting value"
+                // at the minus).
                 self.pos += 1;
-                self.parse_lit("-Infinity", f(f64::NEG_INFINITY))
+                self.parse_lit("Infinity", f(f64::NEG_INFINITY))
             }
             Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
             _ => Err(json_error2("Expecting value", self.bytes, self.pos)),
@@ -12944,6 +12979,15 @@ impl<'a> JsonParser<'a> {
         start: usize,
         after: usize,
     ) -> Result<Value, Flow> {
+        // gh #662 js09: the parse_int hook wraps the RAW decimal token text
+        // (CPython scanner: `parse_int(s)` with the minus included). Checked
+        // BEFORE any Value mint — when the hook is set its result is stored
+        // verbatim and self.pos advances past the token.
+        if let Some(hook) = self.parse_int.clone() {
+            let text = text_of(digits);
+            self.pos = after;
+            return call_named(&hook, &[s(text.to_string())]);
+        }
         // `-` was validated against a following digit by the caller (the
         // `p == start + (neg as usize)` gate), so `digits[1..]` is exact.
         let mag = if neg { &digits[1..] } else { digits };
@@ -13471,7 +13515,18 @@ impl<'a> JsonParser<'a> {
         pairs: Vec<Value>,
     ) -> Result<Value, Flow> {
         match &self.object_pairs_hook {
-            None => Ok(Value::Dict(d.seal(self.nursery == false))),
+            None => {
+                let built = Value::Dict(d.seal(self.nursery == false));
+                // gh #662 js08: object_hook replaces EVERY finished object
+                // (inner dicts finish first, so the hook sees them
+                // inner-most-first — CPython scanner contract). Runs after
+                // object_pairs_hook's None arm only (CPython: object_pairs_hook
+                // supersedes object_hook).
+                match &self.object_hook {
+                    None => Ok(built),
+                    Some(hook) => call_named(hook, &[built]),
+                }
+            }
             Some(hook) => {
                 // perf-p10-fastpath: a hook-bearing call receives the
                 // BUILT dict (CPython's object_pairs_hook contract:
@@ -13523,6 +13578,13 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     let parse_float = kw(kwargs, "parse_float")
         .map(callable_name_pub)
         .transpose()?;
+    // gh #662 js08/js09: the remaining CPython loads hooks. object_hook runs
+    // on every FINISHED object (inner-most first); parse_int wraps every
+    // integer literal token (str token passed, hook result stored verbatim).
+    let object_hook = kw(kwargs, "object_hook")
+        .map(callable_name_pub)
+        .transpose()?;
+    let parse_int = kw(kwargs, "parse_int").map(callable_name_pub).transpose()?;
     let object_pairs_hook = kw(kwargs, "object_pairs_hook")
         .map(callable_name_pub)
         .transpose()?;
@@ -13542,12 +13604,18 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
         None => true,
         Some(v) => v != *"0",
     };
-    let nursery = nursery_flag && parse_float.is_none() && object_pairs_hook.is_none();
+    let nursery = nursery_flag
+        && parse_float.is_none()
+        && object_pairs_hook.is_none()
+        && object_hook.is_none()
+        && parse_int.is_none();
     let mut p = JsonParser {
         bytes: doc_bytes,
         pos: 0,
         parse_float,
         object_pairs_hook,
+        object_hook,
+        parse_int,
         key_memo: std::collections::HashMap::default(),
         nursery,
     };
@@ -13586,6 +13654,18 @@ fn json_dumps(v: &Value, kwargs: &[(String, Value)]) -> BResult {
         JSON_DEFAULT_HOOK.with(|c| *c.borrow_mut() = Some(inst));
     } else {
         JSON_DEFAULT_HOOK.with(|c| *c.borrow_mut() = None);
+    }
+    // gh #662 js07: the user default= callable (CPython JSONEncoder.__init__
+    // default: the dumps kwargs plumb it into every unserializable-object
+    // visit). Registered on the same thread_local pattern as the cls= hook;
+    // dump_value consults it before the cls= hook and before the TypeError.
+    match kw(kwargs, "default") {
+        Some(Value::None) | None => {
+            JSON_USER_DEFAULT.with(|c| *c.borrow_mut() = None);
+        }
+        Some(dv) => {
+            JSON_USER_DEFAULT.with(|c| *c.borrow_mut() = Some(dv.clone()));
+        }
     }
     let allow_nan = kw(kwargs, "allow_nan").map(truthy).unwrap_or(true);
     if !allow_nan {
@@ -13735,6 +13815,31 @@ fn dump_value(
                     }
                     match (&a.0, &b.0) {
                         (Value::Str(x), Value::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+                        // gh #662 js05: CPython sort_keys compares NON-str keys
+                        // by VALUE (`<`): two int keys sort numerically ("2"
+                        // before "10"), two floats likewise; bool participates
+                        // via its int value. The old type-name fallback made
+                        // any same-type non-str pair Equal → insertion order.
+                        (Value::Int(x), Value::Int(y)) => x.cmp_ref(y),
+                        (Value::Float(x), Value::Float(y)) => {
+                            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        // bool sorts as its int value (CPython True == 1).
+                        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+                        // Mixed numeric kinds fall to the float value (CPython
+                        // int<float comparison semantics); any genuinely
+                        // incomparable mix keeps the type-name fallback and the
+                        // post-sort mixed-type check raises the CPython
+                        // TypeError below.
+                        (Value::Int(x), Value::Float(y)) => {
+                            let yf = y.to_f64().unwrap_or(f64::NAN);
+                            let xf = x.to_f64().unwrap_or(f64::NAN);
+                            xf.partial_cmp(&yf).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        (Value::Float(x), Value::Int(y)) => {
+                            let yf = y.to_f64().unwrap_or(f64::NAN);
+                            x.partial_cmp(&yf).unwrap_or(std::cmp::Ordering::Equal)
+                        }
                         (x, y) => x.type_name().cmp(y.type_name()),
                     }
                 });
@@ -13826,6 +13931,15 @@ fn dump_value(
             out.push(b'}');
         }
         other => {
+            // gh #662 js07: the user default= callable FIRST (CPython
+            // _make_iterencode calls default(o) on every unserializable
+            // object — dumps(default=...) must reach the hook even without
+            // cls=). The hook returning None still dumps as null, exactly
+            // like CPython.
+            if let Some(ud) = JSON_USER_DEFAULT.with(|c| c.borrow().clone()) {
+                let converted = crate::interp::call_value_pub3(&ud, &[other.clone()])?;
+                return dump_value(&converted, ensure_ascii, sort_keys, indent, depth + 1, out);
+            }
             // 02.08-full part 1: cls= encoders with default() support
             // (s008: json.dumps({1,2,3}, cls=SetEnc) with default -> sorted).
             if let Some(enc) = JSON_DEFAULT_HOOK.with(|c| c.borrow().clone()) {
@@ -35052,7 +35166,13 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         // gh #497 (T4): anyio's WorkerThread.stop does
                         // idle_workers.remove(self) — deque.remove was
                         // missing from the surface AND the dispatch.
-                        | "remove" | "count" =>
+                        | "remove" | "count"
+                        // gh #661 co14: CPython deque has an nb_inplace_add
+                        // slot (`d += iterable` == d.extend(iterable),
+                        // returns self). The in-place protocol probes
+                        // __iadd__ on the receiver; without this row the
+                        // aug-binop fell to the generic TypeError.
+                        | "__iadd__" =>
                         {
                             format!("collections.deque.{name}")
                         }
@@ -43053,6 +43173,12 @@ pub fn make_complex_value(re: f64, im: f64) -> Value {
 
 thread_local! {
     static JSON_DEFAULT_HOOK: std::cell::RefCell<Option<Value>> =
+        const { std::cell::RefCell::new(None) };
+    /// gh #662 js07: the user `default=` callable from json.dumps/dump —
+    /// consulted by dump_value's `other` arm BEFORE the cls= hook (CPython:
+    /// _make_iterencode calls default() on every unserializable object; the
+    /// encoder instance's default is a bound super() of this).
+    static JSON_USER_DEFAULT: std::cell::RefCell<Option<Value>> =
         const { std::cell::RefCell::new(None) };
 }
 

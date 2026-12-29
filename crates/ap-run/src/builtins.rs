@@ -7645,6 +7645,20 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             }
         }
     }
+    // gh #663 t06: repr-only module-qualified faces (<class 'typing.TypeVar'>).
+    if let Some((_, qualifier)) = MODULE_QUALIFIED_REPR_ONLY.iter().find(|(n, _)| *n == name) {
+        if let Value::Obj(to) = &t {
+            if to
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+            {
+                *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("<class '{qualifier}'>"));
+            }
+        }
+    }
     interp
         .type_objects
         .lock()
@@ -7712,6 +7726,15 @@ pub(crate) const ABC_META_FLAVORED_REPR: &[(&str, &str)] = &[
     ("WeakValueDictionary", "weakref.WeakValueDictionary"),
     ("ZipExtFile", "zipfile.ZipExtFile"),
     ("_ChainMap", "configparser._ChainMap"),
+];
+
+/// gh #663 t06: REPR-ONLY module-qualified faces (NO metaclass flavor —
+/// type(typing.TypeVar('T')).__name__ stays "TypeVar"; only the
+/// `<class 'typing.X'>` repr face is module-qualified).
+const MODULE_QUALIFIED_REPR_ONLY: &[(&str, &str)] = &[
+    ("TypeVar", "typing.TypeVar"),
+    ("ParamSpec", "typing.ParamSpec"),
+    ("TypeVarTuple", "typing.TypeVarTuple"),
 ];
 
 /// The ABCMeta metaclass handle for [`ABC_META_FLAVORED_REPR`]. Resolves
@@ -10212,6 +10235,33 @@ pub fn call_builtin(
                         "__ap_typevar_subst__",
                     )),
                 );
+                // gh #663 t06/t07: the CPython TypeVar ctor face —
+                // TypeVar('T', bound=int) parks __bound__ = the bound (None
+                // when absent); TypeVar('T', int, str) parks
+                // __constraints__ = the constraint tuple (empty () when the
+                // ctor took only a name/bound). CPython rejects a call with
+                // both — the exclusive parking keeps the observable face.
+                if rest == "TypeVar" {
+                    let mut constraints: Vec<Value> = Vec::new();
+                    let mut bound: Option<Value> = None;
+                    for (k, v) in kwargs {
+                        if k == "bound" {
+                            bound = Some(v.clone());
+                        }
+                    }
+                    // Positional args after the name are the constraints.
+                    for extra in args.iter().skip(1) {
+                        constraints.push(extra.clone());
+                    }
+                    let _ = a.set(
+                        Value::Str(PyString::new("__bound__")),
+                        bound.unwrap_or(Value::None),
+                    );
+                    let _ = a.set(
+                        Value::Str(PyString::new("__constraints__")),
+                        Value::Tuple(Gc::new(Tuple(constraints))),
+                    );
+                }
             }
         }
         // T1 (scrapy datatypes): TypeVar instances participate in PEP 604

@@ -1660,11 +1660,12 @@ class defaultdict(dict):
             return default
 
     def setdefault(self, key, default=None):
-        try:
-            return self[key]
-        except KeyError:
-            self[key] = default
-        return default
+        # gh #661 co09: CPython's defaultdict does NOT define setdefault —
+        # it inherits dict.setdefault, whose C path BYPASSES __missing__
+        # (d.setdefault('b', 7) on defaultdict(int) stores/returns 7, not
+        # the factory's 0). The old APX-DEV override consulted self[key]
+        # and fired __missing__; dropped so the dict virtual binds.
+        return dict.setdefault(self, key, default)
 
     def __repr__(self):
         return '%s(%r, %r)' % (self.__class__.__name__, self.default_factory, dict(self))  # APX-DEV: CPython C repr always shows the factory
@@ -1712,8 +1713,12 @@ class OrderedDict(dict):
                 self[k] = v
 
     def popitem(self, last=True):
+        # gh #661 co19: CPython's OrderedDict.popitem raises
+        # KeyError('dictionary is empty') — NO 'popitem(): ' prefix (that
+        # prefix is plain dict.popitem's). The old vendored body copied the
+        # plain-dict message.
         if not self:
-            raise KeyError('popitem(): dictionary is empty')
+            raise KeyError('dictionary is empty')
         items = list(self.items())
         k, v = items[-1] if last else items[0]
         del self[k]
