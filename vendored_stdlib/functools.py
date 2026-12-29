@@ -554,6 +554,17 @@ def _make_key(args, kwds, typed,
     # faster; however, it means that f(x=1, y=2) will now be treated as a
     # distinct call from f(y=2, x=1) which will be cached separately.
     key = args
+    # gh #659 fu05: CPython's C _make_key hashes every argument part
+    # EAGERLY — an unhashable part raises the BARE
+    # `TypeError: unhashable type: '<type>'` naming the first offending
+    # element's own type (probed 3.14.7: lru_cache f([]) -> "unhashable
+    # type: 'list'"; NOT the dict-key phrasing the deferred cache.get
+    # lookup produced). Mirror the eager scan here, in args order, then
+    # kwds values order.
+    for part in args:
+        hash(part)
+    for item in kwds.items():
+        hash(item[1])
     if kwds:
         key += kwd_mark
         for item in kwds.items():

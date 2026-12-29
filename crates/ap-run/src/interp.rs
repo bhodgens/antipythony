@@ -12033,6 +12033,144 @@ fn call_value_inner_impl(
                         }
                         return crate::builtins::builtin_iter(&[Value::Obj(g.clone())]);
                     }
+                    // gh #659 fu13: the dict-VIEW method markers
+                    // (__dict_view_len__/__iter__/__contains__/isdisjoint/
+                    // __getitem__/__reversed__/mapping). args[0] is the
+                    // view Opaque (BoundMethod prepends self); compute from
+                    // the LIVE <dict> back-pointer (payload views keep the
+                    // snapshot in <payload>).
+                    if let Some(op) = o
+                        .name
+                        .strip_prefix("__dict_view_")
+                        .map(|s| s.trim_end_matches("__"))
+                    {
+                        let view = match args.first() {
+                            Some(Value::Obj(vo))
+                                if vo.kind == ap_obj::ObjKind::Opaque
+                                    && matches!(
+                                        vo.name.as_str(),
+                                        "dict_keys" | "dict_values" | "dict_items"
+                                    ) =>
+                            {
+                                vo.clone()
+                            }
+                            _ => {
+                                return Err(raise(
+                                    "TypeError",
+                                    "dict view method needs a view receiver",
+                                ));
+                            }
+                        };
+                        let (live_items, live_dict): (Vec<Value>, Option<Value>) = {
+                            let at = view.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                            if let Some(Value::Dict(d)) =
+                                at.get(&Value::Str(PyString::new("<dict>")))
+                            {
+                                let pairs = d.items();
+                                let items = match view.name.as_str() {
+                                    "dict_keys" => {
+                                        pairs.into_iter().map(|(k, _)| k).collect::<Vec<_>>()
+                                    }
+                                    "dict_values" => {
+                                        pairs.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+                                    }
+                                    _ => pairs
+                                        .into_iter()
+                                        .map(|(k, v)| Value::Tuple(Gc::new(Tuple(vec![k, v]))))
+                                        .collect::<Vec<_>>(),
+                                };
+                                (items, Some(Value::Dict(d)))
+                            } else if let Some(Value::List(l)) =
+                                at.get(&Value::Str(PyString::new("<payload>")))
+                            {
+                                (l.items().to_vec(), None)
+                            } else {
+                                (Vec::new(), None)
+                            }
+                        };
+                        return match op {
+                            "len" => Ok(Value::Int(ap_obj::Int::from_i64(live_items.len() as i64))),
+                            "iter" => {
+                                let it = crate::builtins_modules::NativeIterState::Seq(
+                                    live_items.into_iter(),
+                                );
+                                Ok(crate::builtins_modules::make_iter(it))
+                            }
+                            "contains" => {
+                                let k = args.get(1).cloned().unwrap_or(Value::None);
+                                let mut hit = false;
+                                for item in &live_items {
+                                    if ap_obj::ops::eq(item, &k) {
+                                        hit = true;
+                                        break;
+                                    }
+                                }
+                                Ok(Value::Bool(hit))
+                            }
+                            "reversed" => {
+                                let mut rev = live_items;
+                                rev.reverse();
+                                let it =
+                                    crate::builtins_modules::NativeIterState::Seq(rev.into_iter());
+                                Ok(crate::builtins_modules::make_iter(it))
+                            }
+                            "getitem" => {
+                                let k = args.get(1).cloned().unwrap_or(Value::None);
+                                let idx = crate::builtins_modules::as_int_i64(&k)?;
+                                if idx < 0 || idx as usize >= live_items.len() {
+                                    return Err(raise("IndexError", "sequence index out of range"));
+                                }
+                                Ok(live_items[idx as usize].clone())
+                            }
+                            "isdisjoint" => {
+                                // CPython: any iterable; set-like keys/items
+                                // only (values view raises TypeError).
+                                if view.name.as_str() == "dict_values" {
+                                    return Err(raise(
+                                        "TypeError",
+                                        "'dict_values' object is not a set-like",
+                                    ));
+                                }
+                                let other = args.get(1).cloned().unwrap_or(Value::None);
+                                let other_items: Vec<Value> = match &other {
+                                    Value::Set(s) | Value::Frozen(s) => s.iter().collect(),
+                                    Value::Dict(d) => d.keys(),
+                                    other_v => {
+                                        let it = crate::interp::iterable_of_public(other_v)?;
+                                        let mut v = Vec::new();
+                                        while let Some(x) = it.next() {
+                                            v.push(x);
+                                        }
+                                        v
+                                    }
+                                };
+                                let mut disjoint = true;
+                                for ov in &other_items {
+                                    for kv in &live_items {
+                                        if ap_obj::ops::eq(kv, ov) {
+                                            disjoint = false;
+                                            break;
+                                        }
+                                    }
+                                    if !disjoint {
+                                        break;
+                                    }
+                                }
+                                Ok(Value::Bool(disjoint))
+                            }
+                            "mapping" => match live_dict {
+                                Some(d) => Ok(d),
+                                None => Err(raise(
+                                    "AttributeError",
+                                    "'mapping' is only available on live dict views",
+                                )),
+                            },
+                            _ => Err(raise(
+                                "TypeError",
+                                format!("unsupported dict view op: {op}"),
+                            )),
+                        };
+                    }
                     if o.name == "__ap_iter_next__" {
                         // W113: native iterator __next__ method-wrapper.
                         // Same pull as builtin_next (registered PyIterator
@@ -21465,6 +21603,13 @@ fn pull_iter_cached(
                     "dictionary changed size during iteration",
                 )));
             }
+            // gh #658 it22: a parked iterator-level raise (batched strict)
+            // converts the same way, with its own (class, message).
+            if let Some((cls, msg)) = it.take_pending_err() {
+                return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                    &cls, &msg,
+                )));
+            }
             // exhausted: clear the cache and run the full path once for the
             // exhaustion bookkeeping (dead-id queue + table removal).
             *cached = None;
@@ -21721,6 +21866,17 @@ fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, 
             return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
                 "RuntimeError",
                 "dictionary changed size during iteration",
+            )));
+        }
+        // gh #658 it22: a parked iterator-level raise (batched strict)
+        // converts at the same boundary with its own (class, message).
+        let parked = {
+            let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+            its.get(&id).and_then(|it| it.take_pending_err())
+        };
+        if let Some((cls, msg)) = parked {
+            return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                &cls, &msg,
             )));
         }
     }
@@ -29852,6 +30008,46 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     ap_obj::ObjKind::BuiltinFn,
                     "NoneType.__new__",
                 ))))
+            }
+            // gh #659 fu13: the dict-VIEW method surface. CPython's
+            // dict_keys/values/items views are real protocol objects —
+            // `v.__len__` / `v.isdisjoint` / `v.__contains__` / `v.mapping`
+            // answer method-wrapper / builtin faces off the view type; the
+            // old walk fell through every arm and the miss raised
+            // "'object' object has no attribute '__len__'" (the functools
+            // singledispatch registry.keys().__len__() probe died there).
+            // The markers are __dict_view__-prefixed BuiltinFns; the call
+            // arm (call_value BuiltinFn) computes from the LIVE <dict>
+            // back-pointer.
+            ap_obj::ObjKind::Opaque
+                if matches!(o.name.as_str(), "dict_keys" | "dict_values" | "dict_items") =>
+            {
+                match name {
+                    "__len__" | "__iter__" | "__contains__" | "isdisjoint" | "__getitem__"
+                    | "__reversed__" | "mapping" | "__class__" | "__doc__" => {
+                        if name == "__class__" {
+                            return Ok(Some(crate::builtins::interned_type(interp, &o.name)));
+                        }
+                        if name == "__doc__" {
+                            return Ok(Some(Value::None));
+                        }
+                        let m = ap_obj::PyObject::with_self(
+                            ap_obj::ObjKind::BoundMethod,
+                            format!("{}.{name}", o.name.as_str()),
+                            obj.clone(),
+                        );
+                        *m.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(Value::Obj(ap_obj::PyObject::new(
+                                ap_obj::ObjKind::BuiltinFn,
+                                format!(
+                                    "__dict_view_{}__",
+                                    name.trim_start_matches('_').trim_end_matches('_')
+                                ),
+                            )));
+                        Ok(Some(Value::Obj(m)))
+                    }
+                    _ => Ok(None),
+                }
             }
             ap_obj::ObjKind::Generator => {
                 // Generator method surface (s018: contextlib's

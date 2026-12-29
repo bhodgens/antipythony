@@ -3416,6 +3416,30 @@ fn run_frame(
                             "dictionary changed size during iteration"
                         ))));
                     }
+                    // gh #658 it22: a parked iterator-level raise (batched
+                    // strict) converts at the same boundary.
+                    let parked = if let Some(it) = cached_it.as_ref() {
+                        if it.table_id.get() == Some(id) {
+                            it.take_pending_err()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        interp
+                            .iterators
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&id)
+                            .and_then(|it| it.take_pending_err())
+                    });
+                    if let Some((cls, msg)) = parked {
+                        hop!(Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                            &cls, &msg
+                        ))));
+                    }
                 }
                 match pulled {
                     Some(v) => {

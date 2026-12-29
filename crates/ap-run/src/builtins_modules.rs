@@ -597,6 +597,13 @@ pub enum NativeIterState {
         cur: Int,
         step: i64,
     },
+    /// gh #658 it06: count() with a FLOAT start/step — the whole sequence
+    /// promotes to f64 arithmetic (CPython number semantics; the int
+    /// variant above stays bit-exact for the all-int shape).
+    CountF {
+        cur: f64,
+        step: f64,
+    },
     Cycle {
         items: Vec<Value>,
         pos: usize,
@@ -609,6 +616,10 @@ pub enum NativeIterState {
         items: std::vec::IntoIter<Value>,
         acc: Option<Value>,
         binop: Option<String>,
+        /// gh #658 it15: initial= seeded — the seeded acc is yielded FIRST
+        /// before any element folds in (started=false keeps the old
+        /// first-element-acc contract for the no-initial shape).
+        started: bool,
     },
     Chain {
         /// gh #425: parts stay LAZY (NativeIterState) — the old shape
@@ -644,6 +655,12 @@ pub enum NativeIterState {
     Batched {
         items: std::vec::IntoIter<Value>,
         n: usize,
+        /// gh #658 it22: strict=True rejects the incomplete trailing batch
+        /// (ValueError "batched(): incomplete batch").
+        strict: bool,
+        /// latched when the strict raise condition fires (the pull sites
+        /// convert it through PyIterator::pending_err).
+        strict_err: bool,
     },
     Pairwise {
         items: std::vec::IntoIter<Value>,
@@ -696,6 +713,11 @@ impl NativeIterState {
                 };
                 Some(Value::Int(out))
             }
+            NativeIterState::CountF { cur, step } => {
+                let out = *cur;
+                *cur += *step;
+                Some(Value::Float(out))
+            }
             NativeIterState::Cycle { items, pos } => {
                 if items.is_empty() {
                     return None;
@@ -712,7 +734,22 @@ impl NativeIterState {
                     Some(v.clone())
                 }
             },
-            NativeIterState::Accumulate { items, acc, binop } => {
+            NativeIterState::Accumulate {
+                items,
+                acc,
+                binop,
+                started,
+            } => {
+                // gh #658 it15: with initial=, the seeded accumulator is
+                // yielded FIRST (CPython: the initial value is produced
+                // before any element is consumed), then every element
+                // folds through the binop.
+                if !*started {
+                    if let Some(a0) = acc.clone() {
+                        *started = true;
+                        return Some(a0);
+                    }
+                }
                 let x = items.next()?;
                 let new_acc = match acc.take() {
                     None => x.clone(),
@@ -782,11 +819,12 @@ impl NativeIterState {
                 let x = items.next()?;
                 let sel = match pred.as_deref() {
                     // gh #655: the "__ap_filterfalse_falsy__" marker name is
-                    // the PRED=None face — CPython filterfalse(None, it)
-                    // keeps every falsy element. Plain no-pred (pred None)
-                    // keeps truthy ones (filter(None, it) semantics), which
-                    // is what the old collapsed arm answered.
-                    Some("__ap_filterfalse_falsy__") => !truthy(&x),
+                    // the PRED=None face — the predicate ANSWER is truthy(x)
+                    // and the loop below emits on !sel, so the marker arm
+                    // answers the predicate result (keep-falsy emerges).
+                    // Plain no-pred never occurs here (filterfalse requires
+                    // both args; the ctor routes None to the marker).
+                    Some("__ap_filterfalse_falsy__") => truthy(&x),
                     None => true,
                     Some(p) => call_named(p, std::slice::from_ref(&x))
                         .map(|v| truthy(&v))
@@ -808,7 +846,12 @@ impl NativeIterState {
                     return Some(x);
                 }
             },
-            NativeIterState::Batched { items, n } => {
+            NativeIterState::Batched {
+                items,
+                n,
+                strict,
+                strict_err,
+            } => {
                 let mut batch = Vec::with_capacity(*n);
                 for _ in 0..*n {
                     match items.next() {
@@ -817,6 +860,15 @@ impl NativeIterState {
                     }
                 }
                 if batch.is_empty() {
+                    None
+                } else if batch.len() < *n && *strict {
+                    // gh #658 it22: CPython's exact strict text (probed
+                    // 3.14.7): `ValueError: batched(): incomplete batch`.
+                    // next() is Option-shaped, so PARK the raise (the
+                    // PyIterator::next mirror copies it into pending_err;
+                    // the pull sites convert it at the None boundary — the
+                    // D1 dict_error contract) and read as exhausted.
+                    *strict_err = true;
                     None
                 } else {
                     Some(tuple(batch))
@@ -6337,372 +6389,495 @@ fn callable_name(v: &Value) -> Result<String, Flow> {
 }
 
 pub fn call_itertools(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
-    let r: BResult =
-        (|| -> BResult {
-            match name {
-                "count" => {
-                    let start = args
-                        .first()
-                        .map(as_int_big)
-                        .transpose()?
-                        .unwrap_or_else(|| Int::from_i64(0));
-                    let step = args.get(1).map(as_int_i64).transpose()?.unwrap_or(1);
-                    // type(itertools.count(1)).__name__ == "count"
+    let r: BResult = (|| -> BResult {
+        match name {
+            "count" => {
+                // gh #658 it06: CPython's count() accepts ARBITRARY
+                // numbers — a float start or float step promotes the
+                // whole sequence to float arithmetic (probed 3.14.7:
+                // count(2.5, 0.5) -> 2.5, 3.0, ...; mixed int/float
+                // args promote too). The old arm coerced-or-rejected
+                // every arg as int.
+                let is_float = |v: Option<&Value>| matches!(v, Some(Value::Float(_)));
+                if is_float(args.first()) || is_float(args.get(1)) {
+                    let as_f64 = |v: &Value, name: &str| -> Result<f64, Flow> {
+                        match v {
+                            Value::Int(n) => n.to_i64().map(|x| x as f64).ok_or_else(|| {
+                                raise(
+                                    "OverflowError",
+                                    "Python int too large to convert to C ssize_t",
+                                )
+                            }),
+                            Value::Float(x) => Ok(*x),
+                            other => Err(raise(
+                                "TypeError",
+                                format!(
+                                    "'{}' object cannot be interpreted as an integer",
+                                    other.type_name()
+                                ),
+                            )),
+                        }
+                    };
+                    let start_f = match args.first() {
+                        Some(v) => as_f64(v, "start")?,
+                        None => 0.0,
+                    };
+                    let step_f = match args.get(1) {
+                        Some(v) => as_f64(v, "step")?,
+                        None => 1.0,
+                    };
                     let obj = PyObject::new(ap_obj::ObjKind::Iterator, "count");
                     let it = crate::iter::PyIterator::new(crate::iter::IterState::Native(
-                        Box::new(NativeIterState::Count { cur: start, step }),
-                    ));
-                    let id = register_shared_iter(it);
-                    *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
-                    Ok(Value::Obj(obj))
-                }
-                "cycle" => {
-                    let items = snapshot(required(args, "cycle")?)?;
-                    Ok(make_iter(NativeIterState::Cycle { items, pos: 0 }))
-                }
-                "repeat" => {
-                    let v = required(args, "repeat")?.clone();
-                    let left = match args.get(1) {
-                        None => None,
-                        Some(n) => Some(as_int_i64(n)? as u64),
-                    };
-                    Ok(make_iter(NativeIterState::Repeat { v, left }))
-                }
-                "accumulate" => {
-                    let items = snapshot(required(args, "accumulate")?)?;
-                    let binop = match args.get(1) {
-                        Some(fv) => Some(callable_name(fv)?),
-                        None => None,
-                    };
-                    Ok(make_iter(NativeIterState::Accumulate {
-                        items: items.into_iter(),
-                        acc: None,
-                        binop,
-                    }))
-                }
-                "chain.from_iterable" => {
-                    let itv = required(args, "chain.from_iterable")?;
-                    let mut parts = Vec::new();
-                    for sub in snapshot(itv)? {
-                        parts.push(lazy_iter(&sub)?);
-                    }
-                    Ok(make_iter(NativeIterState::Chain {
-                        parts: parts.into_iter(),
-                        cur: None,
-                    }))
-                }
-                "chain" => {
-                    // gh #425: LAZY parts — chain(seq, repeat(3)) must not
-                    // materialize the infinite repeat at call time (vendored
-                    // _pydecimal._group_lengths feeds exactly that shape to
-                    // _insert_thousands_sep on every Decimal format).
-                    let mut parts = Vec::new();
-                    for a in args {
-                        parts.push(lazy_iter(a)?);
-                    }
-                    Ok(make_iter(NativeIterState::Chain {
-                        parts: parts.into_iter(),
-                        cur: None,
-                    }))
-                }
-                "compress" => {
-                    let items = snapshot(required(args, "compress")?)?;
-                    let selectors = snapshot(args.get(1).ok_or_else(|| {
-                        raise("TypeError", "compress() missing required argument")
-                    })?)?;
-                    Ok(make_iter(NativeIterState::Compress {
-                        items: items.into_iter(),
-                        selectors: selectors.into_iter(),
-                    }))
-                }
-                "dropwhile" => {
-                    let pred = callable_name(required(args, "dropwhile")?)?;
-                    let items = snapshot(args.get(1).ok_or_else(|| {
-                        raise("TypeError", "dropwhile() missing required argument")
-                    })?)?;
-                    Ok(make_iter(NativeIterState::DropWhile {
-                        items: items.into_iter(),
-                        pred,
-                        dropped: false,
-                    }))
-                }
-                "takewhile" => {
-                    let pred = callable_name(required(args, "takewhile")?)?;
-                    let items = snapshot(args.get(1).ok_or_else(|| {
-                        raise("TypeError", "takewhile() missing required argument")
-                    })?)?;
-                    Ok(make_iter(NativeIterState::TakeWhile {
-                        items: items.into_iter(),
-                        pred,
-                        done: false,
-                    }))
-                }
-                "filterfalse" => {
-                    let pred = match args.first() {
-                        Some(Value::Obj(o)) => Some(callable_name(&args[0])?),
-                        // gh #655: CPython filterfalse(None, it) keeps every
-                        // FALSY element (None = the falsy test). The old arm
-                        // collapsed None INTO the no-pred arm (keep-TRUTHY —
-                        // filter()'s semantics), so every pred=None call
-                        // returned [] (dataclasses._create_slots builds the
-                        // __slots__ tuple through filterfalse(None, ...)).
-                        // Route None to a falsy-test marker the FilterFalse
-                        // arm answers below.
-                        Some(Value::None) => Some("__ap_filterfalse_falsy__".to_string()),
-                        // No first arg at all: the arity TypeError fires on
-                        // the `items` read below (same as before).
-                        None => None,
-                        _ => None,
-                    };
-                    let items = snapshot(args.get(1).ok_or_else(|| {
-                        raise("TypeError", "filterfalse() missing required argument")
-                    })?)?;
-                    Ok(make_iter(NativeIterState::FilterFalse {
-                        items: items.into_iter(),
-                        pred,
-                    }))
-                }
-                "batched" => {
-                    let items = snapshot(required(args, "batched")?)?;
-                    let n =
-                        args.get(1).map(as_int_i64).transpose()?.ok_or_else(|| {
-                            raise("TypeError", "batched() missing required argument")
-                        })?;
-                    if n < 1 {
-                        return Err(raise("ValueError", "n must be at least one"));
-                    }
-                    Ok(make_iter(NativeIterState::Batched {
-                        items: items.into_iter(),
-                        n: n as usize,
-                    }))
-                }
-                "pairwise" => {
-                    let items = snapshot(required(args, "pairwise")?)?;
-                    Ok(make_iter(NativeIterState::Pairwise {
-                        items: items.into_iter(),
-                        prev: None,
-                        started: false,
-                    }))
-                }
-                "islice" => {
-                    let itv = required(args, "islice")?;
-                    // islice(it, stop) | islice(it, start, stop[, step])
-                    let (start, stop, step) = match args.len() {
-                        0 | 1 => {
-                            return Err(raise(
-                                "TypeError",
-                                "islice expected at least 2 arguments, got 0",
-                            ));
-                        }
-                        2 => (
-                            0,
-                            match args.get(1) {
-                                Some(Value::None) => None,
-                                Some(v) => Some(as_int_i64(v)?),
-                                None => None,
-                            },
-                            1,
-                        ),
-                        _ => (
-                            match args.get(1) {
-                                // gh #468 T3 follow: CPython islice accepts
-                                // None for start AND stop (islice(it, None,
-                                // N) == islice(it, 0, N) — rich's
-                                // render_lines crop). The old arm died
-                                // "TypeError: 'NoneType' object cannot be
-                                // interpreted as an integer".
-                                Some(Value::None) | None => 0,
-                                Some(v) => as_int_i64(v)?,
-                            },
-                            match args.get(2) {
-                                Some(Value::None) => None,
-                                Some(v) => Some(as_int_i64(v)?),
-                                None => None,
-                            },
-                            match args.get(3) {
-                                // CPython islice(it, s, e, None): a
-                                // present-but-None step is step=1 (only a
-                                // ZERO/negative step errors).
-                                None | Some(Value::None) => 1,
-                                Some(v) => as_int_i64(v)?,
-                            },
-                        ),
-                    };
-                    if step < 1 {
-                        return Err(raise(
-                            "ValueError",
-                            "Step for islice() must be a positive integer or None.",
-                        ));
-                    }
-                    let inner = lazy_iter(itv)?;
-                    let start = start.max(0) as usize;
-                    // fast-forward the inner iterator past `start`
-                    let mut items = inner;
-                    for _ in 0..start {
-                        if items.next().is_none() {
-                            break;
-                        }
-                    }
-                    let stop = stop.map(|st| {
-                        if st < 0 {
-                            usize::MAX
-                        } else {
-                            (st.max(0) as usize).saturating_sub(start)
-                        }
-                    });
-                    Ok(make_iter(NativeIterState::ISlice {
-                        items: Box::new(items),
-                        next_idx: 0,
-                        stop,
-                        step: step as usize,
-                    }))
-                }
-                "permutations" => {
-                    let items = snapshot(required(args, "permutations")?)?;
-                    let r = match args.get(1) {
-                        Some(v) => as_int_i64(v)? as usize,
-                        None => items.len(),
-                    };
-                    let mut out = Vec::new();
-                    permute(
-                        &items,
-                        r,
-                        &mut vec![],
-                        &mut vec![false; items.len()],
-                        &mut out,
-                    );
-                    Ok(make_iter(NativeIterState::Seq(out.into_iter())))
-                }
-                "combinations" => {
-                    let items = snapshot(required(args, "combinations")?)?;
-                    let r = args.get(1).map(as_int_i64).transpose()?.ok_or_else(|| {
-                        raise("TypeError", "combinations() missing required argument")
-                    })?;
-                    let mut out = Vec::new();
-                    combine(&items, r as usize, 0, &mut vec![], &mut out, false);
-                    Ok(make_iter(NativeIterState::Seq(out.into_iter())))
-                }
-                "combinations_with_replacement" => {
-                    let items = snapshot(required(args, "combinations_with_replacement")?)?;
-                    let r = args.get(1).map(as_int_i64).transpose()?.ok_or_else(|| {
-                        raise(
-                            "TypeError",
-                            "combinations_with_replacement() missing required argument",
-                        )
-                    })?;
-                    let mut out = Vec::new();
-                    combine(&items, r as usize, 0, &mut vec![], &mut out, true);
-                    Ok(make_iter(NativeIterState::Seq(out.into_iter())))
-                }
-                "product" => {
-                    let mut pools: Vec<Vec<Value>> = Vec::new();
-                    for a in args {
-                        pools.push(snapshot(a)?);
-                    }
-                    if let Some(rv) = kw(kwargs, "repeat") {
-                        let n = as_int_i64(rv)?;
-                        let base = pools.clone();
-                        for _ in 1..n {
-                            pools.extend(base.clone());
-                        }
-                    }
-                    let mut out = Vec::new();
-                    product_rec(&pools, 0, &mut vec![], &mut out);
-                    Ok(make_iter(NativeIterState::Seq(out.into_iter())))
-                }
-                "starmap" => {
-                    let func = callable_name(required(args, "starmap")?)?;
-                    let items = snapshot(args.get(1).ok_or_else(|| {
-                        raise("TypeError", "starmap() missing required argument")
-                    })?)?;
-                    // gh #291: itertools.starmap is a TYPE in CPython —
-                    // type(itertools.starmap).__name__ == "starmap" and
-                    // importlib.metadata's `from itertools import starmap`
-                    // rebind carries that face. Named-Iterator mint so
-                    // type(x) answers "starmap" (same shape as count's).
-                    let obj = PyObject::new(ap_obj::ObjKind::Iterator, "starmap");
-                    let it = crate::iter::PyIterator::new(crate::iter::IterState::Native(
-                        Box::new(NativeIterState::Starmap {
-                            items: items.into_iter(),
-                            func,
+                        Box::new(NativeIterState::CountF {
+                            cur: start_f,
+                            step: step_f,
                         }),
                     ));
                     let id = register_shared_iter(it);
                     *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
-                    Ok(Value::Obj(obj))
+                    return Ok(Value::Obj(obj));
                 }
-                "groupby" => {
-                    let items = snapshot(required(args, "groupby")?)?;
-                    let keyf = match args.get(1) {
+                let start = args
+                    .first()
+                    .map(as_int_big)
+                    .transpose()?
+                    .unwrap_or_else(|| Int::from_i64(0));
+                let step = args.get(1).map(as_int_i64).transpose()?.unwrap_or(1);
+                // type(itertools.count(1)).__name__ == "count"
+                let obj = PyObject::new(ap_obj::ObjKind::Iterator, "count");
+                let it = crate::iter::PyIterator::new(crate::iter::IterState::Native(Box::new(
+                    NativeIterState::Count { cur: start, step },
+                )));
+                let id = register_shared_iter(it);
+                *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+                Ok(Value::Obj(obj))
+            }
+            "cycle" => {
+                let items = snapshot(required(args, "cycle")?)?;
+                Ok(make_iter(NativeIterState::Cycle { items, pos: 0 }))
+            }
+            "repeat" => {
+                let v = required(args, "repeat")?.clone();
+                let left = match args.get(1) {
+                    None => None,
+                    Some(n) => Some(as_int_i64(n)? as u64),
+                };
+                Ok(make_iter(NativeIterState::Repeat { v, left }))
+            }
+            "accumulate" => {
+                // gh #658 it15: CPython's accumulate accepts BOTH the
+                // positional binop and the `func=` KEYWORD (the kwarg
+                // wins when both spellings appear) plus `initial=` —
+                // the first yielded value (probed 3.14.7:
+                // accumulate([1,2,3], initial=10) -> [10, 11, 13, 16];
+                // initial + func composes: [10, 10, 20, 60]).
+                let binop = if let Some(fv) = kw(kwargs, "func") {
+                    Some(callable_name(fv)?)
+                } else {
+                    match args.get(1) {
+                        Some(fv) => Some(callable_name(fv)?),
+                        None => None,
+                    }
+                };
+                let initial = kw(kwargs, "initial").cloned();
+                let acc0 = match &initial {
+                    Some(v) => Some(v.clone()),
+                    None => None,
+                };
+                // `started` = "acc already holds the yield-first seed"
+                // — TRUE for the no-initial shape (the first element
+                // IS the seed; no yield-first pull), FALSE only when
+                // initial= seeded a value that must be yielded FIRST.
+                let started = initial.is_none();
+                let items = snapshot(required(args, "accumulate")?)?;
+                Ok(make_iter(NativeIterState::Accumulate {
+                    items: items.into_iter(),
+                    acc: acc0,
+                    binop,
+                    started,
+                }))
+            }
+            "chain.from_iterable" => {
+                let itv = required(args, "chain.from_iterable")?;
+                let mut parts = Vec::new();
+                for sub in snapshot(itv)? {
+                    parts.push(lazy_iter(&sub)?);
+                }
+                Ok(make_iter(NativeIterState::Chain {
+                    parts: parts.into_iter(),
+                    cur: None,
+                }))
+            }
+            "chain" => {
+                // gh #425: LAZY parts — chain(seq, repeat(3)) must not
+                // materialize the infinite repeat at call time (vendored
+                // _pydecimal._group_lengths feeds exactly that shape to
+                // _insert_thousands_sep on every Decimal format).
+                let mut parts = Vec::new();
+                for a in args {
+                    parts.push(lazy_iter(a)?);
+                }
+                Ok(make_iter(NativeIterState::Chain {
+                    parts: parts.into_iter(),
+                    cur: None,
+                }))
+            }
+            "compress" => {
+                let items = snapshot(required(args, "compress")?)?;
+                let selectors =
+                    snapshot(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "compress() missing required argument")
+                    })?)?;
+                Ok(make_iter(NativeIterState::Compress {
+                    items: items.into_iter(),
+                    selectors: selectors.into_iter(),
+                }))
+            }
+            "dropwhile" => {
+                let pred = callable_name(required(args, "dropwhile")?)?;
+                let items =
+                    snapshot(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "dropwhile() missing required argument")
+                    })?)?;
+                Ok(make_iter(NativeIterState::DropWhile {
+                    items: items.into_iter(),
+                    pred,
+                    dropped: false,
+                }))
+            }
+            "takewhile" => {
+                let pred = callable_name(required(args, "takewhile")?)?;
+                let items =
+                    snapshot(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "takewhile() missing required argument")
+                    })?)?;
+                Ok(make_iter(NativeIterState::TakeWhile {
+                    items: items.into_iter(),
+                    pred,
+                    done: false,
+                }))
+            }
+            "filterfalse" => {
+                let pred = match args.first() {
+                    // gh #655: ANY callable object (BuiltinFn/Function/
+                    // BoundMethod/UserClass/Type) routes through
+                    // callable_name — the BoundMethod arm is load-bearing
+                    // for dataclasses._create_slots's
+                    // filterfalse(inherited.__contains__, ...).
+                    Some(Value::Obj(_)) => Some(callable_name(&args[0])?),
+                    // gh #655 + gh #658 it18: CPython filterfalse(None, it)
+                    // keeps every FALSY element — route a None predicate to
+                    // the falsy-test marker the FilterFalse arm answers.
+                    // An ABSENT predicate is a construction error here
+                    // (filterfalse requires both args).
+                    Some(Value::None) => Some("__ap_filterfalse_falsy__".to_string()),
+                    None => None,
+                    _ => None,
+                };
+                let items = snapshot(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "filterfalse() missing required argument")
+                })?)?;
+                Ok(make_iter(NativeIterState::FilterFalse {
+                    items: items.into_iter(),
+                    pred,
+                }))
+            }
+            "batched" => {
+                // gh #658 it22: CPython's batched carries `strict=True`
+                // — an incomplete trailing batch raises ValueError
+                // "batched(): incomplete batch" AT EXHAUSTION (probed
+                // 3.14.7). The old arm ignored the kwarg and yielded
+                // the ragged tail silently.
+                let strict = kw(kwargs, "strict").map(truthy).unwrap_or(false);
+                let items = snapshot(required(args, "batched")?)?;
+                let n = args
+                    .get(1)
+                    .map(as_int_i64)
+                    .transpose()?
+                    .ok_or_else(|| raise("TypeError", "batched() missing required argument"))?;
+                if n < 1 {
+                    return Err(raise("ValueError", "n must be at least one"));
+                }
+                Ok(make_iter(NativeIterState::Batched {
+                    items: items.into_iter(),
+                    n: n as usize,
+                    strict,
+                    strict_err: false,
+                }))
+            }
+            "pairwise" => {
+                let items = snapshot(required(args, "pairwise")?)?;
+                Ok(make_iter(NativeIterState::Pairwise {
+                    items: items.into_iter(),
+                    prev: None,
+                    started: false,
+                }))
+            }
+            "islice" => {
+                let itv = required(args, "islice")?;
+                // islice(it, stop) | islice(it, start, stop[, step])
+                // gh #658 it05: CPython validates EVERY index (start AND
+                // stop) against 0 <= x <= sys.maxsize and raises the
+                // DIALECT-SPLIT ValueErrors — negative START names
+                // "Indices", negative/oversized STOP names "Stop
+                // argument" (probed 3.14.7). The old arm mapped a
+                // negative stop to usize::MAX (unbounded) instead of
+                // raising.
+                const ISLICE_MAX: i64 = i64::MAX; // sys.maxsize on this host
+                let (start, stop, step) = match args.len() {
+                    0 | 1 => {
+                        return Err(raise(
+                            "TypeError",
+                            "islice expected at least 2 arguments, got 0",
+                        ));
+                    }
+                    2 => (
+                        0i64,
+                        match args.get(1) {
+                            Some(Value::None) => None,
+                            Some(v) => {
+                                let n = as_int_i64(v)?;
+                                if n < 0 || n > ISLICE_MAX {
+                                    return Err(raise(
+                                            "ValueError",
+                                            "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
+                                        ));
+                                }
+                                Some(n)
+                            }
+                            None => None,
+                        },
+                        1i64,
+                    ),
+                    _ => (
+                        match args.get(1) {
+                            // gh #468 T3 follow: CPython islice accepts
+                            // None for start AND stop (islice(it, None,
+                            // N) == islice(it, 0, N) — rich's
+                            // render_lines crop). The old arm died
+                            // "TypeError: 'NoneType' object cannot be
+                            // interpreted as an integer".
+                            Some(Value::None) | None => 0,
+                            Some(v) => {
+                                let n = as_int_i64(v)?;
+                                if n < 0 || n > ISLICE_MAX {
+                                    return Err(raise(
+                                            "ValueError",
+                                            "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
+                                        ));
+                                }
+                                n
+                            }
+                        },
+                        match args.get(2) {
+                            Some(Value::None) => None,
+                            Some(v) => {
+                                let n = as_int_i64(v)?;
+                                if n < 0 || n > ISLICE_MAX {
+                                    return Err(raise(
+                                            "ValueError",
+                                            "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
+                                        ));
+                                }
+                                Some(n)
+                            }
+                            None => None,
+                        },
+                        match args.get(3) {
+                            // CPython islice(it, s, e, None): a
+                            // present-but-None step is step=1 (only a
+                            // ZERO/negative step errors).
+                            None | Some(Value::None) => 1,
+                            Some(v) => as_int_i64(v)?,
+                        },
+                    ),
+                };
+                if step < 1 {
+                    return Err(raise(
+                        "ValueError",
+                        "Step for islice() must be a positive integer or None.",
+                    ));
+                }
+                let inner = lazy_iter(itv)?;
+                let start = start as usize;
+                // fast-forward the inner iterator past `start`
+                let mut items = inner;
+                for _ in 0..start {
+                    if items.next().is_none() {
+                        break;
+                    }
+                }
+                let stop = stop.map(|st| (st.max(0) as usize).saturating_sub(start));
+                Ok(make_iter(NativeIterState::ISlice {
+                    items: Box::new(items),
+                    next_idx: 0,
+                    stop,
+                    step: step as usize,
+                }))
+            }
+            "permutations" => {
+                let items = snapshot(required(args, "permutations")?)?;
+                let r = match args.get(1) {
+                    Some(v) => as_int_i64(v)? as usize,
+                    None => items.len(),
+                };
+                let mut out = Vec::new();
+                permute(
+                    &items,
+                    r,
+                    &mut vec![],
+                    &mut vec![false; items.len()],
+                    &mut out,
+                );
+                Ok(make_iter(NativeIterState::Seq(out.into_iter())))
+            }
+            "combinations" => {
+                let items = snapshot(required(args, "combinations")?)?;
+                let r = args.get(1).map(as_int_i64).transpose()?.ok_or_else(|| {
+                    raise("TypeError", "combinations() missing required argument")
+                })?;
+                let mut out = Vec::new();
+                combine(&items, r as usize, 0, &mut vec![], &mut out, false);
+                Ok(make_iter(NativeIterState::Seq(out.into_iter())))
+            }
+            "combinations_with_replacement" => {
+                let items = snapshot(required(args, "combinations_with_replacement")?)?;
+                let r = args.get(1).map(as_int_i64).transpose()?.ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "combinations_with_replacement() missing required argument",
+                    )
+                })?;
+                let mut out = Vec::new();
+                combine(&items, r as usize, 0, &mut vec![], &mut out, true);
+                Ok(make_iter(NativeIterState::Seq(out.into_iter())))
+            }
+            "product" => {
+                let mut pools: Vec<Vec<Value>> = Vec::new();
+                for a in args {
+                    pools.push(snapshot(a)?);
+                }
+                if let Some(rv) = kw(kwargs, "repeat") {
+                    let n = as_int_i64(rv)?;
+                    let base = pools.clone();
+                    for _ in 1..n {
+                        pools.extend(base.clone());
+                    }
+                }
+                let mut out = Vec::new();
+                product_rec(&pools, 0, &mut vec![], &mut out);
+                Ok(make_iter(NativeIterState::Seq(out.into_iter())))
+            }
+            "starmap" => {
+                let func = callable_name(required(args, "starmap")?)?;
+                let items =
+                    snapshot(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "starmap() missing required argument")
+                    })?)?;
+                // gh #291: itertools.starmap is a TYPE in CPython —
+                // type(itertools.starmap).__name__ == "starmap" and
+                // importlib.metadata's `from itertools import starmap`
+                // rebind carries that face. Named-Iterator mint so
+                // type(x) answers "starmap" (same shape as count's).
+                let obj = PyObject::new(ap_obj::ObjKind::Iterator, "starmap");
+                let it = crate::iter::PyIterator::new(crate::iter::IterState::Native(Box::new(
+                    NativeIterState::Starmap {
+                        items: items.into_iter(),
+                        func,
+                    },
+                )));
+                let id = register_shared_iter(it);
+                *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+                Ok(Value::Obj(obj))
+            }
+            "groupby" => {
+                // gh #658 it13: the key function is accepted BOTH
+                // positionally and as the `key=` KEYWORD (CPython
+                // groupby(iterable, key=None); the old arm read only
+                // the positional slot and silently dropped the kwarg).
+                let items = snapshot(required(args, "groupby")?)?;
+                let keyf = match kw(kwargs, "key") {
+                    Some(kv) => Some(callable_name(kv)?),
+                    None => match args.get(1) {
                         Some(v) => Some(callable_name(v)?),
                         None => None,
+                    },
+                };
+                let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+                for x in items {
+                    let k = match &keyf {
+                        Some(kf) => call_named(kf, std::slice::from_ref(&x))?,
+                        None => x.clone(),
                     };
-                    let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
-                    for x in items {
-                        let k = match &keyf {
-                            Some(kf) => call_named(kf, std::slice::from_ref(&x))?,
-                            None => x.clone(),
-                        };
-                        match groups.last_mut() {
-                            Some((gk, gv)) if py_eq(gk, &k) => gv.push(x),
-                            _ => groups.push((k, vec![x])),
-                        }
+                    match groups.last_mut() {
+                        Some((gk, gv)) if py_eq(gk, &k) => gv.push(x),
+                        _ => groups.push((k, vec![x])),
                     }
-                    Ok(make_iter(NativeIterState::GroupBy {
-                        groups: groups.into_iter(),
-                    }))
                 }
-                "tee" => {
-                    let src_v = required(args, "tee")?;
-                    // count() is infinite: tee over count hands out fresh Count
-                    // iterators (lazy_iter preserves its lazy state).
-                    if let NativeIterState::Count { cur, step } = lazy_iter(src_v)? {
-                        let mut out = Vec::new();
-                        for _ in 0..n_tee(args)? {
-                            out.push(make_iter(NativeIterState::Count {
-                                cur: cur.clone(),
-                                step,
-                            }));
-                        }
-                        return Ok(list(out));
-                    }
-                    let items = snapshot(src_v)?;
-                    let n = n_tee(args)?;
-                    let mut out = Vec::new();
-                    for _ in 0..n {
-                        out.push(make_iter(NativeIterState::Seq(items.clone().into_iter())));
-                    }
-                    Ok(list(out))
-                }
-                "zip_longest" => {
-                    let mut pools: Vec<std::vec::IntoIter<Value>> = Vec::new();
-                    for a in args {
-                        pools.push(snapshot(a)?.into_iter());
-                    }
-                    let fill = kw(kwargs, "fillvalue").cloned().unwrap_or(Value::None);
-                    let mut out = Vec::new();
-                    'outer: loop {
-                        let mut row = Vec::with_capacity(pools.len());
-                        let mut any = false;
-                        for p in pools.iter_mut() {
-                            match p.next() {
-                                Some(v) => {
-                                    any = true;
-                                    row.push(v);
-                                }
-                                None => row.push(fill.clone()),
-                            }
-                        }
-                        if !any {
-                            break 'outer;
-                        }
-                        out.push(tuple(row));
-                    }
-                    Ok(make_iter(NativeIterState::Seq(out.into_iter())))
-                }
-                _ => Err(Flow::Next),
+                Ok(make_iter(NativeIterState::GroupBy {
+                    groups: groups.into_iter(),
+                }))
             }
-        })();
+            "tee" => {
+                let src_v = required(args, "tee")?;
+                // count() is infinite: tee over count hands out fresh Count
+                // iterators (lazy_iter preserves its lazy state).
+                if let NativeIterState::Count { cur, step } = lazy_iter(src_v)? {
+                    let mut out = Vec::new();
+                    for _ in 0..n_tee(args)? {
+                        out.push(make_iter(NativeIterState::Count {
+                            cur: cur.clone(),
+                            step,
+                        }));
+                    }
+                    return Ok(list(out));
+                }
+                // gh #658 it06: the float-promoted count face tees the
+                // same way (fresh independent CountF iterators).
+                if let NativeIterState::CountF { cur, step } = lazy_iter(src_v)? {
+                    let mut out = Vec::new();
+                    for _ in 0..n_tee(args)? {
+                        out.push(make_iter(NativeIterState::CountF { cur, step }));
+                    }
+                    return Ok(list(out));
+                }
+                let items = snapshot(src_v)?;
+                let n = n_tee(args)?;
+                let mut out = Vec::new();
+                for _ in 0..n {
+                    out.push(make_iter(NativeIterState::Seq(items.clone().into_iter())));
+                }
+                Ok(list(out))
+            }
+            "zip_longest" => {
+                let mut pools: Vec<std::vec::IntoIter<Value>> = Vec::new();
+                for a in args {
+                    pools.push(snapshot(a)?.into_iter());
+                }
+                let fill = kw(kwargs, "fillvalue").cloned().unwrap_or(Value::None);
+                let mut out = Vec::new();
+                'outer: loop {
+                    let mut row = Vec::with_capacity(pools.len());
+                    let mut any = false;
+                    for p in pools.iter_mut() {
+                        match p.next() {
+                            Some(v) => {
+                                any = true;
+                                row.push(v);
+                            }
+                            None => row.push(fill.clone()),
+                        }
+                    }
+                    if !any {
+                        break 'outer;
+                    }
+                    out.push(tuple(row));
+                }
+                Ok(make_iter(NativeIterState::Seq(out.into_iter())))
+            }
+            _ => Err(Flow::Next),
+        }
+    })();
     match r {
         Err(Flow::Next) => None,
         other => Some(other),

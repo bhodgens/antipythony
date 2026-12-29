@@ -211,6 +211,12 @@ pub struct PyIterator {
     /// refreshed by later pulls (the cursor is sticky-poisoned inside
     /// DictCursor, so the pull answer itself carries the state).
     pub dict_error: std::cell::Cell<bool>,
+    /// gh #658 it22: a PARKED iterator-level raise (batched strict=True's
+    /// `ValueError: batched(): incomplete batch`). next() is Option-shaped,
+    /// so the state latches the condition and mirrors it here; the pull
+    /// sites take() it and raise at the None boundary (the D1 dict_error
+    /// contract with a message payload).
+    pub pending_err: std::cell::RefCell<Option<(String, String)>>,
 }
 
 thread_local! {
@@ -438,6 +444,7 @@ impl PyIterator {
             range_active: std::sync::atomic::AtomicBool::new(active),
             table_id: std::cell::Cell::new(None),
             dict_error: std::cell::Cell::new(false),
+            pending_err: std::cell::RefCell::new(None),
         })
     }
 
@@ -450,6 +457,12 @@ impl PyIterator {
     /// per rejected pull.
     pub fn take_dict_error(&self) -> bool {
         self.dict_error.replace(false)
+    }
+
+    /// gh #658 it22: take the parked iterator-level raise, if any (the
+    /// pull sites raise `(class, message)` at the None boundary).
+    pub fn take_pending_err(&self) -> Option<(String, String)> {
+        self.pending_err.borrow_mut().take()
     }
 
     /// Build an iterator over any iterable Value. Returns Err for
@@ -893,7 +906,29 @@ impl PyIterator {
                 // access); handled in interp.rs, never via this method.
                 None
             }
-            IterState::Native(n) => n.next(),
+            IterState::Native(n) => {
+                let pulled = n.next();
+                // gh #658 it22: a Batched strict state that detected an
+                // incomplete tail latched strict_err — mirror the parked
+                // raise onto this handle (the pull sites convert it at the
+                // None boundary). Sticky: every later pull answers None and
+                // the flag stays until taken.
+                if pulled.is_none() {
+                    if let crate::builtins_modules::NativeIterState::Batched {
+                        strict_err, ..
+                    } = &**n
+                    {
+                        if *strict_err && self.pending_err.borrow().is_none() {
+                            *self.pending_err.borrow_mut() = Some((
+                                "ValueError".to_string(),
+                                "batched(): incomplete batch".to_string(),
+                            ));
+                            self.dict_error.set(false);
+                        }
+                    }
+                }
+                pulled
+            }
             // 02.08f (s020): CallFn needs interp access — pull_iter's
             // special-case handles it before this method is consulted.
             IterState::CallFn { .. } => None,
@@ -1090,6 +1125,15 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
     }
     while let Some(v) = it.next() {
         out.push(v);
+    }
+    // gh #658 it22: a parked iterator-level raise (batched strict=True's
+    // `ValueError: batched(): incomplete batch`) is NOT clean exhaustion —
+    // convert at the same boundary the pull sites do.
+    if let Some((cls, msg)) = it.take_pending_err() {
+        return DrainOutcome::Failed(
+            out,
+            Flow::Raise(crate::exc_hier::ExceptionValue::msg(&cls, &msg)),
+        );
     }
     // gh #459 (root cause 2): a generator-body raise stages a pending Flow
     // (next_slow's Generator arm returns None and parks it, W112). For

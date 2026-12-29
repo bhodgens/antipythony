@@ -4366,6 +4366,20 @@ pub fn builtin_iter(args: &[Value]) -> BResult {
             }
         }
     }
+    // gh #658 it23: iter(it) on an EXISTING iterator object returns IT
+    // (CPython identity: iter(c) is c for itertools.count/cycle/...). The
+    // old path re-registered the resolved PyIterator under a FRESH id and
+    // minted a NEW handle, so `iter(c) is c` was False while `next` still
+    // shared state (probed 3.14.7: True). Non-iterable iterables (lists,
+    // dicts, ranges, and Iterator-kind objects WITHOUT a gen_id) keep the
+    // re-register route below.
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Iterator
+            && o.gen_id.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        {
+            return Ok(Value::Obj(o.clone()));
+        }
+    }
     let it = iterable_of(v)?;
     let id = crate::builtins_modules::register_shared_iter(it);
     let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
@@ -4437,6 +4451,15 @@ pub fn builtin_next(interp: &Interpreter, args: &[Value]) -> BResult {
                             "RuntimeError",
                             "dictionary changed size during iteration",
                         )));
+                    }
+                    // gh #658 it22: parked iterator-level raise (batched
+                    // strict) converts at the same boundary.
+                    let parked = {
+                        let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+                        its.get(&id).and_then(|it| it.take_pending_err())
+                    };
+                    if let Some((cls, msg)) = parked {
+                        return Err(Flow::Raise(ExceptionValue::msg(&cls, &msg)));
                     }
                     match args.get(1) {
                         Some(default) => Ok(default.clone()),
@@ -4510,6 +4533,11 @@ fn next_registered(interp: &Interpreter, id: u64) -> Option<Value> {
                 // Re-park: builtin_next distinguishes rejection vs
                 // exhaustion on its own None arm.
                 it.dict_error.set(true);
+            }
+            // gh #658 it22: a parked iterator-level raise (batched strict)
+            // — re-park it too (builtin_next's None arm distinguishes).
+            if let Some((cls, msg)) = it.take_pending_err() {
+                it.pending_err.replace(Some((cls, msg)));
             }
         }
     }

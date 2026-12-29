@@ -29,7 +29,15 @@ except ImportError:
     # dir() entry) — bind it as a module-private alias.
     class mappingproxy:
         def __init__(self, mapping):
-            self._mapping = dict(mapping)
+            # gh #659 fu23: CPython's MappingProxyType is a LIVE view —
+            # reads reflect later mutations of the wrapped mapping (the
+            # functools singledispatch `registry` closure mutates its dict
+            # AFTER MappingProxyType(registry) was taken; the old dict()
+            # copy froze the snapshot at decoration time, so registered
+            # types never appeared in `wrapper.registry`). Enum
+            # __members__ and Signature parameters pass the same dict
+            # identity through — liveness is the CPython contract.
+            self._mapping = mapping
         def __getitem__(self, k):
             return self._mapping[k]
         def get(self, k, default=None):
