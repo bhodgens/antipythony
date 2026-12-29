@@ -7376,6 +7376,56 @@ pub fn from_value(v: &Value) -> CeHandle {
     }
 }
 
+/// gh #600 R113 — the matmul RESULT descr DTypeMeta tnum wire (gated
+/// APX_CE_R113_UFUNCCALL; probe-before-STORE). The result block's descr
+/// ([arr+0x38]) is numpy's OWN product; its meta's [meta+0x3b0] tnum can
+/// carry an out-of-band word on the half-applied-wrap image (the R100
+/// census shape: descr in-band, meta drifts). Mirror the descr's own
+/// type_num into the meta ONLY when the live word is out-of-range or 0 —
+/// never clobbers a live in-range word (the R100 TNUMFIX shape).
+pub fn r113_matmul_result_tnum_wire(ret: usize) {
+    if std::env::var_os("APX_CE_R113_UFUNCCALL").is_none() {
+        return;
+    }
+    if ret < 0x1000 || crate::exports_pyfunc::foreign_block_word_dump(ret as CeHandle, 8).len() < 8
+    {
+        return;
+    }
+    // The result array struct: PyArray_DESCR @+0x38 (the R100 census read).
+    let descr = unsafe { std::ptr::read_unaligned((ret + 0x38) as *const usize) };
+    if descr < 0x1000
+        || descr & 0x7 != 0
+        || crate::exports_pyfunc::foreign_block_word_dump(descr as CeHandle, 4).len() < 4
+    {
+        return;
+    }
+    // type_num i32 @+0x1c (the live descr value numpy itself computed with).
+    let tnum_word = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const usize) };
+    let tnum = (tnum_word >> 32) as u32;
+    if tnum > 0x14 {
+        return;
+    }
+    let meta = unsafe { std::ptr::read_unaligned((descr + 0x8) as *const usize) };
+    if meta < 0x1000 || meta & 0x7 != 0 {
+        return;
+    }
+    let cur = unsafe { std::ptr::read_unaligned((meta + 0x3b0) as *const u32) };
+    if u32::from(cur) == tnum || (cur != 0 && cur <= 0x14) {
+        return; // live in-range word — numpy's wrap keeps authority
+    }
+    let aligned = (meta + 0x3b0) & !0x7;
+    if crate::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+        unsafe {
+            std::ptr::write_unaligned((meta + 0x3b0) as *mut u32, tnum);
+        }
+        if std::env::var_os("APX_CE_R113_TRACE").is_some() {
+            eprintln!(
+                "[r113] RESULT-TNUM-WIRE descr={descr:#x} meta={meta:#x} {cur:#x}->{tnum:#x}"
+            );
+        }
+    }
+}
+
 /// Leaf 10.04: a handle for OUR tp_new-route instances (CeKind::Instance
 /// with a CePayload::CeInstance pinning the payload key). The runtime-side
 /// UserInstance Value is attached by the bridge via value_of_ce.

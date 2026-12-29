@@ -3034,6 +3034,21 @@ pub(crate) fn call_foreign_tpmethod(
     None
 }
 
+/// gh #600 R113 — pub faces for the ufunc-call matmul arm (interp.rs R57
+/// face): the same macros-parity args tuple, the same value-of/raise
+/// translation the module-fn bridge uses. No new behavior — thin forwards.
+pub(crate) fn args_to_handle_pub(args: &[Value]) -> CeHandle {
+    args_to_handle(args)
+}
+
+pub(crate) fn value_of_pub_pub(h: PyObjPtr) -> Result<Value, Flow> {
+    value_of_pub(h)
+}
+
+pub(crate) fn take_instance_raise_pub() -> Option<Flow> {
+    take_instance_raise()
+}
+
 /// Convert a C return handle to the Python Value result (NULL -> the
 /// Python-visible error the C function already raised — surfaced as a
 /// generic RuntimeError-shaped failure, the same posture module_fn uses

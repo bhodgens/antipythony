@@ -17242,6 +17242,149 @@ fn call_value_inner_impl(
                                 .map_err(Flow::from_py);
                         }
                     }
+                    // gh #600 R113 — THE UFUNC-CALL MATMUL ARM (the :878
+                    // blas_fpe_check wall's @ band; gated
+                    // APX_CE_R113_UFUNCCALL, default-OFF). CENSUS (this
+                    // round, live): the matmul ufunc token reaches this
+                    // arm with ufname='matmul' and NO scalar arm — the
+                    // catch-all below raised 'object' object is not
+                    // callable. CPython's tp_call on the matmul ufunc
+                    // with two ndarray args = the C matmul. Identity
+                    // economy (DNR-21 posture — never fabricate a
+                    // result): the C fn IS numpy's own image row
+                    // (_multiarray_umath.matmul, registered by the
+                    // import band's module-fn table); the arguments are
+                    // numpy's OWN ndarray allocations (from_value ->
+                    // the R71 instance round-trip -> the real mint
+                    // blocks). A/B: OFF = the :878 TypeError; ON =
+                    // matmul executes in numpy's own code, the result
+                    // crosses to_value as a real ndarray.
+                    if ufname == "matmul"
+                        && std::env::var_os("APX_CE_R113_UFUNCCALL").is_some()
+                        && args.len() == 2
+                    {
+                        // THE ROW IS THE UFUNC OBJECT ITSELF (the census
+                        // verdict: matmul is a PyUFuncObject added via
+                        // PyModule_AddObject — no PyMethodDef registry row
+                        // exists, find_method misses by construction). The
+                        // CPython call path is PyUFunc_Type.tp_call = the
+                        // image's ufunc_call, whose object layout the ufunc
+                        // token carries as its mint BLOCK address (the
+                        // token name's 0x… = the live PyUFuncObject). Route
+                        // the call through the API TABLE the capsule face
+                        // already serves: _UFUNC_API[matmul slot] is the
+                        // PyUFunc_Type entry; numpy's own
+                        // PyUFunc_Type.tp_call applied to the token IS the
+                        // C matmul — one deref, no synthesis.
+                        let tok_addr: usize = match o
+                            .name
+                            .rsplit_once(" at ")
+                            .and_then(|(_, tail)| tail.trim_end_matches('>').strip_prefix("0x"))
+                            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+                        {
+                            Some(a) if a > 0x10000 => a,
+                            _ => 0,
+                        };
+                        let mut dispatched = false;
+                        // gh #600 R113 — THE REAL PyUFunc_Type RESOLVE. The
+                        // token's ob_type is OUR layout cell (numpy's
+                        // PyUFunc_Type import bound to the R46 cell), whose
+                        // slot family is a stub — blring it answers self.
+                        // The REAL tp_call lives on numpy's OWN PyUFunc_Type
+                        // static: slot 0 of the _UFUNC_API capsule table
+                        // (the CPython ufunc API layout: PyUFunc_Type is
+                        // the first entry, __ufunc_api.h:114). Read
+                        // [table+0] -> the real type block -> +0x80
+                        // (PyTypeObject tp_call; +0x30 is tp_dealloc — the
+                        // first A/B's self-return was the dealloc slot) =
+                        // the image's ufunc_call.
+                        let real_tp_call: usize = (|| {
+                            let ns = ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                "_multiarray_umath",
+                            )
+                            .or_else(|| {
+                                ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                    "numpy._core._multiarray_umath",
+                                )
+                            })
+                            .map(|(_, ns)| ns)?;
+                            let cv = ns.get(&Value::Str(PyString::new("_UFUNC_API")))?;
+                            let Value::Obj(co) = cv else {
+                                return None;
+                            };
+                            let a = co.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let ptr = a
+                                .get(&Value::Str(PyString::new("<ptr>")))
+                                .and_then(|p| p.as_int().and_then(|i| i.to_i64()))
+                                .unwrap_or(0) as usize;
+                            if ptr <= 0x10000 {
+                                return None;
+                            }
+                            // SAFETY: ptr is the image's own _UFUNC_API
+                            // table (filled by numpy's module init on our
+                            // heap — the R57 capsule face serves it live).
+                            let real_type =
+                                unsafe { std::ptr::read_unaligned(ptr as *const usize) };
+                            if real_type <= 0x10000 {
+                                return None;
+                            }
+                            let tc = unsafe {
+                                std::ptr::read_unaligned((real_type + 0x80) as *const usize)
+                            };
+                            (tc > 0x10000).then_some(tc)
+                        })()
+                        .unwrap_or(0);
+                        if tok_addr > 0x10000 && real_tp_call > 0x10000 {
+                            if std::env::var_os("APX_CE_R113_TRACE").is_some() {
+                                let a0 = ap_ce::state::from_value(&args[0]) as usize;
+                                let a1 = ap_ce::state::from_value(&args[1]) as usize;
+                                eprintln!(
+                                            "[r113] UFUNCCALL-TPCALL tok={tok_addr:#x} real_tp_call={real_tp_call:#x} a0={a0:#x} a1={a1:#x}"
+                                        );
+                            }
+                            let args_h = crate::ce_bridge::args_to_handle_pub(args);
+                            let ufunc_call: ap_ce::ffi_types::PyCFunctionRaw =
+                                unsafe { std::mem::transmute(real_tp_call) };
+                            // SAFETY: real_tp_call is numpy's OWN
+                            // ufunc_call slot fn (a METH_VARARGS-shaped
+                            // (self, args) call); the token block IS
+                            // the live PyUFuncObject; args_h is the
+                            // macros-parity tuple that outlives.
+                            let r = unsafe {
+                                ufunc_call(
+                                    tok_addr as ap_ce::ffi_types::PyObjPtr,
+                                    args_h as ap_ce::ffi_types::PyObjPtr,
+                                )
+                            };
+                            dispatched = true;
+                            if !r.is_null() {
+                                // gh #600 R113 — THE MATMUL RESULT-DTYPE
+                                // WIRE (probe-before-STORE, the R77
+                                // posture; gated APX_CE_R113_UFUNCCALL
+                                // with the arm). The matmul result's
+                                // descr DTypeMeta [meta+0x3b0] tnum can
+                                // carry an out-of-band word on the
+                                // half-applied-wrap image (the R100
+                                // census: the descr itself is REAL —
+                                // type_num @+0x1c in-band — while the
+                                // wrap-product meta's +0x3b0 drifts).
+                                // Mirror numpy's OWN descr value into the
+                                // meta (never clobbers an in-range word).
+                                ap_ce::state::r113_matmul_result_tnum_wire(r as usize);
+                                return crate::ce_bridge::value_of_pub_pub(
+                                    r as ap_ce::ffi_types::PyObjPtr,
+                                );
+                            }
+                            if let Some(flow) = crate::ce_bridge::take_instance_raise_pub() {
+                                return Err(flow);
+                            }
+                            return Err(raise(
+                                "TypeError",
+                                "matmul: ufunc_call declined (NULL return)",
+                            ));
+                        }
+                        let _ = dispatched;
+                    }
                     Err(raise(
                         "TypeError",
                         format!("'{}' object is not callable", f.type_name()),
@@ -30417,6 +30560,62 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     "ntypes" => Ok(Some(Value::Int(ap_obj::Int::from_i64(22)))),
                     "types" => Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new()))))),
                     "signature" => Ok(Some(Value::None)),
+                    // gh #600 R113 — THE UFUNC __name__/__qualname__ FACE
+                    // (the matmul band's identity census, live:
+                    // getattr(np.matmul, '__name__') answered the numpy.ufunc
+                    // CLASS object (the miss fell to the generic walk), so
+                    // every consumer that keys on ufunc.__name__ — including
+                    // our own R57 call-face ns-scan — saw a class object
+                    // instead of the bare name. CPython-exact:
+                    // np.matmul.__name__ == 'matmul'. Identity derivation
+                    // mirrors the call face: parked <ufunc_name> attr first,
+                    // then numpy's OWN module ns scan (the singletons ARE
+                    // the ns rows — no synthesis).
+                    "__name__" | "__qualname__" => {
+                        let parked = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("<ufunc_name>")))
+                            .and_then(|v| match v {
+                                Value::Str(s) => Some(s.as_str().to_string()),
+                                _ => None,
+                            });
+                        let nm = match parked {
+                            Some(p) => p,
+                            None => {
+                                let mu = crate::importer::sys_modules_get("_multiarray_umath")
+                                    .or_else(|| {
+                                        crate::importer::sys_modules_get(
+                                            "numpy._core._multiarray_umath",
+                                        )
+                                    });
+                                let mut found = String::new();
+                                if let Some(Value::Obj(mm)) = &mu {
+                                    let ns = mm.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+                                    if let Some(ns) = &*ns {
+                                        for (k, v) in ns.items() {
+                                            if let (Value::Str(sk), Value::Obj(vv)) = (k, v) {
+                                                if vv.kind == ap_obj::ObjKind::Opaque
+                                                    && vv.name == o.name
+                                                    && !sk.as_str().starts_with('_')
+                                                {
+                                                    found = sk.as_str().to_string();
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                found
+                            }
+                        };
+                        if nm.is_empty() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(Value::Str(PyString::new(nm))))
+                        }
+                    }
                     _ => Ok(None),
                 }
             }
