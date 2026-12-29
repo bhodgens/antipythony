@@ -49,135 +49,22 @@ static void apx_render_obj(char *out, size_t cap, size_t *n, PyObject *o,
     *n += (size_t)snprintf(out + *n, cap - *n, "%s", s);
 }
 
-/* Consumes one conversion (advancing *pp past it), appends its text into
-   out+*n (cap-bounded). Width/precision/length modifiers consume their
-   va_args so the next conversion reads the RIGHT argument. */
-static void apx_fmt_one(char *out, size_t cap, size_t *n, const char **pp,
-                        va_list ap) {
-    const char *p = *pp;
-    if (*p == '%') {
-        (*pp)++;
-        if (*n < cap - 1) { out[*n] = '%'; (*n)++; }
-        else *n = cap - 1;
-        return;
-    }
-    /* field width: '*' (int arg) or digits */
-    size_t width = 0;
-    if (*p == '*') { p++; int v = va_arg(ap, int); if (v > 0) width = (size_t)v; }
-    else while (*p >= '0' && *p <= '9') { width = width * 10 + (size_t)(*p - '0'); p++; }
-    /* precision: '.' then '*' (int arg) or digits */
-    size_t prec = 0; int have_prec = 0;
-    if (*p == '.') {
-        have_prec = 1;
-        p++;
-        if (*p == '*') { p++; int v = va_arg(ap, int); if (v > 0) prec = (size_t)v; }
-        else while (*p >= '0' && *p <= '9') { prec = prec * 10 + (size_t)(*p - '0'); p++; }
-    }
-    /* length modifiers: l / ll / z */
-    int zflag = 0;
-    while (*p == 'l') { p++; }
-    if (*p == 'z') { zflag = 1; p++; }
-    char conv = *p;
-    if (conv == 0) { *pp = p; return; }
-    p++;
-    *pp = p;
-    size_t remaining = cap - *n - 1;
-    char *dst = out + *n;
-    switch (conv) {
-    case 'S': /* str() of an object */
-    case 'R': /* repr() of an object */
-    case 'A': /* ascii(): pre-face str posture (the R72 repr-band pricing) */
-    case 'N': /* repr+steal: pre-face str posture */
-        apx_render_obj(out, cap, n, va_arg(ap, PyObject *), conv == 'R' ? 1 : 0);
-        return;
-    case 's': { /* CPython do_signtable: 's' takes a C STRING */
-        const char *cs = va_arg(ap, const char *);
-        if (!cs) cs = "NULL";
-        /* R73b: strlen/copy via the fault-free shim probe. numpy's own
-           error sites pass type-name words (arr_add_docstring "%s method
-           %s" reads [x19] which our half-minted blocks leave as a
-           PLAUSIBLE-but-unmapped word). A raw strlen here faults the
-           whole process (.ips 05-46-13 _platform_strlen <- apx_fmt_walk
-           <- PyErr_Format <- arr_add_docstring). CPython would crash
-           identically on a garbage char*; the fence forbids that, so a
-           non-plausible word renders as the "<str-bad>" text. */
-        extern int apx_cstr_plausible_shim(const char *s);
-        if (!apx_cstr_plausible_shim(cs)) cs = "<str-bad>";
-        size_t slen = strlen(cs);
-        if (have_prec && prec < slen) slen = prec;
-        if (slen > remaining) slen = remaining;
-        memcpy(dst, cs, slen);
-        *n += slen;
-        while (slen < width && *n < cap - 1) { out[*n] = ' '; (*n)++; slen++; }
-        return;
-    }
-    case 'd': case 'i': {
-        int v = va_arg(ap, int);
-        int w = snprintf(dst, remaining + 1, "%d", v);
-        if (w < 0) return;
-        *n += (size_t)w < remaining ? (size_t)w : remaining;
-        return;
-    }
-    case 'u': { /* CPython parses %u as LONG */
-        long v = va_arg(ap, long);
-        int w = snprintf(dst, remaining + 1, "%ld", v);
-        if (w < 0) return;
-        *n += (size_t)w < remaining ? (size_t)w : remaining;
-        return;
-    }
-    case 'l': { /* modifiers consumed above; 'll'/'l' both read long long */
-        long long v = va_arg(ap, long long);
-        int w = snprintf(dst, remaining + 1, "%lld", v);
-        if (w < 0) return;
-        *n += (size_t)w < remaining ? (size_t)w : remaining;
-        return;
-    }
-    case 'z':
-        if (zflag && (*p == 'd' || *p == 'u')) {
-            char c2 = *p;
-            p++;
-            *pp = p;
-            if (c2 == 'd') {
-                long long v = va_arg(ap, long long);
-                int w = snprintf(dst, remaining + 1, "%lld", v);
-                if (w < 0) return;
-                *n += (size_t)w < remaining ? (size_t)w : remaining;
-            } else {
-                unsigned long long v = va_arg(ap, unsigned long long);
-                int w = snprintf(dst, remaining + 1, "%llu", v);
-                if (w < 0) return;
-                *n += (size_t)w < remaining ? (size_t)w : remaining;
-            }
-            return;
-        }
-        /* unknown z-conversion: no arg consumed */
-        return;
-    case 'f': case 'g': {
-        double v = va_arg(ap, double);
-        int w = snprintf(dst, remaining + 1, conv == 'f' ? "%f" : "%g", v);
-        if (w < 0) return;
-        *n += (size_t)w < remaining ? (size_t)w : remaining;
-        return;
-    }
-    case 'c': {
-        int v = va_arg(ap, int);
-        if (*n < cap - 1) { out[*n] = (char)v; (*n)++; }
-        return;
-    }
-    default:
-        /* Unknown conversion: literal % + char (documented divergence;
-           no va_arg consumed). */
-        if (*n < cap - 1) out[(*n)++] = '%';
-        if (conv && *n < cap - 1) out[(*n)++] = conv;
-        return;
-    }
-}
-
-/* Render the whole format into buf (cap). Returns the WOULD-BE total
-   length; writes at most cap-1 bytes + NUL (clamped stores only). */
+/* gh #600 R101 — THE WHOLE WALK IN ONE FRAME (the va_list by-value fix).
+   Darwin/arm64 `va_list` is a VALUE type (the tag rides in registers/
+   stack as a copy per call), so the old apx_fmt_walk -> apx_fmt_one
+   helper-call shape advanced a THROWAWAY COPY of the va cursor inside
+   the helper: every conversion of a multi-conversion format read
+   vararg #1 AGAIN (numpy's 'Cannot cast array data from %R to %R
+   according to the rule %s' rendered <foreign>/<foreign>/<str-bad>
+   for exactly that reason; single-conversion formats never exposed
+   it — which is why it survived R73's A/B). CPython's own walker
+   consumes ALL conversions in ONE frame from ONE va_list; this walk
+   now does the same. The per-conversion body is the R73 one, verbatim,
+   only re-homed into the loop. */
 static size_t apx_fmt_walk(char *buf, size_t cap, const char *fmt, va_list ap) {
     size_t n = 0;
     const char *p = fmt;
+    int diag = getenv("APX_CE_R101_FMTDIAG") != NULL;
     while (*p) {
         if (*p != '%') {
             if (n < cap - 1) buf[n] = *p;
@@ -186,13 +73,130 @@ static size_t apx_fmt_walk(char *buf, size_t cap, const char *fmt, va_list ap) {
             continue;
         }
         p++;
-        apx_fmt_one(buf, cap, &n, &p, ap);
+        if (*p == '%') {
+            p++;
+            if (n < cap - 1) { buf[n] = '%'; n++; }
+            else n = cap - 1;
+            continue;
+        }
+        /* field width: '*' (int arg) or digits */
+        size_t width = 0;
+        if (*p == '*') { p++; int v = va_arg(ap, int); if (v > 0) width = (size_t)v; }
+        else while (*p >= '0' && *p <= '9') { width = width * 10 + (size_t)(*p - '0'); p++; }
+        /* precision: '.' then '*' (int arg) or digits */
+        size_t prec = 0; int have_prec = 0;
+        if (*p == '.') {
+            have_prec = 1;
+            p++;
+            if (*p == '*') { p++; int v = va_arg(ap, int); if (v > 0) prec = (size_t)v; }
+            else while (*p >= '0' && *p <= '9') { prec = prec * 10 + (size_t)(*p - '0'); p++; }
+        }
+        /* length modifiers: l / ll / z */
+        int zflag = 0;
+        while (*p == 'l') { p++; }
+        if (*p == 'z') { zflag = 1; p++; }
+        char conv = *p;
+        if (conv == 0) break;
+        p++;
+        if (diag) fprintf(stderr, "[r101walk] conv='%c' pre\n", conv);
+        size_t remaining = cap - n - 1;
+        char *dst = buf + n;
+        switch (conv) {
+        case 'S': /* str() of an object */
+        case 'R': /* repr() of an object */
+        case 'A': /* ascii(): pre-face str posture (the R72 repr-band pricing) */
+        case 'N': /* repr+steal: pre-face str posture */
+            apx_render_obj(buf, cap, &n, va_arg(ap, PyObject *), conv == 'R' ? 1 : 0);
+            break;
+        case 's': { /* CPython do_signtable: 's' takes a C STRING */
+            const char *cs = va_arg(ap, const char *);
+            /* R101 DIAG (env-gated): dump the raw %s pointer so the
+               render can be attributed without a guessing loop. */
+            if (diag) {
+                fprintf(stderr, "[r101fmt] %%s ptr=%p bytes=%.24s\n", (void*)cs, cs ? cs : "(null)");
+            }
+            if (!cs) cs = "NULL";
+            /* R73b: strlen/copy via the fault-free shim probe. numpy's own
+               error sites pass type-name words (arr_add_docstring "%s method
+               %s" reads [x19] which our half-minted blocks leave as a
+               PLAUSIBLE-but-unmapped word). A raw strlen here faults the
+               whole process (.ips 05-46-13 _platform_strlen <- apx_fmt_walk
+               <- PyErr_Format <- arr_add_docstring). CPython would crash
+               identically on a garbage char*; the fence forbids that, so a
+               non-plausible word renders as the "<str-bad>" text. */
+            extern int apx_cstr_plausible_shim(const char *s);
+            if (!apx_cstr_plausible_shim(cs)) cs = "<str-bad>";
+            size_t slen = strlen(cs);
+            if (have_prec && prec < slen) slen = prec;
+            if (slen > remaining) slen = remaining;
+            memcpy(dst, cs, slen);
+            n += slen;
+            while (slen < width && n < cap - 1) { buf[n] = ' '; n++; slen++; }
+            break;
+        }
+        case 'd': case 'i': {
+            int v = va_arg(ap, int);
+            int w = snprintf(dst, remaining + 1, "%d", v);
+            if (w < 0) break;
+            n += (size_t)w < remaining ? (size_t)w : remaining;
+            break;
+        }
+        case 'u': { /* CPython parses %u as LONG */
+            long v = va_arg(ap, long);
+            int w = snprintf(dst, remaining + 1, "%ld", v);
+            if (w < 0) break;
+            n += (size_t)w < remaining ? (size_t)w : remaining;
+            break;
+        }
+        case 'l': { /* modifiers consumed above; 'll'/'l' both read long long */
+            long long v = va_arg(ap, long long);
+            int w = snprintf(dst, remaining + 1, "%lld", v);
+            if (w < 0) break;
+            n += (size_t)w < remaining ? (size_t)w : remaining;
+            break;
+        }
+        case 'z':
+            if (zflag && (*p == 'd' || *p == 'u')) {
+                char c2 = *p;
+                p++;
+                if (c2 == 'd') {
+                    long long v = va_arg(ap, long long);
+                    int w = snprintf(dst, remaining + 1, "%lld", v);
+                    if (w < 0) break;
+                    n += (size_t)w < remaining ? (size_t)w : remaining;
+                } else {
+                    unsigned long long v = va_arg(ap, unsigned long long);
+                    int w = snprintf(dst, remaining + 1, "%llu", v);
+                    if (w < 0) break;
+                    n += (size_t)w < remaining ? (size_t)w : remaining;
+                }
+            }
+            /* unknown z-conversion: no arg consumed */
+            break;
+        case 'f': case 'g': {
+            double v = va_arg(ap, double);
+            int w = snprintf(dst, remaining + 1, conv == 'f' ? "%f" : "%g", v);
+            if (w < 0) break;
+            n += (size_t)w < remaining ? (size_t)w : remaining;
+            break;
+        }
+        case 'c': {
+            int v = va_arg(ap, int);
+            if (n < cap - 1) { buf[n] = (char)v; n++; }
+            break;
+        }
+        default:
+            /* Unknown conversion: literal % + char (documented divergence;
+               no va_arg consumed). */
+            if (n < cap - 1) buf[n++] = '%';
+            if (conv && n < cap - 1) buf[n++] = conv;
+            break;
+        }
         if (n > cap - 1) n = cap - 1;
     }
     if (cap > 0) buf[n < cap - 1 ? n : cap - 1] = 0;
     return n;
 }
-
 
 PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
     /* R73c: ONE walk, ever. The R73a re-render re-ran every object walk
@@ -205,6 +209,13 @@ PyObject *PyErr_Format(PyObject *exc, const char *fmt, ...) {
     char sbuf[1024];   /* frame-layout parity with the pre-R73 walker */
     va_list ap;
     va_start(ap, fmt);
+    if (getenv("APX_CE_R101_FMTDIAG") && strstr(fmt, "Cannot cast") == fmt) {
+        void *p1 = va_arg(ap, void*);
+        void *p2 = va_arg(ap, void*);
+        const char *p3 = va_arg(ap, const char*);
+        fprintf(stderr, "[r101fmt3] p1=%p p2=%p p3=%p p3bytes=%.16s\n", p1, p2, (const void*)p3, p3 ? p3 : "(null)");
+        va_start(ap, fmt);
+    }
     size_t n = apx_fmt_walk(sbuf, sizeof(sbuf), fmt, ap);
     va_end(ap);
     apx_PyErr_Format_s(exc, sbuf);
