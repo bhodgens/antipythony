@@ -152,7 +152,19 @@ pub fn lower_module_body(stmts: &[Stmt]) -> Result<(CodeObject, Vec<(u32, usize)
                 // Rewind the line/site tables the partial emission
                 // appended to (both keyed by instr_idx — drop the tails).
                 lw.sites.retain_before(start);
-                lw.lines.retain_before(line_mark as u32);
+                // gh #658 it22 round 2: the LINES rewind must use the
+                // STATEMENT's instr index (`start`), not `line_mark` —
+                // line_mark is the sparse table's ENTRY COUNT, and
+                // retain_before treats its argument as an INSTR INDEX.
+                // Whenever the table carried more entries than the
+                // statement's start index (any module with a couple of
+                // line changes before a fallback statement), the rollback
+                // truncated every entry at instr_idx >= count — deleting
+                // PRIOR statements' line anchors (105: the (8,3) anchor of
+                // the print(int('zz')) statement died under the try-tail
+                // rollback; its instrs then resolved to line 2 through the
+                // dense map and the uncaught raise reported line 2).
+                lw.lines.retain_before(start);
                 // The tree arm re-syncs cur_line from the IR (exec_stmt
                 // touch_line + the dispatch loop's sync on ExecTree), so a
                 // stale cur_line is inert.

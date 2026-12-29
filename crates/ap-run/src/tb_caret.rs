@@ -1430,6 +1430,22 @@ pub(crate) fn caret_band_for_frame(
             }
             return None;
         }
+        // gh #658 it22: the ITERATOR-DRAIN-RAISE family (a parked iterator
+        // raise surfacing through list()'s materialization — batched
+        // strict's `incomplete batch` is the only parked-raise producer
+        // today; extend the gate when future raisers land). CPython 3.14
+        // anchors the caret on the call WHOSE DRAIN raised — lexically the
+        // call enclosing the raising iterator expression — not the
+        // statement's outer call: `print(list(batched(...)))` bands
+        // `list(batched(...))` (~ over `list`, ^ from its paren through
+        // the statement's final close). The plain call-anchor arm below
+        // would band the whole `print(...)` span (the pre-fix divergence).
+        if exc_class == "ValueError" && exc_msg.contains("incomplete batch") {
+            if let Some(b) = drain_raise_band(ded, &string_mask(ded)) {
+                return Some(b);
+            }
+            return None;
+        }
     }
     // CALL-ANCHOR band: frames the exception propagated through raise
     // from a call dispatch whose source is the frame's call statement.
@@ -1492,6 +1508,70 @@ fn attr_error_name(msg: &str) -> Option<&str> {
         return None;
     }
     Some(attr)
+}
+
+/// gh #658 it22: the drain-raise anchor. Find the raising iterator call
+/// lexically (the `batched(` occurrence on the frame line), walk out to its
+/// ENCLOSING call (the callee name before the nearest unmasked `(`), and
+/// band that call's span: `~` over the callee name, `^` from its paren
+/// through its matching close (probed 3.14.7: `print(list(batched(...)))`
+/// -> 10 spaces + `~~~~` + carets to the final `)`). Monoline ASCII only —
+/// a line without the parked raiser's call bands nothing (deferred shape).
+fn drain_raise_band(ded: &str, mask: &[bool]) -> Option<String> {
+    let chars: Vec<char> = ded.chars().collect();
+    // The parked raiser's call: the first unmasked `batched(` head.
+    const RAISER: &str = "batched(";
+    let raiser_len = RAISER.chars().count();
+    let mut raiser_paren = None;
+    let mut i = 0usize;
+    while i + raiser_len <= chars.len() {
+        if !mask[i]
+            && chars[i..i + raiser_len]
+                .iter()
+                .zip(RAISER.chars())
+                .all(|(c, r)| c == &r)
+        {
+            raiser_paren = Some(i + raiser_len - 1);
+            break;
+        }
+        i += 1;
+    }
+    let mut paren = raiser_paren?;
+    // Walk OUT one call: the nearest UNMATCHED `(` before the raiser's.
+    loop {
+        let mut k = paren;
+        let mut found = None;
+        while k > 0 {
+            k -= 1;
+            if !mask[k] && chars[k] == '(' {
+                found = Some(k);
+                break;
+            }
+        }
+        let open = found?;
+        // The callee name immediately before `(` (spaces allowed between).
+        let mut n = open;
+        while n > 0 && chars[n - 1] == ' ' {
+            n -= 1;
+        }
+        let name_end = n;
+        while n > 0 && is_ident_cont(chars[n - 1]) && !mask[n - 1] {
+            n -= 1;
+        }
+        if n == name_end {
+            // No callee name (a bare paren group) — keep walking out.
+            paren = open;
+            continue;
+        }
+        let close = match_paren(ded, open)?;
+        let band_start = n; // callee name start
+        return Some(format!(
+            "{}{}{}",
+            " ".repeat(band_start),
+            "~".repeat(open - band_start),
+            "^".repeat(close + 1 - open)
+        ));
+    }
 }
 
 /// Derive the failing identifier for the NameError/UnboundLocalError

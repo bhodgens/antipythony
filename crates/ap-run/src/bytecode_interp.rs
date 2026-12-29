@@ -114,6 +114,28 @@ struct ModuleTree {
     reg: Arc<FnRegistry>,
 }
 
+impl ModuleTree {
+    /// gh #658 it22 residual: the line marker governing tree statement
+    /// `stmt_i` — the nearest preceding `Stmt::Line` marker, mirroring the
+    /// tree tier's touch_line discipline (a marker precedes every lowered
+    /// statement, so a scan back to the first marker terminates at the
+    /// module head; missing marker -> None and the pre-existing cur_line
+    /// sync stands). The lowerer's OWN `cur_line` already follows this
+    /// exact marker (lower_module_body's Stmt::Line arm), so this is the
+    /// dispatch loop's cheap re-derivation of the same line for the
+    /// frame's line cells.
+    fn prev_marker_line(&self, stmt_i: usize) -> Option<usize> {
+        let mut i = stmt_i;
+        while i > 0 {
+            i -= 1;
+            if let ap_ir::Stmt::Line(n) = &self.stmts[i] {
+                return (*n >= 1).then_some(*n);
+            }
+        }
+        None
+    }
+}
+
 thread_local! {
     /// gh #366 (J3): const-str memo — compiled-body Arc ptr -> per-idx
     /// Option<Value> slots (Str consts only). Same key/lifetime discipline
@@ -3602,6 +3624,25 @@ fn run_frame(
                 // (the g-gets-h's-fn_id probe). Same discipline as the
                 // tree walk, which execs the registry-owned node by ref.
                 sync_frame_line(frame, cur_line);
+                // gh #658 it22 residual: the bytecode lane ran touch_line
+                // ONCE at frame entry (line 1), so the tree-walker's
+                // line cells — the traceback attribution the renderer
+                // reads (exec_module's Err arm, exec_try's W112 arm,
+                // interp.rs:2523's Stmt::Raise raise_line) — stayed at
+                // line 1 FOREVER. An uncaught raise from a later tree
+                // statement reported the STALE cell line (the it22 probe:
+                // line 2 instead of 3 — the tree tier's line-2 marker is
+                // the last line the cells ever held pre-fix). Sync HERE
+                // per ExecTree with the tree statement's OWN marker line:
+                // exec_stmt_public's Stmt::Line arm will re-stamp the same
+                // value (idempotent), and non-marker statements inherit
+                // the marker's line exactly as touch_line(line==0) does on
+                // the tree tier (marker discipline, fix-t121-2).
+                if let Some(tree) = c.module_tree.as_ref() {
+                    if let Some(marker) = tree.prev_marker_line(stmt_i as usize) {
+                        sync_frame_line(frame, marker as u32);
+                    }
+                }
                 let (tree_ref, reg) = {
                     let Some(tree) = c.module_tree.as_ref() else {
                         break Err((

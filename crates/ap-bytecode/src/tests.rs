@@ -1959,3 +1959,81 @@ fn issue178_tef_arc_excludes_normal_epilogue() {
         outer
     );
 }
+
+// ---------------------------------------------------------------------------
+// gh #658 it22: LineTable rewrite semantics under the peephole remap
+// ---------------------------------------------------------------------------
+#[test]
+fn linetable_overwrite_semantics() {
+    let mut t = LineTable::new();
+    t.record(0, 1);
+    t.record(4, 2);
+    t.record(8, 3);
+    t.record(9, 5);
+    assert_eq!(t.line_for(0), 1);
+    assert_eq!(t.line_for(4), 2);
+    assert_eq!(t.line_for(8), 3);
+    assert_eq!(t.line_for(9), 5);
+}
+
+// gh #658 it22: the peephole co-mapping rewrite must not smear statement
+// lines across a fused boundary (the OLD record-based rebuild dropped the
+// LAST leg's line when earlier legs shared the slot with a DIFFERENT line).
+#[test]
+fn linetable_from_remapped_collapsed_triple_lines() {
+    // Old stream: three instrs at lines 2,2,3 fused onto ONE new slot —
+    // the slot must carry line 3 (the LAST leg), not 2.
+    let mut src = LineTable::new();
+    src.record(4, 2);
+    src.record(5, 2);
+    src.record(6, 3);
+    let remapped = LineTable::from_remapped(src.iter(), |_| 9);
+    assert_eq!(
+        remapped.line_for(9),
+        3,
+        "co-mapped slot takes the LAST leg's line"
+    );
+}
+
+#[test]
+fn linetable_from_remapped_distinct_slots_kept() {
+    let mut src = LineTable::new();
+    src.record(0, 1);
+    src.record(4, 2);
+    src.record(8, 4);
+    let remapped = LineTable::from_remapped(src.iter(), |i| i / 2);
+    assert_eq!(remapped.line_for(0), 1);
+    assert_eq!(remapped.line_for(2), 2);
+    assert_eq!(remapped.line_for(4), 4);
+    assert_eq!(remapped.line_for(100), 4);
+}
+
+// gh #658 it22 round 2: the peephole rebuild must anchor line CHANGES, not
+// raw entries — a fused instr whose change-entry was skipped by `record`'s
+// dedup smears the PREVIOUS statement's line across the boundary.
+#[test]
+fn linetable_from_remapped_change_anchors_not_raw_entries() {
+    // Mirror the 105 shape: print(len)@2, print(int('zz'))@3, try-tail
+    // whose partial emission records line 13 then rolls back. Fusions
+    // swallow the (9,2)/(10,2)/(11,3) anchors; the slot for the fused
+    // print-int call must carry line 3.
+    let mut src = LineTable::new();
+    // old indices: stmt2 calls at 5,6 (line 2); stmt3 LoadConst@8(2),
+    // CallFunction@9(2), CallFunction@10(3), PopTop@11(3)
+    src.record(0, 1);
+    src.record(5, 2);
+    src.record(8, 2);
+    src.record(10, 3);
+    // remap: everything in 8..11 fuses to slot 8 (two slots swallowed)
+    let remapped = LineTable::from_remapped(src.iter(), |i| match i {
+        9 | 10 | 11 => 8,
+        x => x,
+    });
+    assert_eq!(
+        remapped.line_for(8),
+        3,
+        "fused slot anchors the line CHANGE (3), not the first leg (2)"
+    );
+    assert_eq!(remapped.line_for(7), 2);
+    assert_eq!(remapped.line_for(12), 3);
+}

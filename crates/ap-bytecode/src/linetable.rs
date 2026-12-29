@@ -80,14 +80,61 @@ impl LineTable {
 
     /// fp-superinstructions: rebuild from remapped instruction indices
     /// (peephole rewrite). Caller supplies entries in monotonic order.
+    /// Rebuild the table after the peephole shrinks the instruction stream
+    /// (`map` = old instr_idx -> new instr_idx; several old instructions can
+    /// collapse onto ONE new slot — a fused triple).
+    ///
+    /// gh #658 it22 (line-attribution residual): the rebuild MUST NOT go
+    /// through `record`'s sparse dedup. A fused triple's co-mapped entries
+    /// (say (4,2),(5,2),(6,3)) arrive at the SAME new slot in old-index
+    /// order, so `record`'s "same line as tail — skip" arm silently drops
+    /// the (6,3) entry and the slot keeps the FIRST leg's line 2. Every
+    /// following entry then keys off that wrong anchor: the dense map
+    /// smears line 2 across the NEXT statement's instructions (the it22
+    /// probe's raise reported line 2 for a line-3 raise), and the traceback
+    /// caret underlined the wrong call. OR-accumulate LAST-wins instead —
+    /// the highest old index at a slot is the closest to the statement's
+    /// dispatch boundary, exactly the entry plain emission would have
+    /// recorded there — then compress with the ordinary monotonic walk.
     pub fn from_remapped<'a, I, F>(entries: I, mut map: F) -> Self
     where
         I: IntoIterator<Item = &'a LineEntry>,
         F: FnMut(u32) -> u32,
     {
-        let mut t = Self::new();
+        let mut slots: Vec<(u32, u32)> = Vec::new();
         for e in entries {
-            t.record(map(e.instr_idx), e.line as usize);
+            let new_idx = map(e.instr_idx);
+            match slots.last_mut() {
+                // Same slot co-mapped: the LATER old instruction wins.
+                Some((idx, line)) if *idx == new_idx => *line = e.line,
+                _ => slots.push((new_idx, e.line)),
+            }
+        }
+        // gh #658 it22 round 2: keep only the line-CHANGE anchors. The
+        // sparse table records an entry only where the line CHANGES
+        // (`record`'s dedup), so a fused slot whose mapped entries were
+        // (5,2),(8,2),(10,3) carries NO (·,2) entry — its anchor is the
+        // (8,3) change. Rebuilding with EVERY slot entry re-seeds the
+        // dedup with stale lines: the anchor that plain emission would
+        // have recorded (the change to 3 inside the fused instr) stays
+        // swallowed, the NEXT slot's entries all read the running line 3,
+        // and its own anchor is dropped too — the statement-3 instrs then
+        // resolve to the PREVIOUS statement's line 2 through the dense
+        // map (the it22 raise reported line 2 for a line-3 raise; the
+        // try-tail fallback shape 105). Walk ascending, emit an entry
+        // only when the line departs from the running one.
+        slots.sort_by_key(|(idx, _)| *idx);
+        let mut anchors: Vec<(u32, u32)> = Vec::new();
+        let mut running: u32 = 0; // no entry recorded yet
+        for (idx, line) in slots {
+            if line != running {
+                anchors.push((idx, line));
+                running = line;
+            }
+        }
+        let mut t = Self::new();
+        for (idx, line) in anchors {
+            t.record(idx, line as usize);
         }
         t
     }
