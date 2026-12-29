@@ -50,6 +50,7 @@ mod r90_cfloat_face;
 mod r91_note_face;
 mod r92_implloop;
 mod r98_gptdmirror;
+mod r99_castmethod;
 pub mod runtime_ctx;
 pub mod slots;
 pub mod state;

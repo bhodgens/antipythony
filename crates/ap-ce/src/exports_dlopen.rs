@@ -985,6 +985,61 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                         s.push('\n');
                         s
                     };
+                    // gh #600 R99 — the in-image same-dtype cast-method statics
+                    // ([base+0x32d6a0] object_to_any_cast / [base+0x32d6a8]
+                    // any_to_object_cast; InitializeCasts products) + the
+                    // fault x0's identity vs the shortcut contract (the
+                    // same-meta shortcut hands [ds+0x60] to GCSFC as the
+                    // impl; the census: is the static populated on THIS
+                    // image, and is x0 a real cast ArrayMethod or the
+                    // wrong-shape meta?).
+                    let d99 = {
+                        let mut s = String::from("[r99] static cast methods:");
+                        let b = crate::state::numpy_image_base();
+                        for (lbl, off) in
+                            [("obj_to_any", 0x32d6a0usize), ("any_to_obj", 0x32d6a8usize)]
+                        {
+                            if b > 0x10000 {
+                                let v =
+                                    unsafe { std::ptr::read_unaligned((b + off) as *const usize) };
+                                if v > 0x10000 {
+                                    let n38 = unsafe {
+                                        std::ptr::read_unaligned((v + 0x38) as *const usize)
+                                    };
+                                    let n40 = unsafe {
+                                        std::ptr::read_unaligned((v + 0x40) as *const usize)
+                                    };
+                                    let iscam = crate::r99_castmethod::is_cast_array_method(v);
+                                    s.push_str(&format!(
+                                        " {lbl}={v:#x} cast={iscam} +0x38={n38:#x} +0x40={n40:#x}"
+                                    ));
+                                } else {
+                                    s.push_str(&format!(" {lbl}={v:#x}"));
+                                }
+                            }
+                        }
+                        if x0 > 0x10000 {
+                            let n38 = unsafe {
+                                std::ptr::read_unaligned((x0 as usize + 0x38) as *const usize)
+                            };
+                            let kot = unsafe {
+                                std::ptr::read_unaligned((x0 as usize + 0x8) as *const usize)
+                            };
+                            let ds = unsafe {
+                                std::ptr::read_unaligned((x0 as usize + 0x3c8) as *const usize)
+                            };
+                            let w60 = if ds > 0x10000 {
+                                unsafe { std::ptr::read_unaligned((ds + 0x60) as *const usize) }
+                            } else {
+                                0
+                            };
+                            s.push_str(&format!(
+                                " | x0-meta ob_type={kot:#x} ds={ds:#x} ds+0x60={w60:#x} +0x38={n38:#x}"
+                            ));
+                        }
+                        s.push('\n');
+                        s
+                    };
                     unsafe {
                         libc::write(2, head.as_ptr() as *const libc::c_void, head.len());
                         libc::write(2, head2.as_ptr() as *const libc::c_void, head2.len());
@@ -993,6 +1048,7 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                         libc::write(2, d1.as_ptr() as *const libc::c_void, d1.len());
                         libc::write(2, dorigin.as_ptr() as *const libc::c_void, dorigin.len());
                         libc::write(2, dws.as_ptr() as *const libc::c_void, dws.len());
+                        libc::write(2, d99.as_ptr() as *const libc::c_void, d99.len());
                     }
                     // gh #600 R80 — THE FP-CHAIN WALK: name the CALLER of the
                     // wrap instance that received the wrong-class descr arg.

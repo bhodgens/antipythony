@@ -50,6 +50,12 @@ pub const V243_BUILTINS_IS_KNOWN_SCALAR_TYPE: usize = 0x1084c0;
 /// carries BOTH (the probe CALLS the +0x8 word; numpy's own families
 /// differ per band).
 pub const V243_SIGNED_IS_KNOWN_SCALAR_TYPE: usize = 0x108df0;
+/// gh #600 R99 census (stock .so nm first-hand): the shared cast-impl
+/// resolve_descriptors — the FromSpec default AND the legacy
+/// same-dtype cast products carry it at ArrayMethod+0x38. The R99
+/// block-identity probe pairs this with the +0x40 fn to prove a
+/// candidate ArrayMethod is a numpy-built CAST method before mirroring.
+pub const V243_DEFAULT_RESOLVE_DESCRIPTORS: usize = 0xd8844;
 /// The OBJECT DType's legacy setitem (nm-verified on 700142ac).
 /// R96 CENSUS CORRECTION (oracle ctypes first-hand, 2026-12-28): numpy
 /// 2.4.3's ObjectDType dt_slots carries setitem at **+0x120** =
@@ -108,6 +114,9 @@ pub struct Offsets {
     pub builtins_is_known_scalar_type: usize,
     /// The signed-integers-family dt_slots +0x8 fn (R97).
     pub signed_is_known_scalar_type: usize,
+    /// The shared cast-impl resolve_descriptors (FromSpec + legacy defaults
+    /// carry it at ArrayMethod+0x38; the R99 block-identity probe).
+    pub default_resolve_descriptors: usize,
     /// The cell-table lo (= __MergedGlobals(descr module) + 0x168).
     pub cell_lo: usize,
     /// band_lo = BOOL_Descr - 8.
@@ -136,6 +145,7 @@ const DEFAULTS: Offsets = Offsets {
     object_setitem: V243_OBJECT_LEGACY_SETITEM,
     builtins_is_known_scalar_type: V243_BUILTINS_IS_KNOWN_SCALAR_TYPE,
     signed_is_known_scalar_type: V243_SIGNED_IS_KNOWN_SCALAR_TYPE,
+    default_resolve_descriptors: V243_DEFAULT_RESOLVE_DESCRIPTORS,
     fromspec_guard: V243_BOUND_SIMPLE_STRIDED + V243_FROMSPEC_GUARD_DELTA,
     cell_lo: V243_CELL_LO,
     band_lo: V243_BAND_LO,
@@ -201,12 +211,13 @@ fn parse_file(path: &str) -> Option<Offsets> {
 
     // Collect the wanted symbols + the nearest NEXT text symbol after the
     // discover fn (for the extent window).
-    let mut want: [Option<usize>; 14] = [None; 14];
+    let mut want: [Option<usize>; 15] = [None; 15];
     // names: 0 LONG_Descr 1 PyLongArrType_Type 2 PyArrayDTypeMeta_Type
     //        3 PyArrayDescr_TypeFull 4 wrap prototype 5 pylongdtype_slots
     //        6 __global_pytype_to_type_dict 7 discover 8 object_arrtype_call
     //        9 BOOL_Descr 10 OBJECT_getitem 11 OBJECT_legacy_setitem
     //        12 builtins_is_known_scalar_type 13 signed_is_known_scalar_type
+    //        14 default_resolve_descriptors (the R99 block-identity probe)
     let mut merged_first: Option<usize> = None;
     let mut bound_simple: Option<usize> = None;
     let mut next_text_after_discover: Option<usize> = None;
@@ -260,6 +271,7 @@ fn parse_file(path: &str) -> Option<Offsets> {
             "_signed_integers_is_known_scalar_types" => {
                 want[13] = Some(value);
             }
+            "_default_resolve_descriptors" => want[14] = Some(value),
             "_boundarraymethod__simple_strided_call" => bound_simple = Some(value),
             "__MergedGlobals" => {
                 // the descr-module merged-globals is the LOWEST one in the
@@ -316,6 +328,7 @@ fn parse_file(path: &str) -> Option<Offsets> {
         object_setitem: get(11, V243_OBJECT_LEGACY_SETITEM),
         builtins_is_known_scalar_type: get(12, V243_BUILTINS_IS_KNOWN_SCALAR_TYPE),
         signed_is_known_scalar_type: get(13, V243_SIGNED_IS_KNOWN_SCALAR_TYPE),
+        default_resolve_descriptors: get(14, V243_DEFAULT_RESOLVE_DESCRIPTORS),
         fromspec_guard,
         cell_lo,
         band_lo: want[9].map_or(V243_BAND_LO, |b| b - 8),
@@ -397,6 +410,9 @@ pub fn builtins_is_known_scalar_type() -> usize {
 }
 pub fn signed_is_known_scalar_type() -> usize {
     offs().signed_is_known_scalar_type
+}
+pub fn default_resolve_descriptors() -> usize {
+    offs().default_resolve_descriptors
 }
 pub fn fromspec_guard() -> usize {
     offs().fromspec_guard

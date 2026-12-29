@@ -614,6 +614,43 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
         return -1;
     }
     *result = std::ptr::null_mut();
+    // gh #600 R99 — THE SHORTCUT-SHAPE REPAIR PROBE (every crossing,
+    // gated APX_CE_R99_CASTMETHOD; probe-before-STORE inside; the
+    // census-named fault author is ANY wrap-product meta whose
+    // dt_slots+0x60 carries a non-ArrayMethod word — the same-meta
+    // shortcut hands it to GCSFC which blr's [impl+0x38] = 0). Every
+    // dict lookup numpy makes crosses here with the key in x1, so a
+    // key that IS a wrap-product meta gets its dt_slots+0x60 repaired
+    // with numpy's own object_to_any_cast BEFORE the cast band can
+    // consume it (the gptd MISS arm only sees ONE of the N wall metas).
+    if std::env::var_os("APX_CE_R99_CASTMETHOD").is_some()
+        && crate::state::numpy_image_base() > 0x10000
+        && !key.is_null()
+    {
+        static R99SWEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if R99SWEEP
+            .compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            // The one-time FULL sweep: every band-static wrap product's
+            // ds+0x60 repaired at the first post-import crossing (the
+            // per-key route only catches the metas that cross as keys).
+            crate::r99_castmethod::repair_sweep(std::env::var_os("APX_CE_R99_TRACE").is_some());
+        }
+        static R99SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if R99SEEN.load(std::sync::atomic::Ordering::Relaxed) < 64 {
+            R99SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::r99_castmethod::repair_shortcut_shape(
+                key as usize,
+                std::env::var_os("APX_CE_R99_TRACE").is_some(),
+            );
+        }
+    }
     // gh #600 R97 — THE GPTD-CROSSING CENSUS (read-only, APX_CE_R97_GPTD):
     // _discover_dtype_from_pyobject's FALLBACK band (@0xd4c78-0xd4c90,
     // stock-700142ac disasm first-hand) is
@@ -818,12 +855,36 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
             // meta (fully wired — never an unwired product, DNR-21).
             // Shape-gated to the census-exact wrap-product bytes; no
             // mirror row => keep the decline (0) exactly as before.
+            // gh #600 R99 RECEIVER GATE (the census-corrected clause):
+            // the mirror-shape lookup MUST answer only the
+            // __global_pytype_to_type_dict receiver — numpy's own
+            // GetCastingImpl ALSO asks casting dicts through this export
+            // with key = the to-leg META, and an ungated mirror answer
+            // hands THE META to GCSFC as the impl (its +0x38 = 0 — the
+            // R99-round fault bytes, reproduced: every ON run died at
+            // GCSFC+0x43 with x0 = a wrap-product meta even after the
+            // ds+0x60 repairs landed). The gptd row value is a dtype
+            // (correct for the dtype walk); the casting dict's value
+            // must be an IMPL — never a meta.
             if std::env::var_os("APX_CE_R98_GPTDMIRROR").is_some()
                 && crate::state::numpy_image_base() > 0x10000
                 && !key.is_null()
+                && mp as usize == crate::state::gptd_dict_word()
             {
                 let row = crate::r98_gptdmirror::gptd_lookup_for_wrap_product(key as usize);
                 if row > 0x10000 {
+                    // gh #600 R99 — THE SHORTCUT-SHAPE REPAIR at the served
+                    // meta (the census-corrected seam: the SetItem
+                    // registration route proved unreachable — the impls
+                    // cross our export as minted handles). The served meta
+                    // is the exact wrap product whose dt_slots+0x60 the
+                    // same-meta shortcut consults at the next wall; repair
+                    // its wrong-shape word with numpy's own
+                    // object_to_any_cast (gated APX_CE_R99_CASTMETHOD).
+                    crate::r99_castmethod::repair_shortcut_shape(
+                        key as usize,
+                        std::env::var_os("APX_CE_R99_TRACE").is_some(),
+                    );
                     if std::env::var_os("APX_CE_R98_TRACE").is_some() {
                         static RSEEN: std::sync::atomic::AtomicUsize =
                             std::sync::atomic::AtomicUsize::new(0);
@@ -1214,6 +1275,78 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
     if std::env::var_os("APX_CE_R92_IMPLLOOP").is_some() && is_casting_dict_receiver {
         crate::r92_implloop::mirror_registration(item as usize);
     }
+    // gh #600 R99 — THE SAME-DTYPE CAST-METHOD MIRROR (the VALUE-SHAPE
+    // round; gated APX_CE_R99_CASTMETHOD default-OFF). Census ground
+    // truth: numpy's AddCastingImplementation same-dtype arm
+    // (@0xe8d8c..0xe8e20) does `str item,[ds+0x60]` RIGHT AFTER this
+    // SetItem — ds = [key_descr -> ob_type meta + 0x3c8]. On our
+    // half-applied image the OBJECT-family +0x60 carries THE META
+    // ITSELF (the R98 pc=0 fault author: the same-meta shortcut hands
+    // it to GCSFC, which blr's [meta+0x38] = 0). Mirror numpy's OWN
+    // registered cast ArrayMethod (the item of THIS registration) into
+    // [ds+0x60] — the exact block numpy itself stores on a healthy
+    // image; identity proven by the +0x38 resolve pair inside the
+    // mirror (never an unwired answer, DNR-21; probe-before-STORE,
+    // never-clobber except the census-named wrong-shape self word).
+    if std::env::var_os("APX_CE_R99_CASTMETHOD").is_some() {
+        // SAFETY: the key crossed as a dict key; the descr-shaped reads
+        // below are pointer-gated inside the mirror (the R52 rule).
+        // THE RECEIVER IDENTITY (the census-corrected gate — the first
+        // draft's walk-slots-only gate NEVER FIRED, r99_on3): the
+        // same-dtype arm's receiver is the KEY'S OWN FAMILY casting
+        // dict ([key_descr -> ob_type meta -> +0x3c8 ds -> +0x68]); a
+        // registration fires only when mp IS that dict (numpy's own
+        // store pairing: AddCastingImplementation SetItems into [ds+0x68]
+        // then str's the SAME item into [ds+0x60]) or the walk-slots
+        // casting dict (the shell route).
+        let kw8 = unsafe { std::ptr::read_unaligned((key as usize + 0x8) as *const usize) };
+        let trace99 = std::env::var_os("APX_CE_R99_TRACE").is_some();
+        if kw8 > 0x10000 && kw8 & 0x7 == 0 && (kw8 >> 56) != 0x5 {
+            let ds = unsafe { std::ptr::read_unaligned((kw8 + 0x3c8) as *const usize) };
+            let own_dict = if ds > 0x10000 && ds & 0x7 == 0 {
+                unsafe { std::ptr::read_unaligned((ds + 0x68) as *const usize) }
+            } else {
+                0
+            };
+            let hit = (own_dict > 0x10000 && own_dict == mp as usize) || is_casting_dict_receiver;
+            if trace99 {
+                // Trace ONLY impl-shaped items (the cast registrations) —
+                // the generic dict traffic drowns the census otherwise.
+                let i38 = if item as usize > 0x10000 {
+                    unsafe { std::ptr::read_unaligned((item as usize + 0x38) as *const usize) }
+                } else {
+                    0
+                };
+                let i40 = if item as usize > 0x10000 {
+                    unsafe { std::ptr::read_unaligned((item as usize + 0x40) as *const usize) }
+                } else {
+                    0
+                };
+                let implish = i38 > 0x10000
+                    && i38 & 0x7 == 0
+                    && (i38 >> 56) != 0x5
+                    && i40 > 0x10000
+                    && i40 & 0x7 == 0
+                    && (i40 >> 56) != 0x5;
+                if implish {
+                    static GSEEN: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if GSEEN.load(std::sync::atomic::Ordering::Relaxed) < 40 {
+                        GSEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!(
+                            "[r99] gate: key={:#x} kw8={kw8:#x} ds={ds:#x} own_dict={own_dict:#x} mp={:#x} casting_recv={is_casting_dict_receiver} hit={hit} item={:#x} +0x38={i38:#x}",
+                            key as usize,
+                            mp as usize,
+                            item as usize
+                        );
+                    }
+                }
+            }
+            if hit {
+                crate::r99_castmethod::mirror_same_dtype_cast(ds, kw8, item as usize, trace99);
+            }
+        }
+    }
     // gh #600 R98 — THE GPTD REGISTRATION MIRROR (the R92 rule shape,
     // gated APX_CE_R98_GPTDMIRROR default-OFF): when the receiver IS
     // the __global_pytype_to_type_dict dict (numpy's MapPyTypeToDType
@@ -1280,6 +1413,23 @@ unsafe fn pydict_setitem_served(
     // construction — see the extension comment in PyDict_SetItem).
     if std::env::var_os("APX_CE_R92_IMPLLOOP").is_some() {
         crate::r92_implloop::mirror_registration(item as usize);
+    }
+    // gh #600 R99 — the served-arm twin of the same-dtype cast-method
+    // mirror (the R92 twin pattern; gated APX_CE_R99_CASTMETHOD):
+    // the walk_slots casting route serves numpy's cast registrations
+    // too, so the same +0x60 value-shape mirror must ride both arms.
+    if std::env::var_os("APX_CE_R99_CASTMETHOD").is_some() {
+        // SAFETY: descr-shaped reads are pointer-gated (the R52 rule).
+        let kw8 = unsafe { std::ptr::read_unaligned((key as usize + 0x8) as *const usize) };
+        if kw8 > 0x10000 && kw8 & 0x7 == 0 && (kw8 >> 56) != 0x5 {
+            let ds = unsafe { std::ptr::read_unaligned((kw8 + 0x3c8) as *const usize) };
+            crate::r99_castmethod::mirror_same_dtype_cast(
+                ds,
+                kw8,
+                item as usize,
+                std::env::var_os("APX_CE_R99_TRACE").is_some(),
+            );
+        }
     }
     // gh #600 R98 — the served-arm GPTD mirror: the served arm's
     // receiver is a MINTED dict (walk_slots casting route), never the
