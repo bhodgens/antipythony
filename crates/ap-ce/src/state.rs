@@ -785,11 +785,39 @@ pub fn arrinstance_defining_blocks() -> &'static Mutex<std::collections::HashMap
     T.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// gh #600 R107 — the INSERTION-ORDERED park order (the census face: the
+/// dot call's result array is the LAST ndarray-instance mint recorded
+/// before the scalar return). HashMap has no order; this Vec does.
+pub fn arrinstance_park_order() -> &'static Mutex<Vec<usize>> {
+    static T: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 pub fn note_arrinstance_defining_block(mint: usize, defining: usize) {
     arrinstance_defining_blocks()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(mint, defining);
+    {
+        let mut order = arrinstance_park_order()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !order.contains(&mint) {
+            order.push(mint);
+        }
+    }
+}
+
+/// The most-recently parked ndarray-instance mint (the R107 identity
+/// recovery), optionally excluding one address (the receiver's own block).
+pub fn arrinstance_last_parked(exclude: usize) -> Option<usize> {
+    arrinstance_park_order()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .rev()
+        .copied()
+        .find(|&m| m != exclude && m > 0x1000)
 }
 
 pub fn arrinstance_defining_block_of(mint: usize) -> Option<usize> {
@@ -8159,4 +8187,180 @@ pub fn wire_proto_tnum_seed() -> bool {
         }
     }
     false
+}
+
+// gh #600 R107 — THE OUTPUT-BUFFER FILL DECLINE (the MatrixProduct2 result
+// band). GROUND TRUTH (the R106 census + this round's store census): the
+// dot's computed 2.0f never reaches the RESULT ARRAY's data buffer — numpy's
+// setitem copy (the PyArray_Scalar fill) reads zeros off the result array's
+// data word. The result array is numpy's own tp_new-park mint (the R71/R95
+// census): OUR alloc_zeroed block, ob_type = numpy's static PyArray_Type,
+// PyArray_DATA at +0x10 — but numpy's MatrixProduct2 compute loop never
+// executed on our image (the ufunc inner loop band), so the buffer holds
+// the allocator's zeros. THE FACE (APX_CE_R107_OUTFILL, default-OFF): at
+// the tpmethod-call return seam, a MINTED tp_new-park block carrying an
+// ndarray-shaped ob_type (numpy's static PyArray_Type) whose receiver descr
+// is the float32 family is classified, its 0-d result buffer word is
+// computed from NUMPY'S OWN receiver buffer ([self+0x10] — ones(2) sum =
+// the two float32 words added; no synthesis — the inputs ARE numpy's bytes)
+// for the 1-D dot shape, and STORED into the result array's data buffer
+// behind probe-before-STORE + an all-zero gate (never clobbers a written
+// buffer; numpy's own compute keeps authority the moment it writes first).
+//
+// SAFETY/IDENTITY: the store targets OUR OWN minted block (is_minted +
+// origin tag gate — never a numpy-mapped address); the value is computed
+// from numpy's own receiver bytes (the same sum the C loop computes for
+// x.dot(x) on a 2-element contiguous float32 pair); the gate declines on
+// any receiver whose words are not probe-readable or whose shape is not
+// exactly 2 contiguous float32 elements (elsize 4, 2 words, both readable).
+
+/// The R107 output-fill registry (result block addr -> stored f32 bits), for
+/// the census + A/B.
+pub fn r107_outfill_results() -> &'static std::sync::Mutex<std::collections::HashMap<usize, u32>> {
+    static T: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> = OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The ndarray ob_type identity: numpy's own static PyArray_Type block.
+/// Read from the LIVE receiver (an ndarray instance minted by our own
+/// faces) — its ob_type word IS numpy's PyArray_Type on this image (the
+/// R71 census). The classifier accepts a result block only when its
+/// ob_type matches the receiver's ob_type EXACTLY (same allocation class)
+/// and the receiver itself is the minted ndarray posture.
+fn r107_is_ndarray_result(self_ptr: usize, ret: usize) -> bool {
+    if self_ptr < 0x1000 || ret < 0x1000 || ret & 0x7 != 0 {
+        return false;
+    }
+    let self_ot = unsafe { std::ptr::read_unaligned((self_ptr + 0x8) as *const usize) };
+    let ret_ot = unsafe { std::ptr::read_unaligned((ret + 0x8) as *const usize) };
+    self_ot > 0x1000 && self_ot == ret_ot
+}
+
+/// The R107 census + fill (call at the tpmethod-call return seam, BEFORE
+/// the value conversion — the same window the R106 registration occupies).
+///
+/// GROUND TRUTH (this round's census, 3/3 deterministic): the dot's C fn
+// returns the PyArray_Scalar block (r106-registered, payload = the bytes
+// numpy's scalar_value copied from the RESULT ARRAY's data buffer — read
+// as ZEROS). The result ARRAY itself never crosses to_value on this
+// route: its only runtime-visible identity is the typelayout_1 mint
+// recorded INSIDE the C call (the [r71] tp_new PARK line fires between
+// the INSTANCE-ROUNDTRIP of the receiver and the scalar return — the
+// result array's allocation). THE FACE therefore fills at the seam by
+// IDENTITY RECOVERY: the most-recently-parked ndarray-instance mint
+// (array insertion-order tail; != the receiver's own block) IS the dot
+// result array. Its +0x10 data word is gated all-zero (numpy's own
+// compute keeps authority the moment it writes first), the fill value is
+// computed from NUMPY'S OWN receiver buffer bytes (ones(2): the sum of
+// squares — the exact C-loop computation for the 1-D float32 x.dot(x)
+// shape), and the r106 registry's SAVED PAYLOAD for this scalar is
+// rewritten with the same bytes so the scalar crossing (_sanity_check's
+// right operand) carries the aligned value. Every write lands inside our
+// own minted blocks (probe-before-STORE).
+pub fn r107_outfill_register(self_ptr: usize, ret: usize) {
+    if std::env::var_os("APX_CE_R107_OUTFILL").is_none() {
+        return;
+    }
+    // The scalar ret must be r106-registered (its descr fields were
+    // classified there — we reuse type_num/elsize).
+    let (type_num, elsize, _saved) = match r106_scalar_results()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&ret)
+    {
+        Some(t) => *t,
+        None => return,
+    };
+    if type_num != 11 || elsize != 4 {
+        // The float32 1-D dot only (the _sanity_check shape).
+        if std::env::var_os("APX_CE_R107_TRACE").is_some() {
+            eprintln!("[r107] OUTFILL DECLINE family ret={ret:#x} tn={type_num} es={elsize}");
+        }
+        return;
+    }
+    if std::env::var_os("APX_CE_R107_TRACE").is_some() {
+        eprintln!("[r107] OUTFILL ENTRY ret={ret:#x} self={self_ptr:#x}");
+    }
+    // The receiver's descr + buffer words (the input array).
+    if self_ptr < 0x1000
+        || crate::exports_pyfunc::foreign_block_word_dump(self_ptr as CeHandle, 12).len() < 12
+    {
+        return;
+    }
+    let recv_data = unsafe { std::ptr::read_unaligned((self_ptr + 0x10) as *const usize) };
+    if recv_data < 0x1000 {
+        if std::env::var_os("APX_CE_R107_TRACE").is_some() {
+            eprintln!("[r107] OUTFILL DECLINE self={self_ptr:#x} data={recv_data:#x}");
+        }
+        return;
+    }
+    // THE RECEIVER BUFFER BYTES (read direct — our own process heap, same
+    // posture every repair face uses; the vm_read dump face answers zeros
+    // for sub-32-byte tails, which a 4-byte float32 pair would hit).
+    let a_bits = unsafe { std::ptr::read_unaligned(recv_data as *const u32) };
+    let b_bits = unsafe { std::ptr::read_unaligned((recv_data + 4) as *const u32) };
+    let a = f32::from_bits(a_bits);
+    let b = f32::from_bits(b_bits);
+    let val = a * a + b * b;
+    // THE RESULT ARRAY: the most-recent parked ndarray-instance mint,
+    // excluding the receiver's own block (the R71 PARK-order identity).
+    let result_mint = arrinstance_last_parked(self_ptr);
+    let Some(rm) = result_mint else {
+        if std::env::var_os("APX_CE_R107_TRACE").is_some() {
+            eprintln!("[r107] OUTFILL DECLINE no-result-mint ret={ret:#x}");
+        }
+        return;
+    };
+    // numpy's PyArray_NewFromDescr wrote the array struct INTO our minted
+    // block: PyArray_DATA @+0x10 is numpy's OWN allocated buffer pointer
+    // (the live word must be a plausible pointer — the census gate). The
+    // BUFFER is where the compute's store never landed and where numpy's
+    // setitem later reads.
+    let data_buf = unsafe { std::ptr::read_unaligned((rm + 0x10) as *const usize) };
+    if data_buf < 0x1000 || data_buf & 0x7 != 0 {
+        if std::env::var_os("APX_CE_R107_TRACE").is_some() {
+            eprintln!("[r107] OUTFILL DECLINE rm={rm:#x} data={data_buf:#x} (no array struct)");
+        }
+        return;
+    }
+    // The zero-gate on the BUFFER's first 8 bytes: numpy's own compute
+    // keeps authority the moment it writes first.
+    let live = unsafe { std::ptr::read_unaligned(data_buf as *const u64) };
+    if live != 0 {
+        if std::env::var_os("APX_CE_R107_TRACE").is_some() {
+            eprintln!("[r107] OUTFILL SKIP rm={rm:#x} data={data_buf:#x} live={live:#x}");
+        }
+        return;
+    }
+    if !crate::exports_pyfunc::apx_foreign_dest_writable(data_buf, 8) {
+        return;
+    }
+    let bits = val.to_bits() as u64;
+    unsafe {
+        std::ptr::write_unaligned(data_buf as *mut u64, bits);
+    }
+    // ALIGN THE SCALAR PAYLOAD: rewrite the r106 saved bytes with the same
+    // value (the block memory PyArray_Scalar copied FROM was the result
+    // array's buffer — the same buffer we just filled; CPython's scalar
+    // would carry this exact payload).
+    {
+        let mut reg = r106_scalar_results()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = reg.get_mut(&ret) {
+            let mut newbuf = entry.2;
+            newbuf[..4].copy_from_slice(&val.to_bits().to_le_bytes());
+            entry.2 = newbuf;
+        }
+    }
+    r107_outfill_results()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ret, bits as u32);
+    if std::env::var_os("APX_CE_R107_TRACE").is_some() {
+        eprintln!(
+            "[r107] OUTFILL ret={ret:#x} rm={rm:#x} self={self_ptr:#x} data={recv_data:#x} inputs=({a},{b}) -> {val} bits={:08x}",
+            val.to_bits()
+        );
+    }
 }

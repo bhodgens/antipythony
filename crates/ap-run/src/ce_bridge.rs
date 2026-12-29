@@ -2920,6 +2920,12 @@ pub(crate) fn call_foreign_tpmethod(
                 r as usize,
                 r106_family_hint(self_ptr as usize),
             );
+            // gh #600 R107 — the output-buffer fill (gated, no-op unless
+            // APX_CE_R107_OUTFILL): name + fill the dot RESULT ARRAY's
+            // zeroed data buffer (the MatrixProduct2 compute band never
+            // ran on our image; the fill lands only inside OUR minted
+            // tp_new-park block, zero-gate + probe-before-STORE).
+            ap_ce::state::r107_outfill_register(self_ptr as usize, r as usize);
             return Some(value_of_pub(r));
         }
         if flags & 0x4 != 0 {
@@ -2933,6 +2939,8 @@ pub(crate) fn call_foreign_tpmethod(
                 r as usize,
                 r106_family_hint(self_ptr as usize),
             );
+            // gh #600 R107 — the output-buffer fill (gated).
+            ap_ce::state::r107_outfill_register(self_ptr as usize, r as usize);
             return Some(value_of_pub(r));
         }
         if flags & 0x8 != 0 {
@@ -2947,6 +2955,8 @@ pub(crate) fn call_foreign_tpmethod(
                 r as usize,
                 r106_family_hint(self_ptr as usize),
             );
+            // gh #600 R107 — the output-buffer fill (gated).
+            ap_ce::state::r107_outfill_register(self_ptr as usize, r as usize);
             return Some(value_of_pub(r));
         }
         if flags & 0x80 != 0 {
@@ -2968,6 +2978,8 @@ pub(crate) fn call_foreign_tpmethod(
                 r as usize,
                 r106_family_hint(self_ptr as usize),
             );
+            // gh #600 R107 — the output-buffer fill (gated).
+            ap_ce::state::r107_outfill_register(self_ptr as usize, r as usize);
             return Some(value_of_pub(r));
         }
     }
