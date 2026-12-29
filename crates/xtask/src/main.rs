@@ -20,6 +20,7 @@ mod cli_docs;
 mod license_fallbacks;
 mod pins;
 mod stdlib_provenance;
+mod unsafe_baseline;
 
 const NOTICES_PATH: &str = "THIRD_PARTY_NOTICES";
 const HEADER: &str = "\
@@ -322,6 +323,10 @@ fn main() {
     }
     if verb.map(String::as_str) == Some("pins") {
         pins::run(&args[1..], &root);
+    }
+    if verb.map(String::as_str) == Some("unsafe-baseline") {
+        unsafe_baseline::run(&args[1..], &root);
+        return; // run() exits only on failure; don't fall through to `notices`
     }
 
     let check = args.iter().any(|a| a == "--check");
