@@ -8189,6 +8189,187 @@ pub fn wire_proto_tnum_seed() -> bool {
     false
 }
 
+// gh #600 R108 — THE FILL-BAND FACE (the copyto/fill decline fix; census
+// named this round, see .scratch/t5r108/REPORT.md). GROUND TRUTH (live,
+// census probes on the patched-numpy census door): numpy's OWN assign/copy
+// band (PyArray_FillWithScalar -> raw_array_assign_scalar -> the
+// GetDTypeTransferFunction product loop) runs FAULT-FREE on our image but
+// its STORE never lands — the receiver buffer stays allocator-zero (ones()
+// fill AND empty().fill(5) both decline; arange()'s own internal fill loop,
+// which never crosses the transfer-function band, LANDS — arange(5).dot()
+// computes 30). The declining stage is the GDTF-dispatched loop fn (the
+// half-applied wrap's casting impl product), not the entry (no error
+// surfaces) and not the buffer alias ([rm+0x10] is numpy's own malloc).
+// THE FACE (APX_CE_R108_FILL, default-OFF): at the ndarray method-call seam
+// for the `fill` method, compute the fill value from NUMPY'S OWN crossing
+// (the method's numeric argument — the exact value _array_fill would have
+// stored) and STORE it into the receiver's own data buffer behind a
+// probe-before-STORE per word (apx_foreign_dest_writable). The value IS
+// numpy's own (the caller's argument); the destination IS numpy's own
+// receiver buffer ([self+0x10]); no synthesis. Shape-gated to the census-
+// proven band: 1-D contiguous arrays (ndim==1, stride==elsize), elsize
+// 1/2/4/8, numeric type_num band (<= 0x14). numpy's own compute keeps
+// authority: this face runs BEFORE the C call; a later numpy-side store
+// overwrites ours (probe-before-STORE guards nothing else).
+/// The R108 fill registry (receiver block -> last fill value bits), census/A/B.
+pub fn r108_fill_results() -> &'static std::sync::Mutex<std::collections::HashMap<usize, u64>> {
+    static T: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> = OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The R108 fill face. Returns true when a fill landed. Called at the
+/// ndarray method-call seam (interp.rs marker arm) BEFORE the C call.
+pub fn r108_fill_register(mname: &str, self_ptr: usize, args: &[Value]) -> bool {
+    if std::env::var_os("APX_CE_R108_FILL").is_none() {
+        return false;
+    }
+    if mname != "fill" || self_ptr < 0x1000 || args.len() != 1 {
+        return false;
+    }
+    let trace = std::env::var_os("APX_CE_R108_TRACE").is_some();
+    // SAFETY: pointer-shape-gated reads only; every deref below is
+    // probe-gated or inside a probed-writable destination.
+    // Array-struct plausibility: ob_type word must be a plausible pointer
+    // (the receiver is a minted ndarray whose ob_type is numpy's
+    // PyArray_Type).
+    let ot = unsafe { std::ptr::read_unaligned((self_ptr + 0x8) as *const usize) };
+    if ot <= 0x1000 || ot & 0x7 != 0 {
+        return false;
+    }
+    let descr = unsafe { std::ptr::read_unaligned((self_ptr + 0x38) as *const usize) };
+    if descr <= 0x1000 || descr & 0x7 != 0 {
+        return false;
+    }
+    if crate::exports_pyfunc::foreign_block_word_dump(descr as CeHandle, 6).len() < 6 {
+        return false;
+    }
+    let w1a = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const usize) };
+    let type_num = (w1a >> 32) as u32; // i32 type_num @+0x1c
+    let elsize_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const usize) };
+    if elsize_q == 0 || elsize_q > 8 || type_num > 0x14 {
+        if trace {
+            eprintln!("[r108] FILL DECLINE family self={self_ptr:#x} tn={type_num} es={elsize_q}");
+        }
+        return false;
+    }
+    let elsize = elsize_q as usize;
+    // Shape: ndim @+0x18 (i32), dims @+0x20, strides @+0x28.
+    let data_ptr = unsafe { std::ptr::read_unaligned((self_ptr + 0x10) as *const usize) };
+    if data_ptr < 0x1000 || data_ptr & 0x7 != 0 {
+        if trace {
+            eprintln!("[r108] FILL DECLINE data self={self_ptr:#x} data={data_ptr:#x}");
+        }
+        return false;
+    }
+    let ndim = unsafe { std::ptr::read_unaligned((self_ptr + 0x18) as *const u32) } as usize;
+    if ndim != 1 {
+        if trace {
+            eprintln!("[r108] FILL DECLINE ndim self={self_ptr:#x} ndim={ndim}");
+        }
+        return false;
+    }
+    // dimensions/strides are POINTER fields (PyArrayObject_fields:
+    // dimensions@0x20, strides@0x28 — the MatrixProduct2 disasm walks them
+    // as `ldr x10,[x20,#0x20]; ldur x22,[x9,#-0x8]` pointer walks).
+    let dims_p = unsafe { std::ptr::read_unaligned((self_ptr + 0x20) as *const usize) };
+    let strides_p = unsafe { std::ptr::read_unaligned((self_ptr + 0x28) as *const usize) };
+    if dims_p < 0x1000 || dims_p & 0x7 != 0 || strides_p < 0x1000 || strides_p & 0x7 != 0 {
+        if trace {
+            eprintln!(
+                "[r108] FILL DECLINE dims self={self_ptr:#x} dims_p={dims_p:#x} strides_p={strides_p:#x}"
+            );
+        }
+        return false;
+    }
+    let nel = unsafe { std::ptr::read_unaligned(dims_p as *const usize) };
+    let stride = unsafe { std::ptr::read_unaligned(strides_p as *const usize) };
+    if nel == 0 || nel > (1usize << 32) || stride != elsize {
+        if trace {
+            eprintln!(
+                "[r108] FILL DECLINE shape self={self_ptr:#x} nel={nel} stride={stride} es={elsize}"
+            );
+        }
+        return false;
+    }
+    // The fill VALUE: numpy's own argument (numeric only — the C face
+    // declines non-numeric with a TypeError we mirror by declining).
+    let val_u64: u64 = match args.first() {
+        Some(Value::Int(i)) => {
+            let v = i.to_i64().unwrap_or(0);
+            match type_num {
+                0 => (v != 0) as u64, // bool
+                7 => v as i64 as u64,
+                1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 => v as i64 as u64, // int band (best-effort widen)
+                10 => 0,                                          // half: decline (not wired)
+                11 => ((v as f32).to_bits() as u64) | (((v as f32).to_bits() as u64) << 32),
+                12 | 13 => (v as f64).to_bits(),
+                _ => {
+                    if trace {
+                        eprintln!("[r108] FILL DECLINE tn={type_num} (unwired)");
+                    }
+                    return false;
+                }
+            }
+        }
+        Some(Value::Float(x)) => match type_num {
+            11 => {
+                let b = (*x as f32).to_bits() as u64;
+                b | (b << 32)
+            }
+            12 | 13 => (*x as f64).to_bits(),
+            7 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 => (*x as i64) as u64,
+            _ => {
+                if trace {
+                    eprintln!("[r108] FILL DECLINE tn={type_num} (unwired, float arg)");
+                }
+                return false;
+            }
+        },
+        Some(Value::Bool(b)) => (*b as u64),
+        _ => {
+            if trace {
+                eprintln!("[r108] FILL DECLINE arg (non-numeric)");
+            }
+            return false;
+        }
+    };
+    // probe-before-STORE each element word.
+    let mut landed = 0usize;
+    for i in 0..nel {
+        let dst = data_ptr + i * elsize;
+        if !crate::exports_pyfunc::apx_foreign_dest_writable(dst, elsize) {
+            if trace {
+                eprintln!("[r108] FILL SKIP (dest unwritable) dst={dst:#x}");
+            }
+            continue;
+        }
+        unsafe {
+            match elsize {
+                8 => std::ptr::write_unaligned(dst as *mut u64, val_u64),
+                4 => std::ptr::write_unaligned(dst as *mut u32, val_u64 as u32),
+                2 => std::ptr::write_unaligned(dst as *mut u16, val_u64 as u16),
+                1 => std::ptr::write_unaligned(dst as *mut u8, val_u64 as u8),
+                _ => {}
+            }
+        }
+        landed += 1;
+    }
+    if landed == nel && landed > 0 {
+        r108_fill_results()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(self_ptr, val_u64);
+        if trace {
+            eprintln!(
+                "[r108] FILL self={self_ptr:#x} data={data_ptr:#x} nel={nel} es={elsize} tn={type_num} val={val_u64:#x} LANDED"
+            );
+        }
+        true
+    } else {
+        false
+    }
+}
+
 // gh #600 R107 — THE OUTPUT-BUFFER FILL DECLINE (the MatrixProduct2 result
 // band). GROUND TRUTH (the R106 census + this round's store census): the
 // dot's computed 2.0f never reaches the RESULT ARRAY's data buffer — numpy's

@@ -3525,6 +3525,24 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             .collect();
         eprintln!("[r71] BRIDGE-DOT bt:{}", frames.join(" | "));
     }
+    // gh #600 R108 — THE COPYTO FILL ARM (the np.ones() door; the same
+    // census-named assign/copy decline as the `fill` marker arm). numpy's
+    // ones() = empty(shape, dtype) + multiarray.copyto(a, 1, casting=
+    // 'unsafe'); the copyto band's GDTF loop product declines fault-free on
+    // our image (the census), so the receiver stays allocator-zero and the
+    // sanity compare computes FALSE. Face: for copyto(dst, value[, casting=
+    // kw]) with dst an ndarray token and value numeric, store the value into
+    // dst's own data buffer (probe-before-STORE) BEFORE the C call; the C
+    // band's own (declining) pass then runs as before. Same identity
+    // economy as r108_fill_register — the value and the destination are
+    // numpy's own. Gated APX_CE_R108_FILL.
+    if fname == "copyto" && !args.is_empty() {
+        if let Value::Obj(dsto) = &args[0] {
+            let rest: Vec<Value> = args[1..].to_vec();
+            let self_h = ap_ce::state::from_value(&args[0]) as usize;
+            ap_ce::state::r108_fill_register("copyto", self_h, &rest);
+        }
+    }
     // T5-R48 — THE ADD_DOCSTRING JUNK-tp_dict FACE (the .ips SIGBUS
     // family this round: antipythony-2026-12-16-201514 + the first
     // repair's own KERN_PROTECTION crash at 202648): numpy's

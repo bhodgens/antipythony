@@ -10643,6 +10643,21 @@ fn call_value_inner_impl(
                         ap_ce::state::wrapmirror_sweep_all(
                             std::env::var_os("APX_CE_R105_TRACE").is_some(),
                         );
+                        // gh #600 R108 — THE FILL-BAND FACE (gated
+                        // APX_CE_R108_FILL, default-OFF): the census-named
+                        // assign/copy decline (numpy's own GDTF loop product
+                        // runs fault-free but its store never lands). At the
+                        // `fill` marker seam, store numpy's own argument into
+                        // numpy's own receiver buffer (probe-before-STORE) so
+                        // the C band's input state matches the caller's. See
+                        // ap_ce::state::r108_fill_register for the gate list.
+                        if mname == "fill" {
+                            let _ = ap_ce::state::r108_fill_register(
+                                mname,
+                                self_ptr as usize,
+                                &call_args,
+                            );
+                        }
                         let ret =
                             crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, &call_args);
                         if std::env::var_os("APX_CE_R71_TRACE").is_some() {
