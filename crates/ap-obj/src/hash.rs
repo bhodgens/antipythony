@@ -314,6 +314,37 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                     return py_hash(&pv);
                 }
             }
+            // gh #655 (R4): the USER __hash__ consult — the container-keying
+            // face must answer the product __hash__ slot (special_lookup
+            // tristate, the same shape builtin hash() runs), not the
+            // identity fallthrough below. hash(obj) already dispatched the
+            // user override; dict/set keying (PyDict::hash_key →
+            // PyDict::hash_of → py_hash, PySet::add/contains) bypassed it,
+            // so two equal-but-distinct frozen-eq dataclass instances never
+            // collided (c28 RED: {F(1), F(1)} stayed len 2). The dispatch
+            // lives in ap-run (special_lookup + call_value); ap-obj stays
+            // interpreter-free via the runtime-installed hook (the
+            // DICT_USER_EQ_HOOK / install_user_eq_hook pattern). None =
+            // no product route (or the hook isn't installed in this embed):
+            // the identity terminal below keeps every pre-#655 answer
+            // byte-identical.
+            if let Some(hook) = crate::dict::USER_HASH_HOOK.get() {
+                if o.kind == crate::object::ObjKind::UserInstance {
+                    // The Arc-handle clone keeps object IDENTITY — the user
+                    // __hash__ body may read __dict__/fields of the subject.
+                    match hook(&crate::Value::Obj(o.clone())) {
+                        // The unhashable face (None-slot __hash__ / __eq__
+                        // without __hash__) rides out verbatim — CPython's
+                        // dict insert raises it at the same point.
+                        Some(Err(e)) => return Err(e),
+                        Some(Ok(h)) => {
+                            return Ok(if h == -1 { -2 } else { h });
+                        }
+                        // No product __hash__ face: identity hash.
+                        None => {}
+                    }
+                }
+            }
             let h = crate::value::addr_of(o) as i64;
             Ok(if h == -1 { -2 } else { h })
         }

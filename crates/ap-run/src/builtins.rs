@@ -2501,6 +2501,23 @@ pub fn builtin_frozenset(args: &[Value]) -> BResult {
 /// set()/frozenset() constructor adds use the SET-ELEMENT phrasing (V046:
 /// distinct from add()'s plain text).
 fn add_with_element_text(s: &PySet, item: Value) -> Result<(), Flow> {
+    // gh #655: a UserInstance with a product __hash__ face must be ACCEPTED
+    // by the pre-check through the same consult the store's py_hash hook
+    // answers — ops::hash (identity face) said "hashable" for every
+    // instance anyway, but the consult can RAISE the unhashable face
+    // (None-slot __hash__ / __eq__ without __hash__) before the store.
+    if let Value::Obj(o) = &item {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            if let Some(iv) = crate::builtins_modules::current_interp() {
+                match crate::interp::user_hash_pub(&iv, &item) {
+                    Some(Ok(_)) => {}
+                    Some(Err(Flow::Raise(e))) => return Err(Flow::Raise(e)),
+                    Some(Err(other)) => return Err(other),
+                    None => {}
+                }
+            }
+        }
+    }
     if ap_obj::ops::hash(&item).is_err() {
         return Err(raise(
             "TypeError",
@@ -9301,6 +9318,28 @@ pub fn builtin_vars(interp: &Interpreter, args: &[Value]) -> BResult {
                 if let Some(t) = crate::classes::type_of(interp, &Value::Obj(o.clone())) {
                     let d = PyDict::new();
                     for (k, v) in t.dict.items() {
+                        // gh #655 (R5): vars(C)['__annotations__'] answers the
+                        // EVALUATED rows (CPython's mappingproxy of tp_dict
+                        // carries the value-format annotations dict on 3.14);
+                        // the raw class-dict row still holds SOURCE strings —
+                        // resolve through the same face C.__annotations__ uses
+                        // so dataclasses' vars()-based get_annotations reads
+                        // value rows and f.type lands as the class object.
+                        if let Value::Str(ks) = &k {
+                            if ks.as_str() == "__annotations__" {
+                                let class_v = Value::Obj(o.clone());
+                                let resolved = crate::classes::attr_get_protocol(
+                                    &crate::builtins_modules::current_interp().unwrap(),
+                                    &class_v,
+                                    "__annotations__",
+                                )
+                                .ok();
+                                if let Some(cv) = resolved {
+                                    let _ = d.set(k, cv);
+                                    continue;
+                                }
+                            }
+                        }
                         let _ = d.set(k, v);
                     }
                     return Ok(Value::Dict(d));
@@ -12512,8 +12551,104 @@ fn builtin_type_new(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     if base_types.is_empty() {
         base_types.push(object_class(&interp));
     }
+    // gh #655 (R1): CPython's type.__new__ parses the FINAL namespace's
+    // __slots__ (any iterable — same grammar the class-statement route
+    // implements at classes.rs step 5) into the type's slot flags, and
+    // TypeObject::create's member-descriptor pass (ap-obj classes.rs, the
+    // t.flags.slots walk) mints the descriptors from it. The 3-arg type()
+    // route hardcoded slots: None, so dataclasses._add_slots' rebuild
+    // (type(cls)(name, bases, cls_dict) with cls_dict["__slots__"]) minted
+    // a NON-slots class (c13/c14 RED: __slots__ row present but inert,
+    // instances still carried __dict__). Mirror classes.rs:1817-1874's
+    // parse verbatim (bare string = one slot; dict iterates its keys).
+    let slots: Option<Vec<String>> = match ns.get(&Value::Str(PyString::new("__slots__"))) {
+        Some(v) => {
+            let names: Vec<String> = match &v {
+                Value::Str(s) => vec![s.as_str().to_string()],
+                Value::List(l) => {
+                    let mut out = Vec::new();
+                    for it in l.items().iter() {
+                        match it {
+                            Value::Str(s) => out.push(s.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                Value::Tuple(t) => {
+                    let mut out = Vec::new();
+                    for it in &t.0 {
+                        match it {
+                            Value::Str(s) => out.push(s.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                Value::None => vec![],
+                // gh #382 residual 4 (fix-stdlib-sweep2 ruling): CPython
+                // accepts ANY iterable for __slots__ — a dict iterates its
+                // KEYS (statistics.py NormalDeclares declares slot
+                // docstrings this way). Values are ignored by type.__new__.
+                Value::Dict(d) => {
+                    let mut out = Vec::new();
+                    for (k, _) in d.items() {
+                        match k {
+                            Value::Str(sk) => out.push(sk.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                other => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "__slots__ must be a non-empty iterable, not '{}'",
+                            other.type_name()
+                        ),
+                    ));
+                }
+            };
+            Some(names)
+        }
+        None => None,
+    };
+    // gh #655 (R2): a dynamically-built class ALWAYS answers __doc__ in
+    // CPython (None when the ns carried no docstring). The ns __doc__ row
+    // already lands in the class dict through TypeObject::create; mint the
+    // None fallback here so make_dataclass's bare
+    // `getattr(cls, '__doc__')` (vendored dataclasses.py:1242) resolves
+    // instead of AttributeErrors (c24 RED).
+    if ns.get(&Value::Str(PyString::new("__doc__"))).is_none() {
+        let _ = ns.set(Value::Str(PyString::new("__doc__")), Value::None);
+    }
     let flags = ap_obj::classes::TypeFlags {
-        slots: None,
+        slots,
         is_exception: false,
         builtin_exc: false,
     };

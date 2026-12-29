@@ -780,7 +780,13 @@ impl NativeIterState {
             }
             NativeIterState::FilterFalse { items, pred } => loop {
                 let x = items.next()?;
-                let sel = match pred {
+                let sel = match pred.as_deref() {
+                    // gh #655: the "__ap_filterfalse_falsy__" marker name is
+                    // the PRED=None face — CPython filterfalse(None, it)
+                    // keeps every falsy element. Plain no-pred (pred None)
+                    // keeps truthy ones (filter(None, it) semantics), which
+                    // is what the old collapsed arm answered.
+                    Some("__ap_filterfalse_falsy__") => !truthy(&x),
                     None => true,
                     Some(p) => call_named(p, std::slice::from_ref(&x))
                         .map(|v| truthy(&v))
@@ -6315,6 +6321,14 @@ fn callable_name(v: &Value) -> Result<String, Flow> {
         {
             Ok(name_callable(v))
         }
+        // gh #655: BOUND METHODS (set().__contains__ through
+        // dataclasses._create_slots's filterfalse(inherited.__contains__, ...))
+        // are ObjKind::BoundMethod markers — callable_name rejected them with
+        // "'method' object is not callable", so the slots builder raised and
+        // every slots=True dataclass failed in _add_slots. Route through the
+        // name_callable registry (the same table every iterator pred arm
+        // dispatches through).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::BoundMethod => Ok(name_callable(v)),
         other => Err(raise(
             "TypeError",
             format!("'{}' object is not callable", other.type_name()),
@@ -6425,13 +6439,19 @@ pub fn call_itertools(name: &str, args: &[Value], kwargs: &[(String, Value)]) ->
                 }
                 "filterfalse" => {
                     let pred = match args.first() {
-                        Some(Value::Obj(o))
-                            if o.kind == ap_obj::ObjKind::BuiltinFn
-                                || o.kind == ap_obj::ObjKind::Function =>
-                        {
-                            Some(callable_name(&args[0])?)
-                        }
-                        Some(Value::None) | None => None,
+                        Some(Value::Obj(o)) => Some(callable_name(&args[0])?),
+                        // gh #655: CPython filterfalse(None, it) keeps every
+                        // FALSY element (None = the falsy test). The old arm
+                        // collapsed None INTO the no-pred arm (keep-TRUTHY —
+                        // filter()'s semantics), so every pred=None call
+                        // returned [] (dataclasses._create_slots builds the
+                        // __slots__ tuple through filterfalse(None, ...)).
+                        // Route None to a falsy-test marker the FilterFalse
+                        // arm answers below.
+                        Some(Value::None) => Some("__ap_filterfalse_falsy__".to_string()),
+                        // No first arg at all: the arity TypeError fires on
+                        // the `items` read below (same as before).
+                        None => None,
                         _ => None,
                     };
                     let items = snapshot(args.get(1).ok_or_else(|| {

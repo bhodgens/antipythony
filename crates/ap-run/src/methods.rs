@@ -1212,6 +1212,19 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
             {
+                // gh #655 (R5): a REAL PEP 560 __class_getitem__ on the class
+                // WINS (CPython's type.__getitem__ consults the class dict
+                // BEFORE the placeholder mint) — dataclasses.InitVar defines
+                // __class_getitem__ = classmethod returning InitVar(type), and
+                // the _is_initvar detection needs `type(x) is InitVar`; the
+                // inert typing._GenericAlias placeholder made every
+                // `y: InitVar[int]` annotation fall through as a REAL field
+                // (c08/c09 regression through the __annotations__ eval arm).
+                if let Some((cgi, _)) = t.lookup_with_owner("__class_getitem__") {
+                    if matches!(cgi, Value::Obj(_)) {
+                        return crate::interp::call_value_pub3(&cgi, &[obj.clone(), key.clone()]);
+                    }
+                }
                 if let Some(meta) = t
                     .metaclass
                     .read()

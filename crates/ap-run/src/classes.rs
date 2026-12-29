@@ -206,8 +206,95 @@ pub fn dynamic_type(
             ));
         }
     }
+    // gh #655 (R1): the FUNCTIONAL type() route must parse ns["__slots__"]
+    // exactly like the class-statement route (classes.rs make_class step 5)
+    // and CPython's type.__new__ — dataclasses._add_slots rebuilds through
+    // 3-arg type() with cls_dict["__slots__"], and the hardcoded None minted
+    // non-slots classes (c13/c14 RED). Same grammar: bare string = one slot;
+    // dict iterates its keys.
+    let slots: Option<Vec<String>> = match ns.get(&Value::Str(PyString::new("__slots__"))) {
+        Some(v) => {
+            let names: Vec<String> = match &v {
+                Value::Str(s) => vec![s.as_str().to_string()],
+                Value::List(l) => {
+                    let mut out = Vec::new();
+                    for it in l.items().iter() {
+                        match it {
+                            Value::Str(s) => out.push(s.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                Value::Tuple(t) => {
+                    let mut out = Vec::new();
+                    for it in &t.0 {
+                        match it {
+                            Value::Str(s) => out.push(s.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                Value::None => vec![],
+                // gh #382 residual 4: CPython accepts ANY iterable — a dict
+                // iterates its KEYS (statistics.py slot docstrings).
+                Value::Dict(d) => {
+                    let mut out = Vec::new();
+                    for (k, _) in d.items() {
+                        match k {
+                            Value::Str(sk) => out.push(sk.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                other => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "__slots__ must be a non-empty iterable, not '{}'",
+                            other.type_name()
+                        ),
+                    ));
+                }
+            };
+            Some(names)
+        }
+        None => None,
+    };
+    // gh #655 (R2): the class dict ALWAYS carries a __doc__ row (None when
+    // the ns had no docstring) — make_dataclass's bare getattr(cls,
+    // '__doc__') (vendored dataclasses.py:1242) AttributeErrors without it.
+    if ns.get(&Value::Str(PyString::new("__doc__"))).is_none() {
+        let _ = ns.set(Value::Str(PyString::new("__doc__")), Value::None);
+    }
     let flags = TypeFlags {
-        slots: None,
+        slots,
         is_exception: base_types.iter().any(|t| t.flags.is_exception),
         builtin_exc: false,
     };
@@ -407,6 +494,22 @@ pub fn dynamic_type(
         );
     }
     run_set_name_hooks(interp, &class_v, &t)?;
+    // gh #655 (R1): mint the slot member descriptors on the FUNCTIONAL
+    // type() route (the class-statement route does this right after
+    // TypeObject::create; dynamic_type never did, so 3-arg-type() slots
+    // classes had no descriptors and instances kept __dict__).
+    if let Some(slots) = &t.flags.slots {
+        for sname in slots {
+            if sname == "__dict__" {
+                continue;
+            }
+            let d = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "member_descriptor");
+            *d.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) = Some("member".to_string());
+            let _ = t
+                .dict
+                .set(Value::Str(PyString::new(sname.clone())), Value::Obj(d));
+        }
+    }
     Ok(class_v)
 }
 
@@ -6665,6 +6768,20 @@ fn class_attr_get(
             let _ = interp;
             return Ok(Value::Tuple(Gc::new(Tuple(Vec::new()))));
         }
+        // gh #655 (R2): a class ALWAYS answers __doc__ (None when the class
+        // dict carries no docstring — CPython type.tp_doc falls to None).
+        // Dynamically-built classes (3-arg type() through builtin_type_new)
+        // mint a dict row there, but the class-statement route and every
+        // other mint left the attribute MISSING entirely, and CPython-facing
+        // code (`getattr(cls, '__doc__')` without a default) AttributeErrors
+        // where the oracle yields None.
+        "__doc__" => {
+            if let Some(v) = t.dict.get(&Value::Str(PyString::new("__doc__"))) {
+                return Ok(v);
+            }
+            let inherited = t.lookup("__doc__");
+            return Ok(inherited.unwrap_or(Value::None));
+        }
         // 02.08f (s026): CPython 3.14 classes carry __annotations__ — an
         // EMPTY dict when the class has no annotated attrs (typing.py's
         // get_type_hints / _proto_hook probe base.__annotations__ /
@@ -6736,6 +6853,48 @@ fn class_attr_get(
             // 02.08f (s026): a class-dict EXPLICIT __annotations__ wins;
             // empty dict only when the class carries none.
             if let Some(d) = t.dict.get(&Value::Str(PyString::new("__annotations__"))) {
+                // gh #655 (R5): the class-statement route records rows as
+                // SOURCE strings (interp.rs's class-body AnnAssign arm stores
+                // dump_expr_inline text). CPython's __annotations__ getset on
+                // 3.14 answers the EVALUATED Format.VALUE dict —
+                // dataclasses._process_class then sets f.type from these rows
+                // and fields(P)[0].type must render `<class 'int'>` (c23 RED:
+                // it answered the raw 'int' string). Resolve each string row
+                // against the caller frame's globals (the same evaluator the
+                // __ap_fn_annotate__ VALUE arm runs); ForwardRef rows eval
+                // their forward text; failures keep the source row verbatim.
+                if let Value::Dict(d) = &d {
+                    let globals = crate::interp::module_frame_pub().globals.clone();
+                    let nd = PyDict::new();
+                    for (k, v) in d.items() {
+                        let resolved = match &v {
+                            Value::Str(sv) => crate::builtins::builtin_eval(
+                                interp,
+                                &[v.clone(), Value::Dict(globals.clone())],
+                            )
+                            .unwrap_or_else(|_| v.clone()),
+                            Value::Obj(o) if o.name == "ForwardRef" => {
+                                let arg = o
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("__forward_arg__")))
+                                    .map(|a| a.clone());
+                                match arg {
+                                    Some(Value::Str(text)) => crate::builtins::builtin_eval(
+                                        interp,
+                                        &[Value::Str(text), Value::Dict(globals.clone())],
+                                    )
+                                    .unwrap_or_else(|_| v.clone()),
+                                    _ => v.clone(),
+                                }
+                            }
+                            _ => v.clone(),
+                        };
+                        let _ = nd.set(k, resolved);
+                    }
+                    return Ok(Value::Dict(nd));
+                }
                 return Ok(d);
             }
             return Ok(Value::Dict(PyDict::new()));

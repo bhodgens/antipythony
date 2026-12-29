@@ -151,6 +151,12 @@ pub fn run_module(
     // user_eq_public uses), so a fresh run_module on a fresh interpreter
     // dispatches against THAT interpreter's classes.
     ap_obj::dict::install_user_eq_hook(|a, b| crate::interp::dict_user_eq_face(a, b));
+    // gh #655 (R4): install the container-keying user-`__hash__` consult
+    // (same OnceLock/thread-local-re-fetch discipline as the eq hook above).
+    // py_hash's UserInstance arm calls it before the identity terminal so
+    // dict/set probes slot by the PRODUCT __hash__ — hash(obj) already
+    // dispatched it, the keying layer bypassed it (c28 frozen-eq dedupe).
+    ap_obj::dict::install_user_hash_hook(|v| crate::interp::user_hash_face_for_obj(v));
     // gh #638: the KeyError repr renderer (CPython KeyError renders repr(key);
     // ap-obj has no repr machinery, so the runtime supplies the face via the
     // static ops::repr — the same face every Rust-level miss already uses).
@@ -6315,7 +6321,23 @@ pub(crate) fn eval_expr(
                 let v = eval_expr(interp, frame, it, reg)?;
                 // Display element: SET-ELEMENT phrasing (V046) — PySet::add
                 // carries the plain text; the display needs the element
-                // phrasing, so pre-check hash here.
+                // phrasing, so pre-check hash here. gh #655: a UserInstance
+                // with a product __hash__ face hashes through the SAME
+                // consult PySet::add's py_hash hook now answers (both key on
+                // one hash), so the pre-check and the store slot agree.
+                match &v {
+                    Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                        if let Some(iv) = crate::builtins_modules::current_interp() {
+                            match crate::interp::user_hash_pub(&iv, &v) {
+                                Some(Ok(_)) => {}
+                                Some(Err(Flow::Raise(e))) => return Err(Flow::Raise(e)),
+                                Some(Err(other)) => return Err(other),
+                                None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if ap_obj::ops::hash(&v).is_err() {
                     return Err(raise(
                         "TypeError",
@@ -14795,10 +14817,24 @@ fn call_value_inner_impl(
                                     };
                                     unwrapped.unwrap_or(subject)
                                 };
-                                return match ap_obj::ops::hash(&subject) {
-                                    Ok(h) => Ok(Value::Int(ap_obj::Int::from_i64(h))),
-                                    Err(e) => Err(Flow::from_py(e)),
+                                // gh #655 (R4): the virtual-hash marker MUST
+                                // NOT route back through ops::hash — py_hash's
+                                // UserInstance arm now consults the user-hash
+                                // hook (which calls user_hash_pub → the marker
+                                // → ops::hash) and the marker answering through
+                                // ops::hash again re-enters the hook: infinite
+                                // recursion (hash(any_plain_instance) wedged).
+                                // The marker's semantics ARE the identity
+                                // hash — compute it directly (never -1).
+                                let h = match &subject {
+                                    Value::Obj(so) => ap_obj::value::addr_of(so) as i64,
+                                    other => ap_obj::value::addr_of_value(other) as i64,
                                 };
+                                return Ok(Value::Int(ap_obj::Int::from_i64(if h == -1 {
+                                    -2
+                                } else {
+                                    h
+                                })));
                             }
                             // T1-d (twisted _deprecateAttribute):
                             // object.__getattribute__(obj, name) — real
@@ -24288,6 +24324,29 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
             ))),
             Err(e) => Some(Err(e)),
         },
+        None => None,
+    }
+}
+
+/// gh #655 (R4): the ap-obj-keying adapter for [`user_hash_pub`] — py_hash's
+/// UserInstance arm hands us the subject Value (an Arc-handle clone, object
+/// identity preserved) and we re-fetch the CURRENT thread interpreter per
+/// call (the same thread-local discipline dict_user_eq_face /
+/// user_eq_public use, so a fresh run_module dispatches against THAT
+/// interpreter's classes). PyException in/out: ap-obj carries no Flow.
+pub fn user_hash_face_for_obj(v: &Value) -> Option<Result<i64, ap_obj::PyException>> {
+    let interp = crate::builtins_modules::current_interp()?;
+    match user_hash_pub(&interp, v) {
+        Some(Ok(h)) => Some(Ok(h)),
+        Some(Err(Flow::Raise(e))) => {
+            let msg = e.py_str().unwrap_or_default();
+            let class: &'static str = Box::leak(e.class.clone().into_boxed_str());
+            Some(Err(ap_obj::PyException::new(class, msg)))
+        }
+        Some(Err(_)) => Some(Err(ap_obj::PyException::new(
+            "SystemError",
+            "control flow out of __hash__",
+        ))),
         None => None,
     }
 }

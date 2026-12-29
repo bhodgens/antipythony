@@ -3772,6 +3772,20 @@ pub fn install_user_eq_hook(f: fn(&Value, &Value) -> Result<bool, PyException>) 
     let _ = DICT_USER_EQ_HOOK.set(f);
 }
 
+/// gh #655 (R4): the runtime-installed user-`__hash__` dispatch hook —
+/// `Some(Ok(h))` = a concrete Py_hash_t-shaped answer (already 2^61-1
+/// folded + -1→-2 remapped by the ap-run consult), `Some(Err(e))` = the
+/// unhashable TypeError face, `None` = no product route (identity hash).
+/// Set once at startup next to [`install_user_eq_hook`].
+pub(crate) static USER_HASH_HOOK: std::sync::OnceLock<
+    fn(&crate::Value) -> Option<Result<i64, PyException>>,
+> = std::sync::OnceLock::new();
+
+/// gh #655 (R4): runtime install point for the user-`__hash__` consult.
+pub fn install_user_hash_hook(f: fn(&crate::Value) -> Option<Result<i64, PyException>>) {
+    let _ = USER_HASH_HOOK.set(f);
+}
+
 /// gh #638: the KeyError PAYLOAD TEXT for `key_error_repr(key)` — CPython
 /// KeyError renders repr(key); ap-obj has the static str faces only, so
 /// the runtime-installed renderer (same OnceLock pattern as the __eq__
@@ -4814,7 +4828,31 @@ impl PySet {
         // belongs to READS (`contains`) and the interpreter scan, never
         // to the insert verdict (the same split as PyDict's
         // probe_safe(identity_nan=false) insert face).
-        if bucket.iter().any(|e| values_eq(e, &v)) {
+        // gh #655 (R4): a UserInstance pair routes through the runtime
+        // user-__eq__ dispatch (the DICT_USER_EQ_HOOK face) — values_eq's
+        // Obj arm is the IDENTITY terminal for user instances, so two
+        // equal-but-distinct frozen-eq dataclass members both appended
+        // (c28: {F(1), F(1)} stayed len 2). `None` (no user slot) keeps
+        // the values_eq verdict verbatim.
+        let dup = if bucket.iter().any(|e| {
+            matches!(
+                (e, &v),
+                (
+                    crate::Value::Obj(x),
+                    crate::Value::Obj(y),
+                ) if x.kind == crate::object::ObjKind::UserInstance
+                    || y.kind == crate::object::ObjKind::UserInstance
+            )
+        }) {
+            match bucket.iter().find_map(|e| user_key_eq(e, &v)) {
+                Some(Ok(hit)) => hit,
+                Some(Err(_)) => false,
+                None => bucket.iter().any(|e| values_eq(e, &v)),
+            }
+        } else {
+            bucket.iter().any(|e| values_eq(e, &v))
+        };
+        if dup {
             return Ok(());
         }
         bucket.push(v);
@@ -4835,7 +4873,14 @@ impl PySet {
                     crate::dict::nan_identity_pair(e, v)
                         .map(|(a, b)| a == b)
                         .unwrap_or(false)
-                        || values_eq(e, v)
+                        // gh #655 (R4): a UserInstance pair answers through
+                        // the user-__eq__ dispatch (the same face `add`'s
+                        // insert verdict uses); values_eq stays the terminal
+                        // for every builtin pair.
+                        || match user_key_eq(e, v) {
+                            Some(Ok(hit)) => hit,
+                            _ => values_eq(e, v),
+                        }
                 })
             })
             .unwrap_or(false))
