@@ -8634,3 +8634,222 @@ pub fn r107_outfill_register(self_ptr: usize, ret: usize) {
         );
     }
 }
+
+/// gh #600 R110 - THE INT-VS-FLOAT CASTING-IMPL CENSUS (gated
+/// APX_CE_R110_CENSUS, read-only, fault-free): at the tpmethod call seam,
+/// dump the receiver's descr -> dtypemeta -> dt_slots casting-impl words
+/// ([slots+0x60] same-dtype cast impl, [slots+0x68] casting-dict, and
+/// [slots+0x148] the VecDot fn cblas_matrixproduct blrs) for the receiver
+/// AND the first array arg, so the int-band-vs-float-band GDTF diff is
+/// named with bytes in-product.
+pub fn r110_castingimpl_census(label: &str, self_ptr: usize) {
+    if std::env::var_os("APX_CE_R110_CENSUS").is_none() {
+        return;
+    }
+    if self_ptr < 0x1000 || self_ptr & 0x7 != 0 {
+        return;
+    }
+    let dump = |name: &str, arr: usize| -> Option<()> {
+        if arr < 0x1000 || arr & 0x7 != 0 {
+            return None;
+        }
+        let descr = unsafe { std::ptr::read_unaligned((arr + 0x38) as *const usize) };
+        if descr < 0x1000 || descr & 0x7 != 0 {
+            return None;
+        }
+        let meta = unsafe { std::ptr::read_unaligned((descr + 0x8) as *const usize) };
+        if meta < 0x1000 || meta & 0x7 != 0 {
+            return None;
+        }
+        let tn = unsafe { std::ptr::read_unaligned((descr + 0x1c) as *const u32) };
+        let mtn = unsafe { std::ptr::read_unaligned((meta + 0x3b0) as *const u32) };
+        let slots = unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
+        if slots < 0x1000 || slots & 0x7 != 0 {
+            eprintln!(
+                "[r110] CENSUS {label} {name} arr={arr:#x} descr={descr:#x} tn={tn} meta={meta:#x} meta_tn={mtn} slots=BAD({slots:#x})"
+            );
+            return None;
+        }
+        let s30 = unsafe { std::ptr::read_unaligned((slots + 0x30) as *const usize) };
+        let s60 = unsafe { std::ptr::read_unaligned((slots + 0x60) as *const usize) };
+        let s68 = unsafe { std::ptr::read_unaligned((slots + 0x68) as *const usize) };
+        let s148 = unsafe { std::ptr::read_unaligned((slots + 0x148) as *const usize) };
+        let i60 = unsafe { std::ptr::read_unaligned(s60 as *const u32) };
+        eprintln!(
+            "[r110] CENSUS {label} {name} arr={arr:#x} descr={descr:#x} tn={tn} meta={meta:#x} meta_tn={mtn} slots={slots:#x} setitem+0x30={s30:#x} +0x60={s60:#x}(rc={i60:#x}) +0x68={s68:#x} +0x148={s148:#x}"
+        );
+        // The +0x68 casting-dict PyDict and the +0x60 same-dtype cast
+        // ArrayMethod CONTENT (the R94 layout +0x00..+0x98): the
+        // int-vs-float GDTF diff lives HERE, not in the slot words.
+        let d68 = unsafe { std::ptr::read_unaligned((s68 + 0x8) as *const usize) }; // dict ma_used? PyDictObject: +0x8 = ma_used in 3.12+ layout? print raw head words
+        let mut m = [0usize; 20];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = unsafe { std::ptr::read_unaligned((s60 + 8 * i) as *const usize) };
+        }
+        eprintln!(
+            "[r110] IMPL60 {label} {name} tn={tn} impl={s60:#x} words={} dict68head={d68:#x}",
+            m.iter()
+                .take(20)
+                .map(|w| format!("{w:#x}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        Some(())
+    };
+    // The ARRAY-struct words the float/BLAS dot lane reads (first-hand
+    // disasm _cblas_matrixproduct): [arr+0x10] data, [arr+0x18] nd,
+    // [arr+0x20] dims, [arr+0x28] strides, [arr+0x38] descr, [arr+0x40]
+    // flags (the lane tests flags&0x3 = alignment bits at 0x1ba908).
+    if self_ptr > 0x1000 && self_ptr & 0x7 == 0 {
+        let a10 = unsafe { std::ptr::read_unaligned((self_ptr + 0x10) as *const usize) };
+        let a18 = unsafe { std::ptr::read_unaligned((self_ptr + 0x18) as *const usize) };
+        let a20 = unsafe { std::ptr::read_unaligned((self_ptr + 0x20) as *const usize) };
+        let a28 = unsafe { std::ptr::read_unaligned((self_ptr + 0x28) as *const usize) };
+        let a40 = unsafe { std::ptr::read_unaligned((self_ptr + 0x40) as *const usize) };
+        let s0 = if a28 > 0x1000 {
+            unsafe { std::ptr::read_unaligned(a28 as *const isize) }
+        } else {
+            -1
+        };
+        let w0 = if a10 > 0x1000 {
+            unsafe { std::ptr::read_unaligned(a10 as *const u64) }
+        } else {
+            0
+        };
+        eprintln!(
+            "[r110] ARRWORD {label} arr={self_ptr:#x} data={a10:#x}(w0={w0:#x}) nd={a18:#x} dims={a20:#x} strides={a28:#x}(s0={s0}) flags={a40:#x}"
+        );
+    }
+    dump("self", self_ptr);
+}
+
+/// gh #600 R110 - THE NDARRAY GETITEM DECODE (gated APX_CE_R110_SUBSCRIPT
+/// at the methods.rs call site, default-OFF). The minted ndarray instance
+/// token carries the REAL mint block address in slice_parts[1] (the R71
+/// park contract). Read numpy's OWN array struct: descr @+0x38 (type_num
+/// i32 @+0x1c, elsize i64 @+0x28), data @+0x10, nd @+0x18, dims @+0x20.
+/// The bytes ARE numpy's buffer (no synthesis); decode per the descr's
+/// type_num (the R106 decode family). Fault-free: every deref
+/// probe-gated (address shape + foreign_block_word_dump readability).
+/// None = decline (the caller keeps its standing error posture).
+pub fn r110_ndarray_getitem(
+    o: &std::sync::Arc<ap_obj::object::PyObject>,
+    idx: i64,
+) -> Option<ap_obj::value::Value> {
+    let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+    let mint = parts.get(1).and_then(|v| match v {
+        Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+        _ => None,
+    });
+    if std::env::var_os("APX_CE_R110_TRACE").is_some() {
+        let mstr = mint
+            .map(|m| format!("{m:#x}"))
+            .unwrap_or_else(|| "<none>".into());
+        eprintln!("[r110] GETITEM-ENTRY parts1={mstr}");
+    }
+    let mint = mint?;
+    drop(parts);
+    if mint < 0x1000 || mint & 0x7 != 0 {
+        return None;
+    }
+    let rdw = |addr: usize| -> Option<usize> {
+        if addr < 0x1000 || addr & 0x7 != 0 {
+            return None;
+        }
+        // Fault-free readability probe (the vm_read-backed dump face):
+        // an EMPTY dump = unreadable window -> decline.
+        if crate::exports_pyfunc::foreign_block_word_dump(addr as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(addr as *const usize) })
+    };
+    let decline = |why: &str| {
+        if std::env::var_os("APX_CE_R110_TRACE").is_some() {
+            eprintln!("[r110] GETITEM-DECLINE {why}");
+        }
+        None::<ap_obj::value::Value>
+    };
+    let Some(data) = rdw(mint + 0x10) else {
+        return decline("data");
+    };
+    let Some(ndw) = rdw(mint + 0x18) else {
+        return decline("nd");
+    };
+    // numpy 2 packs nd (low half) with flags bits (high half) at +0x18:
+    // live ARRWORD reads 0x900000001 for a 1-D array (nd=1 in the low half).
+    let nd = (ndw & 0xffff_ffff) as isize;
+    let Some(dims_ptr) = rdw(mint + 0x20) else {
+        return decline("dims-ptr");
+    };
+    let Some(descr) = rdw(mint + 0x38) else {
+        return decline("descr");
+    };
+    if descr < 0x1000 || descr & 0x7 != 0 {
+        return decline("descr-shape");
+    }
+    // 1-D only this round (the probe arrays); nd != 1 declines.
+    if nd != 1 {
+        return decline("nd!=1");
+    }
+    let nel = if dims_ptr > 0x1000 {
+        match rdw(dims_ptr) {
+            Some(v) => v as i64,
+            None => return decline("dims"),
+        }
+    } else {
+        return decline("dims-ptr-shape");
+    };
+    if nel <= 0 {
+        return decline("nel");
+    }
+    // CPython negative-index normalize (NumPy: -1 = last).
+    let idx = if idx < 0 { idx + nel } else { idx };
+    if idx < 0 || idx >= nel {
+        return None;
+    }
+    let tn = unsafe { std::ptr::read_unaligned((descr + 0x1c) as *const u32) } as usize;
+    let elsize_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const u64) };
+    if elsize_q == 0 || elsize_q > 64 {
+        return None;
+    }
+    let elsize = elsize_q as usize;
+    let off = data + idx as usize * elsize;
+    if off < 0x1000 || crate::exports_pyfunc::foreign_block_word_dump(off as CeHandle, 1).is_empty()
+    {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    let n = elsize.min(16);
+    for (i, b) in buf.iter_mut().enumerate().take(n) {
+        *b = unsafe { std::ptr::read_unaligned((off + i) as *const u8) };
+    }
+    let v = match (tn, elsize) {
+        (0, 1) => ap_obj::value::Value::Bool(buf[0] != 0),
+        (1..=8, 1) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(buf[0] as i8 as i64)),
+        (1..=8, 2) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i16::from_le_bytes([
+            buf[0], buf[1],
+        ]) as i64)),
+        (1..=8, 4) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i32::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3],
+        ]) as i64)),
+        (1..=8, 8) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]))),
+        (10 | 11, 2) => {
+            let h = u16::from_le_bytes([buf[0], buf[1]]);
+            ap_obj::value::Value::Float(half_bits_to_f32(h) as f64)
+        }
+        (11, 4) => {
+            let f = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            ap_obj::value::Value::Float(f as f64)
+        }
+        (12 | 13, 8) => ap_obj::value::Value::Float(f64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ])),
+        _ => return None,
+    };
+    if std::env::var_os("APX_CE_R110_TRACE").is_some() {
+        eprintln!("[r110] GETITEM mint={mint:#x} idx={idx} tn={tn} elsize={elsize} -> ok");
+    }
+    Some(v)
+}

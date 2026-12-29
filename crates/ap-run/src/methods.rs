@@ -1297,6 +1297,28 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             }
             Ok(Value::Obj(ga))
         }
+        // gh #600 R110 - THE NDARRAY SUBSCRIPT SURFACE (gated
+        // APX_CE_R110_SUBSCRIPT, default-OFF): the minted ndarray instance
+        // token (UserClass, defining block parked in slice_parts[0], the
+        // REAL mint address in slice_parts[1] - the R71 park contract)
+        // answers integer indexing by reading NUMPY'S OWN data buffer per
+        // the array's descr (type_num/elsize decode, the R106 pattern). No
+        // synthesis: the bytes ARE numpy's buffer at [mint+0x10] + idx*elsize.
+        // Slices / non-int keys fall through to the existing arms (decline
+        // with the standing not-subscriptable error until that band lands).
+        (Value::Obj(o), Key::Index(i))
+            if o.name == "numpy.ndarray"
+                && o.kind == ap_obj::ObjKind::UserClass
+                && std::env::var_os("APX_CE_R110_SUBSCRIPT").is_some() =>
+        {
+            match ap_ce::state::r110_ndarray_getitem(o, *i) {
+                Some(v) => Ok(v),
+                None => Err(raise(
+                    "TypeError",
+                    "'numpy.ndarray' object is not subscriptable".to_string(),
+                )),
+            }
+        }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::Type => {
             // gh #456 (PEP 585): the builtin `type.__getitem__` mint —
             // shared helper (the UserClass arm routes the builtin `type`

@@ -2874,6 +2874,35 @@ pub(crate) fn call_foreign_tpmethod(
     // numeric type_num (<= 0x14), store the descr's type_num into
     // [meta+0x3b0] (probe-before-STORE; never clobbers an in-range word;
     // no synthesis — the value IS numpy's own descr field).
+    // gh #600 R110 - the casting-impl census (gated APX_CE_R110_CENSUS,
+    // read-only): receiver + first arg descr -> meta -> dt_slots words.
+    if std::env::var_os("APX_CE_R110_CENSUS").is_some() && !self_ptr.is_null() {
+        static C110: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if C110.load(std::sync::atomic::Ordering::Relaxed) < 12 {
+            C110.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ap_ce::state::r110_castingimpl_census("recv", self_ptr as usize);
+            if let Some(v0) = args.first() {
+                // The arg may be another ndarray instance: walk its parked mint
+                // (the R71 park carries the REAL block address in slice_parts[1]).
+                let arg_arr = match v0 {
+                    Value::Obj(o) if o.name == "numpy.ndarray" => o
+                        .slice_parts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(1)
+                        .and_then(|v| match v {
+                            Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                            _ => None,
+                        })
+                        .filter(|m| *m > 0x1000),
+                    _ => None,
+                };
+                if let Some(m) = arg_arr {
+                    ap_ce::state::r110_castingimpl_census("arg0", m);
+                }
+            }
+        }
+    }
     if std::env::var_os("APX_CE_R100_TNUMFIX").is_some() && !self_ptr.is_null() {
         static FSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if FSEEN.load(std::sync::atomic::Ordering::Relaxed) < 32 {

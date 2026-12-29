@@ -10658,6 +10658,12 @@ fn call_value_inner_impl(
                                 &call_args,
                             );
                         }
+                        // gh #600 R110 - per-method census label (the
+                        // ARRWORD rows need the METHOD name to disambiguate
+                        // fill vs dot crossings).
+                        if std::env::var_os("APX_CE_R110_CENSUS").is_some() {
+                            ap_ce::state::r110_castingimpl_census(&mname, self_ptr as usize);
+                        }
                         let ret =
                             crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, &call_args);
                         if std::env::var_os("APX_CE_R71_TRACE").is_some() {
