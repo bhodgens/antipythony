@@ -1013,6 +1013,7 @@ pub fn is_pystr_block(h: CeHandle) -> bool {
 /// population exactly (state.rs).
 pub fn is_non_ce_layout_block(h: CeHandle) -> bool {
     is_pystr_block(h)
+        || is_pyfloat_block(h)
         || is_pymodule_block(h)
         || is_pyfunc_block(h)
         || is_funcrec_block(h)
@@ -1665,6 +1666,98 @@ pub fn pylong_block_provenance(addr: usize) -> String {
 /// The CeHandle of the payload CeObject behind a pylong layout block.
 pub fn pylong_block_payload(h: CeHandle) -> Option<CeHandle> {
     pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .map(|ce| *ce as CeHandle)
+}
+
+/// gh #600 R111 - THE PYFLOAT LAYOUT BLOCK (the pack-band fix half-1).
+/// Census-priced (this round): PyNumber_Float's plain Float mint carries its
+/// payload in the PayloadSlot RwLock at +0x10, so numpy's own
+/// _DOUBLE_setitem slow path (disasm 0x6618: `ldr d8,[x0,#0x10]` — the
+/// PyFloatObject ob_fval offset) read the LOCK STATE word as the float
+/// value and stored 0.0 into FillWithScalar's scratch scalar — the
+/// R110/R111 float-band zero fill. Mirror the pylong-block mint: a
+/// CPython-layout PyFloatObject block (ob_refcnt immortal, ob_type the
+/// float type cell, ob_fval@0x10 = the f64 bits) with the payload CeObject
+/// co-allocated at +0x18; ONLY the CeObject address is a runtime handle.
+/// Gated APX_CE_R111_FLOATBLOCK (default-OFF).
+pub fn mint_pyfloat_layout_block(v: f64) -> CeHandle {
+    if std::env::var_os("APX_CE_R111_FLOATBLOCK").is_none() {
+        return std::ptr::null_mut();
+    }
+    let total = 0x18 + std::mem::size_of::<crate::state::CeObject>() + 64;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout valid (fallback pinned); alloc_zeroed => tail zero.
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut std::sync::atomic::AtomicU64;
+    // SAFETY: raw is the fresh zeroed allocation; the writes land inside
+    // the 0x18 window or the co-allocated CeObject.
+    unsafe {
+        // ob_refcnt@0x0: immortal-shared.
+        std::ptr::write_unaligned(
+            words.add(0),
+            std::sync::atomic::AtomicU64::new(crate::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT),
+        );
+        // ob_type@0x8: the float layout cell.
+        std::ptr::write_unaligned(
+            words.add(1),
+            std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                crate::state::CeKind::Float,
+            )),
+        );
+        // ob_fval@0x10: the f64 payload (PyFloatObject shape).
+        std::ptr::write_unaligned(words.add(2), std::sync::atomic::AtomicU64::new(v.to_bits()));
+        // The CeObject payload after the 0x18 window (the to_value route).
+        let ce = raw.add(0x18) as *mut crate::state::CeObject;
+        std::ptr::write(
+            ce,
+            crate::state::CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    crate::state::CeKind::Float,
+                )),
+                payload: crate::state::PayloadSlot::new(Some(crate::state::CePayload::Float(v))),
+            },
+        );
+        crate::state::note_minted(ce as usize);
+        pyfloat_block_register(raw as usize, ce as usize);
+    }
+    raw as CeHandle
+}
+
+/// The pyfloat layout-block registry (block start -> payload CeObject).
+pub fn pyfloat_block_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+{
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True iff `h` is a pyfloat layout-block start.
+pub fn is_pyfloat_block(h: CeHandle) -> bool {
+    pyfloat_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// Register a minted pyfloat layout block (block start -> payload CeObject).
+pub fn pyfloat_block_register(block: usize, ce: usize) {
+    pyfloat_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(block, ce);
+}
+
+/// The CeHandle of the payload CeObject behind a pyfloat layout block.
+pub fn pyfloat_block_payload(h: CeHandle) -> Option<CeHandle> {
+    pyfloat_block_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&(h as usize))

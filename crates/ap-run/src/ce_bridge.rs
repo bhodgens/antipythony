@@ -2903,6 +2903,25 @@ pub(crate) fn call_foreign_tpmethod(
             }
         }
     }
+    // gh #600 R111 - the Pack-walk census (gated APX_CE_R111_PACKCENSUS,
+    // read-only, capped 12) at the same seam: the receiver's descr ->
+    // meta -> dt_slots words so PyArray_Pack's two walks (word0 discover
+    // + 0x30 setitem) are named per event, f64/f32 vs int band.
+    if std::env::var_os("APX_CE_R111_PACKCENSUS").is_some() && !self_ptr.is_null() {
+        static C111: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if C111.load(std::sync::atomic::Ordering::Relaxed) < 12 {
+            C111.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ap_ce::state::r111_pack_walk_census("recv", self_ptr as usize);
+        }
+    }
+    // gh #600 R111 - THE PACK-BAND MIRROR (gated APX_CE_R111_PACKMIRROR,
+    // default-OFF): when the float-band receiver's descr meta dt_slots
+    // +0x30 setitem is dead, wire the walk-shell word in (probe-before-
+    // STORE; never clobbers a live word) so PyArray_Pack's setitem walk
+    // answers and FillWithScalar's scratch scalar carries the VALUE.
+    if std::env::var_os("APX_CE_R111_PACKMIRROR").is_some() && !self_ptr.is_null() {
+        ap_ce::state::r111_pack_band_wire(self_ptr as usize);
+    }
     if std::env::var_os("APX_CE_R100_TNUMFIX").is_some() && !self_ptr.is_null() {
         static FSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if FSEEN.load(std::sync::atomic::Ordering::Relaxed) < 32 {

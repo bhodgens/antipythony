@@ -2079,6 +2079,63 @@ pub unsafe extern "C" fn PyNumber_Invert(a: PyObjPtr) -> PyObjPtr {
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
+    // gh #600 R111 - the PyNumber_Float census (gated APX_CE_R111_PACKCENSUS,
+    // read-only, capped 8): the Pack-band census prices the float-fill zeroing
+    // at this export declining on the fill-value mint (numpy's own
+    // _DOUBLE_setitem slow path). Name the operand + the answer live.
+    let r111_trace = std::env::var_os("APX_CE_R111_PACKCENSUS").is_some();
+    if r111_trace {
+        static PF111: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if PF111.load(std::sync::atomic::Ordering::Relaxed) < 24 {
+            PF111.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let vn = match value_of(a) {
+                Some(x) => x.type_name().to_string(),
+                None => "<none>".to_string(),
+            };
+            let aw = if (a as usize) > 0x1000 {
+                let w0 = std::ptr::read_unaligned(a as *const usize);
+                let ot = std::ptr::read_unaligned((a as usize + 0x8) as *const usize);
+                format!("h={:#x} w0={w0:#x} ob_type={ot:#x}", a as usize)
+            } else {
+                format!("h={}", a as usize)
+            };
+            eprintln!("[r111] PF-ENTRY {aw} value_of={vn}");
+        }
+    }
+    let res = pyfloat_impl(a);
+    if r111_trace {
+        static PF2: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if PF2.load(std::sync::atomic::Ordering::Relaxed) < 32 {
+            PF2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[r111] PF-EXIT arg_null={} res_null={}",
+                (a as usize) == 0,
+                (res as usize) == 0
+            );
+        }
+    }
+    // gh #600 R111 - THE FLOAT-LAYOUT RESULT FACE (gated
+    // APX_CE_R111_FLOATBLOCK, default-OFF): the plain Float mint's +0x10 is
+    // the PayloadSlot lock word; numpy's own _DOUBLE_setitem slow path reads
+    // the RESULT's +0x10 as the PyFloatObject ob_fval (disasm 0x6618) and
+    // stored the lock word (0 bits = 0.0) into FillWithScalar's scratch —
+    // the float-band zero fill. When the conversion succeeded, re-mint the
+    // answer as a CPython-layout PyFloatObject block (ob_fval@0x10 = the
+    // bits, the payload CeObject co-allocated at +0x18; to_value restores
+    // the Float through the pyfloat-block registry).
+    if std::env::var_os("APX_CE_R111_FLOATBLOCK").is_some() && !res.is_null() {
+        if let Some(Value::Float(x)) = number_value_of(a) {
+            let blk = crate::exports_pyfunc::mint_pyfloat_layout_block(x);
+            if !blk.is_null() {
+                return blk as PyObjPtr;
+            }
+        }
+    }
+    return res;
+}
+
+/// The PyNumber_Float body (the R111 census split the wrapper off).
+unsafe extern "C" fn pyfloat_impl(a: PyObjPtr) -> PyObjPtr {
     // t5-scalar: the foreign-token wrapper face (unwrap_scalar_wrapper) —
     // np.float64(x) instances park the scalar under __value__.
     match number_value_of(a) {
@@ -2118,6 +2175,26 @@ pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Long(o: PyObjPtr) -> PyObjPtr {
+    // gh #600 R111 - the PyNumber_Long census (gated APX_CE_R111_PACKCENSUS,
+    // read-only, capped 8): the LONG_setitem counterpart of the PF census.
+    if std::env::var_os("APX_CE_R111_PACKCENSUS").is_some() {
+        static PL111: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if PL111.load(std::sync::atomic::Ordering::Relaxed) < 24 {
+            PL111.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let vn = match value_of(o) {
+                Some(x) => x.type_name().to_string(),
+                None => "<none>".to_string(),
+            };
+            let ow = if (o as usize) > 0x1000 {
+                let ot = std::ptr::read_unaligned((o as usize + 0x8) as *const usize);
+                let p10 = std::ptr::read_unaligned((o as usize + 0x10) as *const usize);
+                format!("h={:#x} ob_type={ot:#x} +10={p10:#x}", o as usize)
+            } else {
+                format!("h={}", o as usize)
+            };
+            eprintln!("[r111] PL-ENTRY {ow} value_of={vn}");
+        }
+    }
     // t5-scalar: the foreign-token wrapper face (unwrap_scalar_wrapper) —
     // np.int64(5) instances park the scalar under __value__; the UBYTE_setitem
     // int() conversion of the identity reached the wrapper as an Opaque

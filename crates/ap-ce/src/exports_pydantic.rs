@@ -918,6 +918,39 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
     if a == b {
         return 1;
     }
+    // gh #600 R111 - THE CELL-NOT-ARRTYPE FACE (gated APX_CE_R111_CELLNOTGENERIC,
+    // default-OFF). Census-priced (this round, the Pack-band walk): numpy's
+    // discover_dtype_from_pyobject classifies the fill/scalar VALUE by
+    // PyType_IsSubtype([value+0x8], PyGenericArrType) — for OUR builtin
+    // layout-cell mints (float/int) the generic base-chain walk answered
+    // TRUE (the cells' tp_base face points at the PyType_Type cell, and the
+    // unknown-b walk fell through the arms to a wrong-1), routing the
+    // value into DescrFromScalar => NULL => PyArray_Pack declines =>
+    // FillWithScalar's bzero scratch is transferred as ZEROS over the float
+    // receiver (the R110 float-band wall, R111-named). CPython-faithful
+    // answer: our builtin cells (float/int/bool/str/bytes/tuple/list/dict)
+    // are NOT numpy scalar subclasses — answer 0 by IDENTITY (a is one of
+    // our layout cells, b is an in-image numpy ArrType-family static),
+    // probe-free (pure address compares).
+    if std::env::var_os("APX_CE_R111_CELLNOTGENERIC").is_some() {
+        if crate::exports_alias::is_cell_word(a as u64) {
+            let base = crate::state::numpy_image_base();
+            let bu = b as usize;
+            // The numpy ArrType static window (PyGenericArrType 0x2f8e80 ...
+            // the scalar/family statics through ~0x2fc000 on the 2.4.3
+            // image; the 2.4.6 family shifts +8 — the window covers both).
+            if base > 0x10000 && (0x2f8e80..0x2fc000).contains(&(bu - base)) {
+                if std::env::var_os("APX_CE_R111_TRACE").is_some() {
+                    let na = crate::exports_alias::name_for_cell(a as usize);
+                    eprintln!(
+                        "[r111] CELLNOTGENERIC HIT a-cell={na:?} b-file={:#x} -> 0",
+                        bu - base
+                    );
+                }
+                return 0;
+            }
+        }
+    }
     // gh #600 R65 — THE METACLASS-IS-TYPE SUBTYPE FACE (the leak-NAMED fix).
     // The R65 traced probe NAMED the failing runs' last query before the
     // SEGV: a = numpy's LIVE wrapped scalar META (tp_name

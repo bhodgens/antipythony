@@ -10658,6 +10658,50 @@ fn call_value_inner_impl(
                                 &call_args,
                             );
                         }
+                        // gh #600 R111 - THE PACK-VALUE CENSUS (gated
+                        // APX_CE_R111_PACKCENSUS, read-only, capped 8): dump
+                        // the from_value'd fill ARGUMENT block (word0, ob_type,
+                        // +0x10/+0x18) - the words _discover_dtype_from_pyobject
+                        // classifies ([value+0x8] vs PyFloat_Type/PyLong_Type,
+                        // the __common cache key, the +0xa8 flag bits). The
+                        // int-vs-float Pack diff lives in WHAT THE VALUE'S
+                        // ob_type WORD CARRIES at the C boundary.
+                        if mname == "fill" && std::env::var_os("APX_CE_R111_PACKCENSUS").is_some() {
+                            static V111: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            if V111.load(std::sync::atomic::Ordering::Relaxed) < 8 {
+                                V111.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if let Some(v0) = call_args.first() {
+                                    let vh = ap_ce::state::from_value(v0) as usize;
+                                    if vh > 0x1000 && vh & 0x7 == 0 {
+                                        let w0 =
+                                            unsafe { std::ptr::read_unaligned(vh as *const usize) };
+                                        let ot = unsafe {
+                                            std::ptr::read_unaligned((vh + 0x8) as *const usize)
+                                        };
+                                        let p10 = unsafe {
+                                            std::ptr::read_unaligned((vh + 0x10) as *const usize)
+                                        };
+                                        let p18 = unsafe {
+                                            std::ptr::read_unaligned((vh + 0x18) as *const usize)
+                                        };
+                                        // The +0xa8 flag bits discover tests:
+                                        let fl_a8 = if ot > 0x1000 {
+                                            unsafe {
+                                                std::ptr::read_unaligned(
+                                                    (ot + 0xa8) as *const usize,
+                                                )
+                                            }
+                                        } else {
+                                            0
+                                        };
+                                        eprintln!(
+                                            "[r111] VALUE v={v0:?} h={vh:#x} w0={w0:#x} ob_type={ot:#x} +10={p10:#x} +18={p18:#x} tp+a8={fl_a8:#x}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         // gh #600 R110 - per-method census label (the
                         // ARRWORD rows need the METHOD name to disambiguate
                         // fill vs dot crossings).

@@ -80,6 +80,15 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         }
         return Some(Value::Int(ap_obj::int::Int::from_i64(0)));
     }
+    // gh #600 R111 - the pyfloat layout BLOCK face (the pack-band fix's
+    // to_value route): the block start's +0x10 is the ob_fval word, never a
+    // PayloadSlot. Restore the Float from the mapped payload CeObject.
+    if crate::exports_pyfunc::is_pyfloat_block(h) {
+        if let Some(ce) = crate::exports_pyfunc::pyfloat_block_payload(h) {
+            return to_value(ce);
+        }
+        return Some(Value::Float(0.0));
+    }
     // t5-scalar R10: the DICT BLOCK face (the PyDict_New mint — numpy's
     // `_global_pytype_to_type_dict` `__common` cache). The block START is
     // a PyDictObject head (ma_used/ma_keys words), never a PayloadSlot;

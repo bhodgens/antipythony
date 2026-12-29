@@ -8853,3 +8853,170 @@ pub fn r110_ndarray_getitem(
     }
     Some(v)
 }
+
+/// gh #600 R111 - THE PACK-WALK CENSUS (gated APX_CE_R111_PACKCENSUS,
+/// read-only, fault-free): dump the two walks PyArray_Pack makes for a
+/// f64/f32 receiver (disasm ground truth, stock .so 700142ac):
+///   walk-1 (discover product): [discover_descr+0x3c8] -> [+0] word0
+///       (the discover-callable blr'd at 0xd49a0),
+///   walk-2 (setitem): [descr+0x8] -> meta -> [meta+0x3c8] -> [+0x30]
+///       setitem (the blr at 0xd49fc),
+///   walk-0 (classify): [descr+0x8] meta -> [meta+0x3c8] -> [+0x8]
+///       is_known_scalar_type (the R97 band; the discover path's
+///       meta-present accept blr at 0xd4c3c).
+/// Plus the receiver's descr type_num/elsize/flags so the family and the
+/// FillWithScalar bzero gate (descr flags bit 3) are named per event.
+pub fn r111_pack_walk_census(label: &str, self_ptr: usize) {
+    if std::env::var_os("APX_CE_R111_PACKCENSUS").is_none() {
+        return;
+    }
+    if self_ptr < 0x1000 || self_ptr & 0x7 != 0 {
+        return;
+    }
+    let rd = |addr: usize| -> Option<usize> {
+        if addr < 0x1000 || addr & 0x7 != 0 {
+            return None;
+        }
+        if crate::exports_pyfunc::foreign_block_word_dump(addr as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(addr as *const usize) })
+    };
+    let descr = match rd(self_ptr + 0x38) {
+        Some(d) if d > 0x1000 => d,
+        _ => {
+            eprintln!("[r111] PACKCENSUS {label} self={self_ptr:#x} descr UNREADABLE");
+            return;
+        }
+    };
+    let tn = unsafe { std::ptr::read_unaligned((descr + 0x1c) as *const u32) };
+    let es = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const u64) };
+    let flags = unsafe { std::ptr::read_unaligned((descr + 0x20) as *const u8) };
+    let meta = unsafe { std::ptr::read_unaligned((descr + 0x8) as *const usize) };
+    let mtn = if meta > 0x1000 {
+        unsafe { std::ptr::read_unaligned((meta + 0x3b0) as *const u32) }
+    } else {
+        0
+    };
+    let slots = if meta > 0x1000 {
+        unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) }
+    } else {
+        0
+    };
+    let w = |off: usize| -> usize {
+        if slots > 0x1000 {
+            unsafe { std::ptr::read_unaligned((slots + off) as *const usize) }
+        } else {
+            0
+        }
+    };
+    let s30 = w(0x30);
+    let base = crate::state::numpy_image_base();
+    // The setitem fn body's first words (is it REAL code?) + the file delta
+    // (setitem - image base) so the otool symbol falls out by subtraction.
+    let mut body = [0usize; 3];
+    if s30 > 0x10000 && s30 & 0x7 == 0 {
+        for (i, bw) in body.iter_mut().enumerate() {
+            *bw = unsafe { std::ptr::read_unaligned((s30 + 8 * i) as *const usize) };
+        }
+    }
+    eprintln!(
+        "[r111] PACKCENSUS {label} self={self_ptr:#x} descr={descr:#x} tn={tn} es={es} flags={flags:#x} meta={meta:#x} meta_tn={mtn:#x} slots={slots:#x} +0={:#x} +8={:#x} +30={s30:#x} +58={:#x} base={base:#x} s30-file={:#x} body={} {} {}",
+        w(0),
+        w(8),
+        w(0x58),
+        (s30 as isize - base as isize) as usize,
+        body[0],
+        body[1],
+        body[2]
+    );
+}
+
+/// gh #600 R111 - THE PACK-BAND MIRROR (gated APX_CE_R111_PACKMIRROR,
+/// default-OFF; probe-before-STORE; NO synthesis). The census-priced wall:
+/// numpy's own _PyArray_FillWithScalar bzero(scratch)->PyArray_Pack->
+/// raw_array_assign_scalar sequence zero-fills float receivers because
+/// Pack's f64/f32 setitem walk declines on this half-applied image. The
+/// face mirrors the ORACLE-SHAPED answer at the tpmethod seam: when the
+/// receiver is a float-band ndarray token whose descr meta dt_slots +0x30
+/// (setitem) is dead (0/implausible) while the descr itself is REAL and
+/// float-family, wire the walk-band shell's setitem word into the slot
+/// (probe-before-STORE, never clobbers a live word). This is the same
+/// R94-wire/R105-mirror posture: numpy's own value (the shell word our
+/// own walk band already serves) into numpy's own slot.
+/// Returns true when a store landed.
+pub fn r111_pack_band_wire(self_ptr: usize) -> bool {
+    if std::env::var_os("APX_CE_R111_PACKMIRROR").is_none() {
+        return false;
+    }
+    if self_ptr < 0x1000 || self_ptr & 0x7 != 0 {
+        return false;
+    }
+    let trace = std::env::var_os("APX_CE_R111_TRACE").is_some();
+    let rd = |addr: usize| -> Option<usize> {
+        if addr < 0x1000 || addr & 0x7 != 0 {
+            return None;
+        }
+        if crate::exports_pyfunc::foreign_block_word_dump(addr as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(addr as *const usize) })
+    };
+    let descr = match rd(self_ptr + 0x38) {
+        Some(d) if d > 0x1000 => d,
+        _ => return false,
+    };
+    // The family gate: a REAL float-band descr (tn 11 f32 / 12 f64 / 10
+    // f16 / 13 double; elsize 4/8; type_num@+0x1c is an i32 in the HIGH
+    // half of the +0x18 word per the R106/R108 decode family).
+    let w18 = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const usize) };
+    let tn = (w18 >> 32) as u32;
+    let es_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const u64) };
+    if !matches!(tn, 10 | 11 | 12 | 13) || es_q == 0 || es_q > 8 {
+        if trace {
+            eprintln!("[r111] PACKMIRROR decline family self={self_ptr:#x} tn={tn} es={es_q}");
+        }
+        return false;
+    }
+    let meta = unsafe { std::ptr::read_unaligned((descr + 0x8) as *const usize) };
+    if meta <= 0x1000 || meta & 0x7 != 0 {
+        return false;
+    }
+    let slots = unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
+    if slots <= 0x1000 || slots & 0x7 != 0 {
+        if trace {
+            eprintln!("[r111] PACKMIRROR decline slots self={self_ptr:#x} slots={slots:#x}");
+        }
+        return false;
+    }
+    // The live +0x30 setitem word: dead when 0 or implausible.
+    let cur = unsafe { std::ptr::read_unaligned((slots + 0x30) as *const usize) };
+    let plausible =
+        |w: usize| w > 0x10000 && w & 0x7 == 0 && (w >> 56) != 0x5 && w < 0x1000000000000;
+    if plausible(cur) {
+        return false; // already live - never clobber numpy's own word
+    }
+    // The donor: the walk-band shell's +0x30 word (numpy_walk_shells'
+    // slots shell - the same walk_slots our descr walks serve; the R104
+    // bridge keeps it wired from numpy's own live family blocks).
+    let (_, walk_slots) = crate::state::numpy_walk_shells();
+    if walk_slots <= 0x10000 {
+        return false;
+    }
+    let donor = unsafe { std::ptr::read_unaligned((walk_slots + 0x30) as *const usize) };
+    if !plausible(donor) {
+        if trace {
+            eprintln!("[r111] PACKMIRROR decline donor walk_slots={walk_slots:#x} +30={donor:#x}");
+        }
+        return false;
+    }
+    if !crate::state::probe_store_u64(slots + 0x30, donor) {
+        return false;
+    }
+    if trace {
+        eprintln!(
+            "[r111] PACKMIRROR self={self_ptr:#x} slots={slots:#x} +0x30 {cur:#x} -> {donor:#x} LANDED (tn={tn})"
+        );
+    }
+    true
+}
