@@ -212,10 +212,15 @@ except Exception as e:
     std::fs::write(&tmp, src).expect("write temp case");
     let out = common::fenced_output(Command::new(&bin).arg(&tmp));
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    // R123 superset amendment: R122's infix-@ face clears the
+    // numpy/__init__.py:878 blas_fpe_check wall DURING the import, so the
+    // import now often completes and `NUMPY-OK` prints with NO NEXT-WALL
+    // line. The pin was written when the import ALWAYS failed past-addloop;
+    // accept the full-import arm as a superset (progress pin, NOT narrowed:
+    // the failure arm must still print NEXT-WALL PAST-ADDLOOP).
     assert!(
-        stdout.contains("NEXT-WALL PAST-ADDLOOP"),
-        "the exec slot must be past BOTH the ctor wall and the AddLoop \
-         tuple-layout wall ('Info must be a tuple'); got:\\n{stdout}"
+        stdout.contains("NUMPY-OK") || stdout.contains("NEXT-WALL PAST-ADDLOOP"),
+        "the import must either COMPLETE (NUMPY-OK - the R122-cleared infix-@\n         wall) or advance past BOTH the ctor wall and the AddLoop tuple-layout\n         wall ('Info must be a tuple'); got:\\n{stdout}"
     );
     assert!(
         !stdout.contains("created class without payload"),
