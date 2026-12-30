@@ -2865,6 +2865,21 @@ fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
     match t {
         Value::Tuple(parts) => {
             for p in &parts.0 {
+                // gh #663 t26: route each tuple part through the interp
+                // class_isinstance — the single-form marker arms
+                // (TypeVar/ParamSpec instance-owns-class, gh #663 t26)
+                // live THERE; recursing into this builtins copy skipped
+                // them (typing._is_param_expr's tuple gate answered False
+                // → the Callable ParamSpec repr never flattened).
+                if let Some(interp) = crate::builtins_modules::current_interp() {
+                    if let Ok(r) = crate::interp::class_isinstance(&interp, &[v.clone(), p.clone()])
+                    {
+                        if r.is_truthy() {
+                            return Ok(Value::Bool(true));
+                        }
+                        continue;
+                    }
+                }
                 if check_isinstance(v, p)?.is_truthy() {
                     return Ok(Value::Bool(true));
                 }
@@ -4215,11 +4230,62 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
             };
+            // gh #663 t26: type(P) for a ParamSpec/TypeVar/TypeVarTuple
+            // instance answers the interned CLASS value (identity face) with
+            // __module__ == 'typing' — _collections_abc._is_param_expr keys
+            // `type(obj).__module__ == 'typing'` on this read
+            // (collections.abc.Callable[P, int] acceptance). The INSTANCE
+            // __module__ (the calling-frame stamp) is a separate face.
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && matches!(
+                        o.name.as_str(),
+                        "_typing.TypeVar instance"
+                            | "_typing.ParamSpec instance"
+                            | "_typing.TypeVarTuple instance"
+                    )
+                {
+                    let bare = match o.name.as_str() {
+                        "_typing.TypeVar instance" => "TypeVar",
+                        "_typing.ParamSpec instance" => "ParamSpec",
+                        _ => "TypeVarTuple",
+                    };
+                    let tv = interned_type(interp, bare);
+                    if let Value::Obj(to) = &tv {
+                        let _ = to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                            Value::Str(PyString::new("__module__")),
+                            Value::Str(PyString::new("typing")),
+                        );
+                    }
+                    return Ok(tv);
+                }
+            }
             // gh #371: struct_time instances resolve through the LIVE time
             // module slot's payload — the identity source class_of_value
             // answers through — never the bare name-intern above.
             if name == "object" {
                 if let Value::Obj(o) = v {
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && (o.name == "_typing.TypeVar instance"
+                            || o.name == "_typing.ParamSpec instance"
+                            || o.name == "_typing.TypeVarTuple instance")
+                    {
+                        // gh #663 t26: TypeVar-like instances class() to the
+                        // interned typing.TypeVar/ParamSpec/TypeVarTuple face.
+                        let bare = match o.name.as_str() {
+                            "_typing.TypeVar instance" => "TypeVar",
+                            "_typing.ParamSpec instance" => "ParamSpec",
+                            _ => "TypeVarTuple",
+                        };
+                        let tv = interned_type(interp, bare);
+                        if let Value::Obj(to) = &tv {
+                            let _ = to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__module__")),
+                                Value::Str(PyString::new("typing")),
+                            );
+                        }
+                        return Ok(tv);
+                    }
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
                         if let Some(slot) = crate::importer::sys_modules_get("time") {
                             if let Value::Obj(mo) = &slot {
@@ -7172,6 +7238,17 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
         .unwrap_or_else(|p| p.into_inner())
         .get(name)
     {
+        // gh #663 t26: a cached TypeVar-like CLASS keeps its __module__
+        // stamp fresh ('typing') — the class mint routes may stamp before
+        // the first cache insert (order-dependent; stamp every hit too).
+        if matches!(name, "TypeVar" | "ParamSpec" | "TypeVarTuple") {
+            if let Value::Obj(to) = &t {
+                let _ = to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                    Value::Str(PyString::new("__module__")),
+                    Value::Str(PyString::new("typing")),
+                );
+            }
+        }
         // gh #371: the interned "time.struct_time" Type is minted with a
         // UserClass-payload CLASS VALUE at creation; on a cache hit return
         // that SAME class value (identity across probes), not the Type
@@ -7657,6 +7734,21 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
                 *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(format!("<class '{qualifier}'>"));
             }
+            // gh #663 t26: the CLASS __module__ face answers 'typing' —
+            // _collections_abc._is_param_expr keys
+            // `type(obj).__module__ == 'typing'` on this read
+            // (collections.abc.Callable[P, int] acceptance). The
+            // INSTANCE __module__ (calling-frame stamp) is separate.
+            let _ = to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new(
+                    qualifier
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(qualifier)
+                        .to_string(),
+                )),
+            );
         }
     }
     interp
@@ -7731,7 +7823,7 @@ pub(crate) const ABC_META_FLAVORED_REPR: &[(&str, &str)] = &[
 /// gh #663 t06: REPR-ONLY module-qualified faces (NO metaclass flavor —
 /// type(typing.TypeVar('T')).__name__ stays "TypeVar"; only the
 /// `<class 'typing.X'>` repr face is module-qualified).
-const MODULE_QUALIFIED_REPR_ONLY: &[(&str, &str)] = &[
+pub(crate) const MODULE_QUALIFIED_REPR_ONLY: &[(&str, &str)] = &[
     ("TypeVar", "typing.TypeVar"),
     ("ParamSpec", "typing.ParamSpec"),
     ("TypeVarTuple", "typing.TypeVarTuple"),

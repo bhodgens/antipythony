@@ -256,11 +256,36 @@ pub fn park_generic_alias_repr(g: &ap_obj::PyObject, origin: &Value, key: &Value
             let mut elems: &[Value] = &tp.0;
             let unwrapped;
             if elems.len() == 2 {
+                // CPython _CallableGenericAlias.__repr__ (_collections_abc.py:481):
+                // flat render when args[0] is a param expr — ..., a bare
+                // TypeVar/ParamSpec marker, or a 1-elem list of one. Detect
+                // the marker BOTH by the __ap_typevar__ slice_parts flag and
+                // by the engine's parked `~Name` TypeVar repr face (the
+                // vendored _CallableType.__getitem__ re-wraps bare param
+                // exprs into a list before the key is parked, and the
+                // re-wrapped element can be a re-mint without the flag).
+                let is_param_marker = |e: &Value| -> bool {
+                    if crate::methods::is_typevar_marker(e) {
+                        return true;
+                    }
+                    matches!(e, Value::Obj(_))
+                        && arg_type_repr(e)
+                            .map(|t| t.starts_with('~'))
+                            .unwrap_or(false)
+                };
                 let unwrap_single = |v: &Value| -> Option<Value> {
+                    // CPython's _CallableType.__getitem__ stores a bare
+                    // param expr FLAT ((P, int)) and a list-wrapped arg as
+                    // a TUPLE ((P,), int) — handle the bare marker too
+                    // (gh #663 t26: the vendored Callable[P, int] parks
+                    // (P, int) directly).
+                    if is_param_marker(v) {
+                        return Some(v.clone());
+                    }
                     match v {
                         Value::List(l) if l.len() == 1 => {
                             let e = &l.items()[0];
-                            if crate::methods::is_typevar_marker(e) {
+                            if is_param_marker(e) {
                                 Some(e.clone())
                             } else {
                                 None
@@ -268,7 +293,7 @@ pub fn park_generic_alias_repr(g: &ap_obj::PyObject, origin: &Value, key: &Value
                         }
                         Value::Tuple(t) if t.0.len() == 1 => {
                             let e = &t.0[0];
-                            if crate::methods::is_typevar_marker(e) {
+                            if is_param_marker(e) {
                                 Some(e.clone())
                             } else {
                                 None
@@ -295,8 +320,11 @@ pub fn park_generic_alias_repr(g: &ap_obj::PyObject, origin: &Value, key: &Value
         Some(format!("{}[{}]", origin_txt, args_txt));
 }
 
-/// _type_repr for a single alias argument: types render module.qualname
-/// (builtins stripped); everything else falls back to repr().
+/// Public face for the interp-side alias mints (gh #663 t26 genericalias
+/// ctor arm).
+pub fn repr_type_for_face(v: &Value) -> Result<String, ap_obj::PyException> {
+    arg_type_repr(v)
+}
 fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::UserClass || o.kind == ap_obj::ObjKind::Type {
@@ -329,6 +357,49 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
         // default form. CPython _type_repr delegates to repr(alias).
         // Namespace-kind GenericAlias mints (the PEP 585 face) carry the
         // same parked repr_text — answer both.
+        //
+        // gh #663 t20 (venv instance shape): a typing alias minted by the
+        // VENDORED typing.py (List[int] inside `type[List[int]]` evaluated
+        // after the vendored exec) is a USERINSTANCE whose class face is
+        // `_GenericAlias` — the value-layer repr route rendered the bare
+        // PEP 585 shape (`list[int]`) instead of `typing.List[int]`.
+        // Render the CPython _GenericAlias.__repr__ shape: `typing.` +
+        // _name when parked, else _type_repr(__origin__)[args].
+        if o.kind == ap_obj::ObjKind::UserInstance && o.name == "_GenericAlias" {
+            let (nm_v, origin, args) = {
+                let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    attrs
+                        .get(&Value::Str(PyString::new("_name")))
+                        .map(|v| v.clone()),
+                    attrs
+                        .get(&Value::Str(PyString::new("__origin__")))
+                        .map(|v| v.clone()),
+                    match attrs.get(&Value::Str(PyString::new("__args__"))) {
+                        Some(Value::Tuple(t)) => t.0.clone(),
+                        _ => Vec::new(),
+                    },
+                )
+            };
+            let name = match nm_v {
+                Some(Value::Str(s)) if !s.as_str().is_empty() => {
+                    format!("typing.{}", s.as_str())
+                }
+                _ => match &origin {
+                    Some(ov) => arg_type_repr(ov)?,
+                    None => "typing._GenericAlias".to_string(),
+                },
+            };
+            if args.is_empty() {
+                return Ok(name);
+            }
+            let args_txt = args
+                .iter()
+                .map(arg_type_repr)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ");
+            return Ok(format!("{name}[{args_txt}]"));
+        }
         if (o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias")
             || (o.kind == ap_obj::ObjKind::Namespace
                 && (o.name == "_GenericAlias" || o.name == "GenericAlias"))
@@ -1563,6 +1634,36 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     arms.push(v);
                 }
                 return crate::interp::make_union_pub(ap_obj::ObjKind::Namespace, "_Union", arms);
+            }
+            // gh #663 t26: typing.Callable[...] (the _CallableType marker)
+            // carries a Callable FLATTENING face: CPython's
+            // _CallableGenericAlias.__repr__ renders a param-expr first arg
+            // FLAT (`typing.Callable[~P, int]`) while a 1-elem list of a
+            // TYPE keeps the bracketed shape (`typing.Callable[[int],
+            // str]`). Route through the Callable unwrap in
+            // park_generic_alias_repr with the Callable origin name
+            // qualifier (the parked repr reads `typing.Callable[...]`).
+            if o.name == "Callable" {
+                let g =
+                    ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing._CallableGenericAlias");
+                *g.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
+                    vec![obj.clone(), key.clone()];
+                crate::methods::park_generic_alias_repr(&g, &obj, &key);
+                // Rewrite the parked origin face: CPython's
+                // _CallableGenericAlias.__repr__ prefixes `typing.Callable`.
+                let args_part = {
+                    let parked = g
+                        .repr_text
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    parked.and_then(|txt| txt.split_once('[').map(|(_, rest)| rest.to_string()))
+                };
+                if let Some(rest) = args_part {
+                    *g.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("typing.Callable[{}", rest));
+                }
+                return Ok(Value::Obj(g));
             }
             let g = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing._GenericAlias");
             *g.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -2960,7 +3061,9 @@ pub fn builtin_method_routed(name: &str) -> bool {
 }
 
 /// gh #86: Levenshtein distance capped at `max` (early-out on rows all >max).
-fn lev_lte(a: &str, b: &str, max: usize) -> bool {
+/// gh #663 t12: public face for the bytecode attr-miss class dialect's
+/// dir(type) suggestion scan.
+pub fn lev_lte(a: &str, b: &str, max: usize) -> bool {
     let av: Vec<char> = a.chars().collect();
     let bv: Vec<char> = b.chars().collect();
     if av.len().abs_diff(bv.len()) > max {

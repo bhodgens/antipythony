@@ -464,6 +464,27 @@ impl PyObject {
             {
                 self.name.clone()
             }
+            // gh #663 t26: the _typing TypeVar-like INSTANCE tokens type as
+            // their CLASS bare name (CPython: type(P) is typing.ParamSpec,
+            // __name__ 'ParamSpec'). The generic Opaque fallthrough said
+            // "object"; every type()-face route (builtins.builtin_type,
+            // interp __class__, isinstance) keys the class mint off this
+            // name.
+            ObjKind::Opaque
+                if matches!(
+                    self.name.as_str(),
+                    "_typing.TypeVar instance"
+                        | "_typing.ParamSpec instance"
+                        | "_typing.TypeVarTuple instance"
+                ) =>
+            {
+                self.name
+                    .rsplit(' ')
+                    .next()
+                    .and_then(|w| w.strip_suffix(" instance"))
+                    .unwrap_or("object")
+                    .to_string()
+            }
             ObjKind::Opaque if self.name == "JSONDecoder" || self.name == "JSONEncoder" => {
                 // gh #382 residual 1 (fix-stdlib-sweep2 ruling): json's
                 // _default_decoder/_default_encoder are INSTANCES of the C

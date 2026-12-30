@@ -1413,7 +1413,9 @@ pub(crate) fn caret_band_for_frame(
         // (bare `obj.attr` loads band nothing — the _should_show_carets
         // residual rule, oracle-verified).
         if exc_class == "AttributeError" {
-            if let Some(attr) = attr_error_name(exc_msg) {
+            if let Some(attr) =
+                attr_error_name(exc_msg).or_else(|| type_object_attr_error_name(exc_msg))
+            {
                 if let Some((base, end)) = attr_occurrence(ded, attr, &mask) {
                     let whole_line = ded[..base].trim().is_empty() && ded[end..].trim().is_empty();
                     if !whole_line {
@@ -1502,6 +1504,22 @@ fn attr_error_name(msg: &str) -> Option<&str> {
     let rest = msg.strip_prefix('\'')?;
     let q = rest.find(SEP)?;
     let after = &rest[q + SEP.len()..];
+    let end = after.find('\'')?;
+    let attr = &after[..end];
+    if attr.is_empty() || !attr.chars().all(is_ident_cont) {
+        return None;
+    }
+    Some(attr)
+}
+
+/// gh #663 t12: the CLASS-receiver attr-miss dialect — the message is
+/// `type object 'P' has no attribute 'NAME'...`; extract NAME the same way
+/// (the generic extractor's `strip_prefix('\'')` never matches it).
+fn type_object_attr_error_name(msg: &str) -> Option<&str> {
+    const SEP: &str = "type object '";
+    let rest = msg.strip_prefix(SEP)?;
+    let q = rest.find("' has no attribute '")?;
+    let after = &rest[q + "' has no attribute '".len()..];
     let end = after.find('\'')?;
     let attr = &after[..end];
     if attr.is_empty() || !attr.chars().all(is_ident_cont) {

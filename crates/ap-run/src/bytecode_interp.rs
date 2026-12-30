@@ -261,6 +261,13 @@ fn ic_attr_fill(ic: &IcTable, site: u32, obj: &Value, name: &str, v: &Value) {
     if is_cls && matches!(name, "__name__" | "__qualname__") {
         return;
     }
+    // gh #663 t26: `__module__` on a class receiver is answered by the
+    // class_attr_get slot table (typing.TypeVar-like mints stamp the live
+    // attrs AFTER a fill can record the pre-stamp dict row) — record
+    // nothing, every read re-walks the live slot table.
+    if is_cls && name == "__module__" {
+        return;
+    }
     // Instance dict probe ONCE (step 2 below + the shadow guard for the
     // class-member plans). A ClassValue/BindFunc plan asserts the class
     // supplies the name AND the instance dict does NOT shadow it: an
@@ -2309,12 +2316,40 @@ fn run_frame(
                         }
                         // CPython 3.14 wording: a module receiver says
                         // `module 'x' has no attribute 'y'` (issue #8 family;
-                        // V070's pin); everything else keeps the type-name
-                        // form. (main/T5's "(module 'x')" suffix form was
-                        // checked against the pin and replaced.)
+                        // V070's pin); a CLASS receiver says
+                        // `type object 'C' has no attribute 'y'` and
+                        // suggests a close attr (`... Did you mean:
+                        // '__delattr__'?` — the CPython _PyErr_Display
+                        // suggestion scan over dir(type)). Everything else
+                        // keeps the type-name form.
                         let msg = match &obj {
                             Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
                                 format!("module '{}' has no attribute '{}'", mo.name, name)
+                            }
+                            Value::Obj(co)
+                                if co.kind == ap_obj::ObjKind::UserClass
+                                    || co.kind == ap_obj::ObjKind::Type =>
+                            {
+                                let cn = crate::classes::type_miss_name(&co.name);
+                                // CPython's suggestion: the closest name in
+                                // dir(type) by edit distance <= 2 (a fixed
+                                // scan; the miss site can't run python).
+                                const TYPE_DIR: [&str; 8] = [
+                                    "__delattr__",
+                                    "__getattribute__",
+                                    "__setattr__",
+                                    "__init_subclass__",
+                                    "__subclasses__",
+                                    "mro",
+                                    "__basicsize__",
+                                    "__flags__",
+                                ];
+                                let sugg = TYPE_DIR
+                                    .iter()
+                                    .find(|s| crate::methods::lev_lte(name, s, 1 + name.len() / 3))
+                                    .map(|s| format!(". Did you mean: '{s}'?"))
+                                    .unwrap_or_default();
+                                format!("type object '{cn}' has no attribute '{name}'{sugg}")
                             }
                             _ => format!(
                                 "'{}' object has no attribute '{}'",

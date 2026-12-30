@@ -6204,6 +6204,32 @@ pub(crate) fn eval_expr(
                     Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
                         format!("module '{}' has no attribute '{}'", mo.name, name)
                     }
+                    // gh #663 t12: a CLASS receiver says `type object 'C'
+                    // has no attribute 'y'` + the dir(type) suggestion
+                    // (CPython _PyErr_Display scan; '__defaults__' →
+                    // '__delattr__' at edit distance 2).
+                    Value::Obj(co)
+                        if co.kind == ap_obj::ObjKind::UserClass
+                            || co.kind == ap_obj::ObjKind::Type =>
+                    {
+                        let cn = crate::classes::type_miss_name(&co.name);
+                        const TYPE_DIR: [&str; 8] = [
+                            "__delattr__",
+                            "__getattribute__",
+                            "__setattr__",
+                            "__init_subclass__",
+                            "__subclasses__",
+                            "mro",
+                            "__basicsize__",
+                            "__flags__",
+                        ];
+                        let sugg = TYPE_DIR
+                            .iter()
+                            .find(|s| crate::methods::lev_lte(name, s, 1 + name.len() / 3))
+                            .map(|s| format!(". Did you mean: '{s}'?"))
+                            .unwrap_or_default();
+                        format!("type object '{cn}' has no attribute '{name}'{sugg}")
+                    }
                     _ => format!(
                         "'{}' object has no attribute '{}'{}",
                         crate::classes::display_type_name(&o),
@@ -11599,7 +11625,30 @@ fn call_value_inner_impl(
                                     "TypeAliasType" => "TypeAliasType",
                                     _ => "NoDefaultType",
                                 };
-                                return Ok(builtins::interned_type(interp, bare));
+                                let tv = if matches!(
+                                    mo.name.as_str(),
+                                    "_typing.TypeVar instance"
+                                        | "_typing.ParamSpec instance"
+                                        | "_typing.TypeVarTuple instance"
+                                ) {
+                                    // gh #663 t26: type(P) for a ParamSpec
+                                    // 'P' must answer __module__ == 'typing'
+                                    // — _collections_abc._is_param_expr keys
+                                    // `type(obj).__module__ == 'typing'`
+                                    // (collections.abc.Callable[P, int]).
+                                    let tv = builtins::interned_type(interp, bare);
+                                    if let Value::Obj(to) = &tv {
+                                        let _ =
+                                            to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                                Value::Str(PyString::new("__module__")),
+                                                Value::Str(PyString::new("typing")),
+                                            );
+                                    }
+                                    tv
+                                } else {
+                                    builtins::interned_type(interp, bare)
+                                };
+                                return Ok(tv);
                             }
                             // gh #249 (S2 restore): type(mv) is <class
                             // 'memoryview'> — the interned type.
@@ -14017,6 +14066,80 @@ fn call_value_inner_impl(
                         }
                         // Not a derived class receiver: fall through to the
                         // plain builtin ctor (str('a') etc).
+                    }
+                    if o.name == "__ap_genericalias_new__" {
+                        // gh #663 t26: super().__new__(cls, origin, args)
+                        // from the vendored _CallableGenericAlias.__new__ —
+                        // the GenericAlias C tp_new builds the alias with
+                        // __origin__/__args__ parked on the instance. Mint
+                        // the same Namespace face the methods.rs PEP 585
+                        // mint carries (repr_text parked; the subclass's
+                        // __repr__ reads self.__args__ from the dict).
+                        let cls = args.first().cloned().unwrap_or(Value::None);
+                        let origin = args.get(1).cloned().unwrap_or(Value::None);
+                        let rest: Vec<Value> = args.iter().skip(2).cloned().collect();
+                        let args_v = if rest.len() == 1 {
+                            rest.into_iter().next().unwrap()
+                        } else {
+                            Value::Tuple(Gc::new(Tuple(rest)))
+                        };
+                        // The vendored subclass shapes the class face:
+                        // _CallableGenericAlias instances report
+                        // `collections.abc.Callable[...]` (the __repr__
+                        // prefixes `collections.abc.` and type(c).__name__
+                        // is _CallableGenericAlias — carried by the
+                        // RECEIVER class parked in slice_parts by the
+                        // classmethod unwrap). A bare GenericAlias mint
+                        // (types.GenericAlias call) keeps the plain face.
+                        let is_callable_alias = match &cls {
+                            Value::Obj(co) => {
+                                co.name == "_CallableGenericAlias"
+                                    || (co.kind == ap_obj::ObjKind::Namespace
+                                        && co.name == "GenericAlias"
+                                        && matches!(
+                                            &origin,
+                                            Value::Obj(oo) if oo.name == "Callable"
+                                        ))
+                            }
+                            _ => false,
+                        };
+                        let face_origin_txt = if is_callable_alias {
+                            "collections.abc.Callable".to_string()
+                        } else {
+                            match &origin {
+                                Value::Obj(oo) => oo.name.clone(),
+                                other => other.type_name().to_string(),
+                            }
+                        };
+                        let ga = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "GenericAlias");
+                        {
+                            let attrs = ga.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ =
+                                attrs.set(Value::Str(PyString::new("__origin__")), origin.clone());
+                            let _ =
+                                attrs.set(Value::Str(PyString::new("__args__")), args_v.clone());
+                            let _ = attrs.set(
+                                Value::Str(PyString::new("__parameters__")),
+                                Value::Tuple(Gc::new(Tuple(Vec::new()))),
+                            );
+                        }
+                        // Park the PEP 585 repr face (origin[args]).
+                        {
+                            let args_txt = match &args_v {
+                                Value::Tuple(tp) => {
+                                    tp.0.iter()
+                                        .map(|a| crate::methods::repr_type_for_face(a))
+                                        .collect::<Result<Vec<_>, _>>()
+                                        .map(|v| v.join(", "))
+                                        .unwrap_or_default()
+                                }
+                                one => crate::methods::repr_type_for_face(one).unwrap_or_default(),
+                            };
+                            *ga.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(format!("{}[{}]", face_origin_txt, args_txt));
+                        }
+                        let _ = cls;
+                        return Ok(Value::Obj(ga));
                     }
                     if matches!(o.name.as_str(), "__tuple__new__" | "__list__new__") {
                         let cls = args.first().cloned().unwrap_or(Value::None);
@@ -24958,7 +25081,19 @@ fn class_protocol_builtin(
                             "TypeAliasType" => "TypeAliasType",
                             _ => "NoDefaultType",
                         };
-                        return Some(Ok(crate::builtins::interned_type(interp, bare)));
+                        // gh #663 t26: the CLASS face must answer
+                        // __module__ == 'typing' —
+                        // _collections_abc._is_param_expr keys
+                        // `type(obj).__module__ == 'typing'` on this read
+                        // (collections.abc.Callable[P, int] acceptance).
+                        let tv = crate::builtins::interned_type(interp, bare);
+                        if let Value::Obj(to) = &tv {
+                            let _ = to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                Value::Str(PyString::new("__module__")),
+                                Value::Str(PyString::new("typing")),
+                            );
+                        }
+                        return Some(Ok(tv));
                     }
                     // 02RESID-B (s014): lru_cache wrapper markers report
                     // type(f) == _lru_cache_wrapper (CPython wraps the user
@@ -26057,7 +26192,7 @@ fn t_kind(t: &Value) -> Option<&'static str> {
     }
 }
 
-fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
+pub(crate) fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
     let v = args
         .first()
         .ok_or_else(|| raise("TypeError", "isinstance expected 2 arguments, got 1"))?;
@@ -26101,7 +26236,8 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
     // typing.py _is_param_expr's isinstance(P, ParamSpec) gate drives the
     // Callable ParamSpec repr flattening). Marker INSTANCE carries the
     // `__ap_typevar__` slice_parts flag; the class is the bare
-    // `_typing.<Name>` marker fn.
+    // `_typing.<Name>` marker fn — OR the interned Type VALUE class mint
+    // (type(P) is ParamSpec; the CLASS face answers __module__ 'typing').
     if let (Value::Obj(vo), Value::Obj(to)) = (v, t) {
         let v_is_typevar_inst = vo.kind == ap_obj::ObjKind::Opaque
             && vo
@@ -26121,7 +26257,12 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
                     | "_typing.ParamSpec"
                     | "_typing.TypeVarTuple"
             );
-        if v_is_typevar_inst && t_is_marker {
+        // gh #663 t26 second mint shape: the check class came through the
+        // CLASS face (type(P) — an interned Type named TypeVar/ParamSpec/
+        // TypeVarTuple whose attrs carry the __module__ 'typing' stamp).
+        let t_is_class_mint = to.kind == ap_obj::ObjKind::Type
+            && matches!(to.name.as_str(), "TypeVar" | "ParamSpec" | "TypeVarTuple");
+        if v_is_typevar_inst && (t_is_marker || t_is_class_mint) {
             // Family-gated: a TypeVar instance is NOT a ParamSpec instance
             // (the _is_param_expr gate must distinguish them).
             let fam = vo.name.as_str();
@@ -28270,6 +28411,33 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             {
                 let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                 return Ok(Some(crate::builtins::interned_type(interp, &bare)));
+            }
+            // gh #663 t26: the _typing TypeVar-like INSTANCE tokens answer
+            // __class__ with the interned CLASS mint (CPython: P.__class__
+            // is typing.ParamSpec, __module__ 'typing' —
+            // _collections_abc._is_param_expr keys on that face for the
+            // collections.abc.Callable[P, int] acceptance).
+            if o.kind == ap_obj::ObjKind::Opaque
+                && matches!(
+                    o.name.as_str(),
+                    "_typing.TypeVar instance"
+                        | "_typing.ParamSpec instance"
+                        | "_typing.TypeVarTuple instance"
+                )
+            {
+                let bare = match o.name.as_str() {
+                    "_typing.TypeVar instance" => "TypeVar",
+                    "_typing.ParamSpec instance" => "ParamSpec",
+                    _ => "TypeVarTuple",
+                };
+                let tv = crate::builtins::interned_type(interp, bare);
+                if let Value::Obj(to) = &tv {
+                    let _ = to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__module__")),
+                        Value::Str(PyString::new("typing")),
+                    );
+                }
+                return Ok(Some(tv));
             }
             // gh #524: the frame-family payloads' CLASS face is the interned
             // bare-name type (CPython: tb.__class__ is traceback; the
@@ -30852,6 +31020,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         );
                         return Ok(Some(Value::Obj(m)));
                     }
+                    // gh #663 t26: the vendored _CallableGenericAlias.__new__
+                    // (subclass of types.GenericAlias) chains
+                    // super().__new__(cls, origin, args) — the GenericAlias
+                    // C tp_new builds the alias instance with
+                    // __origin__/__args__. Park both on the allocated
+                    // instance (the subclass __repr__ reads self.__args__).
+                    if cls.name == "GenericAlias" && name == "__new__" {
+                        let f = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            "__ap_genericalias_new__",
+                        );
+                        return Ok(Some(Value::Obj(f)));
+                    }
                     if cls.name == "object" && name == "__new__" && subject_is_class {
                         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_new__");
                         *f.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -32793,6 +32974,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     {
                         return Ok(Some(v));
                     }
+                    // gh #663 t26: the TypeVar-like CLASS mint answers
+                    // __module__ == 'typing' — _collections_abc._is_param_expr
+                    // keys `type(obj).__module__ == 'typing'` on this read
+                    // (collections.abc.Callable[P, int] acceptance).
+                    if name == "__module__"
+                        && matches!(o.name.as_str(), "TypeVar" | "ParamSpec" | "TypeVarTuple")
+                    {
+                        return Ok(Some(Value::Str(PyString::new("typing"))));
+                    }
                     // T1 (twisted logger): `property.setter(self, fn)` reads
                     // .setter/.getter/.deleter on the property TYPE — return
                     // the same marker the descriptor path uses.
@@ -32821,16 +33011,32 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     )),
                     // 02.08-full p2: stdlib exception types report their home
                     // module (re.error.__module__ == 're').
+                    // gh #663 t26: the TypeVar-like metaclass mints
+                    // (type(P) for ParamSpec 'P') report 'typing' — CPython
+                    // _typing.ParamSpec's self.__module__ is the CALLING
+                    // frame module only on the INSTANCE; the class itself
+                    // lives in _typing/typing. _collections_abc
+                    // _is_param_expr keys `type(obj).__module__ == 'typing'`
+                    // on this face (Callable[P, int] via collections.abc).
                     "__module__" if o.kind == ap_obj::ObjKind::Type => {
                         const STDLIB_EXC_MODULES: &[(&str, &str)] =
                             &[("PatternError", "re"), ("JSONDecodeError", "json")];
-                        Ok(Some(Value::Str(PyString::new(
-                            STDLIB_EXC_MODULES
-                                .iter()
-                                .find(|(n, _)| *n == o.name)
-                                .map(|(_, m)| m.to_string())
-                                .unwrap_or_else(|| "builtins".to_string()),
-                        ))))
+                        if let Some((_, m)) = STDLIB_EXC_MODULES.iter().find(|(n, _)| *n == o.name)
+                        {
+                            return Ok(Some(Value::Str(PyString::new((*m).to_string()))));
+                        }
+                        // gh #663 t26: the TypeVar-like CLASS mints
+                        // (type(P) for ParamSpec 'P') report 'typing' — the
+                        // C accelerator class lives in _typing, and
+                        // _collections_abc._is_param_expr keys
+                        // `type(obj).__module__ == 'typing'` on this face
+                        // (collections.abc.Callable[P, int] acceptance).
+                        // The INSTANCE __module__ (the calling-frame stamp)
+                        // is a different face and stays untouched.
+                        if matches!(o.name.as_str(), "TypeVar" | "ParamSpec" | "TypeVarTuple") {
+                            return Ok(Some(Value::Str(PyString::new("typing"))));
+                        }
+                        Ok(Some(Value::Str(PyString::new("builtins".to_string()))))
                     }
                     // s016: ABC structural protocol — hasattr(list,
                     // "__getitem__") / getattr(C, m, None) inside
