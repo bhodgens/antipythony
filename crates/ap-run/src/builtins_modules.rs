@@ -2102,7 +2102,7 @@ pub(crate) fn module_attr_for(name: &str) -> Value {
 // ===========================================================================
 
 fn build_re(_i: &crate::frame::Interpreter) -> Value {
-    let (m, ns) = new_module("re");
+    let (m, mut ns) = new_module("re");
     // gh #307: the submodule-face imports below (re._constants etc.) re-enter
     // `import re` — pre-insert the PARTIAL module (CPython's circular-import
     // contract: sys.modules sees the half-built module; body writes are
@@ -2112,20 +2112,39 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // 02.08-full p2: the real engine lives in crate::sre; this module surface
     // exposes the full re API (compile/finditer/findall/search/match/
     // fullmatch/sub/subn/split/escape/purge + flags + Pattern/Match types).
+    // gh #671 (re18): the named regex flags carry the IntFlag _repr_ face
+    // ("re.UNICODE", not bare 32) — an Opaque marker whose repr is re.<NAME>
+    // and whose <int_value> face flag_bits already decodes (the NOFLAG
+    // pattern below). Aliases share one marker per distinct value.
+    let re_flag_obj = |ns: &mut Gc<ap_obj::dict::PyDict>, name: &str, val: i64| {
+        let o = PyObject::new(ap_obj::ObjKind::Opaque, format!("re.{name}"));
+        *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("re.{name}"));
+        {
+            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = a.set(s("<int_value>"), i(val));
+        }
+        let _ = ns.set(s(name), Value::Obj(o));
+    };
+    {
+        // aliases of the same value must repr identically (CPython:
+        // re.I is re.IGNORECASE, repr re.IGNORECASE) — the canonical
+        // long name is the repr face, the short alias gets its own
+        // marker with the same numeric payload.
+    }
     ns_const(&ns, "I", i(2));
-    ns_const(&ns, "IGNORECASE", i(2));
+    re_flag_obj(&mut ns, "IGNORECASE", 2);
     ns_const(&ns, "L", i(4));
-    ns_const(&ns, "LOCALE", i(4));
+    re_flag_obj(&mut ns, "LOCALE", 4);
     ns_const(&ns, "M", i(8));
-    ns_const(&ns, "MULTILINE", i(8));
+    re_flag_obj(&mut ns, "MULTILINE", 8);
     ns_const(&ns, "S", i(16));
-    ns_const(&ns, "DOTALL", i(16));
+    re_flag_obj(&mut ns, "DOTALL", 16);
     ns_const(&ns, "U", i(32));
-    ns_const(&ns, "UNICODE", i(32));
+    re_flag_obj(&mut ns, "UNICODE", 32);
     ns_const(&ns, "X", i(64));
-    ns_const(&ns, "VERBOSE", i(64));
+    re_flag_obj(&mut ns, "VERBOSE", 64);
     ns_const(&ns, "A", i(256));
-    ns_const(&ns, "ASCII", i(256));
+    re_flag_obj(&mut ns, "ASCII", 256);
     // NOFLAG reprs as "re.NOFLAG" (CPython IntFlag _numeric_repr_): an
     // Opaque marker whose repr carries the name and whose int() is 0.
     {
@@ -5240,19 +5259,37 @@ fn match_op(mb: &Arc<crate::sre::MatchBox>, op: &str, rest: &[Value]) -> BResult
             }
             Ok(tuple(out))
         }
+        // gh #671 (re24): groups(default=None) / groupdict(default=None) —
+        // the optional default threads into every UNMATCHED group answer
+        // (span == usize::MAX), CPython Match.groups/groupdict semantics.
         "groups" => {
+            let default = rest.first().cloned().unwrap_or(Value::None);
             let mut out = Vec::new();
             for gi in 1..=mb.pattern.compiled.groups {
-                out.push(crate::sre::group_value(mb, &i(gi as i64))?);
+                let v = crate::sre::group_value(mb, &i(gi as i64))?;
+                out.push(
+                    if matches!(v, Value::None) && !matches!(default, Value::None) {
+                        default.clone()
+                    } else {
+                        v
+                    },
+                );
             }
             Ok(tuple(out))
         }
         "groupdict" => {
+            let default = rest.first().cloned().unwrap_or(Value::None);
+            let has_default = !matches!(default, Value::None);
             let gd = ap_obj::dict::PyDict::new();
             for (name, gi) in &mb.pattern.compiled.grouporder {
+                let v = crate::sre::group_value(mb, &i(*gi as i64))?;
                 let _ = gd.set(
                     s(name.clone()),
-                    crate::sre::group_value(mb, &i(*gi as i64))?,
+                    if matches!(v, Value::None) && has_default {
+                        default.clone()
+                    } else {
+                        v
+                    },
                 );
             }
             Ok(Value::Dict(gd))
@@ -20086,6 +20123,17 @@ fn build_time(_i: &crate::frame::Interpreter) -> Value {
 }
 
 fn make_struct_time(fields: [i64; 9]) -> Value {
+    // gh #672: the classic 9-field mints (gmtime face) carry CPython's
+    // HAVE_TZINFO structseq defaults: tm_gmtoff 0 / tm_zone 'UTC'.
+    make_struct_time_tz(fields, 0, "UTC")
+}
+
+/// gh #672 (dt24): CPython's time.localtime() result is the platform
+/// HAVE_TZINFO structseq — it additionally carries tm_gmtoff (UTC offset
+/// seconds) and tm_zone (tz abbreviation) beyond the 9 classic tm_* fields.
+/// `_pydatetime._local_timezone` reads both attributes; without them the
+/// naive `astimezone()` band dies on AttributeError.
+fn make_struct_time_tz(fields: [i64; 9], gmtoff: i64, zone: &str) -> Value {
     let obj = PyObject::new(ap_obj::ObjKind::Opaque, "struct_time");
     {
         let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -20096,6 +20144,8 @@ fn make_struct_time(fields: [i64; 9]) -> Value {
         for (k, v) in names.iter().zip(fields.iter()) {
             let _ = attrs.set(s(*k), i(*v));
         }
+        let _ = attrs.set(s("tm_gmtoff"), i(gmtoff));
+        let _ = attrs.set(s("tm_zone"), s(zone));
         let _ = attrs.set(s("<fields>"), list(names.iter().map(|n| s(*n)).collect()));
         let _ = attrs.set(s("<values>"), list(fields.iter().map(|v| i(*v)).collect()));
     }
@@ -20203,8 +20253,20 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let epoch = match args.first() {
                     None => now_epoch(),
                     Some(Value::None) => now_epoch(),
-                    // CPython time.gmtime accepts floats (rounds via time_t conversion)
-                    Some(Value::Float(f)) => f.round() as i64,
+                    // CPython time.gmtime accepts floats; the float->time_t
+                    // conversion raises OverflowError
+                    // "timestamp out of range for platform time_t" for
+                    // inf/nan/out-of-band values (gh #672 dt10: Rust `as`
+                    // SATURATES silently — check before the cast).
+                    Some(Value::Float(x)) => {
+                        if !x.is_finite() || x.abs() >= 9.0e18 {
+                            return Err(raise(
+                                "OverflowError",
+                                "timestamp out of range for platform time_t",
+                            ));
+                        }
+                        x.round() as i64
+                    }
                     Some(v) => as_int_i64(v)?,
                 };
                 Ok(make_struct_time(civil_fields(epoch)))
@@ -20213,11 +20275,22 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let epoch = match args.first() {
                     None => now_epoch(),
                     Some(Value::None) => now_epoch(),
-                    // CPython time.localtime accepts floats (rounds via time_t conversion)
-                    Some(Value::Float(f)) => f.round() as i64,
+                    // CPython time.localtime accepts floats; same time_t
+                    // OverflowError band as gmtime (gh #672).
+                    Some(Value::Float(x)) => {
+                        if !x.is_finite() || x.abs() >= 9.0e18 {
+                            return Err(raise(
+                                "OverflowError",
+                                "timestamp out of range for platform time_t",
+                            ));
+                        }
+                        x.round() as i64
+                    }
                     Some(v) => as_int_i64(v)?,
                 };
-                Ok(make_struct_time(civil_fields(epoch + local_utc_offset())))
+                let off = live_local_offset(epoch);
+                let zone = live_local_zone(epoch);
+                Ok(make_struct_time_tz(civil_fields(epoch + off), off, &zone))
             }
             "mktime" => {
                 let st = required(args, "mktime")?;
@@ -20854,6 +20927,39 @@ fn live_local_offset(epoch: i64) -> i64 {
     tm.tm_gmtoff as i64
 }
 
+/// gh #672 (dt24): the tz abbreviation (tm_zone face) for the CURRENT epoch,
+/// read through localtime_r(3) + the tzname band (same normalization as
+/// tz_band_values: a whitespace dst slot collapses to the std name).
+fn live_local_zone(epoch: i64) -> String {
+    let t = epoch as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r(3) with a valid stack tm buffer (thread-safe form).
+    let rc = unsafe { libc::localtime_r(&t, &mut tm) };
+    if rc.is_null() {
+        return "UTC".to_string();
+    }
+    // SAFETY: tzset(3) reads only the process environment; the extern
+    // globals below are libc-owned and valid after tzset.
+    unsafe {
+        tzset();
+    }
+    let idx = if tm.tm_isdst > 0 { 1 } else { 0 };
+    // SAFETY: tzname is a libc-owned [2] array of NUL-terminated char*.
+    let name = unsafe {
+        let p = tzname[idx];
+        if p.is_null() {
+            "UTC".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    };
+    if name.trim().is_empty() {
+        "UTC".to_string()
+    } else {
+        name
+    }
+}
+
 /// asctime fields from a tuple/struct_time arg (gh #210). CPython:
 /// <9 members -> TypeError "asctime(): illegal time tuple argument";
 /// members go through PyTime ints (float -> same TypeError).
@@ -21019,6 +21125,16 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
                     .as_bytes(),
             ),
             Some(b'j') => out.extend_from_slice(format!("{:03}", f9[7]).as_bytes()),
+            // gh #672: %U (Sunday-based week of year) / %W (Monday-based),
+            // POSIX semantics per CPython Modules/timemodule.c: days before
+            // the first Sunday/Monday of the year are week 0 (00-53).
+            // Internal wday is Mon=0..Sun=6: Sunday-based = (wday+1)%7.
+            Some(b'U') => out.extend_from_slice(
+                format!("{:02}", (f9[7] + 6 - (f9[6] + 1).rem_euclid(7)) / 7).as_bytes(),
+            ),
+            Some(b'W') => out.extend_from_slice(
+                format!("{:02}", (f9[7] + 6 - f9[6].rem_euclid(7)) / 7).as_bytes(),
+            ),
             Some(b'p') => out.extend_from_slice(if f9[3] < 12 { b"AM" } else { b"PM" }),
             Some(b'%') => out.push(b'%'),
             Some(other) => {

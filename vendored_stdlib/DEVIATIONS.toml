@@ -175,6 +175,14 @@ deviated_sha256 = "0882514c6a51eaa2c4bab13c45be730cfcd959cc3e8f67114e89158a59b0d
 note = "runtime-side subprocess surface stub (no upstream counterpart); T1 chain. Re-declared 2026-12-01 (issue #90): 539128f3 (#62) replaced the stub with a REAL fork_exec implementation for macOS arm64; subprocess.run byte-exact vs CPython 3.14.7 verified in that commit. The stale hash predates the rewrite."
 
 [[file]]
+path = "_strptime.py"
+upstream_path = "_strptime.py"
+status = "pristine"
+upstream_sha256 = "3283216b39dc619ad1b0c0ccbed0c6a13c69884177e8032211087736fedacf4d"
+deviated_sha256 = "3283216b39dc619ad1b0c0ccbed0c6a13c69884177e8032211087736fedacf4d"
+note = ""
+
+[[file]]
 path = "_py_abc.py"
 upstream_path = "_py_abc.py"
 status = "pristine"
@@ -195,8 +203,8 @@ path = "_pydatetime.py"
 upstream_path = "_pydatetime.py"
 status = "deviated"
 upstream_sha256 = "00e8b7b2a3c8a75f15ac016c8f4f97101394d679cba63a055205358ff3df656b"
-deviated_sha256 = "a3a41cafb951b3c449e533a99e2fe1d0fd25f7e1027e9a0fcf79b55574941424"
-note = "gh #500 (a38bdfb2): datetime __repr__ argument order deviated to the CPython C _datetime face (fold BEFORE tzinfo) — the vendored pure-py body is the served face and upstream Lib order (tzinfo first) diverged byte-exact from the C oracle. Re-declared 2026-12-19 (gh #510 CI triage): d696125b's --fix ran on a stale pre-a38bdfb2 checkout and clobbered this row back to pristine while the on-disk bytes stayed edited."
+deviated_sha256 = "4d1a53ea816b8f649203938077d25fbdc78d143c6a29d9790db3f87cbde2c832"
+note = "gh #500 (a38bdfb2): datetime __repr__ argument order deviated to the CPython C _datetime face (fold BEFORE tzinfo) — the vendored pure-py body is the served face and upstream Lib order (tzinfo first) diverged byte-exact from the C oracle. Re-declared 2026-12-19 (gh #510 CI triage): d696125b's --fix ran on a stale pre-a38bdfb2 checkout and clobbered this row back to pristine while the on-disk bytes stayed edited. Re-declared 2026-12-30 (gh #672): ISO range-error re-raise faces - date.fromisoformat/time.fromisoformat re-raise ValueError unchanged (the blanket except no longer swallows ctor range errors); _parse_isoformat_date gained the year/month/day range-check arms (raising the _IsoRangeError sentinel) so the canonical range message wins; datetime._fromtimestamp gained the inf/nan pre-checks (OverflowError/ValueError faces, dt10)."
 
 [[file]]
 path = "_pydecimal.py"

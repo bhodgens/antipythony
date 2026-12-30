@@ -361,6 +361,8 @@ def _parse_isoformat_date(dtstr):
     if len(dtstr) not in (7, 8, 10):
         raise ValueError("Invalid isoformat string")
     year = int(dtstr[0:4])
+    if not 1 <= year <= 9999:
+        raise _IsoRangeError(f"year must be in 1..9999, not {year}")
     has_sep = dtstr[4] == '-'
 
     pos = 4 + has_sep
@@ -388,6 +390,12 @@ def _parse_isoformat_date(dtstr):
 
         pos += has_sep
         day = int(dtstr[pos:pos + 2])
+
+        if not 1 <= month <= 12:
+            raise _IsoRangeError(f"month must be in 1..12, not {month}")
+        dim = _days_in_month(year, month)
+        if not 1 <= day <= dim:
+            raise _IsoRangeError(f"day {day} must be in range 1..{dim} for month {month} in year {year}")
 
         return [year, month, day]
 
@@ -585,6 +593,13 @@ def _check_time_fields(hour, minute, second, microsecond, fold):
     if fold not in (0, 1):
         raise ValueError(f"fold must be either 0 or 1, not {fold}")
     return hour, minute, second, microsecond, fold
+
+class _IsoRangeError(ValueError):
+    """gh #672: marks a COMPONENT-RANGE ValueError raised during ISO parsing
+    so fromisoformat can re-raise it unchanged (CPython: the C parser routes
+    components through the range-checked ctor, so the canonical range
+    message wins over the generic 'Invalid isoformat string' wrapper)."""
+
 
 def _check_tzinfo_arg(tz):
     if tz is not None and not isinstance(tz, tzinfo):
@@ -1051,9 +1066,19 @@ class date:
             raise ValueError(f'Invalid isoformat string: {date_string!r}')
 
         try:
-            return cls(*_parse_isoformat_date(date_string))
+            comps = _parse_isoformat_date(date_string)
+        except _IsoRangeError:
+            raise
         except Exception:
-            raise ValueError(f'Invalid isoformat string: {date_string!r}')
+            raise ValueError(f'Invalid isoformat string: {date_string!r}') from None
+        try:
+            return cls(*comps)
+        except ValueError:
+            # gh #672 (dt03): component range errors carry the canonical
+            # ctor message (CPython's C parser routes through the ctor).
+            raise
+        except Exception:
+            raise ValueError(f'Invalid isoformat string: {date_string!r}') from None
 
     @classmethod
     def fromisocalendar(cls, year, week, day):
@@ -1626,10 +1651,21 @@ class time:
         # is no ambiguity with date strings.
         time_string = time_string.removeprefix('T')
 
+        comps = None
         try:
-            return cls(*_parse_isoformat_time(time_string)[0])
+            comps = _parse_isoformat_time(time_string)[0]
+        except _IsoRangeError:
+            raise
         except Exception:
-            raise ValueError(f'Invalid isoformat string: {time_string!r}')
+            raise ValueError(f'Invalid isoformat string: {time_string!r}') from None
+        try:
+            return cls(*comps)
+        except ValueError:
+            # gh #672 (dt08): hour/minute/second range errors carry the
+            # canonical _check_time_fields message.
+            raise
+        except Exception:
+            raise ValueError(f'Invalid isoformat string: {time_string!r}') from None
 
     def strftime(self, format):
         """Format using strftime().  The date part of the timestamp passed
@@ -1827,6 +1863,17 @@ class datetime(date):
 
         A timezone info object may be passed in as well.
         """
+        # gh #672 (dt10): CPython's C constructor range-checks the double
+        # BEFORE any arithmetic — inf raises OverflowError "timestamp out of
+        # range for platform time_t", nan raises ValueError "Invalid value
+        # NaN (not a number)". The pure-py body would otherwise hit
+        # round(nan) -> a stray ValueError first (probed 3.14.7).
+        if not isinstance(t, int):
+            if t == float('inf') or t == float('-inf'):
+                raise OverflowError(
+                    "timestamp out of range for platform time_t")
+            if t != t:
+                raise ValueError("Invalid value NaN (not a number)")
         frac, t = _math.modf(t)
         us = round(frac * 1e6)
         if us >= 1000000:
@@ -1935,7 +1982,9 @@ class datetime(date):
             tstr = date_string[(separator_location+1):]
 
             date_components = _parse_isoformat_date(dstr)
-        except ValueError:
+        except _IsoRangeError:
+            raise
+        except Exception:
             raise ValueError(
                 f'Invalid isoformat string: {date_string!r}') from None
 
