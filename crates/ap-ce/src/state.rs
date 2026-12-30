@@ -794,6 +794,45 @@ pub fn arrinstance_park_order() -> &'static Mutex<Vec<usize>> {
 }
 
 pub fn note_arrinstance_defining_block(mint: usize, defining: usize) {
+    // gh #600 R117 — THE ORACLE-EXACT WORD0 FACE (gated
+    // APX_CE_R117_WORD0, default-OFF). THE CENSUS (live, this round):
+    // every ndarray-shaped mint (pytype_tp_new + heaptype_alloc_pub, the
+    // same face at both park sites) carries
+    // w0 = PY_IMMORTAL_SHARED_REFCNT = 0x0005_0000_C000_0000
+    // (exports_typelayout.rs:588) where the ORACLE ndarray instance
+    // (3.14.7 + stock .so, id(np.ones((2,2)))) carries plain 0x1.
+    // numpy's _ufunc_generic_fastcall tuple-fill loop (pc=so+0x1c8c30,
+    // `ldr x10,[x27,x8]; ldr w11,[x10]; lsr w12,w11,#30; cmp #2`) derefs
+    // the block's word0 as a PyObject* and reads its refcnt word — the
+    // immortal-encoded 0x0005_0000_C000_0000 as a POINTER is unmapped
+    // (far=0x50000c0000000, the R116 SIGSEGV). Bookkeeping safety: the
+    // ndarray mint blocks are heaptype-registered (note_heaptype_block at
+    // exports_typelayout.rs:686), so bump_refcnt/ce_xdecref no-op on them
+    // (state.rs bump_refcnt's is_heaptype_block early-return) — our own
+    // INCREF/DECREF/GC paths never read the word; the blocks die with the
+    // array (tracing GC owns the memory, never freed by refcount).
+    // DISCIPLINE: probe-before-STORE (only when the current word0 equals
+    // OUR encoding — never clobbers a foreign word or a numpy-filled
+    // block), defining must be a mapped foreign-image type block (the
+    // ndarray shape gate — PyArray_Type, not the PyType_Type cell).
+    if std::env::var_os("APX_CE_R117_WORD0").is_some() && defining > 0x1000 && mint > 0x1000 {
+        // SAFETY: mint is this face's own fresh zeroed allocation (the
+        // caller just wrote its words); defining was probed by the mint
+        // site's caller_type_name read. Single unaligned word reads +
+        // one gated store.
+        let cur = unsafe { std::ptr::read_unaligned(mint as *const u64) };
+        let ptt = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+        let ndarray_shaped = defining != ptt
+            && crate::exports_pyfunc::apx_foreign_type_probe(defining as crate::state::CeHandle);
+        if cur == crate::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT && ndarray_shaped {
+            unsafe { std::ptr::write_unaligned(mint as *mut u64, 1_u64) };
+            if std::env::var_os("APX_CE_R117_TRACE").is_some() {
+                eprintln!(
+                    "[r117] WORD0 mint={mint:#x} defining={defining:#x} {cur:#x} -> 0x1 (oracle-exact ndarray-instance refcnt)"
+                );
+            }
+        }
+    }
     arrinstance_defining_blocks()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

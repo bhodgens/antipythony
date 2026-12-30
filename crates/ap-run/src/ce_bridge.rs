@@ -530,9 +530,10 @@ fn seed_cast_info_loop_slot(trace: bool) {
                         // @mc+0 — the register AREA lives at mc+0x10 (x0) in
                         // 8-byte strides: x8 = mc+0x50, x27 = mc+0xE8.
                         let x8 = unsafe { std::ptr::read_unaligned(m.add(0x50) as *const u64) };
+                        let x25 = unsafe { std::ptr::read_unaligned(m.add(0xD8) as *const u64) };
                         let x27 = unsafe { std::ptr::read_unaligned(m.add(0xE8) as *const u64) };
                         let msg = format!(
-                            "[t5scalar] R30 MC: pc={pc:#x} far={far:#x} esr={esr:#x} x0={x0:#x} sp={sp:#x} lr={lr:#x} fp={fp:#x} x8={x8:#x} x27={x27:#x}\n"
+                            "[t5scalar] R30 MC: pc={pc:#x} far={far:#x} esr={esr:#x} x0={x0:#x} sp={sp:#x} lr={lr:#x} fp={fp:#x} x8={x8:#x} x25={x25:#x} x27={x27:#x}\n"
                         );
                         unsafe {
                             libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());

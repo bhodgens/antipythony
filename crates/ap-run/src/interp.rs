@@ -17821,11 +17821,25 @@ fn call_value_inner_impl(
                                         // numpy indexed the tuple HEADER as
                                         // an array).
                                         let args_h = crate::ce_bridge::args_to_handle_pub(args);
-                                        let args_arr = unsafe {
-                                            std::ptr::read_unaligned(
-                                                (args_h as usize + 0x20) as *const usize,
-                                            )
-                                        };
+                                        // gh #600 R117 — THE ARGS-ARRAY BASE FIX
+                                        // (the R117 census NAMED the R115 wire's
+                                        // one-level deref bug with registers: the
+                                        // fault handler showed x27 = THE OPERAND
+                                        // BLOCK ITSELF (0x…e800 == the WIREINPUT
+                                        // arr) and far = exactly that block's
+                                        // word0 (0x50000c0000000 OFF / 0x1 with
+                                        // R117_WORD0 ON) — numpy's fastcall loop
+                                        // `ldr x10,[x27,x8]; ldr w11,[x10]`
+                                        // dereferenced ITEM0 AS THE ARRAY BASE.
+                                        // CPython tuples carry the items INLINE
+                                        // (PyTupleObject.ob_item[1] flexible
+                                        // array — mint_pytuple_block writes
+                                        // ob_item[0]@0x20; there is NO ob_item
+                                        // pointer), so the vectorcall args
+                                        // array base is the ADDRESS tuple+0x20,
+                                        // NOT the word loaded from it (the R115
+                                        // read_unaligned loaded item0).
+                                        let args_arr = args_h as usize + 0x20;
                                         // gh #600 R116 — THE WIRE-SIDE LOOP-INPUT
                                         // CENSUS (read-only, gated
                                         // APX_CE_R116_UFUNCTOK, capped 2): AFTER
