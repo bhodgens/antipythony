@@ -9829,6 +9829,59 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                     }
                 }
             }
+            // gh #600 R122 — THE INFIX-@ OPERATOR-SLOT FACE (gated
+            // APX_CE_R122_MATMUL, default-OFF), layered AFTER the R112
+            // tp_methods-row face below it (that face stays first: its
+            // row lookup can only answer if a future image ever carries
+            // a matmul tp_methods row).
+            //
+            // THE CENSUS (live, all-faces env, TPMETHOD-ROW trace):
+            // numpy's real ndarray tp_methods table carries ZERO `matmul`
+            // rows (164 walked registrations name sum/dot/astype/... — no
+            // matmul), so the R112 face declines by construction and the
+            // stock TypeError answers:
+            //   TypeError: unsupported operand type(s) for @: 'object'
+            //   and 'object'   (numpy/__init__.py:878 blas_fpe_check)
+            // CPython 3.14: ndarray's @ lives in tp_as_number ->
+            // nb_matrix_multiply (array_matrix_multiply, matrix.c) — a
+            // SLOT fn, not a tp_methods row; the slot fn itself routes
+            // through numpy's own matmul ufunc (PyArray_MatrixProduct2).
+            //
+            // THE FACE (identity economy, DNR-21 — no synthesis): resolve
+            // numpy's OWN `matmul` ufunc token from the imported numpy
+            // module object (the same PyUFuncObject the R113 function-call
+            // arm dispatches: its A/B proved x@x == np.matmul(x,x)
+            // oracle-exact through the slot-0 PyUFunc_Type.tp_call /
+            // R115 vecwire compute path), then re-enter THIS call path
+            // with (a, b) — the exact CPython slot->ufunc delegation,
+            // byte-faithful because the delegatee IS numpy's own token.
+            // Token recognition: registration-scoped only when cheaply
+            // available — the operands here are the interp Values; the
+            // numpy-module attribute fetch is numpy's own registration.
+            if std::env::var_os("APX_CE_R122_MATMUL").is_some() {
+                let is_arr = |v: &Value| -> bool {
+                    matches!(v, Value::Obj(o)
+                        if o.kind == ap_obj::ObjKind::UserInstance
+                            && o.name == "numpy.ndarray")
+                };
+                if is_arr(a) || is_arr(b) {
+                    let interp = current_interp_for_bindings();
+                    let mv = crate::importer::sys_modules_get("numpy").and_then(|nv| {
+                        crate::interp::attr_get_public(&interp, &nv, "matmul")
+                            .ok()
+                            .flatten()
+                    });
+                    if let Some(matmul_fn) = mv {
+                        return call_value(
+                            &interp,
+                            &module_frame_pub(),
+                            &matmul_fn,
+                            &[a.clone(), b.clone()],
+                            &[],
+                        );
+                    }
+                }
+            }
             return Err(raise(
                 "TypeError",
                 format!(
