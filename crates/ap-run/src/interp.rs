@@ -17285,6 +17285,262 @@ fn call_value_inner_impl(
                             Some(a) if a > 0x10000 => a,
                             _ => 0,
                         };
+                        // gh #600 R115 — THE LOOP-SELECTION TABLE CENSUS
+                        // (gated APX_CE_R115_TAB, read-only, capped 2):
+                        // dump the _UFUNC_API capsule <ptr> and its first
+                        // 8 words — WHICH block the arm's real_tp_call
+                        // resolve actually walks ([ptr+0] = slot 0; the
+                        // census names whether slot 0 is numpy's OWN
+                        // PyUFunc_Type or a runtime-minted surrogate).
+                        if std::env::var_os("APX_CE_R115_TAB").is_some() {
+                            static R115_TAB_LINES: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            if R115_TAB_LINES
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                < 2
+                            {
+                                let tab = (|| {
+                                    let ns = ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                        "_multiarray_umath",
+                                    )
+                                    .or_else(|| {
+                                        ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                            "numpy._core._multiarray_umath",
+                                        )
+                                    })
+                                    .map(|(_, ns)| ns)?;
+                                    let cv = ns.get(&Value::Str(PyString::new("_UFUNC_API")))?;
+                                    let Value::Obj(co) = cv else {
+                                        return None;
+                                    };
+                                    let a = co
+                                        .attrs
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    a.get(&Value::Str(PyString::new("<ptr>")))
+                                        .and_then(|p| p.as_int().and_then(|i| i.to_i64()))
+                                        .map(|i| i as usize)
+                                })()
+                                .unwrap_or(0);
+                                if tab > 0x10000 {
+                                    let words: Vec<usize> = (0..8)
+                                        .map(|k| unsafe {
+                                            std::ptr::read_unaligned((tab + k * 8) as *const usize)
+                                        })
+                                        .collect();
+                                    eprintln!("[r115] TAB ptr={tab:#x} words8={words:016x?}");
+                                    // slot0 = PyUFunc_Type; dump its tp_call
+                                    // window +0x60..+0xa0 with a dladdr per
+                                    // word (numpy .so vs OUR image vs unmapped
+                                    // — names WHO owns the tp_call slot).
+                                    let rt0 = words[0];
+                                    if rt0 > 0x10000 {
+                                        for off in [
+                                            0x60usize, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98,
+                                        ] {
+                                            let w = unsafe {
+                                                std::ptr::read_unaligned((rt0 + off) as *const usize)
+                                            };
+                                            let owner = if w > 0x10000 {
+                                                #[allow(clippy::uninit_assumed_init)]
+                                                let mut info: libc::Dl_info =
+                                                    unsafe { std::mem::zeroed() };
+                                                if unsafe {
+                                                    libc::dladdr(w as *const libc::c_void, &mut info)
+                                                } != 0
+                                                {
+                                                    let f: String = if info.dli_fname.is_null() {
+                                                        "?".into()
+                                                    } else {
+                                                        unsafe {
+                                                            std::ffi::CStr::from_ptr(info.dli_fname)
+                                                        }
+                                                        .to_string_lossy()
+                                                        .into_owned()
+                                                    };
+                                                    format!(
+                                                        "{}+{:#x}",
+                                                        f.rsplit('/').next().unwrap_or(&f),
+                                                        w - info.dli_fbase as usize
+                                                    )
+                                                } else {
+                                                    "unmapped".into()
+                                                }
+                                            } else {
+                                                "null/small".into()
+                                            };
+                                            eprintln!(
+                                                "[r115] TPSLOT PyUFunc_Type+{off:#x} = {w:#x} ({owner})"
+                                            );
+                                        }
+                                    }
+                                    // THE TOKEN'S VECTORCALL WORD: the type's
+                                    // tp_vectorcall_offset (+0x38 of
+                                    // PyUFunc_Type) names where the INSTANCE
+                                    // carries its vectorcall fn; the census
+                                    // reads the token's word there + its owner.
+                                    let vcoff = unsafe {
+                                        std::ptr::read_unaligned((rt0 + 0x38) as *const usize)
+                                    };
+                                    if tok_addr > 0x10000 && vcoff > 0 && vcoff < 0x400 {
+                                        let vcf = unsafe {
+                                            std::ptr::read_unaligned((tok_addr + vcoff) as *const usize)
+                                        };
+                                        let owner = if vcf > 0x10000 {
+                                            #[allow(clippy::uninit_assumed_init)]
+                                            let mut info: libc::Dl_info =
+                                                unsafe { std::mem::zeroed() };
+                                            if unsafe {
+                                                libc::dladdr(vcf as *const libc::c_void, &mut info)
+                                            } != 0
+                                            {
+                                                let f: String = if info.dli_fname.is_null() {
+                                                    "?".into()
+                                                } else {
+                                                    unsafe {
+                                                        std::ffi::CStr::from_ptr(info.dli_fname)
+                                                    }
+                                                    .to_string_lossy()
+                                                    .into_owned()
+                                                };
+                                                format!(
+                                                    "{}+{:#x}",
+                                                    f.rsplit('/').next().unwrap_or(&f),
+                                                    vcf - info.dli_fbase as usize
+                                                )
+                                            } else {
+                                                "unmapped".into()
+                                            }
+                                        } else {
+                                            "null/small".into()
+                                        };
+                                        eprintln!(
+                                            "[r115] TOKVEC tok={tok_addr:#x} vcoff={vcoff:#x} vcf={vcf:#x} ({owner})"
+                                        );
+                                        // THE OPERAND OB_TYPE CENSUS: each
+                                        // ndarray operand's ob_type word
+                                        // (@+8) vs numpy's REAL PyArray_Type
+                                        // (_ARRAY_API slot 2) — names the
+                                        // next declined check (PyArray_Check
+                                        // inside _ufunc_generic_vectorcall).
+                                        let arr_api = (|| {
+                                            let ns = ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                                "_multiarray_umath",
+                                            )
+                                            .or_else(|| {
+                                                ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                                    "numpy._core._multiarray_umath",
+                                                )
+                                            })
+                                            .map(|(_, ns)| ns)?;
+                                            let cv = ns
+                                                .get(&Value::Str(PyString::new("_ARRAY_API")))?;
+                                            let Value::Obj(co) = cv else {
+                                                return None;
+                                            };
+                                            let a = co.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                            a.get(&Value::Str(PyString::new("<ptr>")))
+                                                .and_then(|p| p.as_int().and_then(|i| i.to_i64()))
+                                                .map(|i| i as usize)
+                                        })()
+                                        .unwrap_or(0);
+                                        let real_arr_type = if arr_api > 0x10000 {
+                                            unsafe {
+                                                std::ptr::read_unaligned(
+                                                    (arr_api + 2 * 8) as *const usize,
+                                                )
+                                            }
+                                        } else {
+                                            0
+                                        };
+                                        for (k, ah) in [("a0", args.first()), ("a1", args.get(1))] {
+                                            let Some(av) = ah else { continue };
+                                            // THE PARK REAL BLOCK: slice_parts[1]
+                                            // (R71: [defining_block, mint_block]) is
+                                            // numpy's OWN allocation; from_value
+                                            // re-mints (nd=0). Read the park.
+                                            let parked = match av {
+                                                Value::Obj(ao) => {
+                                                    let sp = ao
+                                                        .slice_parts
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner());
+                                                    sp.get(1).and_then(|v| match v {
+                                                        Value::Int(i) => {
+                                                            Some(i.to_i64().unwrap_or(0) as usize)
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                    .filter(|m| *m > 0x10000)
+                                                }
+                                                _ => None,
+                                            };
+                                            let ablk = parked.unwrap_or_else(|| {
+                                                ap_ce::state::from_value(av) as usize
+                                            });
+                                            if ablk > 0x10000 {
+                                                let obt = unsafe {
+                                                    std::ptr::read_unaligned(
+                                                        (ablk + 8) as *const usize,
+                                                    )
+                                                };
+                                                // THE SHAPE WORDS: nd u32 @+0x18,
+                                                // dims ptr @+0x20, strides ptr
+                                                // @+0x28, data @+0x10 — the
+                                                // from_value re-mint hypothesis
+                                                // (shape dropped) live test.
+                                                let ndw = unsafe {
+                                                    std::ptr::read_unaligned(
+                                                        (ablk + 0x18) as *const u64,
+                                                    )
+                                                };
+                                                let dims = unsafe {
+                                                    std::ptr::read_unaligned(
+                                                        (ablk + 0x20) as *const usize,
+                                                    )
+                                                };
+                                                let strides = unsafe {
+                                                    std::ptr::read_unaligned(
+                                                        (ablk + 0x28) as *const usize,
+                                                    )
+                                                };
+                                                let dat = unsafe {
+                                                    std::ptr::read_unaligned(
+                                                        (ablk + 0x10) as *const usize,
+                                                    )
+                                                };
+                                                // the VALUE's own shape (the
+                                                // runtime ndarray): shape attr
+                                                // via the ndarray mint payload
+                                                let vshape = match av {
+                                                    Value::Obj(ao) => {
+                                                        let a = ao
+                                                            .attrs
+                                                            .lock()
+                                                            .unwrap_or_else(|p| p.into_inner());
+                                                        let s = a
+                                                            .get(&Value::Str(PyString::new(
+                                                                "shape",
+                                                            )))
+                                                            .map(|v| format!("{v:?}"))
+                                                            .unwrap_or_default();
+                                                        drop(a);
+                                                        s
+                                                    }
+                                                    _ => String::new(),
+                                                };
+                                                eprintln!(
+                                                    "[r115] ARR {k} blk={ablk:#x} ob_type={obt:#x} match={} nd_w={ndw:#x} data={dat:#x} dims={dims:#x} strides={strides:#x} vshape={vshape}",
+                                                    obt == real_arr_type
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    eprintln!("[r115] TAB ptr unusable {tab:#x}");
+                                }
+                            }
+                        }
                         let mut dispatched = false;
                         // gh #600 R113 — THE REAL PyUFunc_Type RESOLVE. The
                         // token's ob_type is OUR layout cell (numpy's
@@ -17393,6 +17649,153 @@ fn call_value_inner_impl(
                                 ap_ce::state::r114_operand_tnum_wire(a0w);
                                 ap_ce::state::r114_operand_tnum_wire(a1w);
                             }
+                            // gh #600 R115 — THE VECTORCALL WIRE (the
+                            // loop-selection re-census verdict; gated
+                            // APX_CE_R115_VECWIRE, default-OFF). CENSUS
+                            // (live, this round): the tp_call word the R113
+                            // arm blrs — [PyUFunc_Type+0x80] — is
+                            // _PyVectorcall_Call ON BOTH IMAGES (oracle
+                            // CPython 3.14 reads the same slot live: Python
+                            // _PyVectorcall_Call). The recursion is NOT a
+                            // poisoned slot: OUR _PyVectorcall_Call answers a
+                            // foreign callable by re-entering runtime_pycall
+                            // with the SAME token+operands (the re-entry), while
+                            // CPython's reads the instance's VECTORCALL member
+                            // — PyUFunc_Type.tp_vectorcall_offset (+0x38 =
+                            // 0xa0) — and blrs THAT: the token's own
+                            // [tok+0xa0] = _ufunc_generic_vectorcall (numpy
+                            // .so+0x1c7ca8, live-census owner dladdr'd).
+                            // THE WIRE: read the token's vectorcall fn at the
+                            // type's OWN declared offset; accept it only when
+                            // dladdr names an image DIFFERENT from the image
+                            // that owns real_tp_call (numpy's fn, never our
+                            // seam); call it with the vectorcall ABI
+                            // (vec, args, nargsf=2, kwnames=NULL). Identity
+                            // economy: the fn is numpy's OWN registration —
+                            // no synthesis.
+                            let mut vecwire_used = false;
+                            if std::env::var_os("APX_CE_R115_VECWIRE").is_some() {
+                                // re-walk the capsule for the PyUFunc_Type
+                                // block (the real_tp_call closure returns only
+                                // the slot word; the wire needs the type):
+                                let real_type: usize = (|| {
+                                    let ns = ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                        "_multiarray_umath",
+                                    )
+                                    .or_else(|| {
+                                        ap_ce::exports_pyfunc::module_payload_any_by_name(
+                                            "numpy._core._multiarray_umath",
+                                        )
+                                    })
+                                    .map(|(_, ns)| ns)?;
+                                    let cv = ns.get(&Value::Str(PyString::new("_UFUNC_API")))?;
+                                    let Value::Obj(co) = cv else {
+                                        return None;
+                                    };
+                                    let a = co.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                    let ptr = a
+                                        .get(&Value::Str(PyString::new("<ptr>")))
+                                        .and_then(|p| p.as_int().and_then(|i| i.to_i64()))
+                                        .unwrap_or(0) as usize;
+                                    if ptr <= 0x10000 {
+                                        return None;
+                                    }
+                                    // SAFETY: ptr is the image's own _UFUNC_API
+                                    // table (filled by numpy's module init).
+                                    let real_type =
+                                        unsafe { std::ptr::read_unaligned(ptr as *const usize) };
+                                    (real_type > 0x10000).then_some(real_type)
+                                })()
+                                .unwrap_or(0);
+                                let vcoff = if real_type > 0x10000 {
+                                    unsafe {
+                                        std::ptr::read_unaligned((real_type + 0x38) as *const usize)
+                                    }
+                                } else {
+                                    0
+                                };
+                                if vcoff > 0 && vcoff < 0x400 && tok_addr > 0x10000 {
+                                    let vcf = unsafe {
+                                        std::ptr::read_unaligned((tok_addr + vcoff) as *const usize)
+                                    };
+                                    // owner images: vcf must NOT live in the same
+                                    // image as real_tp_call (our seam).
+                                    #[allow(clippy::uninit_assumed_init)]
+                                    let mut i1: libc::Dl_info = unsafe { std::mem::zeroed() };
+                                    #[allow(clippy::uninit_assumed_init)]
+                                    let mut i2: libc::Dl_info = unsafe { std::mem::zeroed() };
+                                    let ok1 = unsafe {
+                                        libc::dladdr(real_tp_call as *const libc::c_void, &mut i1)
+                                    };
+                                    let ok2 =
+                                        unsafe { libc::dladdr(vcf as *const libc::c_void, &mut i2) };
+                                    if ok1 != 0
+                                        && ok2 != 0
+                                        && i1.dli_fbase != i2.dli_fbase
+                                        && !i2.dli_fname.is_null()
+                                        && unsafe { std::ffi::CStr::from_ptr(i2.dli_fname) }
+                                            .to_string_lossy()
+                                            .contains("_multiarray_umath")
+                                    {
+                                        type VecCallFn =
+                                            unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+                                        let vec_call: VecCallFn =
+                                            unsafe { std::mem::transmute(vcf) };
+                                        // SAFETY: vcf is numpy's OWN
+                                        // _ufunc_generic_vectorcall (dladdr
+                                        // owner-verified _multiarray_umath); the
+                                        // token block IS the live PyUFuncObject;
+                                        // args_h is the macros-parity tuple;
+                                        // the vectorcall ABI wants the C
+                                        // ARRAY of PyObject* args — the
+                                        // tuple's ob_item word (@+0x20,
+                                        // CPython PyTupleObject layout) — not
+                                        // the tuple object itself (the first
+                                        // wire A/B segv'd exactly there:
+                                        // numpy indexed the tuple HEADER as
+                                        // an array).
+                                        let args_h =
+                                            crate::ce_bridge::args_to_handle_pub(args);
+                                        let args_arr = unsafe {
+                                            std::ptr::read_unaligned(
+                                                (args_h as usize + 0x20) as *const usize,
+                                            )
+                                        };
+                                        let r = unsafe {
+                                            vec_call(tok_addr, args_arr, 2usize, 0usize)
+                                        };
+                                        vecwire_used = true;
+                                        if r != 0 {
+                                            ap_ce::state::r113_matmul_result_tnum_wire(r);
+                                            return crate::ce_bridge::value_of_pub_pub(
+                                                r as ap_ce::ffi_types::PyObjPtr,
+                                            );
+                                        }
+                                        if let Some(flow) =
+                                            crate::ce_bridge::take_instance_raise_pub()
+                                        {
+                                            return Err(flow);
+                                        }
+                                        return Err(raise(
+                                            "TypeError",
+                                            "matmul: vectorcall wire declined (NULL return)",
+                                        ));
+                                    }
+                                    if std::env::var_os("APX_CE_R115_TRACE").is_some() {
+                                        static VEC_DECLINE: std::sync::atomic::AtomicUsize =
+                                            std::sync::atomic::AtomicUsize::new(0);
+                                        if VEC_DECLINE
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                            < 3
+                                        {
+                                            eprintln!(
+                                                "[r115] VECWIRE decline tok={tok_addr:#x} vcoff={vcoff:#x} vcf={vcf:#x}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = vecwire_used;
                             let args_h = crate::ce_bridge::args_to_handle_pub(args);
                             let ufunc_call: ap_ce::ffi_types::PyCFunctionRaw =
                                 unsafe { std::mem::transmute(real_tp_call) };
