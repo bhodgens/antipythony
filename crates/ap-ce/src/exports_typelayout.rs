@@ -324,15 +324,28 @@ pub unsafe fn populate(
     // T5 opaque-__name__: MANAGED_DICT (1<<4; CPython 3.14 object.__flags__
     // 0x1502 probed live — the heap-type face is dict-managed) so pybind's
     // static_property type accepts the setattr face its ctor probes.
-    words[w(OFF_TP_FLAGS)] = AtomicU64::new(
-        PY_TPFLAGS_DEFAULT
-            | (1u64 << 4)
-            | if name == "PyUnicode_Type" {
-                1u64 << 28
-            } else {
-                0
-            },
-    );
+    // gh #600 R118 — THE TP_FLAGS TYPE-MIRROR: foreign code classifies
+    // objects by FLAG BYTES read off ob_type, not just subclass bits. numpy
+    // 2.4.3's resolve_implementation_info loop walk reads byte
+    // [ob_type+0xab] (tp_flags bits 24-31) bit#1 to pick the LIST inline
+    // ob_item walk vs the TUPLE inline +0x20+8i walk (Py_TPFLAGS_SEQUENCE
+    // 1<<25). Our cells carried 0 there, so numpy walked OUR OWN LIST BLOCK
+    // as a tuple — reading the allocated word as item0 (x25=0x26=cap at the
+    // 0x1c2bec fault). Mirror the probed real 3.14.7 tp_flags words for the
+    // container types (live ctypes probes on /opt/homebrew/bin/python3.14 —
+    // byte@0xab: list 0x02 bit1=1, tuple 0x04 bit1=0):
+    words[w(OFF_TP_FLAGS)] = AtomicU64::new(match name {
+        // probed live 3.14.7: list tp_flags = 0x2405522 (SEQUENCE 1<<25)
+        "PyList_Type" => 0x2405522,
+        // probed live 3.14.7: tuple tp_flags = 0x4405522
+        "PyTuple_Type" => 0x4405522,
+        // probed live 3.14.7: dict tp_flags = 0x20405542 (DICT_SUBCLASS 1<<28)
+        "PyDict_Type" => 0x20405542,
+        // probed live 3.14.7: str tp_flags = 0x10401502 (UNICODE_SUBCLASS
+        // 1<<28 + MANAGED_DICT 1<<4 — the band the old default carried)
+        "PyUnicode_Type" => 0x10401502,
+        _ => PY_TPFLAGS_DEFAULT | (1u64 << 4),
+    });
     let sb = suite_block as usize;
     // number[20] | sequence[10] | mapping[3] | async[4] | buffer[2]
     words[w(OFF_TP_AS_SEQUENCE)] = AtomicU64::new((sb + 20 * 8) as u64);

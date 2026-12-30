@@ -1841,7 +1841,7 @@ fn pylist_block_registry() -> &'static std::sync::Mutex<std::collections::HashSe
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-type PyListCell = std::cell::RefCell<Vec<usize>>;
+pub(crate) type PyListCell = std::cell::RefCell<PyListBlockState>;
 
 pub(crate) fn pylist_block_items_cell(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<usize, PyListCell>> {
@@ -1858,9 +1858,22 @@ pub fn is_pylist_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
-/// Mint a CPython-layout list block holding `items`. ob_item@0x18 carries a
-/// self-pointer marker (no foreign code walks list slots inline — every
-/// accessor is a C API call we own); the item Vec lives in the registry.
+/// Mint a CPython-layout list block holding `items`.
+///
+/// gh #600 R118 — THE OB_ITEM ARRAY FIX (the census: numpy's own
+/// resolve_implementation_info walks ufunc->_loops with the RAW CPython
+/// MACRO PySequence_Fast_GET_ITEM (dispatching.cpp:325) — an INLINE read
+/// of list->ob_item[i], no C API call; the fault at promote_and_get_info_
+/// and_ufuncimpl pc=so+0x1c2bec `ldr x22,[x25,#0x20]` with x25=NULL was an
+/// out-of-bounds read of OUR OWN 0x40-byte block (the old ob_item@0x18
+/// self-pointer marker made numpy index the block's own zero words as
+/// items). The block must carry the CPython PyListObject invariant:
+/// ob_item@0x18 is a REAL pointer to a C-contiguous slot array where
+/// ob_item[i] == the registry item for every i < ob_size. The array is
+/// co-allocated with growth headroom and kept in lockstep by
+/// pylist_block_append / pylist_block_replace / the Insert+SetItem faces
+/// (every mutation routes through list_block_sync_slots, probe-before-STORE
+/// on our own minted memory — never a foreign store).
 pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
     use std::sync::atomic::AtomicU64;
     let total = 0x40usize;
@@ -1869,14 +1882,25 @@ pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "list mint: alloc_zeroed failed");
     let n = items.len();
+    let cap = (n.max(4) * 2) as usize;
+    let slot_layout = std::alloc::Layout::from_size_align(cap * 8, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(8, 8).unwrap());
+    let slots = unsafe { std::alloc::alloc_zeroed(slot_layout) };
+    assert!(!slots.is_null(), "list mint: slot array alloc failed");
     let raw_items: Vec<usize> = items.iter().map(|h| *h as usize).collect();
     unsafe {
+        for (i, it) in raw_items.iter().enumerate() {
+            std::ptr::write_unaligned(
+                slots.add(i * 8) as *mut AtomicU64,
+                AtomicU64::new(*it as u64),
+            );
+        }
         let words = raw as *mut AtomicU64;
         std::ptr::write_unaligned(words.add(0), AtomicU64::new(1)); // ob_refcnt
         std::ptr::write_unaligned(words.add(1), AtomicU64::new(pylist_type_cell() as u64));
         std::ptr::write_unaligned(words.add(2), AtomicU64::new(n as u64)); // ob_size@0x10
-        std::ptr::write_unaligned(words.add(3), AtomicU64::new(raw as u64)); // ob_item@0x18
-        std::ptr::write_unaligned(words.add(4), AtomicU64::new(n as u64)); // allocated@0x20
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(slots as u64)); // ob_item@0x18: REAL slot array
+        std::ptr::write_unaligned(words.add(4), AtomicU64::new(cap as u64)); // allocated@0x20
     }
     pylist_block_registry()
         .lock()
@@ -1885,9 +1909,55 @@ pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
     pylist_block_items_cell()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(raw as usize, std::cell::RefCell::new(raw_items));
+        .insert(
+            raw as usize,
+            std::cell::RefCell::new(PyListBlockState {
+                items: raw_items,
+                slots,
+                capacity: cap,
+            }),
+        );
     crate::state::note_minted_tag(raw as usize, "pylist_block");
     raw as CeHandle
+}
+
+/// The registry state behind a list block: the Rust-side item Vec PLUS the
+/// C-contiguous slot array the block's ob_item@0x18 points at (the R118
+/// ob_item-array fix — the two must move together).
+pub(crate) struct PyListBlockState {
+    pub items: Vec<usize>,
+    /// The C slot array (ob_item target); lives as long as the block.
+    pub slots: *mut u8,
+    pub capacity: usize,
+}
+unsafe impl Send for PyListBlockState {}
+
+/// Rewrite the C slot array + ob_size from the registry Vec (probe-before-
+/// STORE: slots is OUR OWN minted memory; capacity is grown by realloc when
+/// the Vec outgrows it). Every list-block mutation funnels here.
+pub(crate) unsafe fn list_block_sync_slots(h: usize, state: &mut PyListBlockState) {
+    if state.items.len() > state.capacity {
+        let new_cap = state.items.len() * 2;
+        let old_layout = std::alloc::Layout::from_size_align(state.capacity.max(1) * 8, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(8, 8).unwrap());
+        let new_layout = std::alloc::Layout::from_size_align(new_cap * 8, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(8, 8).unwrap());
+        let p = std::alloc::realloc(state.slots, old_layout, new_cap * 8);
+        let p = p as *mut u8;
+        if !p.is_null() {
+            state.slots = p as *mut u8;
+            state.capacity = new_cap;
+            std::ptr::write_unaligned((h + 0x18) as *mut u64, state.slots as u64);
+            std::ptr::write_unaligned((h + 0x20) as *mut u64, state.capacity as u64);
+        }
+    }
+    for (i, it) in state.items.iter().enumerate() {
+        if i < state.capacity {
+            std::ptr::write_unaligned((state.slots as usize + i * 8) as *mut u64, *it as u64);
+        }
+    }
+    // ob_size@0x10 = the Vec length (macro-consistent with the slot array).
+    std::ptr::write_unaligned((h + 0x10) as *mut u64, state.items.len() as u64);
 }
 
 // ---------------------------------------------------------------------------
@@ -2037,7 +2107,7 @@ pub unsafe fn pydict_block_ns(h: CeHandle) -> Option<ap_obj::int::Gc<ap_obj::dic
 /// # Safety
 /// `h` must pass is_pylist_block.
 pub unsafe fn pylist_block_append(h: CeHandle, v: CeHandle) {
-    let len = {
+    {
         let mut cell = pylist_block_items_cell()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -2046,12 +2116,13 @@ pub unsafe fn pylist_block_append(h: CeHandle, v: CeHandle) {
         };
         {
             let mut b = c.borrow_mut();
-            b.push(v as usize);
-            b.len()
+            b.items.push(v as usize);
         }
-    };
-    // ob_size@0x10 stays macro-consistent with the registry Vec.
-    std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, len as u64);
+        // R118 ob_item-array fix: rewrite the C slot array + ob_size in
+        // lockstep (the raw PySequence_Fast_GET_ITEM inline walk reads slots).
+        let mut b = c.borrow_mut();
+        list_block_sync_slots(h as usize, &mut b);
+    }
 }
 
 /// Get item i of a list block (new-reference face; NULL on OOB — the caller
@@ -2067,10 +2138,10 @@ pub unsafe fn pylist_block_get_item_ref(h: CeHandle, i: isize) -> CeHandle {
         return std::ptr::null_mut();
     };
     let b = c.borrow();
-    if i < 0 || i as usize >= b.len() {
+    if i < 0 || i as usize >= b.items.len() {
         return std::ptr::null_mut();
     }
-    b[i as usize] as CeHandle
+    b.items[i as usize] as CeHandle
 }
 
 /// The item Vec behind a list block (clone out; to_value's List arm).
@@ -2083,7 +2154,7 @@ pub unsafe fn pylist_block_items(h: CeHandle) -> Option<Vec<CeHandle>> {
         .unwrap_or_else(|p| p.into_inner());
     let c = cell.get(&(h as usize))?;
     let b = c.borrow();
-    Some(b.iter().map(|a| *a as CeHandle).collect())
+    Some(b.items.iter().map(|a| *a as CeHandle).collect())
 }
 
 /// Replace the whole item Vec of a list block (the in-place-repeat face).
@@ -2095,7 +2166,10 @@ pub unsafe fn pylist_block_replace(h: CeHandle, items: Vec<usize>) {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if let Some(c) = cell.get_mut(&(h as usize)) {
-        *c.borrow_mut() = items;
+        let mut b = c.borrow_mut();
+        b.items = items;
+        // R118 ob_item-array fix: rewrite the C slot array + ob_size.
+        list_block_sync_slots(h as usize, &mut b);
     }
 }
 

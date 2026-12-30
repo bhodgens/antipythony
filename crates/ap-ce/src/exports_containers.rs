@@ -2441,7 +2441,10 @@ pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(c) = cell.get_mut(&(hb as usize)) {
-                *c.borrow_mut() = items.iter().map(|h| *h as usize).collect();
+                let mut b = c.borrow_mut();
+                b.items = items.iter().map(|h| *h as usize).collect();
+                // R118 ob_item-array fix: rewrite the C slot array in lockstep.
+                unsafe { crate::exports_pyfunc::list_block_sync_slots(hb as usize, &mut b) };
             }
         }
         // ob_size unchanged (same length).
@@ -2617,11 +2620,12 @@ pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr)
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(c) = cell.get_mut(&(hb as usize)) {
-                *c.borrow_mut() = items.iter().map(|h| *h as usize).collect();
+                let mut b = c.borrow_mut();
+                b.items = items.iter().map(|h| *h as usize).collect();
+                // R118 ob_item-array fix: rewrite the C slot array + ob_size.
+                unsafe { crate::exports_pyfunc::list_block_sync_slots(hb as usize, &mut b) };
             }
         }
-        // ob_size@0x10 stays macro-consistent with the registry Vec.
-        std::ptr::write_unaligned((hb as usize + 0x10) as *mut u64, items.len() as u64);
         return 0;
     }
     let Some(mut items) = list_items_of(o as CeHandle) else {
