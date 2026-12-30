@@ -17469,8 +17469,58 @@ fn call_value_inner_impl(
                         let bm = ap_obj::PyObject::with_self(
                             ap_obj::ObjKind::BoundMethod,
                             "method",
-                            recv,
+                            recv.clone(),
                         );
+                        // gh #222 face B: types.MethodType(fn, obj) mints the
+                        // BoundMethod with a method_owner so the BoundMethod
+                        // CALL arm stages the zero-arg-super ctx (defining
+                        // class = fn's __class__-cell class when derivable,
+                        // else the receiver's class). CPython: MethodType
+                        // carries __func__ whose zero-arg super() resolves via
+                        // the __class__ cell — the cache-wrapper chain
+                        // (functools._lru_cache_wrapper over the bound
+                        // method, importlib.metadata._functools.method_cache)
+                        // rides this mint, and without an owner the call arm
+                        // skipped set_pending_super and super() inside the
+                        // wrapped body died "super(): no arguments"
+                        // (FoldedCase.lower at importlib/metadata/_adapters.py
+                        // import time, 4 gh222 rows red).
+                        let owner = (|| {
+                            if let Value::Obj(fo) = &func {
+                                if fo.kind == ap_obj::ObjKind::Function {
+                                    // Prefer the class the function was
+                                    // defined in (qualname root), looked up
+                                    // against the RECEIVER's MRO — the
+                                    // __class__ cell semantics (method_cache
+                                    // re-binds the unbound function; the
+                                    // receiver carries the defining class in
+                                    // its MRO).
+                                    let qroot = fo
+                                        .repr_qualname_pub()
+                                        .split('.')
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if let Some(ct) = crate::classes::class_of_value(interp, &recv)
+                                    {
+                                        let mro = ct
+                                            .mro
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone();
+                                        for m in &mro {
+                                            if qroot.is_empty() || m.name == qroot {
+                                                return Some(m.clone());
+                                            }
+                                        }
+                                        return mro.first().cloned();
+                                    }
+                                }
+                            }
+                            crate::classes::class_of_value(interp, &recv)
+                        })();
+                        *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                            owner.map(|t| std::sync::Arc::downgrade(&t));
                         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(func);
                         return Ok(Value::Obj(bm));
                     }
@@ -20255,7 +20305,35 @@ fn call_type_ctor(
     if name == "method" {
         let func = args.first().cloned().unwrap_or(Value::None);
         let recv = args.get(1).cloned().unwrap_or(Value::None);
-        let bm = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, "method", recv);
+        let bm = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, "method", recv.clone());
+        // gh #222 face B: same method_owner staging as the UserClass-shape
+        // arm above (the interned "method" Type CALLS here; both ctor faces
+        // must mint an owner or zero-arg super() inside the wrapped body
+        // dies "super(): no arguments").
+        let owner = (|| {
+            if let Value::Obj(fo) = &func {
+                if fo.kind == ap_obj::ObjKind::Function {
+                    let qroot = fo
+                        .repr_qualname_pub()
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(ct) = crate::classes::class_of_value(interp, &recv) {
+                        let mro = ct.mro.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        for m in &mro {
+                            if qroot.is_empty() || m.name == qroot {
+                                return Some(m.clone());
+                            }
+                        }
+                        return mro.first().cloned();
+                    }
+                }
+            }
+            crate::classes::class_of_value(interp, &recv)
+        })();
+        *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+            owner.map(|t| std::sync::Arc::downgrade(&t));
         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(func);
         return Ok(Value::Obj(bm));
     }
@@ -32406,6 +32484,75 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_tuple_iter__");
                         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(Value::Obj(f));
                         return Ok(Some(Value::Obj(bm)));
+                    }
+                    // gh #222 face A: str/bytes-family method surface via
+                    // super() — the synthesized `str`/`bytes` base's dict is
+                    // EMPTY (methods live in native surfaces), so the scan
+                    // found no entry and fell through to object: super().lower()
+                    // in a str-subclass method died "'object' object has no
+                    // attribute 'lower'" (importlib.metadata._text.
+                    // FoldedCase.lower — the vendored _adapters.Message import
+                    // face, 4 gh222 rows red). CPython: super().lower() IS
+                    // str.__str__-family bound to the subject's string
+                    // payload; bind the BoundMethod over the payload the same
+                    // shape the INSTANCE attr arm (gh #508 user-instance
+                    // str-payload band) mints — the (Value::Str, name)
+                    // methods.rs/call_builtin_values dispatch answers it.
+                    if matches!(cls.name.as_str(), "str" | "bytes")
+                        && name != "__new__"
+                        && name != "__init__"
+                        && !name.starts_with("__")
+                    {
+                        let payload = if cls.name == "str" {
+                            crate::classes::str_derived_payload(&subject)
+                                .map(|s| Value::Str(PyString::new(s)))
+                        } else if let Value::Obj(so) = &subject {
+                            so.attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        } else {
+                            None
+                        };
+                        if let Some(recv) = payload {
+                            if crate::methods::call_method(
+                                interp,
+                                &Value::Str(ap_obj::PyString::new("x")),
+                                name,
+                                &[],
+                            )
+                            .is_some()
+                                || matches!(
+                                    name,
+                                    "join"
+                                        | "format"
+                                        | "partition"
+                                        | "rpartition"
+                                        | "encode"
+                                        | "decode"
+                                        | "split"
+                                        | "rsplit"
+                                        | "replace"
+                                        | "strip"
+                                        | "lstrip"
+                                        | "rstrip"
+                                        | "startswith"
+                                        | "endswith"
+                                        | "find"
+                                        | "rfind"
+                                        | "index"
+                                        | "rindex"
+                                        | "count"
+                                )
+                            {
+                                let m = ap_obj::PyObject::with_self(
+                                    ap_obj::ObjKind::BoundMethod,
+                                    name,
+                                    recv,
+                                );
+                                return Ok(Some(Value::Obj(m)));
+                            }
+                        }
                     }
                     // T1 (scrapy fix pass): virtual object.__setattr__ —
                     // typing.py's _BaseGenericAlias.__setattr__ calls
