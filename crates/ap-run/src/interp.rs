@@ -96,7 +96,17 @@ pub fn run_module(
         }
     }
     let parsed = match ap_parse::parse(source) {
-        Ok(p) => p,
+        Ok(p) => {
+            // gh #662 js23: CPython's tokenizer raises the invalid-escape
+            // SyntaxWarnings at COMPILE time — before any body statement.
+            // Flush immediately (the lowered/interped paths have no
+            // diagnostics channel of their own).
+            let warns = p.invalid_escapes().to_vec();
+            if !warns.is_empty() {
+                flush_invalid_escape_warnings(&interp_holder(), &warns, script_path, source);
+            }
+            p
+        }
         Err(e) => {
             // SyntaxError: NO traceback header (S-06-9). Caret-column
             // fidelity to CPython's fine-grained error model is a
@@ -28595,6 +28605,23 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             {
                 o.name.as_str()
             }
+            // gh #662 js16: native-raised exception instances are
+            // ObjKind::Exception (exception_instance's mint). The tail
+            // `other => other.type_name()` flattened them to the kind-only
+            // "BaseException", so `e.__class__.__name__` answered
+            // BaseException while `type(e)` (the interp.rs:16361 route
+            // through exc_class_value) answered the REAL class — the
+            // twin-face split. Mirror the type() route: answer the
+            // exc-table class VALUE directly (identity with the module-ns
+            // binding: json.JSONDecodeError IS the same object both faces
+            // answer). Fall back to the kind name when no class payload
+            // exists (v0 legacy names).
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
+                if let Some(cv) = crate::classes::exc_class_value(&interp, &o.name) {
+                    return Ok(Some(cv));
+                }
+                "BaseException"
+            }
             other => other.type_name(),
         };
         let interp = interp;
@@ -33802,6 +33829,54 @@ fn builtin_method_exists(name: &str) -> bool {
 /// warning fires at compile time). Best-effort: if `warnings` is not
 /// importable in this posture the VALUES are already folded; only the
 /// message is dropped. Runs AFTER lowering, BEFORE module-body execution.
+/// gh #662 js23: an interpreter handle is not needed by the flush (pure
+/// stderr render); this stub exists only to keep the signature uniform with
+/// flush_literal_is_warnings. Returns a fresh throwaway interpreter.
+fn interp_holder() -> Arc<Interpreter> {
+    Arc::new(Interpreter::new(String::new(), String::new()))
+}
+
+/// gh #662 js23: flush the compile-time invalid-escape SyntaxWarnings
+/// through the vendored warnings chain (same seam/posture as
+/// flush_literal_is_warnings; message byte-exact vs CPython 3.14.7:
+/// `"\\q" is an invalid escape sequence. Such sequences will not work in
+/// the future. Did you mean "\\\\q"? A raw string is also an option.`).
+/// CPython's `-W error` posture DOES escalate these (probed: a `-W
+/// error::SyntaxWarning` run SyntaxErrors), but the runtime-visible
+/// `warnings` module calls (simplefilter("error") in the body) do NOT —
+/// compile-time warnings read the filter table BEFORE the body ran, i.e.
+/// at default posture. We mirror the default posture: always render, never
+/// escalate (a body that flips filters to "error" can't retroactively
+/// affect the compile pass — oracle-probed).
+pub fn flush_invalid_escape_warnings(
+    _interp: &Arc<Interpreter>,
+    warns: &[ap_parse::InvalidEscapeWarn],
+    script_path: &str,
+    source: &str,
+) {
+    if warns.is_empty() {
+        return;
+    }
+    let mut stderr_ref = std::io::stderr().lock();
+    for w in warns {
+        let line_text = source
+            .lines()
+            .nth(w.lineno.saturating_sub(1))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let msg = format!(
+            "\"\\{}\" is an invalid escape sequence. Such sequences will not work in the future. Did you mean \"\\\\{}\"? A raw string is also an option.",
+            w.ch, w.ch
+        );
+        let text = format!(
+            "{}:{}: SyntaxWarning: {}\n  {}\n",
+            script_path, w.lineno, msg, line_text
+        );
+        let _ = std::io::Write::write_all(&mut stderr_ref, text.as_bytes());
+    }
+}
+
 pub fn flush_literal_is_warnings(
     interp: &Arc<Interpreter>,
     warns: &[ap_parse::LiteralIsWarn],

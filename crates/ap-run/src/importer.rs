@@ -30,7 +30,7 @@ use ap_obj::PyObject;
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter};
-use crate::interp::{exec_block, FnRegistry};
+use crate::interp::{exec_block, flush_invalid_escape_warnings, FnRegistry};
 use crate::{builtins, builtins_modules, Flow};
 
 type EResult = Result<Value, Flow>;
@@ -731,6 +731,16 @@ fn compile_file(path: &str, is_package: bool, dir: String) -> Result<Compiled, F
             format!("{} (line {}): {}", path, e.line, e.message),
         )
     })?;
+    // gh #662 js23: compile-time invalid-escape SyntaxWarnings for the
+    // IMPORTED module too (CPython warns at the module's compile pass; the
+    // message carries the module's path). Default posture: render, never
+    // escalate (probed — see flush_invalid_escape_warnings).
+    let esc_warns = parsed.invalid_escapes().to_vec();
+    if !esc_warns.is_empty() {
+        if let Some(interp) = crate::builtins_modules::current_interp() {
+            flush_invalid_escape_warnings(&interp, &esc_warns, path, &source);
+        }
+    }
     let (module, scopes, literal_is_warnings) =
         ap_parse::lower_with_literal_is_warnings(&parsed)
             .map_err(|e| raise("SyntaxError", format!("{e}")))?;
