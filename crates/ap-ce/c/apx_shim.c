@@ -968,13 +968,9 @@ static int apx_linux_range_readable(const void *addr, size_t len) {
 
 /* gh #600 R105/R106/R112 census-band support (the APX_CE_R101_FMTDIAG
  * R105 CENSUS + R106/R112 trace arms call apx_word_readable
- * unconditionally at the PyErr_Format seam): the Linux equivalent of the
- * Apple band's vm_read-backed apx_word_readable — one word (8 bytes)
- * through apx_linux_range_readable's fault-free probe. Same contract:
- * 1 = the 8 bytes at addr are readable, 0 = any part is not. */
-int apx_word_readable(unsigned long long addr) {
-    return apx_linux_range_readable((const void *)(uintptr_t)addr, 8);
-}
+ * unconditionally at the PyErr_Format seam): the Linux face lives in the
+ * gh #394 block below (line ~1082, with the addr<4096 guard) — a single
+ * definition; the duplicate here redefined the symbol and link-redded. */
 
 /* gh #89 contract (byte-identical verdicts to the Apple face): reads
  * two words through the fault-free probe — a minted handle's ob_type
