@@ -7174,7 +7174,16 @@ pub fn from_value(v: &Value) -> CeHandle {
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::UserClass
                 && o.name == "numpy.ndarray"
-                && std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() =>
+                && std::env::var_os("APX_CE_R71_ARRMETHODS").is_some()
+                || {
+                    // gh #600 R119 — the UserInstance-shaped ctor tokens ride
+                    // the same round-trip (the R119 instance mint parks
+                    // [defining_block, mint_block] exactly like the R71
+                    // class-shaped mint; gated APX_CE_R119_INSTANCE).
+                    o.kind == ap_obj::ObjKind::UserInstance
+                        && o.name == "numpy.ndarray"
+                        && std::env::var_os("APX_CE_R119_INSTANCE").is_some()
+                } =>
         {
             // T5-R71 — THE NDARRAY INSTANCE ROUND-TRIP FACE. The ndarray
             // instance token (minted at to_value with the defining block

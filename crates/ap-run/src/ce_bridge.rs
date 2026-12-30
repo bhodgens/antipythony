@@ -3051,6 +3051,75 @@ pub(crate) fn args_to_handle_pub(args: &[Value]) -> CeHandle {
     args_to_handle(args)
 }
 
+/// gh #600 R119 — THE HEADLESS GETSET GETTER CALL. The caller has already
+/// matched a tp_getset row BY NAME on the defining block (the foreign_tp_getsets
+/// registry). Walk the block's tp_getset table (+0xf8, PyGetSetDef =
+/// {name*, get, set, doc*, closure*} = 40 bytes, NULL-name sentinel — the same
+/// bounded walk the R47 park face runs), find the row, and call numpy's own
+/// getter with (self, closure) — the exact CPython tp_getset ABI. Every word
+/// read is fault-free probed (foreign_block_word_dump); a NULL get declines.
+/// The answer crosses value_of_pub (the standard C->Value seam).
+pub(crate) fn call_foreign_getset_get(
+    block: usize,
+    self_handle: CeHandle,
+    name: &str,
+) -> Option<Result<Value, Flow>> {
+    if block <= 0x1000 {
+        return None;
+    }
+    let tpgs = unsafe { std::ptr::read_unaligned((block + 0xf8) as *const usize) };
+    if tpgs <= 0x1000
+        || ap_ce::exports_pyfunc::foreign_block_word_dump(tpgs as CeHandle, 1).is_empty()
+    {
+        return None;
+    }
+    let mut i = 0usize;
+    loop {
+        let row = tpgs + i * 40;
+        if ap_ce::exports_pyfunc::foreign_block_word_dump(row as CeHandle, 5).is_empty() {
+            return None;
+        }
+        // SAFETY: the 40-byte row window passed the readability probe.
+        let name_ptr = unsafe { std::ptr::read_unaligned(row as *const usize) };
+        if name_ptr < 0x1000 {
+            return None; // the NULL-name sentinel / corrupt row
+        }
+        if !ap_ce::exports_pyfunc::foreign_cstr_plausible(name_ptr) {
+            return None;
+        }
+        let row_name = unsafe {
+            std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if row_name == name {
+            let get = unsafe { std::ptr::read_unaligned((row + 0x8) as *const usize) };
+            let closure = unsafe { std::ptr::read_unaligned((row + 0x20) as *const usize) };
+            if get < 0x1000 {
+                return None;
+            }
+            type GetterRaw = unsafe extern "C" fn(PyObjPtr, PyObjPtr) -> PyObjPtr;
+            let g: GetterRaw = unsafe { std::mem::transmute(get) };
+            let self_ptr = self_handle as PyObjPtr;
+            let closure_ptr = if closure > 0x1000 {
+                closure as PyObjPtr
+            } else {
+                std::ptr::null_mut()
+            };
+            // SAFETY: get is a non-NULL, probed-readable fn pointer from
+            // numpy's own PyGetSetDef row; the (self, closure) ABI is the
+            // CPython tp_getset contract. The call crosses the standard
+            // value_of_pub seam on return.
+            let r = unsafe { g(self_ptr, closure_ptr) };
+            return Some(value_of_pub(r));
+        }
+        i += 1;
+        if i > 4096 {
+            return None; // corrupt-table backstop (the R47 posture)
+        }
+    }
+}
+
 pub(crate) fn value_of_pub_pub(h: PyObjPtr) -> Result<Value, Flow> {
     value_of_pub(h)
 }

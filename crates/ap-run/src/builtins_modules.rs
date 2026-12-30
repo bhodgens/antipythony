@@ -34451,6 +34451,36 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 format!("numpy.method.{name}"),
                 obj.clone(),
             );
+            // gh #600 R119 — park the DEFINING BLOCK as parts[0] (the
+            // marker-call face reads parts[0] as the Int block address and
+            // parts[1] as the instance self). with_self parks the instance
+            // at parts[0]; the R119 UserInstance tokens carry the block in
+            // THEIR parts[0] — re-park it in front so the call face
+            // resolves the row identity (R119_INSTANCE-gated; the Opaque
+            // legacy tokens keep the with_self shape).
+            if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+                if let Value::Obj(inst) = &obj {
+                    let defb = inst
+                        .slice_parts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .first()
+                        .and_then(|v| match v {
+                            Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                            _ => None,
+                        });
+                    if let Some(b) = defb {
+                        if b > 0x1000 {
+                            let mut parts =
+                                marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                            parts.insert(
+                                0,
+                                ap_obj::Value::Int(ap_obj::int::Int::from_i64(b as i64)),
+                            );
+                        }
+                    }
+                }
+            }
             return Some(Value::Obj(marker));
         }
         // gh #600 R70 - THE CONTEXTVAR TOKEN METHOD FACE: the C-side

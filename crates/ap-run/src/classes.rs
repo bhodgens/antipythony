@@ -5145,6 +5145,98 @@ pub fn attr_get_opt(
                     }
                 }
             }
+            // gh #600 R119 — THE HEADLESS-INSTANCE GETSET FACE (gated
+            // APX_CE_R119_INSTANCE, the read half of the setattr face).
+            // The R119 ndarray instance tokens are HEADLESS UserInstances
+            // (identity rides slice_parts, type_ref None). Their attr
+            // surface is the defining type's tp_getset IMAGE table
+            // (shape/dtype/size/T/... — CPython: instance attr reads walk
+            // ob_type's getset rows) plus the walked tp_methods rows.
+            // Face: a `name` row on the parked defining block answers the
+            // marker `numpy.method.<name>` (the same BuiltinFn shape the
+            // method-surface face mints — the call face blrs numpy's own
+            // fn with the instance as self; a PyGetSetDef getter is
+            // (PyObject*, void*) = a 2-arg C ABI the marker call face
+            // handles the same way). Row-existence identity: the walked
+            // image (R47 no-answer-without-image rule). A MISS falls to
+            // None (the caller raises CPython-exact) instead of the
+            // type_ref walk's SystemError. Gate keeps every posture
+            // without the env byte-identical.
+            if std::env::var_os("APX_CE_R119_INSTANCE").is_some()
+                && o.type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_none()
+                && !matches!(name, "__class__" | "__dict__" | "__name__" | "__doc__")
+            {
+                let block_addr = o
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                        _ => None,
+                    });
+                if let Some(ba) = block_addr {
+                    if ba > 0x1000 {
+                        let method_hit =
+                            ap_ce::api::find_method_foreign_for_block(ba, name).is_some();
+                        let getset_hit = ap_ce::state::foreign_tp_getsets()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&ba)
+                            .map(|names| names.iter().any(|n| n == name))
+                            .unwrap_or(false);
+                        if method_hit || getset_hit {
+                            if std::env::var_os("APX_CE_R119_TRACE").is_some() {
+                                eprintln!(
+                                    "[r119] INSTANCE-GETSET-FETCH name={name} block={ba:#x} method={method_hit} getset={getset_hit}"
+                                );
+                            }
+                            // gh #600 R119 — GETSET-ONLY rows are VALUES on
+                            // CPython (x.shape is the tuple, not a bound
+                            // method): call numpy's own getter NOW via the
+                            // tp_getset ABI (ce_bridge::call_foreign_getset_get,
+                            // the (self, closure) contract). Only when the row
+                            // is getset-EXCLUSIVE — method rows keep the
+                            // marker route (the call face resolves their
+                            // METH flags).
+                            if getset_hit && !method_hit {
+                                let self_handle = ap_ce::state::from_value(&obj.clone());
+                                if let Some(r) =
+                                    crate::ce_bridge::call_foreign_getset_get(ba, self_handle, name)
+                                {
+                                    return r.map(Some);
+                                }
+                                // The getter walk declined — fall through to
+                                // the standing miss flow (never guess).
+                            } else {
+                                let marker = ap_obj::PyObject::new(
+                                    ap_obj::ObjKind::BuiltinFn,
+                                    format!("numpy.method.{name}"),
+                                );
+                                {
+                                    let mut parts = marker
+                                        .slice_parts
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    parts.push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(
+                                        ba as i64,
+                                    )));
+                                    // The INSTANCE itself — the call face's self.
+                                    parts.push(obj.clone());
+                                }
+                                return Ok(Some(Value::Obj(marker)));
+                            }
+                        }
+                    }
+                }
+                // A miss falls to the standing flow (attrs consult + the
+                // CPython-exact None miss) — never an early answer.
+            }
             let t = match o
                 .type_ref
                 .read()
@@ -8153,6 +8245,33 @@ pub fn attr_set_protocol(
     }
     match obj {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            // gh #600 R119 — THE HEADLESS-CLASS INSTANCE SETATTR FACE (gated
+            // APX_CE_R119_INSTANCE). The R119 ndarray instance tokens (and
+            // the tp_alloc-family mints generally) are HEADLESS UserInstances:
+            // their identity rides slice_parts (the defining-type block),
+            // type_ref is None — there IS no runtime class object. numpy's
+            // _override___module__ writes ufunc.__module__ through the Opaque
+            // setattr face; the same band must not SystemError on these
+            // tokens ("instance without class" killed the numpy import with
+            // the face armed). CPython: setattr on ANY instance writes the
+            // instance dict — park on the token attrs (the same economy the
+            // Opaque tokens use). Gate keeps every posture without the env
+            // byte-identical.
+            if std::env::var_os("APX_CE_R119_INSTANCE").is_some()
+                && o.type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_none()
+            {
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new(name.to_string())), v);
+                return Ok(());
+            }
             let t = o
                 .type_ref
                 .read()

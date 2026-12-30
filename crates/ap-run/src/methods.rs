@@ -1308,7 +1308,9 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
         // with the standing not-subscriptable error until that band lands).
         (Value::Obj(o), Key::Index(i))
             if o.name == "numpy.ndarray"
-                && o.kind == ap_obj::ObjKind::UserClass
+                && (o.kind == ap_obj::ObjKind::UserClass
+                    || (o.kind == ap_obj::ObjKind::UserInstance
+                        && std::env::var_os("APX_CE_R119_INSTANCE").is_some()))
                 && std::env::var_os("APX_CE_R110_SUBSCRIPT").is_some() =>
         {
             match ap_ce::state::r110_ndarray_getitem(o, *i) {

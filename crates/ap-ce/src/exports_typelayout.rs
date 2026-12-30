@@ -714,6 +714,42 @@ unsafe extern "C" fn pytype_type_tp_new(
         }
         crate::state::note_arrinstance_defining_block(raw as usize, caller_type);
     }
+    // gh #600 R119 — THE CTOR->INSTANCE ROUND (the ndarray instance face,
+    // gated APX_CE_R119_INSTANCE, default-OFF). THE CENSUS (live trace,
+    // this round): the ndarray ctor mints (pytype_type_tp_new — the
+    // PyArray_NewFromDescr_int tp_alloc route; [r71] tp_new PARK
+    // mint=0x... caller_type=0x10e59c408) ARE instance-shaped allocations
+    // — the R118 round proved numpy's own C code fills nd/dims/strides/
+    // data ON THEM ([r116] parked census words) — but this face registers
+    // note_heaptype_block ONLY, so to_value's is_heaptype_block arm
+    // answers the R71 HEAPTYPE-CLASS bridge ([r71] HEAPTYPE-CLASS mint=0x…
+    // defining=0x10e59c408 name=numpy.ndarray -> a UserClass) and the
+    // Python-visible ctor return is the CLASS TOKEN (type(x)=='type',
+    // x.shape AttributeError). The working _ArrayMethod route differs
+    // ONLY in registration: its alloc face notes note_heaptype_instance,
+    // so the is_heaptype_instance arm answers the instance-token mint.
+    // Face: an ndarray-shaped mint (ob_type = the caller's REAL foreign
+    // type block, not the PyType_Type cell) ALSO registers as a heaptype
+    // INSTANCE (the same registry the tp_alloc-family instance face uses
+    // — OUR OWN minted allocation, never a foreign store; the
+    // class-token face for the PyType_Type-cell-shaped mints stays
+    // byte-identical). The downstream to_value instance mint (value_conv,
+    // the R119 arm) + the UserInstance method-surface face (classes.rs)
+    // + the from_value mint-park round-trip (state.rs:7211) then complete
+    // the ctor->instance crossing with the EXISTING identity economy.
+    if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+        let ob_type_w = std::ptr::read_unaligned((raw as usize + 0x8) as *const usize);
+        let ptt = cell_address_pub("PyType_Type");
+        if ob_type_w > 0x1000 && ob_type_w != ptt {
+            crate::state::note_heaptype_instance(raw as usize);
+            if std::env::var_os("APX_CE_R119_TRACE").is_some() {
+                eprintln!(
+                    "[r119] INSTANCE-REG mint={:#x} defining={ob_type_w:#x}",
+                    raw as usize
+                );
+            }
+        }
+    }
     raw as crate::ffi_types::PyObjPtr
 }
 
@@ -745,6 +781,43 @@ pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
     // t5-heapaudit: foreign-shaped the moment pybind writes its C++ value —
     // NEVER a CeObject.
     crate::state::note_heaptype_instance(raw as usize);
+    // gh #600 R119 — THE CTOR->INSTANCE ROUND (the ndarray instance face,
+    // gated APX_CE_R119_INSTANCE, default-OFF). THE CENSUS (live trace,
+    // this round): the ndarray ctor mints (pytype_type_tp_new /
+    // heaptype_alloc_pub) ARE instance-shaped allocations — the R118
+    // round proved numpy's own PyArray_NewFromDescr_int fills nd/dims/
+    // strides/data ON THEM (the [r116] parked census words) — but they
+    // were registered note_heaptype_block ONLY, so to_value's
+    // is_heaptype_block arm answered the R71 HEAPTYPE-CLASS bridge
+    // ([r71] HEAPTYPE-CLASS mint=0x... defining=0x10e59c408
+    // name=numpy.ndarray -> a UserClass) and the Python-visible ctor
+    // return was the CLASS TOKEN. The working _ArrayMethod route
+    // differs ONLY in registration: its alloc face notes
+    // note_heaptype_instance, so the is_heaptype_instance arm answers
+    // the R71 INSTANCE-TOKEN mint (UserInstance + defining block parked).
+    // Face: an ndarray-shaped mint (the R71 defining-type park records
+    // it — defining is a real foreign type block, not the PyType_Type
+    // cell) registers as a heaptype INSTANCE at mint time (the same
+    // registry the tp_alloc-family instance face uses — OUR OWN minted
+    // allocation, never a foreign store; the class-token face for the
+    // PyType_Type-cell-shaped mints stays byte-identical). The
+    // downstream to_value instance mint + the UserInstance
+    // method-surface face (classes.rs) + the from_value mint-park
+    // round-trip (state.rs:7211) then complete the ctor->instance
+    // crossing with the EXISTING identity economy.
+    if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+        let ob_type_w = std::ptr::read_unaligned((raw as usize + 0x8) as *const usize);
+        let ptt = cell_address_pub("PyType_Type");
+        if ob_type_w > 0x1000 && ob_type_w != ptt {
+            crate::state::note_heaptype_instance(raw as usize);
+            if std::env::var_os("APX_CE_R119_TRACE").is_some() {
+                eprintln!(
+                    "[r119] INSTANCE-REG mint={:#x} defining={ob_type_w:#x}",
+                    raw as usize
+                );
+            }
+        }
+    }
     crate::state::note_minted_tag(raw as usize, "typelayout_2");
     // T5-R71 — THE DEFINING-TYPE PARK (tp_alloc arm). The tp_alloc slot is
     // invoked as type->tp_alloc(type, n) with the TYPE in the first slot of

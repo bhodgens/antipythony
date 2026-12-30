@@ -10767,8 +10767,10 @@ fn call_value_inner_impl(
                         };
                         let call_args: Vec<Value> = if self_v.is_some() {
                             args.to_vec()
-                        } else {
+                        } else if !args.is_empty() {
                             args[1..].to_vec()
+                        } else {
+                            Vec::new()
                         };
                         // gh #600 R105 — THE WRAP-MIRROR SWEEP at the
                         // marker-call boundary (the deterministic seam; the

@@ -403,7 +403,90 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // opaque instance token (CPython semantics: an opaque object of its
     // class; identity rides the address).
     if crate::state::is_heaptype_instance(h) {
+        // gh #600 R119 — THE NDARRAY CTOR-INSTANCE TOKEN MINT (gated
+        // APX_CE_R119_INSTANCE, default-OFF). The ndarray ctor mints
+        // (empty/ones/zeros -> PyArray_NewFromDescr_int's tp_alloc on OUR
+        // heaptype allocator) now carry the R119 instance registration +
+        // the R71 defining-type park. Mirror the _ArrayMethod
+        // instance-token mint (the arm below this comment): mint the
+        // UserInstance, park [defining_type_block, MINT_block] in
+        // slice_parts ([0]/[1] — the method-surface face reads [0]; the
+        // from_value round-trip reads [1] as the exact allocation the C
+        // fn receives as self), name it from the defining type's
+        // readable tp_name (numpy.ndarray). Identity: block-keyed rows +
+        // the exact parked addresses — no name-table synthesis, no
+        // BuiltinFn markers minted here. Must run BEFORE the baseline
+        // opaque-instance token (the token shape the method-surface
+        // instance face and the round-trip both key on is THIS mint).
+        if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+            // SAFETY: h passed is_heaptype_instance — our own live minted
+            // block; +0x8 is the ob_type word the mint wrote.
+            let ob_type_w =
+                unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const u64) } as usize;
+            let ptt = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+            if ob_type_w > 0x1000
+                && ob_type_w != ptt
+                && !crate::state::is_minted(ob_type_w as crate::state::CeHandle)
+                && crate::exports_pyfunc::apx_foreign_type_probe(
+                    ob_type_w as crate::state::CeHandle,
+                )
+            {
+                // EAGER WALK of the defining type's tp_methods rows (the
+                // same walk-once gate the _ArrayMethod mint uses).
+                if crate::api::foreign_tp_method_row_count_for_block(ob_type_w) == 0 {
+                    let tpm = unsafe { std::ptr::read_unaligned((ob_type_w + 0xe8) as *const u64) }
+                        as usize;
+                    if tpm >= 0x1000 {
+                        // SAFETY: ob_type_w is probed-mapped foreign image
+                        // memory; the walk is bounded + NULL-name sentinel.
+                        unsafe {
+                            crate::exports_t5r4::register_foreign_tp_methods_pub(ob_type_w, tpm)
+                        };
+                    }
+                }
+                if crate::api::foreign_tp_method_row_count_for_block(ob_type_w) > 0 {
+                    let tok_name = crate::exports_pyfunc::foreign_type_name(
+                        ob_type_w as crate::state::CeHandle,
+                    )
+                    .unwrap_or_else(|| "numpy.ndarray".to_string());
+                    // gh #600 R119 SCOPING (the A/B kill named live): the
+                    // ufunc singleton mints are ALSO heaptype instances with
+                    // a foreign defining type (PyUFunc_Type) carrying walked
+                    // rows — but their Python-visible face is the baseline
+                    // Opaque token + the R46 ufunc-instance attr face
+                    // (reduce/accumulate/... minted there). Hijacking them
+                    // onto UserInstance tokens killed the _methods.py import
+                    // band ('numpy.ufunc' object has no attribute 'reduce').
+                    // THE CTOR->INSTANCE CROSSING IS NDARRAY-SHAPED ONLY:
+                    // gate the mint to the ndarray defining type.
+                    if tok_name != "numpy.ndarray" {
+                        // fall through to the baseline opaque-instance token.
+                    } else {
+                        if std::env::var_os("APX_CE_R119_TRACE").is_some() {
+                            eprintln!(
+                                "[r119] INSTANCE-TOKEN mint={:#x} defining={ob_type_w:#x} name={tok_name}",
+                                h as usize
+                            );
+                        }
+                        crate::state::r116_arr_shape_census("r119-token", &tok_name, h as usize);
+                        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, tok_name);
+                        io.slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(
+                                ob_type_w as i64,
+                            )));
+                        io.slice_parts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(ap_obj::Value::Int(ap_obj::int::Int::from_i64(h as i64)));
+                        return Some(Value::Obj(io));
+                    }
+                }
+            }
+        }
         // SAFETY: h passed state::is_heaptype_instance — a block our layout allocator
+
         // minted (registered address set), so +0x8 is a mapped ob_type word; read
         // only for the pointer-compare arms below.
         let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
