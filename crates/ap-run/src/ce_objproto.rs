@@ -64,7 +64,24 @@ fn attr_miss_text(obj: &Value, name: &str) -> String {
                 .and_then(|idx| ap_ce::slots::record_clone(idx))
                 .map(|r| r.name)
                 .unwrap_or_else(|| o.name.clone());
-            format!("type object '{}' has no attribute '{}'", full, name)
+            // gh #663 t12: dir(type) suggestion suffix (CPython
+            // _PyErr_Display; '__defaults__' → '__delattr__').
+            const TYPE_DIR: [&str; 8] = [
+                "__delattr__",
+                "__getattribute__",
+                "__setattr__",
+                "__init_subclass__",
+                "__subclasses__",
+                "mro",
+                "__basicsize__",
+                "__flags__",
+            ];
+            let sugg = TYPE_DIR
+                .iter()
+                .find(|s| crate::methods::lev_lte(name, s, 1 + name.len() / 3))
+                .map(|s| format!(". Did you mean: '{s}'?"))
+                .unwrap_or_default();
+            format!("type object '{}' has no attribute '{}'{}", full, name, sugg)
         }
         other => format!(
             "'{}' object has no attribute '{}'",
