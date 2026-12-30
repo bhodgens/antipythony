@@ -3490,8 +3490,8 @@ path = "os.py"
 upstream_path = "os.py"
 status = "deviated"
 upstream_sha256 = "976bdb3e24925f2fb3ce43a4d788de6dcbb88a7cc8604c60ae690fbdd6507546"
-deviated_sha256 = "2d1f4638d5d93d61ebf06e2b4600235575560932998bb3562f6135ddab194bb1"
-note = "reconciliation gh #373: vendored gh #301 (80f6373c) without a DEVIATIONS row; bytes diverge from upstream 3.14.7 (face/deviation landing) - declared here, byte-verified."
+deviated_sha256 = "fc5ad36dd8b86edfab88c07b3b69a60b381c13714deda4cefc82723373249757"
+note = "reconciliation gh #373: vendored gh #301 (80f6373c) without a DEVIATIONS row; bytes diverge from upstream 3.14.7 (face/deviation landing) - declared here, byte-verified. gh #669: _Environ.__getitem__ live-process-env fallback on snapshot miss (multi-os-face stale snapshot)."
 
 [[file]]
 path = "parsel/__init__.py"

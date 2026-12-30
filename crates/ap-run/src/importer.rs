@@ -3946,6 +3946,16 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             "Repr",
             "aRepr",
             "recursive_repr",
+            // gh #669: posixpath band — expandvars is the vendored body (the
+            // native arm is the IDENTITY fn) and defpath is '/bin:/usr/bin'
+            // (the native const is ':'). The vendored posixpath.py is pristine
+            // (DEVIATIONS row) and its expandvars runs clean under this engine
+            // (re.compile(_varpattern, re.ASCII) + os.environ lookups); the
+            // name-gated copy otherwise keeps both native rows. Scope: these
+            // two names ONLY — the rest of the posixpath face keeps the
+            // native callables that already pass the differential battery.
+            "expandvars",
+            "defpath",
             // gh #324 (weakref face): the vendored CPython class VALUES are
             // the byte-exact faces — WeakKeyDictionary is an
             // ABCMeta-metaclass class (the native Type stub is bare

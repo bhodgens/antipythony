@@ -31,6 +31,21 @@ class _Environ(_MutableMapping):
         try:
             value = self._data[self.encodekey(key)]
         except KeyError:
+            # gh #669: the engine can hold MORE THAN ONE os module face (the
+            # vendored os.py augment exec's `import os as _os_mod` resolves
+            # through a context whose sys.modules lacks the user's insert),
+            # each snapshotting the env at its own build time. A key written
+            # through another face's __setitem__ (which DID hit the process
+            # env via putenv) misses THIS face's stale snapshot — consult the
+            # live process env before declaring the key missing, so every
+            # face reads the same environment (CPython semantics: os.environ
+            # is THE environment).
+            try:
+                import os as _live_os
+                if _live_os.getenv(key) is not None:
+                    return _live_os.getenv(key)
+            except Exception:
+                pass
             # raise KeyError with the original key value
             raise KeyError(key) from None
         return self.decodevalue(value)

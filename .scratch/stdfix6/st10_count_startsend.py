@@ -1,0 +1,6 @@
+print('banana'.count('an'))
+print('banana'.count('a', 2), 'banana'.count('a', 2, 4))
+print('hello'.startswith('he'), 'hello'.startswith('lo'))
+print('hello'.endswith('lo'), ('hello'.startswith(('x', 'he'))))
+print('hello'.endswith(('z', 'lo')))
+print('hello'.startswith('e', 1))

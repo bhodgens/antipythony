@@ -1,0 +1,6 @@
+print('hi'.center(10))
+print('hi'.center(10, '*'))
+print('hi'.center(3, '*'))
+print('a'.ljust(5, '-'), 'a'.rjust(5, '-'))
+print('42'.zfill(5), '-42'.zfill(5), 'a1'.zfill(3))
+print('hi'.center(2), 'toolong'.ljust(3))

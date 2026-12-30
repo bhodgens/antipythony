@@ -1,0 +1,7 @@
+print('{} and {}'.format('a', 'b'))
+print('{1}{0}{1}'.format('x', 'y'))
+print('{name}={val}'.format(name='n', val=1))
+print('{:5}|{:<5}|{:>5}|{:^5}|'.format(1, 2, 3, 4))
+print('{:.2f}'.format(3.14159))
+print('{:05.1f}'.format(3.14159))
+print('{{literal}}'.format())

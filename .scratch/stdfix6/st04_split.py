@@ -1,0 +1,7 @@
+print('a,b,c'.split(','))
+print('a,b,c'.split(',', 1))
+print('  a  b  '.split())
+print(''.split(','), ''.split())
+print('aXXbXXc'.split('XX'))
+print('a,b,,c'.split(','))
+print(',a,'.split(','))

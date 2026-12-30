@@ -1,0 +1,6 @@
+print('straße'.upper())
+print('STRASSE'.casefold())
+print('İstanbul'.lower())
+print('ﬁ'.upper())
+print('xyz90'.title())
+print("don't do that".title())

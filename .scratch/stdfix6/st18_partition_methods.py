@@ -1,0 +1,5 @@
+print('a=b'.partition('='))
+print('a=b=c'.partition('='))
+print('nope'.partition('='))
+print('a=b=c'.rpartition('='))
+print('nope'.rpartition('='))

@@ -7578,6 +7578,38 @@ fn gh214_one_char(args: &[Value], fname: &str) -> Result<u32, Flow> {
     Ok(cps[0])
 }
 
+/// gh #668: CPython `str.isdigit` / `str.isdecimal` per-code-point predicate
+/// over the UCD digit tables (the SAME tables the unicodedata faces use).
+///
+/// Oracle contract (3.14.7, probed over the full code-point space):
+/// - `str.isdecimal` == `unicodedata.decimal(ch)` succeeds == Nd exactly;
+/// - `str.isdigit` == `unicodedata.digit(ch)` succeeds == Nd + the
+///   superscript/subscription/circled/... <no-break> digit faces;
+/// - a lone surrogate (no char form) is neither.
+///
+/// The gh214 tables carry 100 entries in NINE small ranges that are UNASSIGNED
+/// (Cn) under the oracle's UCD (assigned in newer Unicode) — CPython answers
+/// False for those. Exclude them explicitly so the predicate is oracle-exact
+/// (verified: table-minus-Cn == oracle set, 788 digit / 660 decimal).
+fn py_str_digitlike(cp: u32, table: &[(u32, i32)]) -> bool {
+    // The nine Cn ranges the tables carry beyond the 3.14.7 oracle.
+    const CN_RANGES: &[(u32, u32)] = &[
+        (0x10D40, 0x10D49),
+        (0x116D0, 0x116E3),
+        (0x11BF0, 0x11BF9),
+        (0x11F50, 0x11F59),
+        (0x16130, 0x16139),
+        (0x16D70, 0x16D79),
+        (0x1CCF0, 0x1CCF9),
+        (0x1E4F0, 0x1E4F9),
+        (0x1E5F1, 0x1E5FA),
+    ];
+    if CN_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp)) {
+        return false;
+    }
+    char::from_u32(cp).is_some() && table.binary_search_by_key(&cp, |&(c, _)| c).is_ok()
+}
+
 /// decimal/digit table probe; the optional `default` is args[1].
 fn gh214_num(args: &[Value], fname: &str, table: &[(u32, i32)]) -> Option<BResult> {
     let missing_text = if fname == "decimal" {
@@ -16352,8 +16384,39 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     return Err(raise("ValueError", "illegal environment variable name"));
                 }
                 std::env::set_var(&k, &v);
-                if let Value::Dict(env) = os_environ()? {
-                    let _ = env.set(s(k), s(v));
+                // gh #669: the environ sync must cover EVERY os face shape —
+                // the plain-dict face AND the vendored _Environ instance (an
+                // Obj whose `_data` dict is bytes-keyged) — and BOTH os face
+                // objects: the module-cache face (os_environ) and the
+                // sys.modules face. The startup sys.modules['os'] face and the
+                // lazily-built cache face can differ (the vendored os.py
+                // augment exec's `import os as _os_mod` resolves through
+                // sys.modules mid-build), and the vendored
+                // posixpath.expandvars globals captured whichever os face its
+                // exec saw — a write visible only on one face left the other
+                // reading a stale env.
+                for env_face in os_environ_faces() {
+                    match env_face {
+                        Value::Dict(env) => {
+                            let _ = env.set(s(&k), s(&v));
+                        }
+                        Value::Obj(envo) => {
+                            if let Some(data) = envo
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get_str("_data")
+                            {
+                                if let Value::Dict(d) = data {
+                                    let _ = d.set(
+                                        Value::Bytes(Gc::new(k.as_bytes().to_vec())),
+                                        Value::Bytes(Gc::new(v.as_bytes().to_vec())),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(Value::None)
             }
@@ -16373,8 +16436,27 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     }
                 };
                 std::env::remove_var(&k);
-                if let Value::Dict(env) = os_environ()? {
-                    let _ = env.pop(&s(k));
+                // gh #669: mirror the putenv sync — every environ face (both
+                // shapes and both os faces), see the putenv arm comment.
+                for env_face in os_environ_faces() {
+                    match env_face {
+                        Value::Dict(env) => {
+                            let _ = env.pop(&s(&k));
+                        }
+                        Value::Obj(envo) => {
+                            if let Some(data) = envo
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get_str("_data")
+                            {
+                                if let Value::Dict(d) = data {
+                                    let _ = d.pop(&Value::Bytes(Gc::new(k.as_bytes().to_vec())));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(Value::None)
             }
@@ -18067,6 +18149,31 @@ fn os_environ() -> Result<Value, Flow> {
         }
     }
     Err(raise("SystemError", "os.environ lost"))
+}
+
+/// gh #669: every environ face a putenv/unsetenv write must reach — the
+/// module-cache os face AND the sys.modules os face (they can be distinct
+/// objects; see the putenv arm comment). Deduped by pointer identity so a
+/// shared face writes once.
+fn os_environ_faces() -> Vec<Value> {
+    let mut faces: Vec<Value> = Vec::with_capacity(2);
+    let mut seen: Vec<usize> = Vec::with_capacity(2);
+    if let Ok(v) = os_environ() {
+        seen.push(ap_obj::value::addr_of_value(&v));
+        faces.push(v);
+    }
+    if let Some(m) = crate::importer::sys_modules_get("os") {
+        if let Value::Obj(o) = &m {
+            if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(v) = ns.get(&s("environ")) {
+                    if !seen.contains(&ap_obj::value::addr_of_value(&v)) {
+                        faces.push(v);
+                    }
+                }
+            }
+        }
+    }
+    faces
 }
 
 /// A-1 item 5/6: raw-errno io::Error -> OSError Flow.
@@ -37867,7 +37974,18 @@ pub fn call_builtin_values(
                                 .iter()
                                 .all(|&c| ch(c).map(|x| x.is_alphabetic()).unwrap_or(false))
                     }
-                    "isdigit" => !cps.is_empty() && cps.iter().all(|&c| (0x30..=0x39).contains(&c)),
+                    // gh #668: the CPython contract is the Nd category + the
+                    // <no-break> exponent digits (² ³ ¹) + the circled/
+                    // subscript/... digit faces — exactly the unicodedata
+                    // DIGIT table (probed oracle-exact over the full space).
+                    // The old ASCII-0x30..=0x39 band rejected ² and every
+                    // non-ASCII Nd digit (٣ ० 𝟏).
+                    "isdigit" => {
+                        !cps.is_empty()
+                            && cps
+                                .iter()
+                                .all(|&cp| py_str_digitlike(cp, gh214_tables::DIGIT))
+                    }
                     "isalnum" => {
                         !cps.is_empty()
                             && cps
@@ -39849,9 +39967,13 @@ pub fn call_builtin_values(
                     let ok = !cps.is_empty()
                         && cps.iter().all(|&cp| match char::from_u32(cp) {
                             Some(c) => match fname {
-                                "isdecimal" => {
-                                    c.is_numeric() && c.is_alphanumeric() && c.is_ascii_digit()
-                                }
+                                // gh #668: CPython isdecimal == Nd exactly
+                                // (unicodedata.decimal succeeds) — the old
+                                // `is_ascii_digit()` conjunct rejected every
+                                // non-ASCII Nd digit (٣ ०). Route through the
+                                // UCD DECIMAL table (oracle-exact, see
+                                // py_str_digitlike).
+                                "isdecimal" => py_str_digitlike(cp, gh214_tables::DECIMAL),
                                 _ => c.is_numeric(),
                             },
                             None => false,

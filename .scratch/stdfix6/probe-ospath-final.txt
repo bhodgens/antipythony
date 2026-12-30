@@ -1,0 +1,13 @@
+[RED] op01_join_split
+[GREEN] op02_splitext_base_dir
+[RED] op03_normpath_abspath
+[GREEN] op04_relpath_commonprefix
+[RED] op05_exists_isfile
+[GREEN] op06_expanduser_misc
+[GREEN] op07_pathlib_construction
+[GREEN] op08_pathlib_name_stem
+[GREEN] op09_pathlib_fs_checks
+[GREEN] op10_pathlib_glob
+[GREEN] op11_pathlib_read_write
+[GREEN] op12_pathlib_errors
+TOTAL: 12 cases | GREEN 9 | RED 3
