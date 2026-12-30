@@ -7383,6 +7383,127 @@ pub fn from_value(v: &Value) -> CeHandle {
 /// census shape: descr in-band, meta drifts). Mirror the descr's own
 /// type_num into the meta ONLY when the live word is out-of-range or 0 —
 /// never clobbers a live in-range word (the R100 TNUMFIX shape).
+/// gh #600 R114 — THE GUFUNC RE-ENTRY FIX (gated APX_CE_R114_TNUMWIRE,
+/// default-OFF; the conversion seam, DNR-21/R98 posture). CENSUS (live, this
+/// round): the matmul gufunc's arg-conversion re-enters the np.matmul route
+/// because the OPERAND descr — numpy's OWN float64 band static (base+0x2f4ed0
+/// +0x618, kind 'f'/type 'd', elsize/alignment 8/8, all correct) — carries
+/// type_num=0 (BOOL) at [descr+0x1c] on the half-applied-wrap image. Matmul's
+/// dtype resolution reads PyArray_TYPE (= type_num), finds BOOL, finds no
+/// matmul loop, and falls into the OBJECT loop, which calls the ufunc token
+/// AGAIN = the RecursionError. THE FIX mirrors numpy's own identity: when the
+/// descr's type_num reads 0/out-of-band while its kind/type bytes name a
+/// known family, store the ABI type_num that kind/type maps to (the same
+/// value numpy itself assigns that family at registration — no synthesis).
+/// Probe-before-STORE (apx_foreign_dest_writable) on every store; a live
+/// in-range word keeps authority (never clobbers).
+fn r114_descr_type_num_for(kind: u8, ty: u8) -> Option<u32> {
+    Some(match (kind, ty) {
+        (b'?', b'b') => 0, // NPY_BOOL
+        (b'b', b'1') => 1, // NPY_BYTE
+        (b'B', b'1') => 2, // NPY_UBYTE
+        (b'i', b'1') => 3, // NPY_SHORT
+        (b'u', b'1') => 4, // NPY_USHORT
+        (b'i', b'4') => 5, // NPY_INT
+        (b'u', b'4') => 6, // NPY_UINT
+        (b'i', b'8') => 7, // NPY_LONG
+        (b'u', b'8') => 8, // NPY_ULONG
+        (b'i', b'8') => 7,
+        (b'q', b'l') => 9,  // NPY_LONGLONG
+        (b'Q', b'L') => 10, // NPY_ULONGLONG
+        (b'f', b'2') => 11, // NPY_HALF
+        (b'f', b'4') => 12, // NPY_FLOAT
+        (b'f', b'd') => 13, // NPY_DOUBLE
+        (b'g', b'G') => 14, // NPY_LONGDOUBLE
+        (b'c', b'8') => 15, // NPY_CFLOAT
+        (b'c', b'd') => 16, // NPY_CDOUBLE
+        (b'G', b'G') => 17, // NPY_CLONGDOUBLE
+        _ => return None,
+    })
+}
+
+pub fn r114_operand_tnum_wire(arr: usize) {
+    if std::env::var_os("APX_CE_R114_TNUMWIRE").is_none() {
+        return;
+    }
+    let dbg = std::env::var_os("APX_CE_R114_TRACE").is_some();
+    if arr < 0x1000 {
+        if dbg {
+            eprintln!("[r114] TNUMWIRE decline arr={arr:#x} (<0x1000)");
+        }
+        return;
+    }
+    // PyArrayObject_fields (numpy 2.x, arm64): descr @+0x38 (the R100/R113
+    // census offsets; ndarraytypes.h field order data/nd/dimensions/strides/
+    // base/descr).
+    let descr = unsafe { std::ptr::read_unaligned((arr + 0x38) as *const usize) };
+    if descr < 0x1000
+        || descr & 0x7 != 0
+        || crate::exports_pyfunc::foreign_block_word_dump(descr as CeHandle, 5).len() < 5
+    {
+        if dbg {
+            eprintln!("[r114] TNUMWIRE decline arr={arr:#x} descr={descr:#x} (implausible)");
+        }
+        return;
+    }
+    // kind@+0x18, type@+0x19 (bytes); type_num i32 @+0x1c.
+    let kt = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const u16) };
+    let kind = (kt & 0xff) as u8;
+    let ty = (kt >> 8) as u8;
+    let tnum_word = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const usize) };
+    let tnum = ((tnum_word >> 32) & 0xffff_ffff) as u32;
+    let want = match r114_descr_type_num_for(kind, ty) {
+        Some(w) => w,
+        None => return, // not a known legacy scalar family — leave untouched
+    };
+    if tnum == want {
+        return; // agrees with the descr's own kind/type — numpy keeps authority
+    }
+    // The band statics are written in u32 at +0x1c inside the +0x18 word;
+    // probe the aligned 8-byte container.
+    let aligned = (descr + 0x18) & !0x7;
+    if crate::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+        unsafe {
+            std::ptr::write_unaligned((descr + 0x1c) as *mut u32, want);
+        }
+        if std::env::var_os("APX_CE_R114_TRACE").is_some() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static WIRE_LINES: AtomicUsize = AtomicUsize::new(0);
+            if WIRE_LINES.fetch_add(1, Ordering::Relaxed) < 5 {
+                eprintln!("[r114] OPERAND-TNUM-WIRE descr={descr:#x} {tnum:#x}->{want:#x} (kind {kind:#x} type {ty:#x})");
+            }
+        }
+        return;
+    }
+    // The band static descr segment is READ-ONLY on this image (the wire
+    // declines). Serve the conversion through the R63 WRITABLE COPY: wire
+    // the copy's type_num, then point the OPERAND ARRAY's descr word at the
+    // copy (the array block is OUR heap mint — writable; probe-first).
+    if let Some(copy) = writable_descr_copy_for(descr) {
+        let cur_c = unsafe { std::ptr::read_unaligned((copy + 0x1c) as *const u32) };
+        if cur_c != want {
+            let aligned_c = (copy + 0x18) & !0x7;
+            if crate::exports_pyfunc::apx_foreign_dest_writable(aligned_c, 8) {
+                unsafe {
+                    std::ptr::write_unaligned((copy + 0x1c) as *mut u32, want);
+                }
+            }
+        }
+        let arr_ptr = (arr + 0x38) as *mut usize;
+        let cur_descr = unsafe { std::ptr::read_unaligned(arr_ptr) };
+        if cur_descr == descr && crate::exports_pyfunc::apx_foreign_dest_writable(arr + 0x38, 8) {
+            unsafe {
+                std::ptr::write_unaligned(arr_ptr, copy);
+            }
+            if std::env::var_os("APX_CE_R114_TRACE").is_some() {
+                eprintln!("[r114] OPERAND-DESCR-SWIVEL arr={arr:#x} descr={descr:#x}->copy={copy:#x} tnum->{want:#x}");
+            }
+        }
+    } else if std::env::var_os("APX_CE_R114_TRACE").is_some() {
+        eprintln!("[r114] OPERAND-TNUM-WIRE descr={descr:#x} READ-ONLY segment, no copy");
+    }
+}
+
 pub fn r113_matmul_result_tnum_wire(ret: usize) {
     if std::env::var_os("APX_CE_R113_UFUNCCALL").is_none() {
         return;

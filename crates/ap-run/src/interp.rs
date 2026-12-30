@@ -17335,12 +17335,63 @@ fn call_value_inner_impl(
                         })()
                         .unwrap_or(0);
                         if tok_addr > 0x10000 && real_tp_call > 0x10000 {
+                            // gh #600 R114 — THE GUFUNC RE-ENTRY CENSUS
+                            // (gated APX_CE_R114_RECEN, read-only, capped):
+                            // at the arm's SECOND+ crossing, walk the native
+                            // fp chain + dladdr every frame — names WHICH C
+                            // frame re-entered the np.matmul route (the R113
+                            // RecursionError census).
+                            if std::env::var_os("APX_CE_R114_RECEN").is_some() {
+                                static R114_CROSSING: std::sync::atomic::AtomicUsize =
+                                    std::sync::atomic::AtomicUsize::new(0);
+                                let cxn = R114_CROSSING
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                if cxn >= 2 && cxn <= 5 {
+                                    // The RE-ENTRANT call's identity: which token
+                                    // and which operand shapes reached the arm at
+                                    // the second+ crossing (the conversion census).
+                                    let argkinds: Vec<String> = args
+                                        .iter()
+                                        .map(|a| match a {
+                                            Value::Obj(ao) => format!("obj:{}", ao.name),
+                                            v => format!("{}", v.type_name()),
+                                        })
+                                        .collect();
+                                    eprintln!(
+                                        "[r114] RECEN-ARM crossing={cxn} tok={} args={}",
+                                        o.name,
+                                        argkinds.join(",")
+                                    );
+                                }
+                                ap_ce::state_r114census::r114_reentry_census(cxn);
+                                if cxn == 2 {
+                                    let a0h = ap_ce::state::from_value(&args[0]) as usize;
+                                    let a1h = ap_ce::state::from_value(&args[1]) as usize;
+                                    ap_ce::state_r114census::r114_operand_dump("recen", a0h, a1h);
+                                }
+                            }
                             if std::env::var_os("APX_CE_R113_TRACE").is_some() {
                                 let a0 = ap_ce::state::from_value(&args[0]) as usize;
                                 let a1 = ap_ce::state::from_value(&args[1]) as usize;
                                 eprintln!(
                                             "[r113] UFUNCCALL-TPCALL tok={tok_addr:#x} real_tp_call={real_tp_call:#x} a0={a0:#x} a1={a1:#x}"
                                         );
+                            }
+                            // gh #600 R114 — THE OPERAND TNUM WIRE (the
+                            // conversion seam; gated APX_CE_R114_TNUMWIRE,
+                            // default-OFF): the operand descr's type_num reads
+                            // 0 (BOOL) on the half-applied-wrap image while
+                            // kind/type say 'f','d' — numpy's matmul resolution
+                            // finds no bool loop and falls into the OBJECT loop,
+                            // which calls the ufunc token AGAIN (the re-entry).
+                            // Mirror numpy's own family type_num from the
+                            // descr's own kind/type bytes, probe-before-STORE.
+                            if std::env::var_os("APX_CE_R114_TNUMWIRE").is_some() {
+                                let a0w = ap_ce::state::from_value(&args[0]) as usize;
+                                let a1w = ap_ce::state::from_value(&args[1]) as usize;
+                                ap_ce::state::r114_operand_tnum_wire(a0w);
+                                ap_ce::state::r114_operand_tnum_wire(a1w);
                             }
                             let args_h = crate::ce_bridge::args_to_handle_pub(args);
                             let ufunc_call: ap_ce::ffi_types::PyCFunctionRaw =

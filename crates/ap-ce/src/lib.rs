@@ -57,6 +57,8 @@ mod r99_castmethod;
 pub mod runtime_ctx;
 pub mod slots;
 pub mod state;
+/// gh #600 R114 — the gufunc re-entry census (fp-chain walk at the matmul arm).
+pub mod state_r114census;
 #[path = "state_r98_gptdmirror.rs"]
 mod state_r98_gptdmirror;
 pub mod unicode_classify;
