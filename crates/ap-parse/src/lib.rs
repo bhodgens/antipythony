@@ -97,6 +97,12 @@ fn parse_impl(source: &str, tag_incomplete: bool) -> Result<ModuleAst, ParseErro
     // table (B2/F1) so the ruff AST stays valid UTF-8.
     let surrogates = surrogates::patch_module(&mut module, source);
 
+    // gh #662 js23: scan the SOURCE for invalid escape sequences in
+    // non-raw string literals (CPython's tokenizer raises SyntaxWarning
+    // per occurrence at compile time; the entry seams flush these through
+    // the warnings chain before the body runs).
+    let invalid_escapes = scan_invalid_escapes(source);
+
     // Post-parse validation for diagnostic gaps (wave-7 frontend audit)
     validate_module(&module, source)?;
 
@@ -104,7 +110,186 @@ fn parse_impl(source: &str, tag_incomplete: bool) -> Result<ModuleAst, ParseErro
         module,
         source: source.to_string(),
         surrogates,
+        invalid_escapes,
     })
+}
+
+/// Valid escape characters in a non-raw Python string/bytes literal
+/// (CPython 3.14 tokenizer's recognized set; `N` and the unicode escapes
+/// are handled by dedicated error paths when malformed — they never reach
+/// the invalid-escape warning).
+fn is_valid_escape_char(c: u8) -> bool {
+    matches!(
+        c,
+        b'\\' | b'\'' | b'"' | b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'0'
+            ..=b'7' | b'x' | b'u' | b'U' | b'N' | b'\n' | b'\r'
+    )
+}
+
+/// gh #662 js23: scan the source the way CPython's tokenizer does — walk
+/// the text, find string-literal regions (respecting quotes, prefixes,
+/// escapes), and record every `\c` whose `c` is NOT a valid escape char.
+/// Per occurrence (CPython warns each site, not once per module).
+/// Limitations that stay honest: comments and raw prefixes ARE handled;
+/// the scanner only warns for the chars CPython's recognized-escape set
+/// rejects, so `\\N{...}`, `\\uXXXX` valid forms never warn (malformed
+/// forms are ruff SyntaxErrors before we get here).
+fn scan_invalid_escapes(source: &str) -> Vec<InvalidEscapeWarn> {
+    let b = source.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut line: usize = 1;
+    // Line starts for offset->line mapping (computed lazily below).
+    let mut line_starts: Vec<usize> = Vec::new();
+    let mut at_line_start = true;
+    while i < b.len() {
+        let c = b[i];
+        if at_line_start {
+            line_starts.push(i);
+            at_line_start = false;
+        }
+        if c == b'\n' {
+            line += 1;
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+        // Comment: skip to end of line.
+        if c == b'#' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // String literal: check the prefix (r/R/rb/br/b/f/t/u) then scan
+        // the quoted region.
+        if c == b'"'
+            || c == b'\''
+            || matches!(
+                c,
+                b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b't' | b'T' | b'u' | b'U'
+            )
+        {
+            let start = i;
+            let mut prefix_raw = false;
+            let mut has_prefix = false;
+            // Parse the prefix letters.
+            while i < b.len()
+                && matches!(
+                    b[i],
+                    b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b't' | b'T' | b'u' | b'U'
+                )
+            {
+                if b[i] == b'r' || b[i] == b'R' {
+                    prefix_raw = true;
+                }
+                has_prefix = true;
+                i += 1;
+            }
+            // The prefix must be directly followed by a quote (else this
+            // is an identifier like `rb_var` — skip the whole token).
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let quote = b[i];
+                let triple = i + 2 < b.len() && b[i + 1] == quote && b[i + 2] == quote;
+                let (open_len, closer): (usize, &[u8]) = if triple {
+                    (3, &b[i..i + 3])
+                } else {
+                    (1, &b[i..i + 1])
+                };
+                let content_start = i + open_len;
+                i = content_start;
+                while i < b.len() {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        let esc = b[i + 1];
+                        if !prefix_raw && !is_valid_escape_char(esc) {
+                            // The escape char as a display scalar.
+                            let ch_len = utf8_len_at(b, i + 1);
+                            let ch =
+                                String::from_utf8_lossy(&b[i + 1..(i + 1 + ch_len).min(b.len())])
+                                    .into_owned();
+                            let lineno = line_of(&line_starts, i);
+                            out.push(InvalidEscapeWarn { lineno, ch });
+                        }
+                        // Line continuations inside literals: an escaped
+                        // newline doesn't advance the line counter (the
+                        // pair is consumed as one unit) — but the CPython
+                        // tokenizer DOES count the physical line for
+                        // subsequent warnings; mirror the raw line walk.
+                        if esc == b'\n' {
+                            line += 1;
+                        }
+                        i += 2;
+                        if esc == b'\r' && i < b.len() && b[i] == b'\n' {
+                            line += 1;
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if triple {
+                        if b[i] == quote
+                            && i + 2 < b.len()
+                            && b[i + 1] == quote
+                            && b[i + 2] == quote
+                        {
+                            i += 3;
+                            break;
+                        }
+                    } else {
+                        if b[i] == quote {
+                            i += 1;
+                            break;
+                        }
+                        if b[i] == b'\n' {
+                            // Unterminated single-quoted string: ruff
+                            // rejects the file anyway; stop scanning.
+                            break;
+                        }
+                    }
+                    if b[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                let _ = (start, has_prefix, closer);
+                continue;
+            }
+            // Not a literal (identifier/keyword starting with those
+            // letters): fall through the single-char advance.
+            i = start + utf8_len_at(b, start);
+            continue;
+        }
+        i += utf8_len_at(b, i);
+    }
+    out
+}
+
+fn utf8_len_at(b: &[u8], i: usize) -> usize {
+    let c = b[i];
+    if c < 0x80 {
+        1
+    } else if c < 0xE0 {
+        2
+    } else if c < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn line_of(line_starts: &[usize], off: usize) -> usize {
+    // Binary search the line containing `off` (line_starts is 1-behind:
+    // entry k holds the offset of line k+1's first byte).
+    let mut lo = 0usize;
+    let mut hi = line_starts.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if line_starts[mid] <= off {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// gh #236 helper: does this ruff diagnostic correspond to input truncated
@@ -347,6 +532,22 @@ pub struct ModuleAst {
     /// decoded content carries a lone surrogate. Empty for almost every
     /// module; lowering emits `Expr::LitWtf8` on a hit.
     surrogates: surrogates::SurrogateTable,
+    /// gh #662 js23: invalid escape sequences found while scanning string
+    /// literals at parse time — `(lineno, escape_text)` with the escape
+    /// char (the byte after the backslash) as its display form. CPython
+    /// 3.14 raises SyntaxWarning for each at COMPILE time (before the
+    /// body runs); the entry seams flush these through the warnings chain.
+    invalid_escapes: Vec<InvalidEscapeWarn>,
+}
+
+/// One gh #662 js23 compile-time record: an invalid escape sequence in a
+/// non-raw string/bytes/f-string literal (the `\\q` of `"\\q"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidEscapeWarn {
+    /// 1-based source line of the literal.
+    pub lineno: usize,
+    /// The escape character (single scalar; may be a multi-byte char).
+    pub ch: String,
 }
 
 impl ModuleAst {
@@ -358,6 +559,12 @@ impl ModuleAst {
     /// B2/F1: the lone-surrogate side table (keyed by literal range).
     pub fn surrogates(&self) -> &surrogates::SurrogateTable {
         &self.surrogates
+    }
+
+    /// gh #662 js23: the invalid-escape records (flushed through the
+    /// warnings chain before body execution).
+    pub fn invalid_escapes(&self) -> &[InvalidEscapeWarn] {
+        &self.invalid_escapes
     }
 
     /// The original source text.

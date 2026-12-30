@@ -12144,9 +12144,66 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     for n in ["dump", "dumps", "load", "loads", "detect_encoding"] {
         fn1(&ns, "json", n);
     }
-    // JSONDecodeError: an exception type object so `except json.JSONDecodeError`
-    // name reads resolve; calls construct Exception instances.
-    let _ = ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
+    // gh #662 js24: bind the EAGER-registered REAL exception class payload
+    // (install_exception_classes mints it ⊂ ValueError with __module__ ==
+    // "json", the same posture as re's PatternError bind at 2160). The old
+    // interned_type_pub mint carried a bare (object,) base — __mro__[1]
+    // answered object vs oracle ValueError, and direct construction
+    // (JSONDecodeError('m')) died NameError. The exc-table value's payload
+    // dict seeds __doc__ below (CPython 3.14's data-descriptor docstring).
+    let jsondecode_err_v = if let Some(interp) = current_interp() {
+        crate::classes::exc_class_value(&interp, "JSONDecodeError")
+            .unwrap_or_else(|| interned_type_pub("JSONDecodeError"))
+    } else {
+        interned_type_pub("JSONDecodeError")
+    };
+    // CPython 3.14 pins the decoder docstring on the class (oracle:
+    // "Subclass of ValueError with the following additional properties:\n\n
+    // msg: The unformatted error message\ndoc: ...\npos: ...\nlineno: ...\n
+    // colno: ...\n\n"). Seed it into the payload dict once (exc-table value
+    // is process-wide per interpreter).
+    if let Value::Obj(co) = &jsondecode_err_v {
+        let seed = "Subclass of ValueError with the following additional properties:\n\nmsg: The unformatted error message\ndoc: The JSON document being parsed\npos: The start index of doc where parsing failed\nlineno: The line corresponding to pos\ncolno: The column corresponding to pos\n\n";
+        let dict_has_doc = co
+            .class_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|t| t.dict.get(&Value::Str(PyString::new("__doc__"))).is_some())
+            .unwrap_or(false);
+        if !dict_has_doc {
+            if let Some(t) = co
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                let _ = t.dict.set(
+                    Value::Str(PyString::new("__doc__")),
+                    Value::Str(PyString::new(seed)),
+                );
+            }
+        }
+    }
+    let _ = ns.set(s("JSONDecodeError"), jsondecode_err_v.clone());
+    // Oracle __module__ face: the class lives in json.decoder (CPython 3.14.7:
+    // json.JSONDecodeError.__module__ == 'json.decoder'). Seed the payload
+    // dict ONCE here — both bindings (json + json.decoder) answer it.
+    {
+        if let Value::Obj(co) = &jsondecode_err_v {
+            if let Some(t) = co
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                let _ = t.dict.set(
+                    Value::Str(PyString::new("__module__")),
+                    Value::Str(PyString::new("json.decoder")),
+                );
+            }
+        }
+    }
     // 02.08-full part 1: encoder/decoder class surface (s008 SetEnc pin).
     // s008: JSONEncoder stays an interned type so user subclasses work;
     // JSONDecoder is a native MARKER fn so JSONDecoder() construction
@@ -12167,7 +12224,9 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     // JSONDecodeError is the interned type object on both faces (s008 pin).
     let (dec, dec_ns) = new_module("json.decoder");
     let _ = dec_ns.set(s("JSONDecoder"), interned_type_pub("JSONDecoder"));
-    let _ = dec_ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
+    // gh #662 js24: the SAME exc-table class value json.JSONDecodeError
+    // binds (oracle: json.decoder.JSONDecodeError IS json.JSONDecodeError).
+    let _ = dec_ns.set(s("JSONDecodeError"), jsondecode_err_v.clone());
     let dec = finish(dec, dec_ns);
     let _ = ns.set(s("decoder"), dec.clone());
     let (enc, enc_ns) = new_module("json.encoder");
@@ -12304,7 +12363,7 @@ pub fn call_json(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 };
                 json_loads(required(rest, "loads")?, kwargs)
             }
-            "encode" | "iterencode" => {
+            "encode" => {
                 // gh #295: a JSONEncoder INSTANCE rides args[0] — strip it
                 // and merge its stored config into the dumps kwargs.
                 let mut cfg: Vec<(String, Value)> = kwargs.to_vec();
@@ -12333,6 +12392,96 @@ pub fn call_json(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     args
                 };
                 json_dumps(required(rest, "dumps")?, &cfg)
+            }
+            // gh #662 js15: iterencode yields CPython's _make_iterencode
+            // CHUNKS (a list of str — CPython returns a generator; the
+            // observable contract (iteration order/content) is the chunk
+            // sequence, so a materialized list iterates identically).
+            // Chunking rules (oracle-pinned vs 3.14.7 _make_iterencode):
+            // - list/tuple: buf starts '['; scalar items MERGE with buf
+            //   ('[1', ', 2'), non-scalars yield buf alone then the
+            //   container's chunks; ']' last; '[]' for empty.
+            // - dict: '{' first; per item: separator chunk, key chunk,
+            //   key-sep chunk, then scalar value ALONE or container chunks;
+            //   '}' last; '{}' for empty.
+            // - indent: newline/indent chunks ride separators (see below).
+            "iterencode" => {
+                let mut cfg: Vec<(String, Value)> = kwargs.to_vec();
+                let rest: &[Value] = if matches!(args.first(), Some(Value::Obj(o))
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && (o.name == "JSONDecoder" || o.name == "JSONEncoder"))
+                {
+                    if let Some(Value::Obj(io)) = args.first() {
+                        let aa = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        for key in [
+                            "sort_keys",
+                            "skipkeys",
+                            "ensure_ascii",
+                            "indent",
+                            "separators",
+                            "allow_nan",
+                            "default",
+                        ] {
+                            if let Some(v) = aa.get(&Value::Str(PyString::new(key))) {
+                                cfg.push((key.to_string(), v.clone()));
+                            }
+                        }
+                    }
+                    &args[1..]
+                } else {
+                    args
+                };
+                let obj = required(rest, "dumps")?;
+                let get = |k: &str| -> Option<Value> {
+                    cfg.iter()
+                        .rev()
+                        .find(|(n, _)| n == k)
+                        .map(|(_, v)| v.clone())
+                };
+                let sort_keys = matches!(get("sort_keys"), Some(Value::Bool(true)));
+                let skipkeys = matches!(get("skipkeys"), Some(Value::Bool(true)));
+                let ensure_ascii = !matches!(get("ensure_ascii"), Some(Value::Bool(false)));
+                let indent: Option<Vec<u8>> = match get("indent") {
+                    Some(Value::None) | None => None,
+                    Some(Value::Int(n)) => {
+                        let w = n.to_i64().unwrap_or(0).max(0) as usize;
+                        Some(vec![b' '; w])
+                    }
+                    Some(Value::Str(s)) => Some(s.as_bytes().to_vec()),
+                    Some(_) => None,
+                };
+                // separators: default (', ', ': '); with indent and no
+                // explicit separators, item_separator is ',' (CPython ctor).
+                let (mut item_sep, key_sep): (Vec<u8>, Vec<u8>) = match get("separators") {
+                    Some(Value::Tuple(t)) if t.0.len() == 2 => {
+                        let isv = match &t.0[0] {
+                            Value::Str(x) => x.as_bytes().to_vec(),
+                            _ => b", ".to_vec(),
+                        };
+                        let ksv = match &t.0[1] {
+                            Value::Str(x) => x.as_bytes().to_vec(),
+                            _ => b": ".to_vec(),
+                        };
+                        (isv, ksv)
+                    }
+                    _ => match &indent {
+                        Some(_) => (b",".to_vec(), b": ".to_vec()),
+                        None => (b", ".to_vec(), b": ".to_vec()),
+                    },
+                };
+                let mut chunks: Vec<Value> = Vec::new();
+                iter_chunks(
+                    &obj,
+                    ensure_ascii,
+                    sort_keys,
+                    skipkeys,
+                    indent.as_deref(),
+                    &item_sep,
+                    &key_sep,
+                    0,
+                    &mut chunks,
+                )?;
+                Ok(Value::List(PyList::from_vec(chunks)))
             }
             "loads" => json_loads(required(args, "loads")?, kwargs),
             "dumps" => json_dumps(required(args, "dumps")?, kwargs),
@@ -13743,6 +13892,416 @@ fn json_dumps(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     let mut out: Vec<u8> = Vec::with_capacity(json_out_hint(v).max(64));
     dump_value(v, ensure_ascii, sort_keys, indent.as_deref(), 0, &mut out)?;
     Ok(Value::Str(ap_obj::PyString::from_wtf8(out)))
+}
+
+/// gh #662 js15: the `_make_iterencode` chunk-stream encoder (oracle-pinned
+/// against CPython 3.14.7's Lib/json/encoder.py yield sites). Appends one
+/// Value::Str per `yield` to `chunks`:
+/// - scalar list items MERGE with the pending buf (open bracket or item
+///   separator): '[' then 1 → '[1'; separator then 2 → ', 2';
+/// - container list items yield the pending buf ALONE, then the container's
+///   chunks (a fresh '[' chunk from the nested _iterencode_list);
+/// - dict values are ALWAYS separate chunks (key chunk, key-sep chunk, then
+///   the scalar or the container's chunks);
+/// - indent: the newline+indent ride the buf for lists (buf +=
+///   newline_indent) and the first-item chunk for dicts; the unindent
+///   newline+indent is its own chunk before ']' / '}'.
+#[allow(clippy::too_many_arguments)] // mirrors _make_iterencode's parameter band
+fn iter_chunks(
+    v: &Value,
+    ensure_ascii: bool,
+    sort_keys: bool,
+    skipkeys: bool,
+    indent: Option<&[u8]>,
+    item_sep: &[u8],
+    key_sep: &[u8],
+    depth: usize,
+    chunks: &mut Vec<Value>,
+) -> Result<(), Flow> {
+    let one = |s: &[u8], chunks: &mut Vec<Value>| {
+        chunks.push(Value::Str(PyString::from_wtf8(s.to_vec())));
+    };
+    let enc_str = |st: &PyString, chunks: &mut Vec<Value>| {
+        let mut out: Vec<u8> = Vec::new();
+        dump_string(st.as_bytes(), ensure_ascii, &mut out);
+        chunks.push(Value::Str(PyString::from_wtf8(out)));
+    };
+    match v {
+        Value::None => {
+            one(b"null", chunks);
+            Ok(())
+        }
+        Value::Bool(true) => {
+            one(b"true", chunks);
+            Ok(())
+        }
+        Value::Bool(false) => {
+            one(b"false", chunks);
+            Ok(())
+        }
+        Value::Int(n) => {
+            one(n.to_string_raw().as_bytes(), chunks);
+            Ok(())
+        }
+        Value::Float(x) => {
+            let text = if x.is_nan() {
+                b"NaN".to_vec()
+            } else if x.is_infinite() {
+                if *x > 0.0 {
+                    b"Infinity".to_vec()
+                } else {
+                    b"-Infinity".to_vec()
+                }
+            } else {
+                fmt_f64(*x).into_bytes()
+            };
+            one(&text, chunks);
+            Ok(())
+        }
+        Value::Str(st) => {
+            enc_str(st, chunks);
+            Ok(())
+        }
+        Value::List(l) => iter_seq_chunks(
+            &l.items(),
+            ensure_ascii,
+            sort_keys,
+            skipkeys,
+            indent,
+            item_sep,
+            key_sep,
+            depth,
+            chunks,
+            b'[',
+            b']',
+        ),
+        Value::Tuple(t) => iter_seq_chunks(
+            &t.0,
+            ensure_ascii,
+            sort_keys,
+            skipkeys,
+            indent,
+            item_sep,
+            key_sep,
+            depth,
+            chunks,
+            b'[',
+            b']',
+        ),
+        Value::Dict(d) => {
+            let items: Vec<(Value, Value)> = d.items().into_iter().collect();
+            if items.is_empty() {
+                one(b"{}", chunks);
+                return Ok(());
+            }
+            let items = sorted_items(&items, sort_keys)?;
+            let mut first = true;
+            let newline_indent: Option<Vec<u8>> = indent.map(|ind| {
+                let mut ni = b"\n".to_vec();
+                for _ in 0..depth + 1 {
+                    ni.extend_from_slice(ind);
+                }
+                ni
+            });
+            for (k, val) in &items {
+                // CPython key coercion (str/float/bool/None/int; else skip
+                // with skipkeys, raise TypeError).
+                let key_text: Vec<u8> = match k {
+                    Value::Str(x) => {
+                        let mut out = Vec::new();
+                        dump_string(x.as_bytes(), ensure_ascii, &mut out);
+                        out
+                    }
+                    Value::Float(x) => fmt_f64(*x).into_bytes(),
+                    Value::Bool(b) => {
+                        if *b {
+                            b"true".to_vec()
+                        } else {
+                            b"false".to_vec()
+                        }
+                    }
+                    Value::None => b"null".to_vec(),
+                    Value::Int(n) => n.to_string_raw().into_bytes(),
+                    other => {
+                        // CPython: skipkeys=True skips the item entirely;
+                        // else TypeError.
+                        if skipkeys {
+                            continue;
+                        }
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "keys must be str, int, float, bool or None, not {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                if first {
+                    first = false;
+                    // CPython: yield '{' (no indent), then for indent mode
+                    // a SEPARATE newline_indent chunk, then the key chunk.
+                    one(b"{", chunks);
+                    if let Some(ni) = &newline_indent {
+                        one(ni, chunks);
+                    }
+                } else {
+                    let mut sep = item_sep.to_vec();
+                    if let Some(ni) = &newline_indent {
+                        sep.extend_from_slice(ni);
+                    }
+                    one(&sep, chunks);
+                }
+                // Key chunk: yield _encoder(key) — the string encoder runs
+                // over the RAW key (str keys encode directly; coerced
+                // non-str keys encode their text form as a JSON string).
+                match k {
+                    Value::Str(x) => enc_str(x, chunks),
+                    _ => {
+                        let mut key_enc: Vec<u8> = Vec::new();
+                        dump_string(&key_text, ensure_ascii, &mut key_enc);
+                        one(&key_enc, chunks);
+                    }
+                }
+                one(key_sep, chunks);
+                match val {
+                    Value::Str(x) => enc_str(x, chunks),
+                    Value::None => one(b"null", chunks),
+                    Value::Bool(true) => one(b"true", chunks),
+                    Value::Bool(false) => one(b"false", chunks),
+                    Value::Int(_) | Value::Float(_) => {
+                        // scalar value: separate chunk (yield _intstr(value))
+                        let mut sub = Vec::new();
+                        dump_value(val, ensure_ascii, sort_keys, None, depth + 1, &mut sub)?;
+                        one(&sub, chunks);
+                    }
+                    _ => {
+                        let mut sub: Vec<Value> = Vec::new();
+                        iter_chunks(
+                            val,
+                            ensure_ascii,
+                            sort_keys,
+                            skipkeys,
+                            indent,
+                            item_sep,
+                            key_sep,
+                            depth + 1,
+                            &mut sub,
+                        )?;
+                        chunks.extend(sub);
+                    }
+                }
+            }
+            if let Some(ind) = indent {
+                let mut tail = b"\n".to_vec();
+                for _ in 0..depth {
+                    tail.extend_from_slice(ind);
+                }
+                one(&tail, chunks);
+            }
+            one(b"}", chunks);
+            Ok(())
+        }
+        other => {
+            // _iterencode's default arm: default(o) then re-encode. Same
+            // hook discipline as dump_value (user default= first, cls=
+            // second).
+            if let Some(ud) = JSON_USER_DEFAULT.with(|c| c.borrow().clone()) {
+                let converted = crate::interp::call_value_pub3(&ud, &[other.clone()])?;
+                return iter_chunks(
+                    &converted,
+                    ensure_ascii,
+                    sort_keys,
+                    skipkeys,
+                    indent,
+                    item_sep,
+                    key_sep,
+                    depth,
+                    chunks,
+                );
+            }
+            if let Some(enc) = JSON_DEFAULT_HOOK.with(|c| c.borrow().clone()) {
+                let converted = call_named("json.default", &[enc, other.clone()])?;
+                return iter_chunks(
+                    &converted,
+                    ensure_ascii,
+                    sort_keys,
+                    skipkeys,
+                    indent,
+                    item_sep,
+                    key_sep,
+                    depth,
+                    chunks,
+                );
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "Object of type {} is not JSON serializable",
+                    other.type_name()
+                ),
+            ))
+        }
+    }
+}
+
+/// sort_keys over (key, value) pairs — byte-identical ordering rules to
+/// dump_value's dict arm (str keys by WTF-8 bytes, ints numerically, floats
+/// by value, bools by int value, mixed str/non-str raises TypeError).
+fn sorted_items(items: &[(Value, Value)], sort_keys: bool) -> Result<Vec<(Value, Value)>, Flow> {
+    if !sort_keys {
+        return Ok(items.to_vec());
+    }
+    let mut items = items.to_vec();
+    items.sort_by(|a, b| {
+        let a_str = matches!(a.0, Value::Str(_));
+        let b_str = matches!(b.0, Value::Str(_));
+        if a_str != b_str {
+            return std::cmp::Ordering::Equal;
+        }
+        match (&a.0, &b.0) {
+            (Value::Str(x), Value::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Value::Int(x), Value::Int(y)) => x.cmp_ref(y),
+            (Value::Float(x), Value::Float(y)) => {
+                x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+            (Value::Int(x), Value::Float(y)) => {
+                let yf = y.to_f64().unwrap_or(f64::NAN);
+                let xf = x.to_f64().unwrap_or(f64::NAN);
+                xf.partial_cmp(&yf).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            (Value::Float(x), Value::Int(y)) => {
+                let yf = y.to_f64().unwrap_or(f64::NAN);
+                x.partial_cmp(&yf).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            (x, y) => x.type_name().cmp(y.type_name()),
+        }
+    });
+    // Mixed str/non-str post-sort check (sort_by cannot fail mid-pass).
+    let mut seen_str: Option<bool> = None;
+    for (k, _) in &items {
+        let is_str = matches!(k, Value::Str(_));
+        match seen_str {
+            Some(prev) if prev != is_str => {
+                return Err(raise(
+                    "TypeError",
+                    "'<' not supported between instances of 'str' and 'int'",
+                ));
+            }
+            Some(_) => {}
+            None => seen_str = Some(is_str),
+        }
+    }
+    Ok(items)
+}
+
+/// `_iterencode_list` (tuples share the list face in CPython): buf merges
+/// with scalar items, stands alone before container chunks.
+#[allow(clippy::too_many_arguments)] // mirrors _make_iterencode's parameter band
+fn iter_seq_chunks(
+    items: &[Value],
+    ensure_ascii: bool,
+    sort_keys: bool,
+    skipkeys: bool,
+    indent: Option<&[u8]>,
+    item_sep: &[u8],
+    key_sep: &[u8],
+    depth: usize,
+    chunks: &mut Vec<Value>,
+    open: u8,
+    close: u8,
+) -> Result<(), Flow> {
+    if items.is_empty() {
+        let mut e = vec![open, close];
+        e.push(0);
+        e.pop();
+        one_chunk(&e, chunks);
+        return Ok(());
+    }
+    let mut buf: Vec<u8> = vec![open];
+    let newline_indent: Option<Vec<u8>> = indent.map(|ind| {
+        let mut ni = b"\n".to_vec();
+        for _ in 0..depth + 1 {
+            ni.extend_from_slice(ind);
+        }
+        ni
+    });
+    if let Some(ni) = &newline_indent {
+        buf.extend_from_slice(ni);
+    }
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            buf.clear();
+            buf.extend_from_slice(item_sep);
+            if let Some(ni) = &newline_indent {
+                buf.extend_from_slice(ni);
+            }
+        }
+        match item {
+            // Scalars MERGE with buf (yield buf + scalar).
+            Value::Str(x) => {
+                let mut out = buf.clone();
+                dump_string(x.as_bytes(), ensure_ascii, &mut out);
+                chunks.push(Value::Str(PyString::from_wtf8(out)));
+                buf.clear();
+            }
+            Value::None => {
+                buf.extend_from_slice(b"null");
+                one_chunk(&buf, chunks);
+                buf.clear();
+            }
+            Value::Bool(true) => {
+                buf.extend_from_slice(b"true");
+                one_chunk(&buf, chunks);
+                buf.clear();
+            }
+            Value::Bool(false) => {
+                buf.extend_from_slice(b"false");
+                one_chunk(&buf, chunks);
+                buf.clear();
+            }
+            Value::Int(_) | Value::Float(_) => {
+                let mut sub = Vec::new();
+                dump_value(item, ensure_ascii, sort_keys, None, depth + 1, &mut sub)?;
+                buf.extend_from_slice(&sub);
+                one_chunk(&buf, chunks);
+                buf.clear();
+            }
+            // Containers yield buf ALONE, then the container's chunks.
+            _ => {
+                one_chunk(&buf, chunks);
+                buf.clear();
+                let mut sub: Vec<Value> = Vec::new();
+                iter_chunks(
+                    item,
+                    ensure_ascii,
+                    sort_keys,
+                    skipkeys,
+                    indent,
+                    item_sep,
+                    key_sep,
+                    depth + 1,
+                    &mut sub,
+                )?;
+                chunks.extend(sub);
+            }
+        }
+    }
+    if let Some(ind) = indent {
+        let mut tail = b"\n".to_vec();
+        for _ in 0..depth {
+            tail.extend_from_slice(ind);
+        }
+        one_chunk(&tail, chunks);
+    }
+    one_chunk(&[close], chunks);
+    let _ = key_sep;
+    Ok(())
+}
+
+fn one_chunk(bytes: &[u8], chunks: &mut Vec<Value>) {
+    chunks.push(Value::Str(PyString::from_wtf8(bytes.to_vec())));
 }
 
 fn dump_value(
