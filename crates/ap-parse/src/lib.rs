@@ -95,7 +95,7 @@ fn parse_impl(source: &str, tag_incomplete: bool) -> Result<ModuleAst, ParseErro
     // hold a lone surrogate). Re-decode accepted string literals from the
     // source with CPython semantics; lone surrogates are recorded in a side
     // table (B2/F1) so the ruff AST stays valid UTF-8.
-    let surrogates = surrogates::patch_module(&mut module, source);
+    let (surrogates, escape_warnings) = surrogates::patch_module(&mut module, source);
 
     // Post-parse validation for diagnostic gaps (wave-7 frontend audit)
     validate_module(&module, source)?;
@@ -104,6 +104,7 @@ fn parse_impl(source: &str, tag_incomplete: bool) -> Result<ModuleAst, ParseErro
         module,
         source: source.to_string(),
         surrogates,
+        escape_warnings,
     })
 }
 
@@ -347,6 +348,9 @@ pub struct ModuleAst {
     /// decoded content carries a lone surrogate. Empty for almost every
     /// module; lowering emits `Expr::LitWtf8` on a hit.
     surrogates: surrogates::SurrogateTable,
+    /// js23: invalid-escape SyntaxWarning records (one per literal, first
+    /// invalid escape; flushed through the warnings chain pre-exec).
+    pub escape_warnings: Vec<crate::lowering::InvalidEscapeWarn>,
 }
 
 impl ModuleAst {
@@ -484,8 +488,8 @@ pub mod surrogates;
 pub mod verify_bridge;
 
 pub use lowering::{
-    lower, lower_source, lower_with_literal_is_warnings, LiteralIsWarn, LowerError, LoweringBug,
-    ScopeInfo, ScopeInfoModule,
+    lower, lower_source, lower_with_literal_is_warnings, InvalidEscapeWarn, LiteralIsWarn,
+    LowerError, LoweringBug, ScopeInfo, ScopeInfoModule,
 };
 pub use verify_bridge::{
     verify_ir_with_positions, verify_source, VerifyPositionMap, VerifyPositionMiss,

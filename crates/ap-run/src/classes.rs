@@ -4077,25 +4077,43 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                 // metaclass __instancecheck__ the vendored typing lacks).
                 let sf_marker = match t {
                     Value::Obj(o) => {
-                        matches!(
-                            o.kind,
-                            ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
-                        ) && (o.name == "Union"
-                            || o.name == "_typing.Union"
-                            // T2 (typing_extensions 4.16): _TypeVarLikeMeta
-                            //.__instancecheck__ delegates to
-                            // isinstance(x, typing.ParamSpec/TypeVar/...) —
-                            // these ctor MARKERS must answer False (never
-                            // raise), or the sentinel/ParamSpec import chain
-                            // dies with "'str' object has no attribute
-                            // 'setter'" from the except-miss.
-                            || matches!(
-                                o.name.as_str(),
-                                "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
+                        // gh #663 t26: a marker INSTANCE (Opaque
+                        // "_typing.<Name> instance") isinstance its OWN family
+                        // class — the vendored _is_param_expr gate
+                        // (typing.py:217) drives _CallableGenericAlias
+                        // .__repr__'s flat-vs-bracketed arm. The family match
+                        // wins before the marker-false tolerance.
+                        let family_matched = matches!(
+                            o.name.as_str().trim_start_matches("_typing."),
+                            "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
+                        ) && matches!(x, Value::Obj(xo) if xo.kind == ap_obj::ObjKind::Opaque
+                            && xo
+                                .name
+                                .as_str()
+                                .trim_start_matches("_typing.")
+                                .trim_end_matches(" instance")
+                                == o.name.as_str().trim_start_matches("_typing."));
+                        !family_matched
+                            && matches!(
+                                o.kind,
+                                ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
                             )
-                            || o.name.starts_with("_typing.ParamSpec")
-                            || o.name.starts_with("_typing.TypeVar")
-                            || o.name.starts_with("__ap_typing_"))
+                            && (o.name == "Union"
+                                || o.name == "_typing.Union"
+                                // T2 (typing_extensions 4.16): _TypeVarLikeMeta
+                                //.__instancecheck__ delegates to
+                                // isinstance(x, typing.ParamSpec/TypeVar/...) —
+                                // these ctor MARKERS must answer False (never
+                                // raise), or the sentinel/ParamSpec import chain
+                                // dies with "'str' object has no attribute
+                                // 'setter'" from the except-miss.
+                                || matches!(
+                                    o.name.as_str(),
+                                    "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
+                                )
+                                || o.name.starts_with("_typing.ParamSpec")
+                                || o.name.starts_with("_typing.TypeVar")
+                                || o.name.starts_with("__ap_typing_"))
                     }
                     _ => false,
                 };

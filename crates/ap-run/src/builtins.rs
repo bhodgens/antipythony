@@ -2990,18 +2990,31 @@ fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
             // .__instancecheck__ delegates to isinstance(x, typing.ParamSpec)
             // and MUST NOT raise (the backported sentinel/ParamSpec chain
             // dies on the miss).
+            // gh #663 t26: a marker INSTANCE (Opaque "_typing.<Name> instance")
+            // isinstance its OWN family class — the vendored _is_param_expr
+            // gate (isinstance(x, (tuple, list, ParamSpec, Concat)),
+            // typing.py:217) drives _CallableGenericAlias.__repr__'s
+            // flat-vs-bracketed arm. Answer the family match BEFORE the
+            // marker-false tolerance; everything else keeps False.
             if matches!(
                 o.kind,
                 ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
             ) && (o.name == "Union"
                 || o.name == "_typing.Union"
-                || matches!(
-                    o.name.as_str(),
-                    "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
-                )
-                || o.name.starts_with("_typing.ParamSpec")
-                || o.name.starts_with("_typing.TypeVar")
-                || o.name.starts_with("__ap_typing_"))
+                || o.name.starts_with("__ap_typing_")
+                || {
+                    let family_matched = matches!(
+                        o.name.as_str().trim_start_matches("_typing."),
+                        "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
+                    ) && (matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::Opaque
+                        && vo
+                            .name
+                            .as_str()
+                            .trim_start_matches("_typing.")
+                            .trim_end_matches(" instance")
+                            == o.name.as_str().trim_start_matches("_typing.")));
+                    !family_matched
+                })
             {
                 return Ok(Value::Bool(false));
             }
@@ -3267,6 +3280,47 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         // T1-d (inspect.iscode / ismethod...): a Namespace/Opaque payload
         // (<code>, coroutine, thread) IS an instance of its interned
         // name-Type — compare the payload name, not the flattened type.
+        // gh #663 t26: the _typing TypeVar/ParamSpec/TypeVarTuple INSTANCE
+        // markers (Opaque "_typing.<Name> instance") isinstance their family
+        // class — the vendored _is_param_expr gate
+        // (isinstance(x, (tuple, list, ParamSpec, _ConcatenateGenericAlias)),
+        // typing.py:217) drives _CallableGenericAlias.__repr__'s
+        // flat-vs-bracketed arm, and the single-class probe already answers
+        // True through the class_isinstance marker arm. The TUPLE walk loses
+        // here: each member lands in type_matches with want = the bare class
+        // name ('ParamSpec'), while the instance marker's o.name is the
+        // '_typing.<Name> instance' form — no row matched and the gate took
+        // the bracketed branch. Family-strip the marker name so both the
+        // single and tuple shapes agree with CPython.
+        (Value::Obj(o), b)
+            if o.kind == ap_obj::ObjKind::Opaque && o.name.as_str() != b && {
+                // gh #663 t26: the _typing marker INSTANCE (o.name
+                // "_typing.<Fam> instance") against its family class —
+                // the vendored _is_param_expr gate (typing.py:217,
+                // isinstance(x, (tuple, list, ParamSpec, Concat))) drives
+                // _CallableGenericAlias.__repr__'s flat-vs-bracketed arm.
+                // want may arrive as the bare family name (the interned
+                // Type o.name), the _typing-prefixed ctor marker spelling
+                // ("_typing.ParamSpec"), or the typing-prefixed one
+                // ("typing.ParamSpec") — the vendored typing module's
+                // ParamSpec binding has carried all three faces. Strip
+                // BOTH sides to the family stem before comparing.
+                let inst_fam = o
+                    .name
+                    .as_str()
+                    .trim_start_matches("_typing.")
+                    .trim_end_matches(" instance");
+                let want_fam = b
+                    .trim_start_matches("_typing.")
+                    .trim_start_matches("typing.");
+                matches!(
+                    want_fam,
+                    "TypeVar" | "ParamSpec" | "TypeVarTuple" | "NewType"
+                ) && inst_fam == want_fam
+            } =>
+        {
+            true
+        }
         (Value::Obj(o), b)
             if matches!(
                 o.kind,
@@ -7813,6 +7867,103 @@ pub fn builtin_hasattr(interp: &Interpreter, args: &[Value]) -> BResult {
 
 /// dir(obj): module namespaces list their names; type/module objects get a
 /// minimal surface. Without args: the caller's global names (v0 approximation).
+/// gh #663 t12: the suggestion candidate pool (traceback.py's
+/// `_get_safe___dir__(exc.obj)` twin) — the SAME surface builtin_dir
+/// answers, minus the sort/dedup/value wrap (the suggest face sorts
+/// itself).
+pub fn dir_names_for_suggestion(obj: &Value) -> Vec<String> {
+    builtin_dir_inner(obj).unwrap_or_default()
+}
+
+fn builtin_dir_inner(obj: &Value) -> Option<Vec<String>> {
+    // Reuse dir_surface for the generic path; the module/UserClass/Type
+    // special arms live in builtin_dir — replicate the ones a raise
+    // subject can carry (Type/UserClass payload).
+    let mut names = dir_surface(obj);
+    if let Value::Obj(o) = obj {
+        if o.kind == ap_obj::ObjKind::UserClass {
+            if let Some(t) = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                for m in t.mro.lock().unwrap().iter() {
+                    for (k, _) in m.dict.items() {
+                        if let Value::Str(x) = k {
+                            names.push(x.as_str().to_string());
+                        }
+                    }
+                }
+            }
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            for (k, _) in attrs.items() {
+                if let Value::Str(x) = k {
+                    names.push(x.as_str().to_string());
+                }
+            }
+            // gh #663 t12: the metatype surface (type.__dict__ dunders)
+            // rides EVERY class dir() in CPython — dir(W) for a plain
+            // `class W` carries __delattr__ etc. The did-you-mean
+            // candidate pool needs them (oracle suggests '__delattr__'
+            // for P.__defaults__).
+            names.extend(TYPE_DIR_TABLE.iter().map(|s| s.to_string()));
+        } else if o.kind == ap_obj::ObjKind::Type {
+            // gh #663 t12: the namedtuple class mint is Type-kind with a
+            // direct class_ref payload (class_of_value has NO Type arm) —
+            // walk it via the ref itself, mirroring the new dir() arm.
+            if let Some(t) = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                for m in t.mro.lock().unwrap().iter() {
+                    for (k, _) in m.dict.items() {
+                        if let Value::Str(x) = k {
+                            names.push(x.as_str().to_string());
+                        }
+                    }
+                }
+            }
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            for (k, _) in attrs.items() {
+                if let Value::Str(x) = k {
+                    names.push(x.as_str().to_string());
+                }
+            }
+            names.extend(TYPE_DIR_TABLE.iter().map(|s| s.to_string()));
+        } else if o.kind == ap_obj::ObjKind::Module {
+            if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for (k, _) in ns.items() {
+                    if let Value::Str(x) = k {
+                        names.push(x.as_str().to_string());
+                    }
+                }
+            }
+        } else if o.kind == ap_obj::ObjKind::UserInstance {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            for (k, _) in attrs.items() {
+                if let Value::Str(x) = k {
+                    names.push(x.as_str().to_string());
+                }
+            }
+            if let Some(ic) = crate::builtins_modules::current_interp() {
+                if let Some(t) = crate::classes::class_of_value(&ic, obj) {
+                    for m in t.mro.lock().unwrap().iter() {
+                        for (k, _) in m.dict.items() {
+                            if let Value::Str(x) = k {
+                                names.push(x.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(names)
+}
+
 pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
     let mut names: Vec<String> = Vec::new();
     // gh #215: int/bool/float INSTANCE receivers carry the full CPython
@@ -8255,6 +8406,49 @@ fn dir_surface(v: &Value) -> Vec<String> {
             }
             return names;
         }
+        // gh #663 t12: a Type-kind object carrying a real class payload (the
+        // namedtuple class mint — Type-kind, NOT UserClass) lists its own
+        // MRO dicts like a UserClass does. CPython: dir(P) for namedtuple
+        // 'P' == the 45-name type surface (its MRO incl. tuple/object).
+        // The Type arm in dir_surface only covers INTERNED builtin names
+        // (int/str/...); a user-minted class name answered [].
+        if o.kind == ap_obj::ObjKind::Type {
+            let own_payload = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            if own_payload {
+                let interp = crate::builtins_modules::current_interp();
+                if let Some(ic) = interp {
+                    if let Some(t) = crate::classes::class_of_value(&ic, v) {
+                        let mut names: Vec<String> = Vec::new();
+                        for m in t.mro.lock().unwrap().iter() {
+                            for (k, _) in m.dict.items() {
+                                if let Value::Str(x) = k {
+                                    names.push(x.as_str().to_string());
+                                }
+                            }
+                        }
+                        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        for (k, _) in attrs.items() {
+                            if let Value::Str(x) = k {
+                                names.push(x.as_str().to_string());
+                            }
+                        }
+                        // CPython dir(P) for a heap type lists the METAtype
+                        // surface too (type.__dict__ dunders — __delattr__/
+                        // __setattr__/__init_subclass__/... live on `type`,
+                        // not tuple/object). Append the pinned type table
+                        // (the did-you-mean candidate pool needs
+                        // __delattr__: the oracle's suggestion for
+                        // P.__defaults__).
+                        names.extend(TYPE_DIR_TABLE.iter().map(|s| s.to_string()));
+                        return names;
+                    }
+                }
+            }
+        }
     }
     // T2 (pluggy hook discovery): dir() on a UserInstance lists its class's
     // MRO dict keys — pluggy.register scans dir(plugin) for hookimpls.
@@ -8396,6 +8590,41 @@ fn dir_surface(v: &Value) -> Vec<String> {
         // (OrderedDict/UserDict/... in build_collections) — the stub's own
         // name table carries the CPython public method surface; return it.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            // gh #663 t12: a Type-kind object carrying a REAL class payload
+            // (the namedtuple class mint, vendored C-class registrations)
+            // answers its OWN MRO surface — the interned_type(o.name)
+            // lookup below only covers interned builtin names and answers
+            // [] for a user-minted class name (dir(P) for the namedtuple
+            // 'P' came back empty; CPython lists the 29-name type surface
+            // incl. __delattr__ — the did-you-mean candidate pool).
+            let own_payload = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            if own_payload {
+                let interp = crate::builtins_modules::current_interp();
+                if let Some(ic) = interp {
+                    if let Some(t) = crate::classes::class_of_value(&ic, v) {
+                        let mut names: Vec<String> = Vec::new();
+                        let mut cur = Some(t);
+                        let mut guard = 0;
+                        while let Some(tt) = cur {
+                            if guard > 32 {
+                                break;
+                            }
+                            guard += 1;
+                            for (k, _) in tt.dict.items() {
+                                if let Value::Str(x) = k {
+                                    names.push(x.as_str().to_string());
+                                }
+                            }
+                            cur = tt.bases.first().cloned();
+                        }
+                        return names;
+                    }
+                }
+            }
             let interp = crate::builtins_modules::current_interp();
             if let Some(ic) = interp {
                 if let Ok(Some(tv)) = crate::interp::attr_get_public(
@@ -8419,6 +8648,53 @@ fn dir_surface(v: &Value) -> Vec<String> {
         _ => vec![],
     }
 }
+
+/// gh #663 t12: the metatype surface — CPython dir(P) for a heap type
+/// lists type.__dict__'s dunders on top of the class's own MRO names
+/// (probed 3.14.7: `dir(namedtuple('P',['x']))` carries __delattr__ etc.
+/// from `type`). Sorted comes from builtin_dir's sort+dedup.
+const TYPE_DIR_TABLE: &[&str] = &[
+    "__base__",
+    "__bases__",
+    "__basicsize__",
+    "__class__",
+    "__delattr__",
+    "__dict__",
+    "__dictoffset__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__flags__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__instancecheck__",
+    "__le__",
+    "__lt__",
+    "__mro__",
+    "__name__",
+    "__ne__",
+    "__new__",
+    "__or__",
+    "__qualname__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasses__",
+    "__subclasshook__",
+    "__subclasscheck__",
+    "__text_signature__",
+    "__typeparams__",
+    "__weakrefoffset__",
+    "mro",
+];
 
 /// gh #246: per-type dir() tables — CPython 3.14.7 dir(type) public names,
 /// recorded live at pin time (see the pin file for the ground-truth run).

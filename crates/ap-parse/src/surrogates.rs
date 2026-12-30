@@ -321,23 +321,32 @@ fn needs_redecode(content: &str) -> bool {
 /// Patch every string-literal value in the module whose content carries
 /// a `\u`/`\U` escape. Walks the full ruff AST (mutable) and returns the
 /// side table of literal range -> true code points for surrogate payloads.
-pub fn patch_module(module: &mut ast::ModModule, source: &str) -> SurrogateTable {
+pub fn patch_module(
+    module: &mut ast::ModModule,
+    source: &str,
+) -> (SurrogateTable, Vec<InvalidEscapeWarn>) {
     let mut ctx = Ctx {
         source,
         table: SurrogateTable::new(),
+        escape_warns: Vec::new(),
     };
     for stmt in &mut module.body {
         patch_stmt(stmt, &mut ctx);
     }
-    ctx.table
+    (ctx.table, ctx.escape_warns)
 }
 
 /// Walk state: the source text plus the surrogate side table being built.
 /// Threaded through every `patch_*` helper (no globals, no interior
 /// mutability — the parser stays reentrant).
+use crate::lowering::InvalidEscapeWarn;
+
 struct Ctx<'a> {
     source: &'a str,
     table: SurrogateTable,
+    /// js23: one record per string literal with an invalid escape (the
+    /// FIRST only - CPython tokens.c warns once per literal).
+    escape_warns: Vec<InvalidEscapeWarn>,
 }
 
 fn patch_stmt(stmt: &mut ast::Stmt, ctx: &mut Ctx<'_>) {
@@ -653,6 +662,84 @@ fn patch_expr(expr: &mut ast::Expr, ctx: &mut Ctx<'_>) {
     }
 }
 
+/// js23: scan one string literal's CONTENT (the bytes between the quotes,
+/// `content_start` = its absolute source offset) for invalid escape
+/// sequences. CPython tokens.c `_diagnose_invalid_escape_sequence` warns
+/// ONCE per literal - the first unrecognized escape - with message
+/// `"<bs><ch>" is an invalid escape sequence. Such sequences will not work
+/// in the future. Did you mean "<bs><bs><ch>"? A raw string is also an
+/// option.` Valid escapes (tokens.c ESCAPE table): backslash, quote, apos,
+/// a b f n r t v, octal 0-7, x, u, U, N, backslash-newline continuation.
+/// Raw strings never reach here (caller gates).
+fn scan_invalid_escapes(
+    content: &str,
+    content_start: usize,
+    source: &str,
+    warns: &mut Vec<InvalidEscapeWarn>,
+) {
+    let b = content.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != 0x5C {
+            // 0x5C never appears inside a multi-byte UTF-8 sequence, so a
+            // byte-wise walk is scalar-safe.
+            i += 1;
+            continue;
+        }
+        if i + 1 >= b.len() {
+            break;
+        }
+        let e = b[i + 1];
+        let skip = match e {
+            0x5C | 0x27 | 0x22 => 2,
+            b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' => 2,
+            b'0'..=b'7' => {
+                // Octal: the escape spans up to 3 digits total.
+                let mut n = 2;
+                while n < 4 && i + n < b.len() && (b'0'..=b'7').contains(&b[i + n]) {
+                    n += 1;
+                }
+                n
+            }
+            b'x' => 4,  // \xHH
+            b'u' => 6,  // \uXXXX
+            b'U' => 10, // \UXXXXXXXX
+            b'N' => {
+                // \N{NAME}: skip to the closing brace.
+                match content[i + 2..].find('}') {
+                    Some(close) => (close + 3).min(b.len() - i),
+                    None => 2,
+                }
+            }
+            b'\n' => 2,
+            b'\r' => {
+                if i + 2 < b.len() && b[i + 2] == b'\n' {
+                    3
+                } else {
+                    2
+                }
+            }
+            _ => {
+                // INVALID: record the first per literal and stop (CPython
+                // warns once). The byte at i+1 is a UTF-8 scalar start (a
+                // lone backslash can never precede a continuation byte in
+                // valid UTF-8 source).
+                let ch = content[i + 1..]
+                    .chars()
+                    .next()
+                    .unwrap_or(char::REPLACEMENT_CHARACTER);
+                let abs = content_start + i;
+                let before = &source[..abs.min(source.len())];
+                let lineno = before.matches('\n').count() + 1;
+                let colno = abs - before.rfind('\n').map(|p| p + 1).unwrap_or(0);
+                warns.push(InvalidEscapeWarn { lineno, colno, ch });
+                return;
+            }
+        };
+        i += skip;
+    }
+}
+
 /// Patch one `StringLiteral` node. Returns `Some(code points)` when the
 /// decoded content carries a lone surrogate (B2/F1: the AST text is
 /// ruff's valid UTF-8, the true code points go to the caller's side table).
@@ -671,6 +758,9 @@ fn patch_string_literal(sl: &mut ast::StringLiteral, ctx: &mut Ctx<'_>) -> Optio
         return None;
     }
     let content = &source[start..end];
+    // js23: invalid-escape SyntaxWarning records (raw strings gated above;
+    // CPython warns once per literal, first invalid escape only).
+    scan_invalid_escapes(content, start, source, &mut ctx.escape_warns);
     if !needs_redecode(content) {
         return None;
     }
@@ -873,6 +963,32 @@ mod tests {
         assert_eq!(decode_content(r"\n\t\\", false, false).text, "\n\t\\");
         assert_eq!(decode_content("\\\"", false, false).text, "\"");
         assert_eq!(decode_content(r"\x41", false, false).text, "A");
+    }
+
+    #[test]
+    fn js23_invalid_escape_scan() {
+        let mut w = Vec::new();
+        // content of 'a\/b' (content spans source[6..10]); the invalid
+        // escape's backslash is at content offset 1 => abs 7.
+        scan_invalid_escapes("a\\/b", 6, "x = 'a\\/b'\n", &mut w);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].ch, '/');
+        assert_eq!(w[0].lineno, 1);
+        assert_eq!(w[0].colno, 7);
+
+        // valid escapes produce nothing
+        w.clear();
+        scan_invalid_escapes("a\\nb\\t\\\\", 0, "", &mut w);
+        assert!(w.is_empty());
+
+        // octal is valid
+        w.clear();
+        scan_invalid_escapes("\\101", 0, "", &mut w);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn standard_escapes_full_table() {
         assert_eq!(decode_content(r"\101", false, false).text, "A");
         assert_eq!(
             decode_content(r"\N{LATIN SMALL LETTER A}", false, false).text,

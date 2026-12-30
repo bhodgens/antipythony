@@ -701,6 +701,8 @@ struct Compiled {
     /// gh #263: compile-time `is`-over-literal fold records (lowering-time
     /// capture; flushed through the warnings chain right before body exec).
     literal_is_warnings: Vec<ap_parse::LiteralIsWarn>,
+    /// js23: invalid-escape SyntaxWarning records (same flush posture).
+    escape_warnings: Vec<ap_parse::InvalidEscapeWarn>,
     is_package: bool,
     dir: String,
 }
@@ -731,13 +733,14 @@ fn compile_file(path: &str, is_package: bool, dir: String) -> Result<Compiled, F
             format!("{} (line {}): {}", path, e.line, e.message),
         )
     })?;
-    let (module, scopes, literal_is_warnings) =
+    let (module, scopes, literal_is_warnings, escape_warnings) =
         ap_parse::lower_with_literal_is_warnings(&parsed)
             .map_err(|e| raise("SyntaxError", format!("{e}")))?;
     Ok(Compiled {
         module,
         scopes,
         literal_is_warnings,
+        escape_warnings,
         is_package,
         dir,
     })
@@ -759,13 +762,14 @@ fn compile_embedded(
             format!("{} (line {}): {}", file_label, e.line, e.message),
         )
     })?;
-    let (module, scopes, literal_is_warnings) =
+    let (module, scopes, literal_is_warnings, escape_warnings) =
         ap_parse::lower_with_literal_is_warnings(&parsed)
             .map_err(|e| raise("SyntaxError", format!("{e}")))?;
     Ok(Compiled {
         module,
         scopes,
         literal_is_warnings,
+        escape_warnings,
         is_package,
         dir,
     })
@@ -2673,8 +2677,12 @@ fn exec_compiled(
     // gh #263: compile-time `is`-over-literal folds warn through the
     // warnings chain BEFORE the imported body runs (CPython compile-time
     // warning); an "error" filter escalates ahead of any body statement.
-    crate::interp::flush_literal_is_warnings(interp, &compiled.literal_is_warnings)
-        .map_err(Flow::Raise)?;
+    crate::interp::flush_compile_warnings(
+        interp,
+        &compiled.literal_is_warnings,
+        &compiled.escape_warnings,
+    )
+    .map_err(Flow::Raise)?;
     let stmts = module_stmts(interp, compiled, &loaded.reg, &loaded.frame);
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::StmtDbg)
         && name.contains("http")
@@ -2784,8 +2792,12 @@ pub fn exec_module_file(
     let stmts = module_stmts(interp, &compiled, &loaded.reg, &loaded.frame);
     // gh #263: flush compile-time folds before the body (same seam as the
     // importer's exec_compiled path above).
-    crate::interp::flush_literal_is_warnings(interp, &compiled.literal_is_warnings)
-        .map_err(Flow::Raise)?;
+    crate::interp::flush_compile_warnings(
+        interp,
+        &compiled.literal_is_warnings,
+        &compiled.escape_warnings,
+    )
+    .map_err(Flow::Raise)?;
     run_loaded(interp, &loaded, &stmts)
 }
 

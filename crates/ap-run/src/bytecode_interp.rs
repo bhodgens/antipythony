@@ -2307,22 +2307,17 @@ fn run_frame(
                                 );
                             }
                         }
-                        // CPython 3.14 wording: a module receiver says
-                        // `module 'x' has no attribute 'y'` (issue #8 family;
-                        // V070's pin); everything else keeps the type-name
-                        // form. (main/T5's "(module 'x')" suffix form was
-                        // checked against the pin and replaced.)
-                        let msg = match &obj {
-                            Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
-                                format!("module '{}' has no attribute '{}'", mo.name, name)
-                            }
-                            _ => format!(
-                                "'{}' object has no attribute '{}'",
-                                crate::classes::display_type_name(&obj),
-                                name
-                            ),
-                        };
-                        raise_or_propagate!(raise_flow("AttributeError", msg));
+                        // CPython 3.14 wording: route through the SHARED
+                        // attr-miss emitter (gh #663 t12: a Type-kind
+                        // receiver — the namedtuple class mint — renders the
+                        // class-name face `type object 'P' has no attribute
+                        // '__defaults__'` exactly like the tree tier; the
+                        // inline display_type_name format printed
+                        // `'type' object` here). The emitter owns the module
+                        // dialect AND the class-name face AND the name/obj
+                        // .args payloads — byte-identical to interp.rs's
+                        // Ok(None) arm.
+                        raise_or_propagate!(crate::classes::attr_miss_raise(&obj, name));
                     }
                     Err(f) => raise_or_propagate!(f),
                 }

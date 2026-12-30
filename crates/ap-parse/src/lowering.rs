@@ -153,13 +153,24 @@ pub fn lower(ast: &ModuleAst) -> Result<(ap_ir::Module, ScopeInfoModule), LowerE
 /// warnings chain AFTER lowering and BEFORE execution.
 pub fn lower_with_literal_is_warnings(
     ast: &ModuleAst,
-) -> Result<(ap_ir::Module, ScopeInfoModule, Vec<LiteralIsWarn>), LowerError> {
+) -> Result<
+    (
+        ap_ir::Module,
+        ScopeInfoModule,
+        Vec<LiteralIsWarn>,
+        Vec<InvalidEscapeWarn>,
+    ),
+    LowerError,
+> {
     let mut l = Lowerer::new(ast.source(), ast.surrogates());
     let items = l.lower_stmt_list(&ast.module().body)?;
     let module = l.b.module(items);
     let warns = std::mem::take(&mut l.literal_is_warnings);
+    // js23: the escape records are captured at PARSE time (the surrogate
+    // patch walk owns the source ranges); thread them through here.
+    let esc_warns = ast.escape_warnings.clone();
     let scopes = l.finish_scopes();
-    Ok((module, scopes, warns))
+    Ok((module, scopes, warns, esc_warns))
 }
 
 /// gh #263: can the (left, right) operand pair of a single `is`/`is not`
@@ -423,6 +434,26 @@ struct Lowerer<'s> {
     /// (interp::run_module / importer compile paths) flush these through
     /// the vendored warnings chain after lowering, before execution.
     literal_is_warnings: Vec<LiteralIsWarn>,
+}
+
+/// One js23 invalid-escape-sequence compile record (CPython tokens.c
+/// `_diagnose_invalid_escape_sequence`: ONE SyntaxWarning per string
+/// literal — the FIRST invalid escape — message
+/// `"\"{esc}\" is an invalid escape sequence. Such sequences will not work
+/// in the future. Did you mean "\\{esc}"? A raw string is also an
+/// option."`, warn location = the literal's line, column = the escape's
+/// source column; the displayed line/col come from warn_explicit's
+/// lineno/colno args).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidEscapeWarn {
+    /// 1-based source line of the string literal.
+    pub lineno: usize,
+    /// 0-based column of the BACKSLASH of the first invalid escape within
+    /// that line (CPython warn_explicit colno; the Warning message prints
+    /// the caret one past this).
+    pub colno: usize,
+    /// The offending escape CHARACTER (the `\/` in `"\/"`).
+    pub ch: char,
 }
 
 /// One gh #263 compile-time fold record (see `Lowerer::literal_is_warnings`).

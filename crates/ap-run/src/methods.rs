@@ -237,7 +237,15 @@ pub fn park_generic_alias_repr(g: &ap_obj::PyObject, origin: &Value, key: &Value
                     _ => None,
                 })
                 .unwrap_or_else(|| o.name.clone());
-            if module == "builtins" {
+            // gh #663 t20: the builtin `object`/`type` roots carry NO dict
+            // __module__ (classes.rs gh #434) and their class-VALUE attrs
+            // mirror defaults to the MODULE_NAME stamp (__main__) — the old
+            // unconditional qualify rendered `type[__main__.type[int]]` vs
+            // the oracle's `type[typing.Type[int]]`. A __main__ answer on a
+            // module-less root is the default stamp, not a defining module
+            // (the gh #434 posture: the roots are builtins).
+            let is_builtin_root = matches!(o.name.as_str(), "object" | "type");
+            if module == "builtins" || (is_builtin_root && module == ap_obj::MODULE_NAME) {
                 qualname
             } else {
                 format!("{}.{}", module, qualname)
@@ -333,6 +341,48 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
             || (o.kind == ap_obj::ObjKind::Namespace
                 && (o.name == "_GenericAlias" || o.name == "GenericAlias"))
         {
+            // gh #663 t20 (the vendored __repr__ face FIRST): a vendored
+            // typing alias carrying _name (`Type = _SpecialGenericAlias(
+            // type, ..., name='Type')`) renders `typing.{_name}[args]` —
+            // CPython _GenericAlias.__repr__ prefers _name over
+            // _type_repr(origin) (typing.py:1537). The parked repr_text for
+            // these mints goes through park_generic_alias_repr's ORIGIN
+            // arm, which renders the builtin `type` root bare (`type[int]`
+            // — the gh #434 builtins-strip posture), diverging from the
+            // oracle's `typing.Type[int]` nested face. The vendored
+            // __repr__ body is parked as the instance's __repr__ attr (a
+            // bound method); call it DIRECTLY and use its exact bytes
+            // before the repr_text fallback (repr_with_classes would loop
+            // back into this same repr_text).
+            let rep = {
+                let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                attrs
+                    .get(&Value::Str(PyString::new("__repr__")))
+                    .map(|x| x.clone())
+            };
+            let rep = match rep {
+                Some(rf) => Some(rf),
+                // gh #663 t20: the vendored typing._GenericAlias mints are
+                // USER-CLASS instances — the __repr__ body lives on the
+                // class, not the instance attrs. special_lookup resolves the
+                // bound method (CPython: repr(alias) dispatches
+                // _GenericAlias.__repr__, which prefers _name over
+                // _type_repr(origin)).
+                None => crate::classes::special_lookup(
+                    &crate::builtins_modules::current_interp()
+                        .expect("interp live in arg_type_repr alias arm"),
+                    v,
+                    "__repr__",
+                )
+                .map(|(f, _owner)| f),
+            };
+            if let Some(rf) = rep {
+                if let Ok(rv) = crate::interp::call_value_pub3(&rf, &[v.clone()]) {
+                    if let Value::Str(sv) = &rv {
+                        return Ok(sv.as_str().to_string());
+                    }
+                }
+            }
             if let Some(txt) = o
                 .repr_text
                 .lock()
@@ -356,6 +406,25 @@ fn arg_type_repr(v: &Value) -> Result<String, ap_obj::PyException> {
                     attrs
                         .get(&Value::Str(PyString::new("__repr__")))
                         .map(|x| x.clone())
+                };
+                let rep = match rep {
+                    Some(rf) => Some(rf),
+                    // gh #663 t20: vendored typing._GenericAlias mints are
+                    // USER-CLASS instances — the __repr__ body lives on the
+                    // class, not the instance attrs (the instance-attr probe
+                    // above misses). special_lookup resolves the bound
+                    // method; calling it yields the CPython face
+                    // (`typing.Type[int]` — _name preferred over
+                    // _type_repr(origin)) BEFORE the __origin__/__args__
+                    // render below, which strips the builtins module off the
+                    // `type` origin and prints `type[int]`.
+                    None => crate::classes::special_lookup(
+                        &crate::builtins_modules::current_interp()
+                            .expect("interp live in arg_type_repr alias arm"),
+                        v,
+                        "__repr__",
+                    )
+                    .map(|(f, _owner)| f),
                 };
                 if let Some(rf) = rep {
                     if let Ok(rv) = crate::interp::call_value_pub3(&rf, &[v.clone()]) {
@@ -477,6 +546,15 @@ pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value 
         // origin — CPython reprs type[int] as 'type[int]').
         let origin_txt = match o {
             oo if oo.kind == ap_obj::ObjKind::Type || oo.kind == ap_obj::ObjKind::UserClass => {
+                // gh #663 t20: the origin module lookup reads oo.attrs FIRST
+                // (the mirror rows), then the class payload dict. The builtin
+                // `object`/`type` roots carry NO dict __module__ (classes.rs
+                // gh #434) and their attrs mirror defaults to the
+                // MODULE_NAME stamp (__main__) — qualifying produced
+                // `type[__main__.type[int]]` vs the oracle's
+                // `type[typing.Type[int]]` / `type[int]` bare faces. Treat a
+                // `__main__` answer on a module-less root as module-less
+                // (the gh #434 posture: the roots are builtins).
                 let module = {
                     let attrs = oo.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     match attrs.get(&Value::Str(PyString::new("__module__"))) {
@@ -494,8 +572,13 @@ pub(crate) fn mint_pep585_alias(o: &Gc<ap_obj::PyObject>, key: &Value) -> Value 
                             _ => None,
                         })
                 });
+                let is_builtin_root = matches!(oo.name.as_str(), "object" | "type");
                 match module {
-                    Some(m) if m != "builtins" => format!("{}.{}", m, oo.name),
+                    Some(m)
+                        if m != "builtins" && !(is_builtin_root && m == ap_obj::MODULE_NAME) =>
+                    {
+                        format!("{}.{}", m, oo.name)
+                    }
                     _ => oo.name.clone(),
                 }
             }

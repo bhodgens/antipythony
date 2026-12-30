@@ -117,18 +117,18 @@ pub fn run_module(
             };
         }
     };
-    let (module, scopes, literal_is_warns) = match ap_parse::lower_with_literal_is_warnings(&parsed)
-    {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = writeln!(stderr, "{e}");
-            return RunOutcome {
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                exit_code: 1,
-            };
-        }
-    };
+    let (module, scopes, literal_is_warns, esc_warns_entry) =
+        match ap_parse::lower_with_literal_is_warnings(&parsed) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = writeln!(stderr, "{e}");
+                return RunOutcome {
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exit_code: 1,
+                };
+            }
+        };
 
     let interp = Arc::new(Interpreter::new(
         source.to_string(),
@@ -272,7 +272,7 @@ pub fn run_module(
     // time). Runs after the sys.path bootstrap (the on-demand warnings
     // import needs the vendored stdlib path) and before exec_module; a
     // `-W error` posture escalates here — rc=1, body never runs.
-    if let Err(exc) = flush_literal_is_warnings(&interp, &literal_is_warns) {
+    if let Err(exc) = flush_compile_warnings(&interp, &literal_is_warns, &esc_warns_entry) {
         let text = render_traceback(&interp, &exc);
         let _ = stderr.write_all(text.as_bytes());
         return RunOutcome {
@@ -589,6 +589,127 @@ fn exc_tb_section_frames(
     None
 }
 
+/// gh #663 t12: CPython suggestions.py levenshtein (traceback.py Python
+/// twin): MOVE_COST=2, substitution cost 0/1(same-lower)/2, affine quick
+/// fails. Returns Some(suggestion) with the traceback.py selection rule:
+/// strict `<` best update (first minimum wins ties -> the LAST candidate in
+/// sorted order wins a tie in CPython's loop? No: `current_distance <
+/// best_distance` keeps the FIRST minimum; dir() output is sorted, so the
+/// earliest name wins).
+fn cpython_levenshtein(a: &str, b: &str, max_cost: usize) -> usize {
+    // Port of traceback.py::_levenshtein_distance (Python/suggestions.c
+    // twin): MOVE_COST=2, substitution cost 0 / 1 (case-fold equal) / 2,
+    // common-affix trim, shorter buffer as the row, row-min early bail.
+    const MOVE_COST: usize = 2;
+    const MAX_STRING_SIZE: usize = 40;
+    if a == b {
+        return 0;
+    }
+    let mut av: Vec<char> = a.chars().collect();
+    let mut bv: Vec<char> = b.chars().collect();
+    // Trim common prefix.
+    let mut pre = 0usize;
+    while pre < av.len() && pre < bv.len() && av[pre] == bv[pre] {
+        pre += 1;
+    }
+    if pre > 0 {
+        av.drain(0..pre);
+        bv.drain(0..pre);
+    }
+    // Trim common suffix.
+    while !av.is_empty() && !bv.is_empty() && av[av.len() - 1] == bv[bv.len() - 1] {
+        av.pop();
+        bv.pop();
+    }
+    if av.is_empty() || bv.is_empty() {
+        return MOVE_COST * (av.len() + bv.len());
+    }
+    if av.len() > MAX_STRING_SIZE || bv.len() > MAX_STRING_SIZE {
+        return max_cost + 1;
+    }
+    // Prefer the shorter buffer as the row dimension `a`.
+    if bv.len() < av.len() {
+        std::mem::swap(&mut av, &mut bv);
+    }
+    if (bv.len() - av.len()) * MOVE_COST > max_cost {
+        return max_cost + 1;
+    }
+    // Row buffer: row[i] = cost(b[:k], a[:i+1]); init = MOVE_COST*(i+1).
+    let mut row: Vec<usize> = (1..=av.len()).map(|i| MOVE_COST * i).collect();
+    let mut result = 0usize;
+    for (bindex, &bchar) in bv.iter().enumerate() {
+        let mut distance = bindex * MOVE_COST; // cost(b[:bindex], a[:0])
+        result = bindex * MOVE_COST; // cost(b[:bindex+1], a[:0])
+        let mut minimum = usize::MAX;
+        for (index, &achar) in av.iter().enumerate() {
+            // 1) substitute: previous row value in this cell's left neighbor
+            let subst_cost = if bchar == achar {
+                0
+            } else if bchar.to_lowercase().eq(achar.to_lowercase()) {
+                1
+            } else {
+                MOVE_COST
+            };
+            let substitute = distance + subst_cost;
+            // 2) distance becomes cost(b[:bindex], a[:index+1]) (prev row)
+            distance = row[index];
+            // 3) insert/delete: min(result, distance) + MOVE
+            let insert_delete = result.min(distance) + MOVE_COST;
+            result = insert_delete.min(substitute);
+            row[index] = result;
+            if result < minimum {
+                minimum = result;
+            }
+        }
+        if minimum > max_cost {
+            return max_cost + 1;
+        }
+    }
+    result
+}
+
+/// gh #663 t12: the dir()-sourced candidate pool for the suggestion face
+/// (traceback.py: `d = _get_safe___dir__(exc.obj)`, underscored names hidden
+/// when wrong_name doesn't start with '_').
+fn suggest_attribute(wrong: &str, candidates_raw: &[String]) -> Option<String> {
+    const MAX_CANDIDATE_ITEMS: usize = 750;
+    const MAX_STRING_SIZE: usize = 40;
+    let mut d: Vec<&String> = candidates_raw.iter().collect();
+    d.sort();
+    d.dedup();
+    if d.len() > MAX_CANDIDATE_ITEMS || wrong.chars().count() > MAX_STRING_SIZE {
+        return None;
+    }
+    let hide_underscored = !wrong.starts_with('_');
+    let wrong_len = wrong.chars().count();
+    let mut best_distance = wrong_len;
+    let mut suggestion: Option<&str> = None;
+    for possible_name in d {
+        let pn: &str = possible_name;
+        if pn == wrong {
+            continue;
+        }
+        if hide_underscored && pn.starts_with('_') {
+            continue;
+        }
+        let pn_len = pn.chars().count();
+        let mut max_distance = (pn_len + wrong_len + 3) * 2 / 6;
+        max_distance = max_distance.min(best_distance.saturating_sub(1));
+        if max_distance == 0 {
+            continue;
+        }
+        let current_distance = cpython_levenshtein(wrong, pn, max_distance);
+        if current_distance > max_distance {
+            continue;
+        }
+        if suggestion.is_none() || current_distance < best_distance {
+            suggestion = Some(pn);
+            best_distance = current_distance;
+        }
+    }
+    suggestion.map(|s| s.to_string())
+}
+
 /// One exception section: frames (when Some) + the `ExcType: msg` footer,
 /// chain links NOT followed here (render_traceback owns the walk). The
 /// gh #204 module-qualified footer rule and the T2 per-frame FILE
@@ -647,7 +768,28 @@ fn render_exc_section(
         }
     }
     let exc_display = crate::classes::exc_qualified_name(interp, &exc.class);
-    let msg = exc.py_str().unwrap_or_default();
+    let mut msg = exc.py_str().unwrap_or_default();
+    // gh #663 t12: the did-you-mean suggestion face (CPython traceback.py
+    // _compute_suggestion_error via the display machinery, NOT the message —
+    // e.args[0] has NO suggestion; the caret display appends
+    // `. Did you mean: '<suggestion>'?` for AttributeError with .name set).
+    // Candidates = sorted dir(exc.obj); distance = the CPython levenshtein
+    // (MOVE_COST=2, case-insensitive substitution cost 1), accepted when
+    // < the running best (CPython: current_distance < best_distance with
+    // max_distance = min((len+wrong+3)*2//6, best-1)).
+    if exc.class == "AttributeError" {
+        if let Some(face) = &exc.attr_name_obj {
+            if let (Some(Value::Str(nv)), Some(obj)) = (&face.name, &face.obj) {
+                let wrong = nv.as_str();
+                let candidates = crate::builtins::dir_names_for_suggestion(obj);
+                if let Some(sugg) = suggest_attribute(wrong, &candidates) {
+                    if !msg.ends_with('?') {
+                        msg = format!("{msg}. Did you mean: '{sugg}'?");
+                    }
+                }
+            }
+        }
+    }
     if msg.is_empty() {
         out.push_str(&exc_display);
     } else {
@@ -26691,22 +26833,40 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
         // metaclass __instancecheck__ answers; v0 tolerance, documented).
         let is_special_form_marker = match t {
             Value::Obj(o) => {
-                matches!(
-                    o.kind,
-                    ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
-                ) && (o.name == "Union"
-                    || o.name == "_typing.Union"
-                    // T2 (typing_extensions 4.16): _TypeVarLikeMeta
-                    // .__instancecheck__ delegates to isinstance(x,
-                    // typing.ParamSpec/TypeVar/...) — the ctor markers must
-                    // answer False (never raise) or the backported chain dies.
-                    || matches!(
-                        o.name.as_str(),
-                        "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
+                // gh #663 t26: a marker INSTANCE (Opaque "_typing.<Name>
+                // instance") isinstance its OWN family class — the vendored
+                // _is_param_expr gate (typing.py:217,
+                // isinstance(x, (tuple, list, ParamSpec, Concat))) drives
+                // _CallableGenericAlias.__repr__'s flat-vs-bracketed arm.
+                // The family match wins before the marker-false tolerance.
+                let family_matched = matches!(
+                    o.name.as_str().trim_start_matches("_typing."),
+                    "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
+                ) && matches!(v, Value::Obj(vo) if vo.kind == ap_obj::ObjKind::Opaque
+                    && vo
+                        .name
+                        .as_str()
+                        .trim_start_matches("_typing.")
+                        .trim_end_matches(" instance")
+                        == o.name.as_str().trim_start_matches("_typing."));
+                !family_matched
+                    && matches!(
+                        o.kind,
+                        ap_obj::ObjKind::BuiltinFn | ap_obj::ObjKind::Function
                     )
-                    || o.name.starts_with("_typing.ParamSpec")
-                    || o.name.starts_with("_typing.TypeVar")
-                    || o.name.starts_with("__ap_typing_"))
+                    && (o.name == "Union"
+                        || o.name == "_typing.Union"
+                        // T2 (typing_extensions 4.16): _TypeVarLikeMeta
+                        // .__instancecheck__ delegates to isinstance(x,
+                        // typing.ParamSpec/TypeVar/...) — the ctor markers must
+                        // answer False (never raise) or the backported chain dies.
+                        || matches!(
+                            o.name.as_str(),
+                            "ParamSpec" | "TypeVar" | "TypeVarTuple" | "NewType"
+                        )
+                        || o.name.starts_with("_typing.ParamSpec")
+                        || o.name.starts_with("_typing.TypeVar")
+                        || o.name.starts_with("__ap_typing_"))
             }
             _ => false,
         };
@@ -28784,6 +28944,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 if o.kind == ap_obj::ObjKind::Namespace
                     && matches!(o.name.as_str(), "coroutine" | "async_generator") =>
             {
+                o.name.as_str()
+            }
+            // gh #662 js16: a LEGACY Exception-kind instance answers __class__
+            // with the REAL exception class value from exc_classes (CPython:
+            // e.__class__ IS json.JSONDecodeError with its full
+            // [JDE, ValueError, Exception, BaseException, object] MRO). The
+            // type_name() flattening answered "BaseException" for every
+            // legacy instance, so `except json.JSONDecodeError as e:
+            // e.__class__.__name__` printed 'BaseException' while type(e)
+            // (the type_of arm at classes.rs:752) answered the real class —
+            // __class__ and type(e) split. Prefer the class-table value;
+            // fall back to the payload name for pre-table legacy raises.
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
+                if let Some(cv) = crate::classes::exc_class_value(interp, &o.name) {
+                    return Ok(Some(cv));
+                }
                 o.name.as_str()
             }
             other => other.type_name(),
@@ -34017,7 +34193,17 @@ pub fn flush_literal_is_warnings(
     interp: &Arc<Interpreter>,
     warns: &[ap_parse::LiteralIsWarn],
 ) -> Result<(), ExceptionValue> {
-    if warns.is_empty() {
+    flush_compile_warnings(interp, warns, &[])
+}
+
+/// js23: flush invalid-escape SyntaxWarnings through the same warnings
+/// chain (CPython fires both at compile time, before the module body).
+pub fn flush_compile_warnings(
+    interp: &Arc<Interpreter>,
+    warns: &[ap_parse::LiteralIsWarn],
+    escapes: &[ap_parse::InvalidEscapeWarn],
+) -> Result<(), ExceptionValue> {
+    if warns.is_empty() && escapes.is_empty() {
         return Ok(());
     }
     // warnings is NOT pre-imported on this runtime (sys.modules lacks it at
@@ -34063,6 +34249,33 @@ pub fn flush_literal_is_warnings(
             // The warning chain's error action raises through the vendored
             // warnings machinery; the entry seam's exec_module never ran, so
             // propagate as a module-level failure (rc=1 + traceback).
+            if let Flow::Raise(exc) = flow {
+                return Err(exc);
+            }
+        }
+    }
+    // js23: invalid-escape records (one per literal, first escape only;
+    // CPython tokens.c _diagnose_invalid_escape_sequence message bytes,
+    // probed 3.14.7: `"\/" is an invalid escape sequence. Such sequences
+    // will not work in the future. Did you mean "\/"? A raw string is
+    // also an option.`).
+    let Some(cat) = crate::classes::exc_class_value(interp, "SyntaxWarning") else {
+        return Ok(());
+    };
+    for ew in escapes {
+        let msg = format!(
+            "\"\\{}\" is an invalid escape sequence. Such sequences will not work in the future. Did you mean \"\\\\{}\"? A raw string is also an option.",
+            ew.ch, ew.ch
+        );
+        let args = [
+            Value::Str(PyString::new(msg)),
+            cat.clone(),
+            Value::Str(PyString::new(interp.script_path.clone())),
+            Value::Int(ap_obj::Int::from_i64(ew.lineno as i64)),
+        ];
+        // Same posture as the is-warnings loop: a filter-table "error"
+        // action raises through the vendored warnings chain; propagate.
+        if let Err(flow) = call_value(interp, &module_frame(interp), &warn_fn, &args, &[]) {
             if let Flow::Raise(exc) = flow {
                 return Err(exc);
             }
