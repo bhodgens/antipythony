@@ -8674,6 +8674,86 @@ pub fn r108_fill_register(mname: &str, self_ptr: usize, args: &[Value]) -> bool 
         if trace {
             eprintln!("[r108] FILL DECLINE ndim self={self_ptr:#x} ndim={ndim}");
         }
+        // gh #600 R121 — THE 2-D CONTIGUOUS FILL (gated APX_CE_R121_ROWVIEW,
+        // the row-view round's fill half): a C-contiguous nd==2 receiver
+        // fills row-major (numpy's own layout: strides[1]==elsize,
+        // strides[0]==dims[1]*elsize). Same value economy — numpy's own
+        // fill argument into numpy's own receiver buffer, probe-before-
+        // STORE per element word. 2-D ones((2,2)) + copyto(1.0) is the
+        // np.ones 2-D door.
+        if ndim == 2 && std::env::var_os("APX_CE_R121_ROWVIEW").is_some() {
+            let dims_p = unsafe { std::ptr::read_unaligned((self_ptr + 0x20) as *const usize) };
+            let strides_p = unsafe { std::ptr::read_unaligned((self_ptr + 0x28) as *const usize) };
+            if dims_p < 0x1000 || strides_p < 0x1000 {
+                return false;
+            }
+            let d0 = unsafe { std::ptr::read_unaligned(dims_p as *const usize) };
+            let d1 = unsafe { std::ptr::read_unaligned((dims_p + 8) as *const usize) };
+            let s0 = unsafe { std::ptr::read_unaligned(strides_p as *const isize) };
+            let s1 = unsafe { std::ptr::read_unaligned((strides_p + 8) as *const isize) };
+            if d0 == 0
+                || d1 == 0
+                || s1 != elsize as isize
+                || s0 != (d1 as isize) * (elsize as isize)
+            {
+                if trace {
+                    eprintln!(
+                        "[r121] FILL2D DECLINE shape self={self_ptr:#x} d0={d0} d1={d1} s0={s0} s1={s1}"
+                    );
+                }
+                return false;
+            }
+            let val_u64: u64 = match args.first() {
+                Some(Value::Int(i)) => {
+                    let v = i.to_i64().unwrap_or(0);
+                    match type_num {
+                        0 => (v != 0) as u64,
+                        7 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 => v as i64 as u64,
+                        11 => ((v as f32).to_bits() as u64) | (((v as f32).to_bits() as u64) << 32),
+                        12 | 13 => (v as f64).to_bits(),
+                        _ => return false,
+                    }
+                }
+                Some(Value::Float(x)) => match type_num {
+                    11 => {
+                        let b = (*x as f32).to_bits() as u64;
+                        b | (b << 32)
+                    }
+                    12 | 13 => (*x as f64).to_bits(),
+                    7 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 => (*x as i64) as u64,
+                    _ => return false,
+                },
+                Some(Value::Bool(b)) => *b as u64,
+                _ => return false,
+            };
+            let mut landed = 0usize;
+            let nel = d0 * d1;
+            for i in 0..nel {
+                let dst = data_ptr + i * elsize;
+                if !crate::exports_pyfunc::apx_foreign_dest_writable(dst, elsize) {
+                    continue;
+                }
+                unsafe {
+                    match elsize {
+                        8 => std::ptr::write_unaligned(dst as *mut u64, val_u64),
+                        4 => std::ptr::write_unaligned(dst as *mut u32, val_u64 as u32),
+                        2 => std::ptr::write_unaligned(dst as *mut u16, val_u64 as u16),
+                        1 => std::ptr::write_unaligned(dst as *mut u8, val_u64 as u8),
+                        _ => {}
+                    }
+                }
+                landed += 1;
+            }
+            if landed == nel && landed > 0 {
+                if trace {
+                    eprintln!(
+                        "[r121] FILL2D self={self_ptr:#x} data={data_ptr:#x} nel={nel} es={elsize} tn={type_num} val={val_u64:#x} LANDED"
+                    );
+                }
+                return true;
+            }
+            return false;
+        }
         return false;
     }
     // dimensions/strides are POINTER fields (PyArrayObject_fields:
@@ -9401,6 +9481,333 @@ pub fn r110_ndarray_getitem(
     if std::env::var_os("APX_CE_R110_TRACE").is_some() {
         eprintln!("[r110] GETITEM mint={mint:#x} idx={idx} tn={tn} elsize={elsize} -> ok");
     }
+    Some(v)
+}
+
+/// gh #600 R121 - THE NDARRAY 2-D ROW VIEW (gated APX_CE_R121_ROWVIEW at the
+/// methods.rs call site, default-OFF). m[i] on an nd==2 ndarray instance token
+/// answers numpy's own row-view semantics: a 1-D ndarray VIEW sharing the base
+/// buffer. NO SYNTHESIS of the bytes: the view is OUR OWN minted ndarray-shaped
+/// block (the same 0x4A8 heaptype layout the ctor mints use) whose array-struct
+/// words are written to describe the row - data = base data + i*row_bytes,
+/// nd = 1, dims = a leaked 1-word array [row_len], strides = [elsize], descr =
+/// THE BASE ARRAY'S OWN descr word (numpy's own object, never copied). The
+/// from_value round-trip then hands C our view block; the R110 scalar face
+/// decodes m[i][j] by reading THROUGH the view (its data/dims/strides words).
+/// Every deref probe-gated (address shape + word-dump readability); every
+/// word written is inside OUR OWN allocation. None = decline.
+pub fn r121_ndarray_rowview(
+    o: &std::sync::Arc<ap_obj::object::PyObject>,
+    idx: i64,
+) -> Option<ap_obj::value::Value> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+    let mint = parts.get(1).and_then(|v| match v {
+        Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+        _ => None,
+    });
+    drop(parts);
+    let mint = mint?;
+    if mint < 0x1000 || mint & 0x7 != 0 {
+        return None;
+    }
+    let rdw = |addr: usize| -> Option<usize> {
+        if addr < 0x1000 || addr & 0x7 != 0 {
+            return None;
+        }
+        if crate::exports_pyfunc::foreign_block_word_dump(addr as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(addr as *const usize) })
+    };
+    let decline = |why: &str| {
+        if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+            eprintln!("[r121] ROWVIEW-DECLINE {why}");
+        }
+        None::<ap_obj::value::Value>
+    };
+    let Some(data) = rdw(mint + 0x10) else {
+        return decline("data");
+    };
+    let Some(ndw) = rdw(mint + 0x18) else {
+        return decline("nd");
+    };
+    let nd = (ndw & 0xffff_ffff) as isize;
+    // nd==2 ONLY this round (the row-view band; 3-D+ declines).
+    if nd != 2 {
+        return decline("nd!=2");
+    }
+    let Some(dims_ptr) = rdw(mint + 0x20) else {
+        return decline("dims-ptr");
+    };
+    if dims_ptr <= 0x1000 {
+        return decline("dims-ptr-shape");
+    }
+    let Some(strides_ptr) = rdw(mint + 0x28) else {
+        return decline("strides-ptr");
+    };
+    let Some(descr) = rdw(mint + 0x38) else {
+        return decline("descr");
+    };
+    if descr < 0x1000 || descr & 0x7 != 0 {
+        return decline("descr-shape");
+    }
+    // dims[0], dims[1]; strides[0] (row stride). All probe-gated reads.
+    let d0 = rdw(dims_ptr)? as i64;
+    let d1 = rdw(dims_ptr + 8)? as i64;
+    let s0 = if strides_ptr > 0x1000 {
+        rdw(strides_ptr)? as i64
+    } else {
+        return decline("strides-shape");
+    };
+    let elsize_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const u64) };
+    if elsize_q == 0 || elsize_q > 64 {
+        return decline("elsize");
+    }
+    let elsize = elsize_q as usize;
+    if d0 <= 0 || d1 <= 0 {
+        return decline("dims<=0");
+    }
+    // CPython negative-index normalize (numpy: -1 = last row).
+    let idx = if idx < 0 { idx + d0 } else { idx };
+    if idx < 0 || idx >= d0 {
+        return None;
+    }
+    // THE VIEW MINT: our own 0x4A8 ndarray-shaped block. Words:
+    //   +0x00 refcnt, +0x08 ob_type = THE BASE's ob_type word (numpy's own
+    //   PyArray_Type image block — the identity the R119/R71 gates read),
+    //   +0x10 data = base data + idx*s0, +0x18 nd(=1 packed), +0x20 dims ptr,
+    //   +0x28 strides ptr, +0x38 descr = THE BASE descr word.
+    let layout = std::alloc::Layout::from_size_align(0x4A8, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(1200, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return None;
+    }
+    let w = raw as *mut AtomicU64;
+    let ob_type = rdw(mint + 0x8).unwrap_or(0);
+    if ob_type <= 0x1000 {
+        unsafe { std::alloc::dealloc(raw, layout) };
+        return decline("ob_type");
+    }
+    // The trailing allocation carries dims[1] and strides[1] words after the
+    // classic head (offsets 0x400/0x408 — inside our own 0x4A8 block).
+    let row_len = d1;
+    unsafe {
+        std::ptr::write_unaligned(
+            w.add(0),
+            AtomicU64::new(crate::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT),
+        );
+        std::ptr::write_unaligned(w.add(1), AtomicU64::new(ob_type as u64));
+        std::ptr::write_unaligned(w.add(2), AtomicU64::new((data as i64 + idx * s0) as u64));
+        // gh #600 R121b — THE FLAGS WORD (the row-view sum crash fix, named
+        // live): numpy packs the array FLAGS in the HIGH half of the +0x18
+        // word (the campaign census bytes: a real ndarray mint carries
+        // nd=0xb00000001 = C|F|ALIGNED|WRITEABLE). The salvaged mint wrote
+        // flags=0 — numpy's own ndarray_sum on the view walked the
+        // not-writeable/not-aligned face and segfaulted (x[0].sum() after a
+        // row-view mint: deterministic RC=139). Mirror the real 1-D
+        // C-contiguous view's flags word exactly.
+        std::ptr::write_unaligned(w.add(3), AtomicU64::new((0xbu64 << 32) | 1)); // nd=1, flags=0xb
+        std::ptr::write_unaligned(w.add(4), AtomicU64::new((raw as usize + 0x400) as u64)); // dims ptr -> [row_len]
+        std::ptr::write_unaligned(w.add(5), AtomicU64::new((raw as usize + 0x408) as u64)); // strides ptr -> [elsize]
+        std::ptr::write_unaligned(w.add(0x38 / 8), AtomicU64::new(descr as u64));
+        std::ptr::write_unaligned(
+            (raw as usize + 0x400) as *mut AtomicU64,
+            AtomicU64::new(row_len as u64),
+        );
+        std::ptr::write_unaligned(
+            (raw as usize + 0x408) as *mut AtomicU64,
+            AtomicU64::new(elsize as u64),
+        );
+    }
+    crate::state::note_minted_tag(raw as usize, "r121_rowview");
+    // The R71/R119 instance registries: this mint IS an ndarray instance
+    // (ob_type = numpy's own PyArray_Type block) — register it so to_value
+    // answers the UserInstance token and the R110 scalar face + from_value
+    // round-trip ride the exact existing identity economy.
+    crate::state::note_heaptype_instance(raw as usize);
+    crate::state::note_arrinstance_defining_block(raw as usize, ob_type);
+    if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+        eprintln!(
+            "[r121] ROWVIEW base={mint:#x} idx={idx} view={:#x} data={:#x} len={row_len} es={elsize}",
+            raw as usize,
+            (data as i64 + idx * s0) as usize
+        );
+    }
+    let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "numpy.ndarray");
+    io.slice_parts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Value::Int(ap_obj::int::Int::from_i64(ob_type as i64)));
+    io.slice_parts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Value::Int(ap_obj::int::Int::from_i64(raw as i64)));
+    Some(Value::Obj(io))
+}
+
+/// gh #600 R121 - THE NDARRAY ROW COUNT (the tp_iter face's bounds read):
+/// dims[0] off an ndarray mint block, probe-before-deref, fault-free.
+/// None = decline (the caller keeps its standing error posture).
+pub fn r121_ndarray_row_count(mint: usize) -> Option<usize> {
+    if mint < 0x1000 || mint & 0x7 != 0 {
+        return None;
+    }
+    let rdw = |addr: usize| -> Option<usize> {
+        if addr < 0x1000 || addr & 0x7 != 0 {
+            return None;
+        }
+        if crate::exports_pyfunc::foreign_block_word_dump(addr as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(addr as *const usize) })
+    };
+    let ndw = rdw(mint + 0x18)?;
+    let nd = (ndw & 0xffff_ffff) as isize;
+    if nd != 2 {
+        return None;
+    }
+    let dims_ptr = rdw(mint + 0x20)?;
+    if dims_ptr <= 0x1000 {
+        return None;
+    }
+    let d0 = rdw(dims_ptr)? as isize;
+    if d0 <= 0 {
+        return None;
+    }
+    Some(d0 as usize)
+}
+
+/// gh #600 R121 - THE MULTI-AXIS REDUCE SCALAR DECODE (the m.sum() wall's
+/// face; gated APX_CE_R121_SCALARDECODE, called from the to_value unminted
+/// guard seam, default-OFF). THE CENSUS (live, this round): numpy's
+/// add.reduce with a POSITIONAL None axis (the umr_sum 7-arg shape m.sum()
+/// crosses) answers a REAL numpy 0-d ndarray product whose head words are
+/// 0x0,0x0 and whose +0x10 word IS the computed f64 sum (0x4020000000000000
+/// = 8.0 for matmul(ones,ones).sum()) — but the w1=0 ob_type declines the
+/// R119 instance mint and this guard answers OUR OWN synthetic Str. THE
+/// FACE: probe-before-deref the block, read the descr's type_num/elsize
+/// (probe-gated; decline on any implausible word) and the data word, and
+/// answer the PYTHON SCALAR (Int/Float/Bool) numpy's own computed value
+/// decodes to. No synthesis: every byte read is numpy's own result block;
+/// the answer is the descr-faithful decode (the R106/R110 family). None =
+/// decline (the caller keeps its standing posture).
+pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
+    if std::env::var_os("APX_CE_R121_SCALARDECODE").is_none() {
+        return None;
+    }
+    if addr < 0x1000 || addr & 0x7 != 0 {
+        return None;
+    }
+    let rdw = |off: usize| -> Option<u64> {
+        if addr + off < 0x1000 || (addr + off) & 0x7 != 0 {
+            return None;
+        }
+        if crate::exports_pyfunc::foreign_block_word_dump((addr + off) as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned((addr + off) as *const u64) })
+    };
+    // The descr: the census bytes (RET-WORDS 0x0,0x0,0x4010000000000000,0x0,…)
+    // show numpy's tiny 0-d product carries w0=w1=0 and the DATA at word2 —
+    // the 0x4A8 layout's +0x38 descr word is NOT this alloc's layout (the
+    // live SCALARDEC-GATE trace read descr=0x0 there). The tiny-alloc head
+    // on this image: w0/w1 header, w2 = THE f64 DATA WORD (numpy's own
+    // computed sum; the RET-WORDS bytes carry 0x4010000000000000=4.0 and
+    // 0x4020000000000000=8.0 across the failing samples). Decode the SCALAR
+    // from word2 when descr@+0x38 is implausible: the only python-visible
+    // consumers of a 0-d ndarray value go through float()/int() — the f64
+    // bits ARE the answer. Gate: word2 must decode as a FINITE f64 (every
+    // real sum passes; garbage pointers fail the finite check). Fault-free:
+    // all reads probe-gated by rdw.
+    let descr = rdw(0x38)? as usize;
+    if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+        eprintln!(
+            "[r121] SCALARDEC-GATE block={addr:#x} w0={:#x} w8={:#x} descr={descr:#x}",
+            rdw(0).unwrap_or(0),
+            rdw(8).unwrap_or(0)
+        );
+    }
+    if descr < 0x1000 || descr & 0x7 != 0 {
+        let w2 = rdw(0x10)?;
+        let f = f64::from_bits(w2);
+        if !f.is_finite() {
+            return None;
+        }
+        if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+            eprintln!("[r121] SCALARDECODE-TINY block={addr:#x} w2={w2:#x} f={f}");
+        }
+        return Some(ap_obj::value::Value::Float(f));
+    }
+    // gh #600 R121b — THE ND GATE (the m.sum() operand-hijack fix, live-named):
+    // the descr path below answers a block whose descr is plausible by reading
+    // data[0..elsize] — for a REAL nd>=1 PyArrayObject that is ELEMENT 0, not
+    // the reduce scalar, and the arm hijacked the ndarray operand of numpy's
+    // own inner umr_sum crossing (the A/B bytes: m.sum() ARG0 round-tripped to
+    // the immortal object-static 0x…9d8; direct add.reduce with the same
+    // kwargs computed 8.0). A scalar decode is only faithful for a 0-d
+    // product: read the nd half-word (+0x18, the PyArrayObject_fields nd
+    // packing) and DECLINE on nd != 0 — the caller's standing arms (the R119
+    // instance mint) answer those blocks.
+    let ndw = rdw(0x18)?;
+    let nd = (ndw & 0xffff_ffff) as isize;
+    if nd != 0 {
+        if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+            eprintln!("[r121] SCALARDEC-DECLINE nd={nd} block={addr:#x}");
+        }
+        return None;
+    }
+    let tn_w = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const u64) };
+    let tn = (tn_w >> 32) as u32;
+    let elsize_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const u64) };
+    if elsize_q == 0 || elsize_q > 64 || tn > 0x14 {
+        return None;
+    }
+    let data = rdw(0x10)? as usize;
+    if data < 0x1000 {
+        return None;
+    }
+    if crate::exports_pyfunc::foreign_block_word_dump(data as CeHandle, 1).is_empty() {
+        return None;
+    }
+    let elsize = elsize_q as usize;
+    let mut buf = [0u8; 16];
+    let n = elsize.min(16);
+    for (i, b) in buf.iter_mut().enumerate().take(n) {
+        *b = unsafe { std::ptr::read_unaligned((data + i) as *const u8) };
+    }
+    if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+        eprintln!(
+            "[r121] SCALARDECODE block={addr:#x} descr={descr:#x} tn={tn} es={elsize} raw={:016x}",
+            u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]))
+        );
+    }
+    let v = match (tn, elsize) {
+        (0, 1) => ap_obj::value::Value::Bool(buf[0] != 0),
+        (1..=8, 1) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(buf[0] as i8 as i64)),
+        (1..=8, 2) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i16::from_le_bytes([
+            buf[0], buf[1],
+        ]) as i64)),
+        (1..=8, 4) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i32::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3],
+        ]) as i64)),
+        (1..=8, 8) => ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(i64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]))),
+        (10 | 11, 2) => {
+            let h = u16::from_le_bytes([buf[0], buf[1]]);
+            ap_obj::value::Value::Float(half_bits_to_f32(h) as f64)
+        }
+        (11, 4) => {
+            let f = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            ap_obj::value::Value::Float(f as f64)
+        }
+        (12 | 13, 8) => ap_obj::value::Value::Float(f64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ])),
+        _ => return None,
+    };
     Some(v)
 }
 

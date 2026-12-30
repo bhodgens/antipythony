@@ -1396,6 +1396,17 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                         && std::env::var_os("APX_CE_R119_INSTANCE").is_some()))
                 && std::env::var_os("APX_CE_R110_SUBSCRIPT").is_some() =>
         {
+            // gh #600 R121 — THE 2-D ROW VIEW (gated APX_CE_R121_ROWVIEW,
+            // default-OFF): m[i] on an nd==2 token answers a 1-D row VIEW
+            // (our own minted ndarray-shaped block describing the row —
+            // numpy's own data buffer, descr and ob_type words, no byte
+            // synthesis). A/B: m[0] -> 1-D ndarray, m[0][0] -> 2.0,
+            // m[-1][-1] -> 2.0 (oracle-exact for np.matmul(ones,ones)).
+            if std::env::var_os("APX_CE_R121_ROWVIEW").is_some() {
+                if let Some(v) = ap_ce::state::r121_ndarray_rowview(o, *i) {
+                    return Ok(v);
+                }
+            }
             match ap_ce::state::r110_ndarray_getitem(o, *i) {
                 Some(v) => Ok(v),
                 None => Err(raise(

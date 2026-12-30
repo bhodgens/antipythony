@@ -10973,6 +10973,52 @@ fn call_value_inner_impl(
                                     }
                                 }
                             }
+                            // gh #600 R121b — THE ARGS-CROSSING CENSUS (read-only,
+                            // gated APX_CE_R121_ARGSCENSUS): per-arg from_value
+                            // block word0/ob_type/descr/type_num + the kwargs
+                            // count. Hypothesis under test: the m.sum() inner
+                            // crossing differs from the working direct add.reduce
+                            // in ARG BLOCK CONTENT (decoded from_value identity),
+                            // not in shape (nargs matches).
+                            if std::env::var_os("APX_CE_R121_ARGSCENSUS").is_some() {
+                                for (ai, a) in args.iter().enumerate() {
+                                    let h = ap_ce::state::from_value(a) as usize;
+                                    if h > 0x1000 && h & 0x7 == 0 {
+                                        let w0 =
+                                            unsafe { std::ptr::read_unaligned(h as *const usize) };
+                                        let ob = unsafe {
+                                            std::ptr::read_unaligned((h + 0x8) as *const usize)
+                                        };
+                                        let dsc = unsafe {
+                                            std::ptr::read_unaligned((h + 0x38) as *const usize)
+                                        };
+                                        let tn = if dsc > 0x1000
+                                            && dsc & 0x7 == 0
+                                            && !ap_ce::exports_pyfunc::foreign_block_word_dump(
+                                                dsc as ap_ce::state::CeHandle,
+                                                1,
+                                            )
+                                            .is_empty()
+                                        {
+                                            let w = unsafe {
+                                                std::ptr::read_unaligned((dsc + 0x18) as *const u64)
+                                            };
+                                            format!("tn={}", (w >> 32) as u32)
+                                        } else {
+                                            "tn=?".to_string()
+                                        };
+                                        eprintln!(
+                                            "[r121b] ARG{ai} h={h:#x} w0={w0:#x} ob={ob:#x} dsc={dsc:#x} {tn}"
+                                        );
+                                    } else {
+                                        eprintln!(
+                                            "[r121b] ARG{ai} h={h:#x} (not a block) val={:?}",
+                                            a.type_name()
+                                        );
+                                    }
+                                }
+                                eprintln!("[r121b] ARGC={}", args.len());
+                            }
                             let ret =
                                 crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, args);
                             // NULL-return + recorded raise translation: the
@@ -11048,6 +11094,52 @@ fn call_value_inner_impl(
                                 }),
                                 parts.get(1).cloned(),
                             )
+                        };
+                        // gh #600 R121b — THE METHOD-SELF FIELD FALLBACK (gated
+                        // APX_CE_R121_METHODSELF, default-OFF). The A/B census
+                        // (live): the m.sum() marker minted by native_attr's
+                        // with_self face carries the instance in the SELF_VALUE
+                        // FIELD (object.rs::with_self), not slice_parts[1] —
+                        // the R119 block re-park inserts the defining block at
+                        // parts[0] and the instance stays ONLY in the field.
+                        // The call face read parts[1] -> None -> unbound
+                        // semantics (args[0] as self, or a null self for the
+                        // zero-arg m.sum() call) -> numpy's ndarray_sum ran on
+                        // the WRONG receiver and answered the immortal
+                        // object-static (w0=0x7fffffffffffffff, r=0x…9d8 —
+                        // the census bytes). Face: fall to the field when
+                        // parts[1] carries no instance Value. No synthesis:
+                        // the field Value is the mint site's own park.
+                        // BOUND (kwargs) CARVE-OUT (named live): a kwargs-
+                        // carrying call on this route keeps the UN-gated
+                        // posture byte-identical (the kwargs band).
+                        // DTYPE-OPERAND CARVE-OUT (named live, the astype
+                        // band wall): x.astype(np.float64) with the fallback
+                        // armed SEGFAULTS deterministically (RC=139) — the
+                        // dtype class token never round-trips to a real
+                        // PyArray_Descr block (the pre-existing band: the
+                        // un-gated posture answers "astype() missing required
+                        // argument '<foreign>' (pos 0)"); with self correctly
+                        // bound numpy's own astype proceeds INTO that broken
+                        // dtype-resolution band and faults. The fallback
+                        // declines for the dtype-taking methods (astype/view/
+                        // getfield/setfield) — they keep the pre-existing
+                        // TypeError posture until the dtype-operand decode
+                        // face lands (the named successor wall).
+                        let self_v = if std::env::var_os("APX_CE_R121_METHODSELF").is_some()
+                            && kwargs.is_empty()
+                            && !matches!(mname, "astype" | "view" | "getfield" | "setfield")
+                        {
+                            match self_v {
+                                Some(v @ Value::Obj(_)) => Some(v),
+                                _ => o
+                                    .self_value
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone(),
+                            }
+                        } else {
+                            self_v
                         };
                         let block = match block {
                             Some(b) if b > 0x1000 => b,
@@ -27536,6 +27628,47 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
         let t = crate::classes::tuple_backing_or_new(v);
         let items: Vec<Value> = t.0.to_vec();
         return Ok(PyIterator::new(IterState::Seq(items, 0)));
+    }
+    // gh #600 R121 — THE NDARRAY tp_iter FACE (gated APX_CE_R121_ITER,
+    // default-OFF). CPython's ndarray iterates its rows: PyArray_Type
+    // carries no tp_iter, so the legacy __getitem__-sequence loop drives —
+    // each row via the R121 row-view (IndexError at i>=dims[0] ends the
+    // loop, the CPython sequence-protocol contract). Gate: ndarray
+    // UserInstance tokens only (the R119 mint), row-view gate checked
+    // inside r121_ndarray_rowview (nd==2 this round).
+    if std::env::var_os("APX_CE_R121_ITER").is_some() {
+        if let Value::Obj(o) = v {
+            if o.name == "numpy.ndarray"
+                && o.kind == ap_obj::ObjKind::UserInstance
+                && std::env::var_os("APX_CE_R121_ROWVIEW").is_some()
+            {
+                let mint = o
+                    .slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(1)
+                    .and_then(|vv| match vv {
+                        Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if mint > 0x1000 {
+                    // THE ROW COUNT: read numpy's own dims[0] off the mint
+                    // block (probe-before-deref, the campaign posture).
+                    let nd = ap_ce::state::r121_ndarray_row_count(mint);
+                    if let Some(rows) = nd {
+                        let mut items = Vec::new();
+                        for i in 0..rows {
+                            match ap_ce::state::r121_ndarray_rowview(o, i as i64) {
+                                Some(item) => items.push(item),
+                                None => break,
+                            }
+                        }
+                        return Ok(PyIterator::new(IterState::Seq(items, 0)));
+                    }
+                }
+            }
+        }
     }
     if let Some((f, _)) = crate::classes::special_lookup(interp, v, "__getitem__") {
         let mut items = Vec::new();

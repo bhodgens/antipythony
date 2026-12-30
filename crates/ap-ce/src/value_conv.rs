@@ -313,6 +313,54 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         // crossing once numpy finishes the wrap (ob_type wired) and the
         // classifier arms claim it.
         if !crate::state::is_minted(h) {
+            // gh #600 R121 — THE MULTI-AXIS REDUCE SCALAR DECODE (the m.sum()
+            // wall's face; gated APX_CE_R121_SCALARDECODE, default-OFF).
+            // THE CENSUS (live, this round): numpy's positional-None-axis
+            // add.reduce answers a REAL 0-d ndarray product whose head words
+            // are 0x0,0x0 and whose +0x10 word IS the computed f64 sum (the
+            // RET-WORDS bytes: 0x0,0x0,0x4020000000000000=8.0) — the R119
+            // instance mint declines on the w1=0 ob_type, the R81 guard fires
+            // and answers the synthetic Str. BEFORE that synthetic: probe the
+            // block's descr (+0x38, probe-gated), read type_num/elsize and
+            // the +0x10 data word, and answer numpy's own computed SCALAR
+            // (the R106/R110 descr-faithful decode family). Every deref
+            // probe-gated; any implausible word declines to the synthetic.
+            if std::env::var_os("APX_CE_R121_SCALARDECODE").is_some() {
+                if let Some(v) = crate::state::r121_scalar_from_block(h as usize) {
+                    if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+                        eprintln!(
+                            "[r121] SCALAR-DECODE h={:#x} -> {}",
+                            h as usize,
+                            v.type_name()
+                        );
+                    }
+                    return Some(v);
+                }
+            }
+            // gh #600 R121b — THE UNMINTED-GATE CENSUS (read-only, gated
+            // APX_CE_R121_TOVALTRACE, capped 24): an unminted ndarray-shaped
+            // block reaching this guard is the m.sum() degradation face under
+            // test (the A/B census: the inner umr crossing's ARG0 answered the
+            // immortal object-static — SOME Value here mapped to it).
+            if std::env::var_os("APX_CE_R121_TOVALTRACE").is_some() {
+                static TV24: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if TV24.load(std::sync::atomic::Ordering::Relaxed) < 24
+                    && TV24.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
+                {
+                    let w0 = unsafe { std::ptr::read_unaligned(h as usize as *const usize) };
+                    let ob =
+                        unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+                    let dsc =
+                        unsafe { std::ptr::read_unaligned((h as usize + 0x38) as *const usize) };
+                    let ndw =
+                        unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) };
+                    eprintln!(
+                        "[r121b] TOVAL-UNMINTED h={:#x} w0={w0:#x} ob={ob:#x} dsc={dsc:#x} ndw={ndw:#x}",
+                        h as usize
+                    );
+                }
+            }
             if std::env::var_os("APX_CE_R81_TRACE").is_some() {
                 let w0 = unsafe { std::ptr::read_unaligned(h as *const usize) };
                 let ob = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
