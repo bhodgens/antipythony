@@ -494,6 +494,11 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                                 h as usize
                             );
                         }
+                        // gh #600 R116 — THE PARK-TIME SHAPE READ (read-only,
+                        // gated APX_CE_R116_CREATE): at the instant the R71
+                        // instance token parks this block, does it ALREADY
+                        // carry numpy's own nd/dims/strides fill?
+                        crate::state::r116_arr_shape_census("parked", &tok_name, h as usize);
                         let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, tok_name);
                         io.slice_parts
                             .lock()

@@ -17295,9 +17295,7 @@ fn call_value_inner_impl(
                         if std::env::var_os("APX_CE_R115_TAB").is_some() {
                             static R115_TAB_LINES: std::sync::atomic::AtomicUsize =
                                 std::sync::atomic::AtomicUsize::new(0);
-                            if R115_TAB_LINES
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                < 2
+                            if R115_TAB_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2
                             {
                                 let tab = (|| {
                                     let ns = ap_ce::exports_pyfunc::module_payload_any_by_name(
@@ -17313,10 +17311,7 @@ fn call_value_inner_impl(
                                     let Value::Obj(co) = cv else {
                                         return None;
                                     };
-                                    let a = co
-                                        .attrs
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner());
+                                    let a = co.attrs.lock().unwrap_or_else(|p| p.into_inner());
                                     a.get(&Value::Str(PyString::new("<ptr>")))
                                         .and_then(|p| p.as_int().and_then(|i| i.to_i64()))
                                         .map(|i| i as usize)
@@ -17335,18 +17330,23 @@ fn call_value_inner_impl(
                                     // — names WHO owns the tp_call slot).
                                     let rt0 = words[0];
                                     if rt0 > 0x10000 {
-                                        for off in [
-                                            0x60usize, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98,
-                                        ] {
+                                        for off in
+                                            [0x60usize, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98]
+                                        {
                                             let w = unsafe {
-                                                std::ptr::read_unaligned((rt0 + off) as *const usize)
+                                                std::ptr::read_unaligned(
+                                                    (rt0 + off) as *const usize,
+                                                )
                                             };
                                             let owner = if w > 0x10000 {
                                                 #[allow(clippy::uninit_assumed_init)]
                                                 let mut info: libc::Dl_info =
                                                     unsafe { std::mem::zeroed() };
                                                 if unsafe {
-                                                    libc::dladdr(w as *const libc::c_void, &mut info)
+                                                    libc::dladdr(
+                                                        w as *const libc::c_void,
+                                                        &mut info,
+                                                    )
                                                 } != 0
                                                 {
                                                     let f: String = if info.dli_fname.is_null() {
@@ -17384,7 +17384,9 @@ fn call_value_inner_impl(
                                     };
                                     if tok_addr > 0x10000 && vcoff > 0 && vcoff < 0x400 {
                                         let vcf = unsafe {
-                                            std::ptr::read_unaligned((tok_addr + vcoff) as *const usize)
+                                            std::ptr::read_unaligned(
+                                                (tok_addr + vcoff) as *const usize,
+                                            )
                                         };
                                         let owner = if vcf > 0x10000 {
                                             #[allow(clippy::uninit_assumed_init)]
@@ -17417,6 +17419,61 @@ fn call_value_inner_impl(
                                         eprintln!(
                                             "[r115] TOKVEC tok={tok_addr:#x} vcoff={vcoff:#x} vcf={vcf:#x} ({owner})"
                                         );
+                                        // gh #600 R116 — THE UFUNC-TOKEN WORD
+                                        // CENSUS (read-only, gated
+                                        // APX_CE_R116_UFUNCTOK, capped 2):
+                                        // dump the token's first 24 words —
+                                        // numpy's generic_vectorcall reads
+                                        // nin/nout/nargs and the core dims
+                                        // off the PyUFuncObject; name which
+                                        // words are unfilled (0) vs
+                                        // pointer-plausible.
+                                        if std::env::var_os("APX_CE_R116_UFUNCTOK").is_some() {
+                                            static R116_TOK_LINES: std::sync::atomic::AtomicUsize =
+                                                std::sync::atomic::AtomicUsize::new(0);
+                                            if R116_TOK_LINES
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                                < 2
+                                            {
+                                                let words: Vec<usize> = (0..24)
+                                                    .map(|k| unsafe {
+                                                        std::ptr::read_unaligned(
+                                                            (tok_addr + k * 8) as *const usize,
+                                                        )
+                                                    })
+                                                    .collect();
+                                                eprintln!("[r116] TOK24 tok={tok_addr:#x} words={words:016x?}");
+                                                for (k, ah) in
+                                                    [("a0", args.first()), ("a1", args.get(1))]
+                                                {
+                                                    let Some(av) = ah else {
+                                                        continue;
+                                                    };
+                                                    let h = ap_ce::state::from_value(av) as usize;
+                                                    if h > 0x10000 {
+                                                        let d = unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (h + 0x38) as *const usize,
+                                                            )
+                                                        };
+                                                        let tn = unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (d + 0x1c) as *const u32,
+                                                            )
+                                                        };
+                                                        let kindb = unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (d + 0x18) as *const u8,
+                                                            )
+                                                        };
+                                                        eprintln!(
+                                                            "[r116] OPDESCR {k} arr={h:#x} descr={d:#x} type_num={tn} kind={}",
+                                                            kindb as char
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
                                         // THE OPERAND OB_TYPE CENSUS: each
                                         // ndarray operand's ob_type word
                                         // (@+8) vs numpy's REAL PyArray_Type
@@ -17465,13 +17522,15 @@ fn call_value_inner_impl(
                                                         .slice_parts
                                                         .lock()
                                                         .unwrap_or_else(|p| p.into_inner());
-                                                    sp.get(1).and_then(|v| match v {
-                                                        Value::Int(i) => {
-                                                            Some(i.to_i64().unwrap_or(0) as usize)
-                                                        }
-                                                        _ => None,
-                                                    })
-                                                    .filter(|m| *m > 0x10000)
+                                                    sp.get(1)
+                                                        .and_then(|v| match v {
+                                                            Value::Int(i) => {
+                                                                Some(i.to_i64().unwrap_or(0)
+                                                                    as usize)
+                                                            }
+                                                            _ => None,
+                                                        })
+                                                        .filter(|m| *m > 0x10000)
                                                 }
                                                 _ => None,
                                             };
@@ -17696,7 +17755,8 @@ fn call_value_inner_impl(
                                     let ptr = a
                                         .get(&Value::Str(PyString::new("<ptr>")))
                                         .and_then(|p| p.as_int().and_then(|i| i.to_i64()))
-                                        .unwrap_or(0) as usize;
+                                        .unwrap_or(0)
+                                        as usize;
                                     if ptr <= 0x10000 {
                                         return None;
                                     }
@@ -17727,8 +17787,9 @@ fn call_value_inner_impl(
                                     let ok1 = unsafe {
                                         libc::dladdr(real_tp_call as *const libc::c_void, &mut i1)
                                     };
-                                    let ok2 =
-                                        unsafe { libc::dladdr(vcf as *const libc::c_void, &mut i2) };
+                                    let ok2 = unsafe {
+                                        libc::dladdr(vcf as *const libc::c_void, &mut i2)
+                                    };
                                     if ok1 != 0
                                         && ok2 != 0
                                         && i1.dli_fbase != i2.dli_fbase
@@ -17737,8 +17798,13 @@ fn call_value_inner_impl(
                                             .to_string_lossy()
                                             .contains("_multiarray_umath")
                                     {
-                                        type VecCallFn =
-                                            unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+                                        type VecCallFn = unsafe extern "C" fn(
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                        )
+                                            -> usize;
                                         let vec_call: VecCallFn =
                                             unsafe { std::mem::transmute(vcf) };
                                         // SAFETY: vcf is numpy's OWN
@@ -17754,16 +17820,184 @@ fn call_value_inner_impl(
                                         // wire A/B segv'd exactly there:
                                         // numpy indexed the tuple HEADER as
                                         // an array).
-                                        let args_h =
-                                            crate::ce_bridge::args_to_handle_pub(args);
+                                        let args_h = crate::ce_bridge::args_to_handle_pub(args);
                                         let args_arr = unsafe {
                                             std::ptr::read_unaligned(
                                                 (args_h as usize + 0x20) as *const usize,
                                             )
                                         };
-                                        let r = unsafe {
-                                            vec_call(tok_addr, args_arr, 2usize, 0usize)
-                                        };
+                                        // gh #600 R116 — THE WIRE-SIDE LOOP-INPUT
+                                        // CENSUS (read-only, gated
+                                        // APX_CE_R116_UFUNCTOK, capped 2): AFTER
+                                        // the TNUMWIRE face ran, dump the descr
+                                        // type_nums numpy's loop selection will
+                                        // read off the two operand blocks (descr
+                                        // @arr+0x38, type_num u32 @descr+0x1c)
+                                        // and the ufunc's own loop-table words
+                                        // (types ptr @tok+0x30 + its first 8
+                                        // bytes) — names WHICH loop the generic
+                                        // path picks before the fault.
+                                        if std::env::var_os("APX_CE_R116_UFUNCTOK").is_some() {
+                                            static R116_WIRE_LINES: std::sync::atomic::AtomicUsize =
+                                                std::sync::atomic::AtomicUsize::new(0);
+                                            if R116_WIRE_LINES
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                                < 2
+                                            {
+                                                for (k, ah) in
+                                                    [("a0", args.first()), ("a1", args.get(1))]
+                                                {
+                                                    let Some(av) = ah else {
+                                                        continue;
+                                                    };
+                                                    let h = ap_ce::state::from_value(av) as usize;
+                                                    if h > 0x10000 {
+                                                        let d = unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (h + 0x38) as *const usize,
+                                                            )
+                                                        };
+                                                        let tn = unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (d + 0x1c) as *const u32,
+                                                            )
+                                                        };
+                                                        let nd = unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (h + 0x18) as *const u32,
+                                                            )
+                                                        };
+                                                        eprintln!(
+                                                            "[r116] WIREINPUT {k} arr={h:#x} nd={nd} descr={d:#x} type_num={tn}"
+                                                        );
+                                                    }
+                                                }
+                                                // THE ARGS-TUPLE WORDS: dump the
+                                                // minted tuple block (ob_size@0x10,
+                                                // header@0x18, ob_item@0x20..) and
+                                                // each item's first word — the
+                                                // faulting loop reads entries from
+                                                // exactly such an array and
+                                                // derefs them (name which slot
+                                                // carries the descr-band w0 value).
+                                                let tw: Vec<usize> = (0..6)
+                                                    .map(|k| unsafe {
+                                                        std::ptr::read_unaligned(
+                                                            (args_h as usize + k * 8)
+                                                                as *const usize,
+                                                        )
+                                                    })
+                                                    .collect();
+                                                eprintln!(
+                                                    "[r116] ARGS_TUPLE {:#x} words={tw:016x?}",
+                                                    args_h as usize
+                                                );
+                                                for i in 0..2usize {
+                                                    let it = unsafe {
+                                                        std::ptr::read_unaligned(
+                                                            (args_h as usize + 0x20 + i * 8)
+                                                                as *const usize,
+                                                        )
+                                                    };
+                                                    let w0 = if it > 0x10000 {
+                                                        unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                it as *const u64,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let w1 = if it > 0x10000 {
+                                                        unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (it + 8) as *const u64,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let w30 = if it > 0x10000 {
+                                                        unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (it + 0x30) as *const u64,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let w40 = if it > 0x10000 {
+                                                        unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (it + 0x40) as *const u64,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        0
+                                                    };
+                                                    eprintln!(
+                                                        "[r116] ARGS_ITEM{i} = {it:#x} w0={w0:#x} w1={w1:#x} base30={w30:#x} flags40={w40:#x}"
+                                                    );
+                                                }
+                                                let types_ptr = unsafe {
+                                                    std::ptr::read_unaligned(
+                                                        (tok_addr + 0x38) as *const usize,
+                                                    )
+                                                };
+                                                let types_owner = if types_ptr > 0x10000 {
+                                                    #[allow(clippy::uninit_assumed_init)]
+                                                    let mut info: libc::Dl_info =
+                                                        unsafe { std::mem::zeroed() };
+                                                    if unsafe {
+                                                        libc::dladdr(
+                                                            types_ptr as *const libc::c_void,
+                                                            &mut info,
+                                                        )
+                                                    } != 0
+                                                    {
+                                                        let f: String = if info.dli_fname.is_null()
+                                                        {
+                                                            "?".into()
+                                                        } else {
+                                                            unsafe {
+                                                                std::ffi::CStr::from_ptr(
+                                                                    info.dli_fname,
+                                                                )
+                                                            }
+                                                            .to_string_lossy()
+                                                            .into_owned()
+                                                        };
+                                                        format!(
+                                                            "{}+{:#x}",
+                                                            f.rsplit('/').next().unwrap_or(&f),
+                                                            types_ptr - info.dli_fbase as usize
+                                                        )
+                                                    } else {
+                                                        "unmapped".into()
+                                                    }
+                                                } else {
+                                                    "null/small".into()
+                                                };
+                                                if types_ptr > 0x10000 {
+                                                    let bytes: Vec<u8> = (0..8)
+                                                        .map(|k| unsafe {
+                                                            std::ptr::read_unaligned(
+                                                                (types_ptr + k) as *const u8,
+                                                            )
+                                                        })
+                                                        .collect();
+                                                    eprintln!(
+                                                        "[r116] UFUNCTYPES tok={tok_addr:#x} types@0x38={types_ptr:#x} ({types_owner}) bytes8={bytes:x?}"
+                                                    );
+                                                } else {
+                                                    eprintln!(
+                                                        "[r116] UFUNCTYPES tok={tok_addr:#x} types@0x38={types_ptr:#x} (implausible)"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let r =
+                                            unsafe { vec_call(tok_addr, args_arr, 2usize, 0usize) };
                                         vecwire_used = true;
                                         if r != 0 {
                                             ap_ce::state::r113_matmul_result_tnum_wire(r);

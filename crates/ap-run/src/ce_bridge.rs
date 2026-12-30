@@ -522,8 +522,17 @@ fn seed_cast_info_loop_slot(trace: bool) {
                         let lr = unsafe { std::ptr::read_unaligned(m.add(0x100) as *const u64) };
                         let sp = unsafe { std::ptr::read_unaligned(m.add(0x108) as *const u64) };
                         let pc = unsafe { std::ptr::read_unaligned(m.add(0x110) as *const u64) };
+                        // gh #600 R116: dump the ARRAY-INDEX registers too —
+                        // the generic_fastcall fault iterates [x27 + x8]
+                        // (entry array + byte index); name the poisoned slot.
+                        // arm64 ucontext64: uc_mcontext->ss is at +0x30 from
+                        // uctx? The R30 face reads mc = [uctx+0x30] then far
+                        // @mc+0 — the register AREA lives at mc+0x10 (x0) in
+                        // 8-byte strides: x8 = mc+0x50, x27 = mc+0xE8.
+                        let x8 = unsafe { std::ptr::read_unaligned(m.add(0x50) as *const u64) };
+                        let x27 = unsafe { std::ptr::read_unaligned(m.add(0xE8) as *const u64) };
                         let msg = format!(
-                            "[t5scalar] R30 MC: pc={pc:#x} far={far:#x} esr={esr:#x} x0={x0:#x} sp={sp:#x} lr={lr:#x} fp={fp:#x}\n"
+                            "[t5scalar] R30 MC: pc={pc:#x} far={far:#x} esr={esr:#x} x0={x0:#x} sp={sp:#x} lr={lr:#x} fp={fp:#x} x8={x8:#x} x27={x27:#x}\n"
                         );
                         unsafe {
                             libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
@@ -4184,6 +4193,7 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                     format!("{label} returned NULL without setting an exception"),
                 ));
             }
+            ap_ce::state::r116_arr_shape_census("cret", &label, r as usize);
             return handle_to_result(r as CeHandle, &label);
         }
         // SAFETY: f is a C function pointer from a registered ap_ce module spec with the
@@ -4203,6 +4213,7 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                 format!("{label} returned NULL without setting an exception"),
             ));
         }
+        ap_ce::state::r116_arr_shape_census("cret", &label, r as usize);
         handle_to_result(r as CeHandle, &label)
     })())
 }

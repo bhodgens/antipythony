@@ -5742,6 +5742,34 @@ pub fn r109_mirror_wrap_store(stat: usize, copy: usize) -> bool {
 /// static's memoized copy is re-crossed (the memoized arm applies the same
 /// mirror via r109_mirror_wrap_store). Capped sweep removed — the R105
 /// 9-crossing cap was the window that closed on the ones() seam.
+/// gh #600 R116 — THE PARK-VS-SHAPE ORDER CENSUS (read-only, gated
+/// APX_CE_R116_CREATE, capped 12 lines per phase). Dump the ndarray
+/// R71 instance-token mint at to_value). Names whether numpy's own C code
+/// ever fills nd/dims/strides on the minted block BEFORE the R71 park
+/// records it, and whether the words survive to the matmul band.
+pub fn r116_arr_shape_census(phase: &str, label: &str, block: usize) {
+    if std::env::var_os("APX_CE_R116_CREATE").is_none() {
+        return;
+    }
+    static R116_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if R116_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 24 {
+        return;
+    }
+    if block <= 0x10000 {
+        return;
+    }
+    let rd =
+        |off: usize| -> u64 { unsafe { std::ptr::read_unaligned((block + off) as *const u64) } };
+    let nd_w = rd(0x18);
+    let dims = rd(0x20);
+    let strides = rd(0x28);
+    let data = rd(0x10);
+    let w0 = rd(0x0);
+    let w1 = rd(0x8);
+    eprintln!(
+        "[r116] SHAPE {phase} {label} blk={block:#x} w0={w0:#x} w1={w1:#x} nd_w={nd_w:#x} data={data:#x} dims={dims:#x} strides={strides:#x}"
+    );
+}
 pub fn r109_mirror_sweep_all() {
     if std::env::var_os("APX_CE_R109_MIRROR").is_none() {
         return;
@@ -6978,6 +7006,35 @@ pub fn from_value(v: &Value) -> CeHandle {
         }
         Value::Tuple(t) => {
             let items: Vec<CeHandle> = t.0.iter().map(from_value).collect();
+            // gh #600 R116 — THE SHAPE-TUPLE MACRO-PARITY FACE (gated
+            // APX_CE_R116_SHAPEWIRE, default-OFF; the R60 parity for
+            // NESTED tuples). Census (this round, live): the ARGS tuple
+            // of a C-module call crosses macro-parity (args_to_handle
+            // mints the layout block), but a tuple INSIDE the args —
+            // np.empty((2,3))'s SHAPE tuple — crosses as the plain
+            // CeKind::Tuple CeObject (PayloadSlot@0x10, no ob_item). The
+            // creation C band reads the shape with the COMPILE-TIME
+            // PyTuple_GET_SIZE/GET_ITEM macros (inline struct reads:
+            // ob_size@0x10, ob_item@0x20 — no call boundary a shim can
+            // intercept): the CeObject's payload-discriminant word reads
+            // as ob_size=0, and numpy's own C empty runs with nd=0 —
+            // dims=NULL, strides=NULL on the very ndarray block the R71
+            // park then records (the park is faithful; the SHAPE was
+            // never filled because the input tuple was shapeless). The
+            // result: every ndarray minted from a tuple shape is a
+            // 0-d shell (the R115 ARR census words, root cause named).
+            // Face: mirror the Value::Str layout face — mint the REAL
+            // CPython-layout tuple block (mint_pytuple_block; the same
+            // mint args_to_handle publishes). Items are the same
+            // from_value handles (identity economy: the item blocks are
+            // numpy's own to read). The CePayload::Tuple twin stays for
+            // our own Rust-side readers on the fallback path.
+            if std::env::var_os("APX_CE_R116_SHAPEWIRE").is_some() {
+                let block = crate::exports_pyfunc::mint_pytuple_block(&items);
+                if block as usize > 0x1000 {
+                    return block;
+                }
+            }
             new_handle(CeKind::Tuple, CePayload::Tuple(items))
         }
         Value::List(l) => {
