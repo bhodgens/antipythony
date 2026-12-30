@@ -10696,6 +10696,184 @@ fn call_value_inner_impl(
                             )),
                         };
                     }
+                    // gh #600 R120 — THE UFUNC-INSTANCE MARKER CALL FACE (the
+                    // m.sum() wall; gated APX_CE_R120_UFUNCCALL, default-OFF).
+                    // The R46 attr face answers `add.reduce` on the ufunc
+                    // instance token with a BuiltinFn marker named
+                    // `numpy.ufunc.<method>` (numpy's own tp_methods sum row
+                    // executes end-to-end but its value decode routes the
+                    // inner add.reduce through THIS marker; the call route was
+                    // unwired — the NameError name 'numpy.ufunc.reduce'
+                    // posture, live-named in R119). The CPython call is a
+                    // BOUND tp_methods row: self = the specific PyUFuncObject
+                    // singleton (parked in slice_parts[0] at mint, the R120
+                    // identity park), the row = the walked FOREIGN image row
+                    // (find_method_foreign_for_block keyed on the instance's
+                    // ob_type — PyUFunc_Type), the ABI = call_foreign_tpmethod
+                    // (the exact flags the row describes — the R71 marker-call
+                    // economy). No synthesis: fn pointer + self block are
+                    // numpy's own.
+                    if let Some(mname) = o.name.strip_prefix("numpy.ufunc.") {
+                        if std::env::var_os("APX_CE_R120_UFUNCCALL").is_none() {
+                            // Un-gated posture: fall through to the standing
+                            // arms (the NameError posture stays byte-identical).
+                        } else {
+                            let self_v = o
+                                .slice_parts
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .first()
+                                .cloned();
+                            // IDENTITY (the A/B census, live): from_value on the
+                            // Opaque ufunc token mints a FRESH CeObject whose
+                            // words are NOT the PyUFuncObject (numpy answered
+                            // ufunc->nin != 2 -> "reduce only supported for
+                            // binary functions"). The REAL PyUFuncObject block
+                            // address rides the token NAME (value_conv.rs:597
+                            // "<apx.instance of numpy.ufunc at 0x…>") — the R57
+                            // matmul face's own identity source. Parse it.
+                            let self_a: usize = match &self_v {
+                                Some(Value::Obj(tok)) => tok
+                                    .name
+                                    .rsplit_once(" at 0x")
+                                    .and_then(|(_, hex)| {
+                                        // The token name carries a trailing
+                                        // '>' ("...at 0xac83e2580>").
+                                        let clean = hex.trim_end_matches('>');
+                                        usize::from_str_radix(clean, 16).ok()
+                                    })
+                                    .unwrap_or(0),
+                                _ => 0,
+                            };
+                            let self_ptr: ap_ce::ffi_types::PyObjPtr =
+                                self_a as ap_ce::ffi_types::PyObjPtr;
+                            let _ = &self_ptr;
+                            if self_a <= 0x1000 || self_a & 0x7 != 0 {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!("'{}' marker carries no ufunc instance", mname),
+                                ));
+                            }
+                            // SAFETY: self_a is the live PyUFuncObject block
+                            // recorded at the R46 mint (its ob_type word is a
+                            // mapped pointer — probe-before-deref via the
+                            // word-dump face).
+                            if ap_ce::exports_pyfunc::foreign_block_word_dump(
+                                self_a as ap_ce::state::CeHandle,
+                                2,
+                            )
+                            .is_empty()
+                            {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!("'{}' ufunc block unreadable", mname),
+                                ));
+                            }
+                            let ob_type =
+                                unsafe { std::ptr::read_unaligned((self_a + 0x8) as *const usize) };
+                            if ob_type <= 0x1000 {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!("'{}' ufunc ob_type implausible", mname),
+                                ));
+                            }
+                            let (flags, f) =
+                                match ap_ce::api::find_method_foreign_for_block(ob_type, mname) {
+                                    Some(r) => r,
+                                    None => {
+                                        // The token block's ob_type word is OUR
+                                        // R46 layout cell (the PyUFunc_Type
+                                        // import bound to the cell) — the
+                                        // block-keyed lookup misses by
+                                        // construction. Fall to the type-NAME
+                                        // scoped row (the walked rows'
+                                        // base_block IS numpy's own
+                                        // PyUFunc_Type image block; identity
+                                        // via its tp_name).
+                                        match ap_ce::api::find_method_foreign_for_typename(
+                                            "numpy.ufunc",
+                                            mname,
+                                        ) {
+                                            Some(r) => r,
+                                            None => {
+                                                return Err(raise(
+                                                    "TypeError",
+                                                    format!(
+                                                        "'{}' has no image row on PyUFunc_Type",
+                                                        mname
+                                                    ),
+                                                ))
+                                            }
+                                        }
+                                    }
+                                };
+                            if std::env::var_os("APX_CE_R120_TRACE").is_some() {
+                                eprintln!(
+                                    "[r120] UFUNC-MARKER-CALL name={mname} ufunc={self_a:#x} ob_type={ob_type:#x} flags={flags:#x} nargs={}",
+                                    args.len()
+                                );
+                            }
+                            // gh #600 R120 — THE REDUCE OPERAND TNUM WIRE (the
+                            // R114 face applied at the reduce boundary): the
+                            // operand descr's type_num drifts on the
+                            // half-applied-wrap image and reduce's loop
+                            // selection falls into the OBJECT loop (the A/B
+                            // bytes: the result block ob_type names "object"
+                            // and the decode answers NoneType). Mirror
+                            // numpy's own family type_num from the descr's
+                            // own kind/type bytes, probe-before-STORE — the
+                            // exact r114_operand_tnum_wire economy.
+                            if std::env::var_os("APX_CE_R114_TNUMWIRE").is_some() {
+                                for a in args {
+                                    let h = ap_ce::state::from_value(a) as usize;
+                                    if h > 0x1000 && h & 0x7 == 0 {
+                                        ap_ce::state::r114_operand_tnum_wire(h);
+                                    }
+                                }
+                            }
+                            let ret =
+                                crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, args);
+                            // NULL-return + recorded raise translation: the
+                            // FASTCALL arm answers value_of_pub(NULL) = None
+                            // WITHOUT surfacing numpy's own exception — the
+                            // error state stays parked and poisons the next
+                            // call (the order-sensitivity face). When the C
+                            // row declined AND an instance-raise is parked,
+                            // surface it (the module-fn bridge's contract).
+                            let ret = match ret {
+                                Some(Ok(v)) if matches!(v, Value::None) => {
+                                    match crate::ce_bridge::take_instance_raise_pub() {
+                                        Some(flow) => Some(Err(flow)),
+                                        None => Some(Ok(v)),
+                                    }
+                                }
+                                other => other,
+                            };
+                            if std::env::var_os("APX_CE_R120_TRACE").is_some() {
+                                eprintln!(
+                                    "[r120] UFUNC-MARKER-CALL RETURN name={mname} handled={} shape={}",
+                                    ret.is_some(),
+                                    match &ret {
+                                        Some(Ok(v)) => format!("ok:{}", v.type_name()),
+                                        Some(Err(f2)) => match f2 {
+                                            crate::Flow::Raise(ev) => {
+                                                format!("err:{}", ev.class)
+                                            }
+                                            _ => "flow".to_string(),
+                                        },
+                                        None => "none".to_string(),
+                                    }
+                                );
+                            }
+                            return match ret {
+                                Some(r) => r,
+                                None => Err(raise(
+                                    "TypeError",
+                                    format!("{}() returned no value", mname),
+                                )),
+                            };
+                        }
+                    }
                     // T5-R71 — THE NDARRAY METHOD-SURFACE MARKER CALL FACE.
                     // The class_attr_get image face answered `x.dot` (x an
                     // ndarray token) with a BuiltinFn marker named
@@ -17696,9 +17874,6 @@ fn call_value_inner_impl(
                                         );
                             }
                             // gh #600 R114 — THE OPERAND TNUM WIRE (the
-                            // conversion seam; gated APX_CE_R114_TNUMWIRE,
-                            // default-OFF): the operand descr's type_num reads
-                            // 0 (BOOL) on the half-applied-wrap image while
                             // kind/type say 'f','d' — numpy's matmul resolution
                             // finds no bool loop and falls into the OBJECT loop,
                             // which calls the ufunc token AGAIN (the re-entry).
@@ -31249,6 +31424,26 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             ap_obj::ObjKind::BuiltinFn,
                             format!("numpy.ufunc.{name}"),
                         );
+                        // gh #600 R120 — THE UFUNC-INSTANCE IDENTITY PARK (the
+                        // m.sum() wall's call half; gated APX_CE_R120_UFUNCCALL,
+                        // default-OFF). The marker name is module-dotted
+                        // ("numpy.ufunc.reduce") and CARRIES NO INSTANCE —
+                        // but CPython's `add.reduce` is a bound method of the
+                        // SPECIFIC ufunc singleton. Park the ufunc token Value
+                        // in slice_parts[0] (the with_self contract the bound
+                        // call route already honors); the marker-call face
+                        // from_value's it back to the REAL PyUFuncObject block
+                        // and blrs numpy's own tp_methods row (the R46/R113
+                        // identity economy — the fn pointer comes from the
+                        // image's walked table, never synthesized). Without
+                        // the park the marker is identity-less and the call
+                        // face cannot pick the ufunc (NameError posture).
+                        if std::env::var_os("APX_CE_R120_UFUNCCALL").is_some() {
+                            m.slice_parts
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(obj.clone());
+                        }
                         Ok(Some(Value::Obj(m)))
                     }
                     // THE GETSETS (PyUFunc_Type tp_getset surface). Values are

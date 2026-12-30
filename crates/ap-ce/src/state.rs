@@ -896,6 +896,18 @@ pub fn block_class_values(
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// gh #600 R120 — THE SENTINEL BLOCK IDENTITY CACHE. Value (Arc allocation
+/// address) -> the ONE CeHandle block from_value minted for it. Clones of
+/// the same Arc share the key. The _NoValue identity face (APX_CE_R120_NOVAL)
+/// uses this so numpy's C-side pointer-identity compare on the sentinel
+/// holds across every Python->C crossing.
+pub fn r120_singleton_blocks() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+{
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// t5-scalar (the identity-packing leaf): numpy DTypeMeta class name ->
 /// the block address. The to_value foreign-classify face records every
 /// DType-class block it synthesizes a UserClass for; ap-run's runtime_pycall
@@ -7462,6 +7474,37 @@ pub fn from_value(v: &Value) -> CeHandle {
                         // to type ...") — the torch-chain stop. Identity:
                         // one block per (module, name).
                         return crate::exports_pyfunc::mint_pycfunc_block_for(module, name);
+                    }
+                }
+                // gh #600 R120 — THE SENTINEL IDENTITY CACHE (the m.sum()
+                // chain's _NoValue wall; gated APX_CE_R120_NOVAL,
+                // default-OFF). numpy's C reduction compares `initial`
+                // POINTER-IDENTITY against the C-side cached
+                // numpy._globals._NoValue (ufunc_object.c: the static
+                // PyObject* loaded once from the module ns). A fresh
+                // CePayload::Opaque mint PER from_value breaks that
+                // identity (the A/B bytes: "reduce only supported for
+                // binary functions" via ufunc->nin!=2 on the wrong block,
+                // then "must be real number, not 'object'" once the real
+                // block was restored — the compare then failed and numpy
+                // treated _NoValue as a REAL initial value). The cache:
+                // ONE Opaque block per _NoValue INSTANCE (keyed by the Arc
+                // allocation address — clones share it), the exact
+                // identity economy the R71 INSTANCE-ROUNDTRIP uses for
+                // ndarray. Identity: the block, the Value, and the object
+                // C holds are one object — no synthesis.
+                if let Value::Obj(o) = other {
+                    if std::env::var_os("APX_CE_R120_NOVAL").is_some() && o.name == "_NoValueType" {
+                        let key = std::sync::Arc::as_ptr(o) as usize;
+                        let mut c = r120_singleton_blocks()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(h) = c.get(&key) {
+                            return *h as CeHandle;
+                        }
+                        let h = new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()));
+                        c.insert(key, h as usize);
+                        return h;
                     }
                 }
                 new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))

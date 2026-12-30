@@ -3030,6 +3030,48 @@ pub(crate) fn call_foreign_tpmethod(
                 vec.len() as isize,
                 std::ptr::null_mut(),
             );
+            // gh #600 R120 — the ufunc-reduce result census (read-only,
+            // gated APX_CE_R120_TRACE): the sum chain's reduce returns and
+            // the answer decodes NoneType — name the raw handle + head
+            // words at the seam (0 = NULL return, an error-state decline).
+            if std::env::var_os("APX_CE_R120_TRACE").is_some() {
+                let w0 = if r as usize > 0x1000 {
+                    unsafe { std::ptr::read_unaligned((r as usize) as *const usize) }
+                } else {
+                    0
+                };
+                let ot = if r as usize > 0x1000 {
+                    unsafe { std::ptr::read_unaligned((r as usize + 0x8) as *const usize) }
+                } else {
+                    0
+                };
+                if (r as usize) > 0x1000 {
+                    let words = ap_ce::exports_pyfunc::foreign_block_word_dump(
+                        r as ap_ce::state::CeHandle,
+                        10,
+                    );
+                    eprintln!(
+                        "[r120] RET-WORDS {} r={:#x}",
+                        words
+                            .iter()
+                            .map(|w| format!("{w:#x}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        r as usize
+                    );
+                }
+                eprintln!(
+                    "[r120] FASTCALL-RET self={:#x} r={:#x} w0={w0:#x} ob_type={ot:#x} name={:?} nargs={}",
+                    self_ptr as usize,
+                    r as usize,
+                    if ot > 0x1000 {
+                        ap_ce::exports_pyfunc::foreign_type_name(ot as ap_ce::state::CeHandle)
+                    } else {
+                        None
+                    },
+                    args.len()
+                );
+            }
             // gh #600 R106 — the scalar-result seam registration (gated).
             ap_ce::state::r106_scalar_result_register(
                 self_ptr as usize,

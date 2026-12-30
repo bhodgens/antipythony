@@ -327,6 +327,29 @@ pub fn find_method_foreign_for_block(block: usize, name: &str) -> Option<(i32, P
         .map(|m| (m.flags, m.f))
 }
 
+/// gh #600 R120 — foreign-row lookup scoped to the DEFINING TYPE'S PUBLIC
+/// NAME (the R120 ufunc-instance call face; the ufunc token's ob_type word
+/// is OUR R46 layout cell, not numpy's own PyUFunc_Type block, so the
+/// block-keyed lookup misses by construction). Resolves the row by the
+/// defining block's tp_name via foreign_type_name — the same identity the
+/// R71 walk recorded (base_block) — never by name alone (module=numpy rows
+/// are shared across every numpy type).
+pub fn find_method_foreign_for_typename(
+    type_name: &str,
+    name: &str,
+) -> Option<(i32, PyCFunctionRaw)> {
+    let tab = method_registry().lock().unwrap_or_else(|p| p.into_inner());
+    tab.iter()
+        .find(|m| {
+            m.foreign
+                && m.name == name
+                && m.base_block > 0x1000
+                && crate::exports_pyfunc::foreign_type_name(m.base_block as CeHandle).as_deref()
+                    == Some(type_name)
+        })
+        .map(|m| (m.flags, m.f))
+}
+
 /// T5-R71 (the heaptype-class face): FIRST foreign row named `name`,
 /// regardless of defining block — the heaptype class token carries no
 /// block identity on the Python side, so the fetch gate answers on

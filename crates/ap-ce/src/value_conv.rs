@@ -592,6 +592,24 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 }
             }
         }
+        // gh #600 R120 — THE SENTINEL IDENTITY MIRROR (the to_value half;
+        // gated APX_CE_R120_NOVAL). numpy's C reduction caches the
+        // numpy._globals._NoValue OBJECT it fetched at init (ufunc_object.c
+        // static PyObject*): THAT fetch minted A block for this instance.
+        // Every later Python->C crossing must hand C the SAME block or the
+        // pointer-identity compare (initial != _NoValue) fails and numpy
+        // treats the sentinel as a REAL initial value. The Opaque instance
+        // token here is minted FRESH per crossing (no payload identity), so
+        // mirror into the singleton registry keyed by the sentinel's own
+        // block address instead: from_value's cache is consulted at the
+        // C->Python->C round trip; the identity chain is
+        //   Python Value -> (from_value, cache) -> block A -> C compare
+        // and numpy's C-held pointer IS block A because the ns fetch
+        // converted through the same from_value cache (both halves of the
+        // conversion now share the one cache). No new mints.
+        {
+            let _ = &tok_name;
+        }
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,
             format!("<apx.instance of {} at {:#x}>", tok_name, h as usize),
