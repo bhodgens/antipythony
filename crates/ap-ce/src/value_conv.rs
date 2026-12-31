@@ -1076,40 +1076,101 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         {
             return Some(v);
         }
-        let name = crate::exports_pyfunc::foreign_type_name(h)
-            // T5-R46: a known LAYOUT CELL standing in for a numpy static type
-            // (the gh #182 bind — numpy's PyUFunc_Type import landed on our
-            // export cell) carries no real tp_name; its class token must be
-            // the public dotted name, not the cell's placeholder CStr.
-            .or_else(|| match crate::exports_alias::name_for_cell(h as usize) {
-                Some("PyUFunc_Type") => Some("numpy.ufunc".to_string()),
-                _ => None,
-            })
-            // gh #600 R70 - THE DISPATCHER-CELL NAME BRIDGE: the
-            // _multiarray_umath C-face bind lands numpy's
-            // _ArrayFunctionDispatcher TYPE cell on our export-cell table
-            // (tp_name unreadable, name_for_cell serves the C registration
-            // name); without this arm the class token synthesized as <???>
-            // and the overrides.py import band built wrappers of the WRONG
-            // class (the R69 has_impl=false wall — the call face keys on
-            // o.name == "numpy._ArrayFunctionDispatcher"). CPython: the
-            // C tp_name IS "numpy._ArrayFunctionDispatcher" (.so strings).
-            .or_else(|| match crate::exports_alias::name_for_cell(h as usize) {
-                Some("_ArrayFunctionDispatcher") => {
-                    Some("numpy._ArrayFunctionDispatcher".to_string())
+        let name = (|| {
+            // Gate OFF = the exact pre-R135 order (foreign_type_name first,
+            // registry last). Gate ON = registry-first (see below). The
+            // +TRACE census names every divergence (registry hit vs the
+            // tp_name read) so the fix mechanism is observable, not assumed.
+            let regname_trace = std::env::var_os("APX_CE_R135_REGNAME").is_some()
+                && std::env::var_os("APX_CE_R135_TRACE").is_some();
+            if std::env::var_os("APX_CE_R135_REGNAME").is_some() {
+                let reg = crate::state::scalar_family_name_for_block(h as usize);
+                if regname_trace {
+                    let tp = crate::exports_pyfunc::foreign_type_name(h);
+                    if reg != tp {
+                        eprintln!(
+                            "[r135] REGNAME h={:#x} registry={reg:?} tp_name_read={tp:?} -> REGISTRY WINS",
+                            h as usize
+                        );
+                    }
                 }
-                _ => None,
-            })
-            // T5-R53 — THE SCALAR-FAMILY NS-ROW NAME BRIDGE: the scalar
-            // blocks' tp_name is unreadable on this image (name=<???>
-            // mint rows), so the token would synthesize as <???> and every
-            // registry/identity gate would miss. Resolve the spelling from
-            // the scalar-family registry the SetAttrString/ns-store seed
-            // face populates (block address -> the ns row spelling that
-            // crossed it), CPython's ns-guarantee posture: the ns row
-            // name IS the type's name.
-            .or_else(|| crate::state::scalar_family_name_for_block(h as usize))
-            .unwrap_or_else(|| "<???>".to_string());
+                reg
+            } else {
+                None
+            }
+        })()
+        // gh #600 R135 — THE REGISTRY-FIRST NAME ORDER (the garbage-char
+        // scalarclass mint fix; gated APX_CE_R135_REGNAME, default-OFF).
+        // CENSUS (R135, code-level, first-hand): the scalar-class token's
+        // __name__ came from foreign_type_name FIRST (tp_name@0x18 read,
+        // apx_cstr_plausible-gated); a garbage single-char printable C
+        // string ('!','#','$','&','*','=','C','I','M','B','c','r','`',
+        // '9','-') PASSES that shape check (readable + printable is all
+        // it requires) and WON over the R53-registered family spelling
+        // (scalar_family_name_for_block sat LAST in the .or_else chain).
+        // The token then synthesized with a garbage o.name, every
+        // scalar-family gate keyed on the name missed
+        // (is_scalar_family_token / dtypemeta registry lookups), and
+        // numpy's `attr 'type'` fetch raised "AttributeError: type
+        // object 'X' has no attribute 'type'" (~1/30-60 runs — whether
+        // tp_name@0x18 carries a real string vs an adjacent .so word is
+        // mint-time-order dependent). THE FIX (R49 contract: the
+        // __name__ answer must be a REAL registered name, never
+        // synthesis): consult the R53 seed registry FIRST — it holds
+        // numpy's own ns-row spelling for exactly this block address
+        // (the same registration the dtypemeta identity gates consume),
+        // so the token name and the registry key can never diverge.
+        // foreign_type_name stays FIRST for every NON-registered block
+        // (the nditer/flatiter/ndarray/dtype class mints — byte-identical
+        // prior posture there).
+        .or_else(|| {
+            if std::env::var_os("APX_CE_R135_REGNAME").is_some() {
+                crate::state::scalar_family_name_for_block(h as usize)
+            } else {
+                None
+            }
+        })
+        .or_else(|| crate::exports_pyfunc::foreign_type_name(h))
+        .or_else(|| {
+            // R135 pre-fix posture (registry LAST) kept for the gate-OFF
+            // byte-identical fallback.
+            if std::env::var_os("APX_CE_R135_REGNAME").is_some() {
+                None
+            } else {
+                crate::state::scalar_family_name_for_block(h as usize)
+            }
+        })
+        // T5-R46: a known LAYOUT CELL standing in for a numpy static type
+        // (the gh #182 bind — numpy's PyUFunc_Type import landed on our
+        // export cell) carries no real tp_name; its class token must be
+        // the public dotted name, not the cell's placeholder CStr.
+        .or_else(|| match crate::exports_alias::name_for_cell(h as usize) {
+            Some("PyUFunc_Type") => Some("numpy.ufunc".to_string()),
+            _ => None,
+        })
+        // gh #600 R70 - THE DISPATCHER-CELL NAME BRIDGE: the
+        // _multiarray_umath C-face bind lands numpy's
+        // _ArrayFunctionDispatcher TYPE cell on our export-cell table
+        // (tp_name unreadable, name_for_cell serves the C registration
+        // name); without this arm the class token synthesized as <???>
+        // and the overrides.py import band built wrappers of the WRONG
+        // class (the R69 has_impl=false wall — the call face keys on
+        // o.name == "numpy._ArrayFunctionDispatcher"). CPython: the
+        // C tp_name IS "numpy._ArrayFunctionDispatcher" (.so strings).
+        .or_else(|| match crate::exports_alias::name_for_cell(h as usize) {
+            Some("_ArrayFunctionDispatcher") => Some("numpy._ArrayFunctionDispatcher".to_string()),
+            _ => None,
+        })
+        // T5-R53 — THE SCALAR-FAMILY NS-ROW NAME BRIDGE: the scalar
+        // blocks' tp_name is unreadable on this image (name=<???>
+        // mint rows), so the token would synthesize as <???> and every
+        // registry/identity gate would miss. Resolve the spelling from
+        // the scalar-family registry the SetAttrString/ns-store seed
+        // face populates (block address -> the ns row spelling that
+        // crossed it), CPython's ns-guarantee posture: the ns row
+        // name IS the type's name.
+        .or_else(|| crate::state::scalar_family_name_for_block(h as usize))
+        .unwrap_or_else(|| "<???>".to_string());
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] foreign_type h={:#x} name={:?}", h as usize, name);
         }
