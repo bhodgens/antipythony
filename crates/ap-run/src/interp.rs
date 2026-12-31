@@ -31833,6 +31833,29 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // numpy's own registration. Gate default-OFF until the
                     // per-face A/B proves it.
                     "identity" => {
+                        // gh #600 R126 — THE PER-UFUNC IDENTITY DECODE FIRST
+                        // (APX_CE_R126_UFUNCIDENT2, default-OFF; independent
+                        // of the R125 getter face — the R126 census named the
+                        // real path: tag @+0x1c is -3 IdentityValue on EVERY
+                        // ufunc, the value in identity_value @+0xd0).
+                        if std::env::var_os("APX_CE_R126_UFUNCIDENT2").is_some() {
+                            let block126: usize = o
+                                .name
+                                .rsplit_once(" at 0x")
+                                .and_then(|(_, hex)| {
+                                    usize::from_str_radix(hex.trim_end_matches('>'), 16).ok()
+                                })
+                                .unwrap_or(0);
+                            if let Some(v) = ap_ce::state::r126_ufunc_identity_value(block126) {
+                                if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                                    eprintln!("[r126] UFUNCIDENT2 block={block126:#x} hit");
+                                }
+                                return Ok(Some(v));
+                            }
+                            if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                                eprintln!("[r126] UFUNCIDENT2 block={block126:#x} declined");
+                            }
+                        }
                         if std::env::var_os("APX_CE_R125_UFUNCIDENT").is_some() {
                             let block: usize = o
                                 .name
@@ -31891,7 +31914,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     );
                                 }
                             }
-                            // Decline (the standing hardcoded posture) — never guess.
                         }
                         Ok(Some(Value::Int(ap_obj::Int::from_i64(0))))
                     }

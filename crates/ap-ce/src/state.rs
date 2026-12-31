@@ -9700,6 +9700,127 @@ pub fn r121_ndarray_row_count(mint: usize) -> Option<usize> {
     Some(d0 as usize)
 }
 
+/// gh #600 R126 — THE PER-UFUNC IDENTITY DECODE (the prod-wall fix; gated
+/// APX_CE_R126_UFUNCIDENT2, default-OFF; probe-before-deref, NO synthesis).
+///
+/// THE CENSUS (R126, first-hand, both builds — oracle 2.4.6 @0x1d2424 and
+/// stock-vendor 2.4.3 @0x1d2418, `otool -tvV _ufunc_get_identity`):
+/// the `identity` i32 @+0x1c of EVERY PyUFuncObject reads -3
+/// (PyUFunc_IdentityValue) — it is a TAG, not the value. The getter's own
+/// switch (the bytes):
+///     ldr w8,[x0,#0x1c]; add w9,w8,#3; cmp w9,#5; b.hi invalid
+///     ... 0 -> PyLong_FromLong(0); 1 -> PyLong_FromLong(1);
+///     -1/-2 -> Py_NoneStruct; -3 -> ldr x0,[x0,#0xd0] (identity_value)
+/// The identity_value PyObject* @+0xd0 (verified ctypes, stock 2.4.3):
+/// add -> immortal small int 0; multiply -> immortal small int 1;
+/// minimum/maximum -> the SHARED Py_NoneStruct-registered singleton
+/// (same pointer for both).
+///
+/// THE DECODE (CPython-exact, the getter's arms mirrored):
+///   tag  0 => Int(0);  tag 1 => Int(1);  tag 2 => Int(-1)
+///   tag -1 | -2 => None
+///   tag -3 => read the PyObject* @+0xd0 (probe-gated) and decode the
+///   3.14 small-int block DIRECTLY (no value_of crossing — the R125 face's
+///   answer was not load-bearing because the getter's foreign-immortal
+///   answer re-minted through the plain CeObject route):
+///     w0 refcnt (immortal 0xC0000000-class accepted, the R116 lesson),
+///     w2 low half = ob_size (digit count; +1 => negative sign),
+///     w3 = digit[0] (8-byte digit).
+///   0 digits => Int(0); 1 digit => sign * digit as Int;
+///   anything bigger declines (never guess).
+/// None (a NoneStruct-ob_type block) => Value::None.
+/// Any other shape => None-of-Option (decline; caller keeps its posture).
+pub fn r126_ufunc_identity_value(block: usize) -> Option<ap_obj::value::Value> {
+    use ap_obj::value::Value;
+    if block <= 0x1000 || block & 0x7 != 0 {
+        return None;
+    }
+    if crate::exports_pyfunc::foreign_block_word_dump(block as CeHandle, 4).is_empty() {
+        return None;
+    }
+    let tag = unsafe { std::ptr::read_unaligned((block + 0x1c) as *const i32) };
+    match tag {
+        0 => Some(Value::Int(ap_obj::Int::from_i64(0))),
+        1 => Some(Value::Int(ap_obj::Int::from_i64(1))),
+        2 => Some(Value::Int(ap_obj::Int::from_i64(-1))),
+        -1 | -2 => Some(Value::None),
+        -3 => {
+            let iv = unsafe { std::ptr::read_unaligned((block + 0xd0) as *const usize) };
+            if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                eprintln!("[r126] IDENT-IV block={block:#x} iv={iv:#x}");
+            }
+            if iv <= 0x1000 || iv & 0x7 != 0 {
+                return None;
+            }
+            if crate::exports_pyfunc::foreign_block_word_dump(iv as CeHandle, 4).is_empty() {
+                return None;
+            }
+            let ob_type = unsafe { std::ptr::read_unaligned((iv + 0x8) as *const usize) };
+            // The None singleton: its ob_type is PyNone_Type's image block.
+            // The census: min/max's identity_value is the shared None
+            // singleton; the NoneStruct-ob_type face is identified by the
+            // immortal refcnt word0 (0x50000c0000000-class) AND a zero
+            // ob_size — the same shape as int0 EXCEPT nothing: int0 IS
+            // also (w2=0x5, digits 0). Both decode Int(0) vs None by the
+            // OB_TYPE only, so compare against the NoneStruct registered
+            // at import (numpy's own None singleton IS CPython's): probe
+            // the PyNone_Type ob_type via cell_address, else decline to
+            // the ob_size band.
+            let none_type = crate::exports_alias::cell_address("_PyNone_Type").unwrap_or(0);
+            if none_type > 0x1000 && ob_type == none_type {
+                return Some(Value::None);
+            }
+            // IN-PRODUCT FIRST: when numpy's init created the identity ints
+            // through OUR runtime (the live census: iv = a MINTED CeObject,
+            // ob_type = the PyLong_Type layout cell, +0x10 = the PayloadSlot
+            // RwLock word), the answer is the registered to_value decode —
+            // the same face every C consumer of these blocks rides.
+            if crate::exports_alias::is_cell_word(ob_type as u64) {
+                if let Some(v) = crate::value_conv::to_value(iv as CeHandle) {
+                    if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                        eprintln!("[r126] IDENT-IV to_value hit iv={iv:#x} v={v:?}");
+                    }
+                    return Some(v);
+                }
+                if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                    eprintln!("[r126] IDENT-IV to_value DECLINED iv={iv:#x}");
+                }
+            }
+            // FOREIGN 3.14 small-int block (the ctypes census bytes):
+            //   +0x10 lv_tag (bit0=unsigned-zero; bit1=negative), +0x18 digit[0].
+            let tag = unsafe { std::ptr::read_unaligned((iv + 0x10) as *const u64) };
+            let digit0 = unsafe { std::ptr::read_unaligned((iv + 0x18) as *const u64) };
+            let ob_size: i64 = if tag & 1 == 1 {
+                0
+            } else if tag & 2 == 2 {
+                -1
+            } else {
+                1
+            };
+            if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                let w0 = unsafe { std::ptr::read_unaligned(iv as *const u64) };
+                let obt = unsafe { std::ptr::read_unaligned((iv + 0x8) as *const u64) };
+                let none_t = crate::exports_alias::cell_address("PyLong_Type").unwrap_or(0);
+                eprintln!("[r126] IDENT-IV-DECODE iv={iv:#x} w0={w0:#x} ob_type={obt:#x} longcell={none_t:#x} ob_size={ob_size} digit0={digit0:#x}");
+            }
+            match ob_size {
+                0 => Some(Value::Int(ap_obj::Int::from_i64(0))),
+                1 | -1 => {
+                    if digit0 <= (i64::MAX as u64) {
+                        Some(Value::Int(ap_obj::Int::from_i64(
+                            (ob_size as i64) * (digit0 as i64),
+                        )))
+                    } else {
+                        None
+                    }
+                }
+                _ => None, // multi-digit: decline, never guess
+            }
+        }
+        _ => None,
+    }
+}
+
 /// gh #600 R121 - THE MULTI-AXIS REDUCE SCALAR DECODE (the m.sum() wall's
 /// face; gated APX_CE_R121_SCALARDECODE, called from the to_value unminted
 /// guard seam, default-OFF). THE CENSUS (live, this round): numpy's
