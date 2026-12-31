@@ -11258,6 +11258,107 @@ fn call_value_inner_impl(
                     // APX_CE_R71_ARRMETHODS (the walk arm's gate — no row
                     // exists without the walk).
                     if let Some(mname) = o.name.strip_prefix("numpy.method.") {
+                        // gh #600 R135 — THE EXPLICIT-INITIAL REDUCE DELEGATION
+                        // (gated APX_CE_R135_INITDELEG, default-OFF; DNR-21:
+                        // no synthesis). CENSUS (R135, first-hand, live traces):
+                        // x.prod(initial=1.0) crosses the METHOD row seam with
+                        // the kwarg fully passed ([r131] KWPASS n_pos=0
+                        // n_kw=1 kwnames=… names=["initial"] — numpy's own
+                        // parser consumed it), yet the answer stays 0.0 while
+                        // np.multiply.reduce(x, initial=1.0) answers 24.0
+                        // ORACLE-EXACT through the SAME bridge, the SAME
+                        // from_value mint and an IDENTICAL r130 seed census
+                        // (same descr/slots, getinit+48=0x0 both; SEEDWIRE
+                        // iv=1 LANDED in the seed scratch and the answer still
+                        // 0.0 — the inert-store is INSIDE the method row's
+                        // reduce window, past every Rust-visible seam; the
+                        // R126/R127/R130/R132 census verdict stands for this
+                        // path). THE ONE REAL SEAM LEFT: the METHOD rows
+                        // (PyArray_Prod and siblings) decline where the UFUNC
+                        // reduce row (the marker seam) is A/B-proven
+                        // oracle-exact with the explicit initial. THE FACE:
+                        // for the reduce-family ndarray methods carrying an
+                        // explicit `initial` kwarg, delegate to numpy's OWN
+                        // ufunc reduce entry — the ufunc singleton resolved
+                        // from numpy's own module ns (its real registration),
+                        // its reduce marker (the R46 mint), the receiver the
+                        // caller's own array Value. This is the same call
+                        // CPython's array_prod ultimately performs; no value
+                        // is invented. Co-arm requirement: the ufunc
+                        // numpy.ufunc.reduce marker face needs
+                        // APX_CE_R120_UFUNCCALL armed and the kwargs crossing
+                        // needs APX_CE_R131_KWPASS (both proven faces). Miss
+                        // at ANY step declines (the caller keeps the exact
+                        // prior posture). mean is EXCLUDED (mean is
+                        // add.reduce/count — the delegation would answer the
+                        // wrong shape; mean keeps the method-row posture).
+                        {
+                            const REDUCE_FAMILY: [(&str, &str); 4] = [
+                                ("prod", "multiply"),
+                                ("sum", "add"),
+                                ("min", "minimum"),
+                                ("max", "maximum"),
+                            ];
+                            let deleg_hit = std::env::var_os("APX_CE_R135_INITDELEG").is_some()
+                                && kwargs.iter().any(|(k, _)| k == "initial");
+                            if deleg_hit {
+                                if let Some((_, spelling)) =
+                                    REDUCE_FAMILY.iter().find(|(n, _)| *n == mname)
+                                {
+                                    // The receiver: the marker's parked instance
+                                    // (slice_parts[1] — the same park the bridge
+                                    // self binding reads below). Read it HERE
+                                    // (this face sits before the (block, self_v)
+                                    // destructure).
+                                    let recv = {
+                                        let parts =
+                                            o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                                        parts.get(1).cloned()
+                                    };
+                                    let recv_ok = matches!(
+                                        &recv,
+                                        Some(Value::Obj(io))
+                                            if io.kind == ap_obj::ObjKind::UserInstance
+                                                && io.name == "numpy.ndarray"
+                                    );
+                                    if recv_ok {
+                                        let got = crate::importer::sys_modules_get("numpy")
+                                            .and_then(|nv| {
+                                                crate::interp::attr_get_public(
+                                                    interp, &nv, spelling,
+                                                )
+                                                .ok()
+                                                .flatten()
+                                            })
+                                            .and_then(|uv| {
+                                                crate::interp::attr_get_public(
+                                                    interp, &uv, "reduce",
+                                                )
+                                                .ok()
+                                                .flatten()
+                                            });
+                                        if let Some(red_marker) = got {
+                                            let recv = recv
+                                                .unwrap_or_else(|| unreachable!("recv_ok checked"));
+                                            if std::env::var_os("APX_CE_R135_TRACE").is_some() {
+                                                eprintln!(
+                                                    "[r135] INITDELEG mname={mname} ufunc={spelling} nargs={} n_kw={}",
+                                                    args.len(),
+                                                    kwargs.len()
+                                                );
+                                            }
+                                            return call_value(
+                                                interp,
+                                                caller,
+                                                &red_marker,
+                                                &[recv],
+                                                kwargs,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // gh #600 R134 — THE KEEP-DIM MARKER PRE-EMPT (gated
                         // APX_CE_R134_KEEPDIMS_REWRAP): the bound receiver IS
                         // the rewrapped (1,) instance (slice_parts[0] = the
@@ -11394,10 +11495,7 @@ fn call_value_inner_impl(
                         // _PyCFunctionFastWithKeywords contract already
                         // A/B-proven at the marker seam. The stale guard is
                         // unchanged (clear after the call below).
-                        if std::env::var_os("APX_CE_R134_METHODKW")
-                            .map(|v| v != "0")
-                            .unwrap_or(false)
-                            && !kwargs.is_empty()
+                        if std::env::var_os("APX_CE_R134_METHODKW").is_some() && !kwargs.is_empty()
                         {
                             crate::ce_bridge::stage_tpmethod_kwargs(kwargs);
                             // gh #600 R134 — the keepdims in-flight marker
