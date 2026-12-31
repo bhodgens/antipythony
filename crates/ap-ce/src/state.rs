@@ -10409,6 +10409,152 @@ pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
     Some(v)
 }
 
+// ---------------------------------------------------------------------------
+// gh #600 R127 - THE REDUCE SEED-WIRE (the float-band identity-seed fix).
+//
+// THE CENSUS (this round, all first-hand — .scratch/t5r127/):
+// mul.reduce([5.0]) -> 0.0 (bits 0x0); mul.reduce([-1.0]) -> -0.0 (bits
+// 0x8000000000000000); mul.reduce([-3,2] float) -> -0.0. IEEE: 0.0*neg =
+// -0.0 — THE SIGN TRACKS THE TRUE PRODUCT'S SIGN: numpy's own multiply
+// inner loop RUNS COMPLETELY on our image, with the accumulator seeded
+// 0.0. The seed scratch is ReduceWrapper's own PyMem_Calloc(1, elsize)
+// (disasm 1c6a0c, stock .so; the identity Pack / dt_slots[+0x48] walk that
+// should follow lands the identity for INT descs — mul.reduce([2,3]) ->
+// bits 0x6 exact, bitwise_and.reduce identity -1 -> bits 0x1 exact — but
+// NOT for the float descr, where the packed bytes never reach the scratch).
+// add (identity 0: calloc-zero IS correct) and min/max (compare-select,
+// seed-independent) are exact — the entire observed wall matrix is THIS
+// one seed.
+//
+// THE FACE (APX_CE_R127_SEEDWIRE, default-OFF; numpy's own values into
+// numpy's own buffer, probe-before-STORE — the exact store numpy's own
+// Pack performs at this point in its own control flow):
+//   1. r127_reduce_in_flight_begin(ufunc_block): called from interp.rs at
+//      the R120 ufunc-marker-call seam for mname=="reduce" BEFORE
+//      call_foreign_tpmethod; records the live PyUFuncObject address.
+//   2. r127_reduce_in_flight_end(): clears it after the C row returns.
+//   3. The PyMem_Calloc export (exports_method_mem.rs) consults
+//      r127_seedwire_fill(ptr, nelem, elsize): when in flight and the
+//      shape matches the ReduceWrapper seed alloc (nelem==1, elsize<=8),
+//      decode the in-flight ufunc's identity via the R126 face
+//      (r126_ufunc_identity_value — numpy's own identity_value field) and
+//      store its bits into the fresh zeroed scratch — the same store
+//      numpy's own Pack makes when the float walk works. int-band with
+//      identity 0 stores nothing (calloc-zero is the answer). Probe gates:
+//      the scratch is the fresh calloc result (never a live numpy buffer —
+//      the allocator returned it to THIS call), and every identity read is
+//      fault-free probed by the R126 face. Declines store nothing.
+// ---------------------------------------------------------------------------
+
+/// The in-flight reduce ufunc block address (0 = none).
+static R127_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The last seed-scratch candidate (ptr, elsize) this process seeded.
+static R127_LAST_SCRATCH: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+
+/// Post-call seed-scratch dump (the wrong-alloc vs zeroed-after question).
+pub fn r127_seedwire_postcall_dump(label: &str) {
+    if std::env::var_os("APX_CE_R127_TRACE").is_none() {
+        return;
+    }
+    if let Ok(slot) = R127_LAST_SCRATCH.lock() {
+        let (ptr, elsize) = *slot;
+        if ptr > 0x1000 {
+            let words = crate::exports_pyfunc::foreign_block_word_dump(ptr as CeHandle, 2);
+            eprintln!("[r127] SEEDWIRE-POST {label} ptr={ptr:#x} es={elsize} words={words:?}");
+        }
+    }
+}
+
+/// interp.rs marker-call seam: mark the reduce in flight (the ufunc block).
+pub fn r127_reduce_in_flight_begin(ufunc_block: usize) {
+    R127_IN_FLIGHT.store(ufunc_block, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// interp.rs marker-call seam: clear the in-flight marker.
+pub fn r127_reduce_in_flight_end() {
+    R127_IN_FLIGHT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The PyMem_Calloc hook (called from the export; gated APX_CE_R127_SEEDWIRE).
+/// When a reduce is in flight and this is the ReduceWrapper seed shape,
+/// wire numpy's own identity value into the fresh scratch.
+pub fn r127_seedwire_fill(ptr: usize, nelem: usize, elsize: usize) {
+    if std::env::var_os("APX_CE_R127_SEEDWIRE").is_none() {
+        return;
+    }
+    let ufunc = R127_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst);
+    if ufunc <= 0x1000 || ptr < 0x1000 || ptr & 0x7 != 0 {
+        return;
+    }
+    // The ReduceWrapper seed shape: PyMem_Calloc(1, descr-elsize), elsize
+    // 1..=8 (bool..int64/float64). Anything else is not the seed.
+    if nelem != 1 || elsize == 0 || elsize > 8 {
+        return;
+    }
+    let trace = std::env::var_os("APX_CE_R127_TRACE").is_some();
+    // R127d: full shape census of every calloc inside the reduce window.
+    if trace {
+        static CC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if CC.load(std::sync::atomic::Ordering::Relaxed) < 64 {
+            CC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[r127] CALLOC-IN-FLIGHT ptr={ptr:#x} nelem={nelem} es={elsize}");
+        }
+    }
+    // R127b: keep the LAST seeded scratch address so the return seam can
+    // dump its post-call bytes (the wrong-alloc vs zeroed-after question).
+    if let Ok(mut slot) = R127_LAST_SCRATCH.lock() {
+        *slot = (ptr, elsize);
+    }
+
+    // numpy's own identity for THIS ufunc (the R126 decode of the live
+    // PyUFuncObject: tag @+0x1c, identity_value @+0xd0; probe-before-deref
+    // inside the face). Declines (None) store nothing.
+    let ident = match r126_ufunc_identity_value(ufunc) {
+        Some(v) => v,
+        None => {
+            if trace {
+                eprintln!("[r127] SEEDWIRE decline ident-unknown ufunc={ufunc:#x} es={elsize}");
+            }
+            return;
+        }
+    };
+    let Some(iv) = ident_to_i64(&ident) else {
+        // None identity: the min/max family — their loops never multiply
+        // the seed; leave the calloc zero (numpy's own posture for them).
+        if trace {
+            eprintln!("[r127] SEEDWIRE ident-none ufunc={ufunc:#x} es={elsize} (leave zero)");
+        }
+        return;
+    };
+    if iv == 0 {
+        // calloc-zero IS the identity: nothing to wire.
+        return;
+    }
+    // SAFETY: ptr is the fresh calloc result handed to THIS call; elsize
+    // bytes are ours to initialize before numpy's first read.
+    unsafe {
+        match elsize {
+            1 => std::ptr::write_unaligned(ptr as *mut u8, iv as i8 as u8),
+            2 => std::ptr::write_unaligned(ptr as *mut u16, iv as i16 as u16),
+            4 => std::ptr::write_unaligned(ptr as *mut u32, iv as i32 as u32),
+            8 => std::ptr::write_unaligned(ptr as *mut u64, iv as i64 as u64),
+            _ => {}
+        }
+    }
+    if trace {
+        eprintln!("[r127] SEEDWIRE ptr={ptr:#x} es={elsize} iv={iv} ufunc={ufunc:#x} LANDED");
+    }
+}
+
+/// The identity Value -> i64 (the R126 decode arms produce Int/None only).
+fn ident_to_i64(v: &ap_obj::value::Value) -> Option<i64> {
+    match v {
+        ap_obj::value::Value::Int(i) => i.to_i64(),
+        _ => None,
+    }
+}
+
 /// gh #600 R111 - THE PACK-WALK CENSUS (gated APX_CE_R111_PACKCENSUS,
 /// read-only, fault-free): dump the two walks PyArray_Pack makes for a
 /// f64/f32 receiver (disasm ground truth, stock .so 700142ac):

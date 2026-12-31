@@ -11072,8 +11072,22 @@ fn call_value_inner_impl(
                                 }
                                 eprintln!("[r121b] ARGC={}", args.len());
                             }
+                            // gh #600 R127 — THE SEEDWIRE BRACKET OPEN: mark
+                            // the reduce in flight (the ufunc block) so the
+                            // PyMem_Calloc export can wire numpy's own
+                            // identity into ReduceWrapper's seed scratch.
+                            // Only "reduce" (the GenericReduction path);
+                            // accumulate/at have their own alloc shapes.
+                            if mname == "reduce" {
+                                ap_ce::state::r127_reduce_in_flight_begin(self_a);
+                            }
                             let ret =
                                 crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, args);
+                            // gh #600 R127 — clear the reduce in-flight
+                            // marker + the post-call scratch dump (the
+                            // wrong-alloc vs zeroed-after question).
+                            ap_ce::state::r127_seedwire_postcall_dump("after-reduce");
+                            ap_ce::state::r127_reduce_in_flight_end();
                             // NULL-return + recorded raise translation: the
                             // FASTCALL arm answers value_of_pub(NULL) = None
                             // WITHOUT surfacing numpy's own exception — the

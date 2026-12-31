@@ -722,7 +722,15 @@ pub unsafe extern "C" fn PyMem_Calloc(nelem: usize, elsize: usize) -> *mut c_voi
     // SAFETY: the libc allocator has no preconditions beyond a non-zero
     // size (the .max(1) guard pins that); the returned block is owned by the
     // ce payload registry and released only through the matching free seam.
-    unsafe { libc::calloc(nelem.max(1), elsize.max(1)) }
+    let p = unsafe { libc::calloc(nelem.max(1), elsize.max(1)) };
+    // gh #600 R127 - THE REDUCE SEED-WIRE (gated APX_CE_R127_SEEDWIRE,
+    // default-OFF): when a ufunc reduce is in flight (the interp.rs
+    // marker-call bracket) this may be ReduceWrapper's seed scratch —
+    // PyMem_Calloc(1, descr-elsize) at 1c6a0c. The face wires numpy's own
+    // identity value into the fresh zeroed buffer (the exact store numpy's
+    // own Pack makes when the float walk works). Every gate inside.
+    crate::state::r127_seedwire_fill(p as usize, nelem, elsize);
+    p
 }
 
 /// PyMem_Realloc — realloc(NULL) is malloc.
