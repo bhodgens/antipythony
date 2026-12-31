@@ -6096,7 +6096,7 @@ pub(crate) fn eval_expr(
                 if *attr_name != "__new__" {
                     if let Ok(recv) = eval_expr(interp, frame, obj_e, reg) {
                         if let Value::Obj(kdo) = &recv {
-                            if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                            if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
                                 && kdo.name == "numpy.ndarray"
                                 && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
                             {
@@ -6294,7 +6294,7 @@ pub(crate) fn eval_expr(
             // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance's
             // surface rides its own park — answer BEFORE the walk's miss.
             if let Value::Obj(kdo) = &o {
-                if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
                     && kdo.name == "numpy.ndarray"
                     && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
                 {
@@ -6310,7 +6310,7 @@ pub(crate) fn eval_expr(
             // above before the walk (the kd face); the raise closure below
             // never fires for the rewrapped instance.
             if let Value::Obj(kdo) = &o {
-                if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
                     && kdo.name == "numpy.ndarray"
                     && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
                 {
@@ -6408,7 +6408,7 @@ pub(crate) fn eval_expr(
             // its park; answered here so the Flow-only closure below
             // never fires for it).
             let kd_fv = if let Value::Obj(kdo) = &o {
-                if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
                     && kdo.name == "numpy.ndarray"
                     && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
                 {
@@ -11090,7 +11090,7 @@ fn call_value_inner_impl(
                     // economy). No synthesis: fn pointer + self block are
                     // numpy's own.
                     if let Some(mname) = o.name.strip_prefix("numpy.ufunc.") {
-                        if std::env::var_os("APX_CE_R120_UFUNCCALL").is_none() {
+                        if !ap_ce::chain_gates::r124_gate_on("APX_CE_R120_UFUNCCALL") {
                             // Un-gated posture: fall through to the standing
                             // arms (the NameError posture stays byte-identical).
                         } else {
@@ -11347,9 +11347,7 @@ fn call_value_inner_impl(
                             // (the explicit-initial drop: initial=3 answered
                             // 1*1*2 — the identity, not 6).
                             if mname == "reduce"
-                                && std::env::var_os("APX_CE_R131_KWPASS")
-                                    .map(|v| v != "0")
-                                    .unwrap_or(false)
+                                && ap_ce::chain_gates::r124_gate_on("APX_CE_R131_KWPASS")
                                 && !kwargs.is_empty()
                             {
                                 crate::ce_bridge::stage_tpmethod_kwargs(kwargs);
@@ -11464,8 +11462,9 @@ fn call_value_inner_impl(
                                 ("min", "minimum"),
                                 ("max", "maximum"),
                             ];
-                            let deleg_hit = std::env::var_os("APX_CE_R135_INITDELEG").is_some()
-                                && kwargs.iter().any(|(k, _)| k == "initial");
+                            let deleg_hit =
+                                ap_ce::chain_gates::r124_gate_on("APX_CE_R135_INITDELEG")
+                                    && kwargs.iter().any(|(k, _)| k == "initial");
                             if deleg_hit {
                                 if let Some((_, spelling)) =
                                     REDUCE_FAMILY.iter().find(|(n, _)| *n == mname)
@@ -11692,8 +11691,9 @@ fn call_value_inner_impl(
                                     match v {
                                         Value::Obj(kdo)
                                             if kdo.name == "numpy.ndarray"
-                                                && std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP")
-                                                    .is_some()
+                                                && ap_ce::chain_gates::r124_gate_on(
+                                                    "APX_CE_R134_KEEPDIMS_REWRAP",
+                                                )
                                                 && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo) =>
                                         {
                                             ap_ce::state::r134_kd_marker_answer(kdo, mname)
@@ -11815,7 +11815,8 @@ fn call_value_inner_impl(
                         // _PyCFunctionFastWithKeywords contract already
                         // A/B-proven at the marker seam. The stale guard is
                         // unchanged (clear after the call below).
-                        if std::env::var_os("APX_CE_R134_METHODKW").is_some() && !kwargs.is_empty()
+                        if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_METHODKW")
+                            && !kwargs.is_empty()
                         {
                             crate::ce_bridge::stage_tpmethod_kwargs(kwargs);
                             // gh #600 R134 — the keepdims in-flight marker
@@ -29721,7 +29722,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         // park — the image-row route would blr numpy's fn with a NULL self
         // block. The marker face declines for every other name.
         if let Value::Obj(kdo) = obj {
-            if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+            if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
                 && kdo.name == "numpy.ndarray"
                 && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
             {
@@ -32632,7 +32633,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // image's walked table, never synthesized). Without
                         // the park the marker is identity-less and the call
                         // face cannot pick the ufunc (NameError posture).
-                        if std::env::var_os("APX_CE_R120_UFUNCCALL").is_some() {
+                        if ap_ce::chain_gates::r124_gate_on("APX_CE_R120_UFUNCCALL") {
                             m.slice_parts
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
