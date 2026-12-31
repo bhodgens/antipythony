@@ -10602,6 +10602,48 @@ pub fn r134_tiny_plaus_decode(addr: usize) -> Option<ap_obj::value::Value> {
         if !tiny_signature {
             return None;
         }
+        // gh #600 R137 — THE STALE-FINITE SHADOW CENSUS (census-only,
+        // default-OFF APX_CE_R137_SHADOCEN; answers are UNCHANGED — the arm
+        // observes, never decides). THE RESIDUAL UNDER TEST (the R136 entry):
+        // V2 answers the +0x10 word whenever it decodes FINITE; a recycled
+        // PyArray_Scalar-shaped 32B block whose PREVIOUS occupant left a
+        // plausible FINITE f64 at +0x10 while numpy copied THIS answer's
+        // payload elsewhere would answer garbage with the current
+        // posture. SHADOW-CHECK: probe the neighbor words (+0x18/+0x20 —
+        // the legacy sig positions) for a COMPETING finite-f64 pattern
+        // (a neighbor word finite AND != the answered f64 while +0x10 is
+        // finite): that is exactly the case the legacy sigs would have
+        // answered DIFFERENTLY, i.e. a disagreement sample. Count only;
+        // zero disagreements across the census = the residual is
+        // theoretical-only at current arena behavior. Every probe is the
+        // standing fault-free rdw (a false probe skips the word).
+        if std::env::var_os("APX_CE_R137_SHADOCEN").is_some() {
+            static SHC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if SHC.load(std::sync::atomic::Ordering::Relaxed) < 4096 {
+                SHC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let f18n = f64::from_bits(w18);
+                let f20n = f64::from_bits(w20);
+                let compete18 = f18n.is_finite() && w18 != 0 && f18n != f;
+                let compete20 = f20n.is_finite() && w20 != 0 && f20n != f;
+                if compete18 || compete20 {
+                    static SHDIS: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let d = SHDIS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!(
+                        "[r137] SHADOW-DISAGREE #{d} block={addr:#x} ans={f} w18={w18:#x} f18={f18n} w20={w20:#x} f20={f20n} c18={compete18} c20={compete20}"
+                    );
+                } else {
+                    static SHCLEAN: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let c = SHCLEAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if c < 8 {
+                        eprintln!(
+                            "[r137] SHADOW-clean #{c} block={addr:#x} ans={f} w18={w18:#x} w20={w20:#x}"
+                        );
+                    }
+                }
+            }
+        }
         return Some(ap_obj::value::Value::Float(f));
     }
     // gh #600 R136 — THE ALWAYS-ON STOCK-BAND CENSUS (capped 24; fires

@@ -11274,6 +11274,71 @@ fn call_value_inner_impl(
                                 }
                                 ap_ce::state::r127_reduce_in_flight_begin(self_a);
                             }
+                            // gh #600 R137 — THE NO-INITIAL UFUNC-SEED ARM (the
+                            // MULREDUCE wall; gated APX_CE_R137_MULDELEG,
+                            // default-OFF; DNR-21: no synthesis). THE CENSUS
+                            // (R137, first-hand): a bare np.multiply.reduce(x)
+                            // (no initial) answers 0.0 vs oracle 24.0 — the
+                            // seed path is numpy's get_reduction_initial
+                            // (dt_slots +0x48 blr @1c6a50), DEAD on this image
+                            // (the R130 census: getinit+48=0x0), so the
+                            // accumulator starts at allocator-zero and the
+                            // multiply loop runs onto 0 (the R127 sign matrix).
+                            // The explicit-initial kwarg is A/B-proven
+                            // oracle-exact through this SAME seam (KWPASS +
+                            // PyArray_Pack @1c6a28 — a REAL numpy seed path).
+                            // THE FACE: when a reduce call carries NO initial
+                            // kwarg and the ufunc's own identity decodes to a
+                            // REAL registered value (the R126 decode of THIS
+                            // PyUFuncObject's identity tag/field — probe-
+                            // before-deref inside), STAGE initial=<that value>
+                            // through the proven R131 KWPASS bridge — the exact
+                            // kwarg numpy's own ndarray.prod/reduce Python
+                            // wrappers pass when initial is not None. The value
+                            // IS numpy's own registration (tag decode); no
+                            // value is invented. A None-identity ufunc (min/
+                            // max — seed-independent) or a decode decline
+                            // stages NOTHING (byte-identical prior posture).
+                            // ANY kwarg present (keepdims/dtype/out/where or
+                            // an explicit initial=) keeps the proven
+                            // kwarg-carrying faces untouched: this arm fires
+                            // ONLY for the bare no-kwarg reduce call.
+                            // ALSO ONLY for the exact BARE SHAPE: the inner
+                            // umr_* calls cross reduce with 7 POSITIONAL
+                            // args (array, axis, dtype, out, passbits,
+                            // keepdims, where) — staging initial there
+                            // collides with a positional (numpy: "argument
+                            // given by name and position"). The identity-
+                            // seed stage fires ONLY for the 1-arg bare call
+                            // (the np.<ufunc>.reduce(x) shape).
+                            if mname == "reduce"
+                                && ap_ce::chain_gates::r124_gate_on("APX_CE_R137_MULDELEG")
+                                && kwargs.is_empty()
+                                && args.len() == 1
+                            {
+                                let ident = ap_ce::state::r126_ufunc_identity_value(self_a);
+                                let init_v = match ident {
+                                    Some(ap_obj::value::Value::Int(ref i)) => {
+                                        Some(Value::Float(i.to_i64().unwrap_or(0) as f64))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(init) = init_v {
+                                    if std::env::var_os("APX_CE_R137_TRACE").is_some() {
+                                        eprintln!(
+                                            "[r137] MULDELEG-UFUNC mname={mname} ufunc={self_a:#x} init={init:?}"
+                                        );
+                                    }
+                                    crate::ce_bridge::stage_tpmethod_kwargs(&[(
+                                        String::from("initial"),
+                                        init,
+                                    )]);
+                                } else if std::env::var_os("APX_CE_R137_TRACE").is_some() {
+                                    eprintln!(
+                                        "[r137] MULDELEG-UFUNC decline mname={mname} ufunc={self_a:#x} ident={ident:?}"
+                                    );
+                                }
+                            }
                             // gh #600 R131 — THE KWARGS STAGE (gated
                             // APX_CE_R131_KWPASS, default-OFF; consumed by
                             // the bridge's FASTCALL|KEYWORDS arm). Without
@@ -11454,6 +11519,161 @@ fn call_value_inner_impl(
                                                 &[recv],
                                                 kwargs,
                                             );
+                                        }
+                                    }
+                                }
+                            }
+                            // gh #600 R137 — THE NO-INITIAL REDUCE DELEGATION
+                            // (gated APX_CE_R137_MULDELEG, default-OFF; DNR-21:
+                            // no synthesis). THE CENSUS (R137, first-hand): the
+                            // explicit-initial path is oracle-exact (INITDELEG,
+                            // above), but the NO-INITIAL band stays 0.0
+                            // (np.multiply.reduce(x) AND x.prod() answer 0.0 vs
+                            // oracle 24.0 for [1,2,3,4]): numpy's seed is the
+                            // identity 1.0, but the seed path — get_reduction_
+                            // initial via the dt_slots +0x48 blr — dead-ptrs on
+                            // this image, and the R126 inert-store declines the
+                            // seed->result assign on the identity path (the
+                            // R127 SEEDWIRE store LANDED and the answer stayed
+                            // 0.0 — the R130/R132 verdict). VERIFY-FIRST
+                            // (R137, first-hand): numpy's OWN no-initial
+                            // mul.reduce through the UFUNCCALL seam answers 0.0
+                            // too — the delegation MUST carry the identity.
+                            // THE FACE (the INITDELEG shape): for a reduce-
+                            // family METHOD call with NO positional args and NO
+                            // kwargs (the pure no-initial band), delegate to
+                            // numpy's OWN ufunc reduce with initial=<identity>
+                            // — the identity decoded from the UFUNC's OWN
+                            // R126 face is not available here (the METHOD row
+                            // carries the ARRAY, not the ufunc), so the
+                            // identity comes from numpy's own registration
+                            // THROUGH the mapped ufunc singleton: resolve
+                            // numpy.<spelling>'s R46 ufunc token, decode its
+                            // PyUFuncObject identity (r126_ufunc_identity_
+                            // value — the R126 decode of numpy's own field),
+                            // and pass initial=<that value>. For
+                            // multiply/sum the tags are One/Zero (1/0); for
+                            // minimum/maximum the identity is None — DECLINE
+                            // (min/max are seed-independent and already
+                            // oracle-exact; keep the prior posture). The value
+                            // passed IS numpy's own registration byte-for-byte
+                            // (tag decode); no value is invented. Miss at ANY
+                            // step declines (byte-identical prior posture).
+                            // keepdims/other kwargs: excluded (kwargs band
+                            // keeps its own proven faces).
+                            {
+                                let noinit_hit =
+                                    ap_ce::chain_gates::r124_gate_on("APX_CE_R137_MULDELEG")
+                                        && args.is_empty()
+                                        && kwargs.is_empty();
+                                if noinit_hit {
+                                    if let Some((_, spelling)) =
+                                        REDUCE_FAMILY.iter().find(|(n, _)| *n == mname)
+                                    {
+                                        let recv = {
+                                            let parts = o
+                                                .slice_parts
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            parts.get(1).cloned()
+                                        };
+                                        let recv_ok = matches!(
+                                            &recv,
+                                            Some(Value::Obj(io))
+                                                if io.kind == ap_obj::ObjKind::UserInstance
+                                                    && io.name == "numpy.ndarray"
+                                        );
+                                        if recv_ok {
+                                            // The ufunc singleton token from
+                                            // numpy's own module ns, then its
+                                            // REAL PyUFuncObject block (the R120
+                                            // identity source: the token name
+                                            // carries the address).
+                                            let ufunc_block =
+                                                crate::importer::sys_modules_get("numpy")
+                                                    .and_then(|nv| {
+                                                        crate::interp::attr_get_public(
+                                                            interp, &nv, spelling,
+                                                        )
+                                                        .ok()
+                                                        .flatten()
+                                                    })
+                                                    .and_then(|uv| match &uv {
+                                                        Value::Obj(tok) => tok
+                                                            .name
+                                                            .rsplit_once(" at 0x")
+                                                            .and_then(|(_, hex)| {
+                                                                let clean =
+                                                                    hex.trim_end_matches('>');
+                                                                usize::from_str_radix(clean, 16)
+                                                                    .ok()
+                                                            }),
+                                                        _ => None,
+                                                    })
+                                                    .unwrap_or(0);
+                                            // numpy's own identity (the R126
+                                            // decode; probe-before-deref inside).
+                                            let ident = if ufunc_block > 0x1000
+                                                && ufunc_block & 0x7 == 0
+                                            {
+                                                ap_ce::state::r126_ufunc_identity_value(ufunc_block)
+                                            } else {
+                                                None
+                                            };
+                                            // The identity as the initial kwarg
+                                            // Value: Int for the tag band
+                                            // (Zero=0/One=1 — sum/prod), None
+                                            // identity DECLINES (min/max keep
+                                            // their posture; a None initial
+                                            // means numpy's broken getinit
+                                            // path — the wall this face
+                                            // exists to avoid).
+                                            let init_v = match ident {
+                                                Some(ap_obj::value::Value::Int(ref i)) => Some(
+                                                    Value::Float(i.to_i64().unwrap_or(0) as f64),
+                                                ),
+                                                _ => None,
+                                            };
+                                            if let Some(init) = init_v {
+                                                let got = crate::importer::sys_modules_get("numpy")
+                                                    .and_then(|nv| {
+                                                        crate::interp::attr_get_public(
+                                                            interp, &nv, spelling,
+                                                        )
+                                                        .ok()
+                                                        .flatten()
+                                                    })
+                                                    .and_then(|uv| {
+                                                        crate::interp::attr_get_public(
+                                                            interp, &uv, "reduce",
+                                                        )
+                                                        .ok()
+                                                        .flatten()
+                                                    });
+                                                if let (Some(red_marker), Some(recv)) = (got, recv)
+                                                {
+                                                    if std::env::var_os("APX_CE_R137_TRACE")
+                                                        .is_some()
+                                                    {
+                                                        eprintln!(
+                                                            "[r137] MULDELEG mname={mname} ufunc={spelling} block={ufunc_block:#x}"
+                                                        );
+                                                    }
+                                                    return call_value(
+                                                        interp,
+                                                        caller,
+                                                        &red_marker,
+                                                        &[recv],
+                                                        &[(String::from("initial"), init)],
+                                                    );
+                                                }
+                                            } else if std::env::var_os("APX_CE_R137_TRACE")
+                                                .is_some()
+                                            {
+                                                eprintln!(
+                                                    "[r137] MULDELEG decline mname={mname} ufunc={spelling} block={ufunc_block:#x} ident={ident:?}"
+                                                );
+                                            }
                                         }
                                     }
                                 }
