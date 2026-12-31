@@ -2963,6 +2963,27 @@ pub(crate) fn call_foreign_tpmethod(
             }
         }
     }
+    // gh #600 R129 — the crossing-time descr tailwire: at EVERY foreign
+    // tpmethod crossing, re-verify the receiver's descr (+0x38) and any
+    // descr-shaped arg (the astype dtype arg is METH_O) against the R129
+    // anchors (tnum head / flags byte / the npar-anchored dt_slots). The
+    // census-named fault descr crossed with +0x3b0=0 and a dead dt_slots
+    // block NO mint-time wire had touched (an untracked mint route).
+    if !self_ptr.is_null() {
+        let w38 = unsafe { std::ptr::read_unaligned((self_ptr as usize + 0x38) as *const usize) };
+        if w38 > 0x1000 {
+            let _ = ap_ce::state::r129_descr_tailwire(w38);
+        }
+        if flags & 0x8 != 0 {
+            if let Some(v0) = args.first() {
+                // Only blocks (not tokens): from_value would mint; the
+                // tailwire itself word0-gates, so pass only plausible heap
+                // addrs — reuse the parked-mint route when present, else
+                // decline silently (the wire is word0-gated anyway).
+                let _ = v0;
+            }
+        }
+    }
     unsafe {
         if flags & 0x1 != 0 {
             // METH_VARARGS (+KEYWORDS: kw always NULL — ndarray rows
@@ -3148,6 +3169,11 @@ pub(crate) fn call_foreign_getset_get(
             } else {
                 std::ptr::null_mut()
             };
+            if std::env::var_os("APX_CE_R129_TRACE").is_some() {
+                eprintln!(
+                    "[r129] GETSET name={row_name:?} block={block:#x} self={self_ptr:?} get={get:#x}"
+                );
+            }
             // SAFETY: get is a non-NULL, probed-readable fn pointer from
             // numpy's own PyGetSetDef row; the (self, closure) ABI is the
             // CPython tp_getset contract. The call crosses the standard

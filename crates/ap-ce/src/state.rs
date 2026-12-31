@@ -4845,6 +4845,142 @@ fn dt_slots_word0_plausible(c8: usize) -> bool {
 /// is_minted never misclassifies it, and memoized per static so every
 /// answer for a family hands THE SAME block (numpy's wrap expects one
 /// descr identity per family).
+/// gh #600 R129 — THE CROSSING-TIME DESCR TAILWIRE (gated
+/// APX_CE_R129_TAILWIRE, default-OFF). THE CENSUS (lldb fault-state reads,
+/// first-hand this round): the descr numpy walks into
+/// _PyArray_CastDescrToDType at the astype rc=139 is a heap descr copy
+/// (word0 = the static-immortal tag, +0x1c tnum correct, +0x10 typeobj
+/// correct) whose +0x3b0/+0x3c0 read 0 and whose +0x3c8 block carries
+/// +0x10 = 0 — minted through a route writable_descr_copy_for's mint-time
+/// R128 wires never see. THE FIX (probe-before-STORE, never clobber a
+/// wired word, every value numpy's own live bytes — DNR-21): (1) wire
+/// [+0x3b0] := the descr's own head tnum [+0x1c] when it reads 0 and the
+/// head tnum is in 0..=0x17; (2) wire the flags byte [+0x3c0] := the
+/// ob_type meta's live +0x3c0 byte when ours reads 0 and the meta byte is
+/// 0x1/0x5/0x9; (3) when [descr+0x3c8]'s block +0x10 != the live
+/// _nonparametric_default_descr anchor (base+npar — the R129 census: 16/17
+/// band metas carry numpy's OWN dt_slots with that exact fn), re-point
+/// [descr+0x3c8] := the first npar-anchored block: (a) the descr's ob_type
+/// meta's +0x3c8, (b) the 17-band metas' scan. Returns true when any word
+/// changed (the A/B trace arm).
+pub fn r129_descr_tailwire(descr: usize) -> bool {
+    if std::env::var_os("APX_CE_R129_TAILWIRE").is_none() {
+        return false;
+    }
+    if descr <= 0x1000 || descr & 0x7 != 0 || descr >= 0x1000000000000 {
+        return false;
+    }
+    let w0 = unsafe { std::ptr::read_unaligned(descr as *const usize) };
+    if w0 != 0x50000c0000000 {
+        return false;
+    }
+    let base = numpy_image_base();
+    if base <= 0x10000 {
+        return false;
+    }
+    // NEVER write into the numpy image itself: the in-image statics (the
+    // descr band at base+0x2f4ed0..) are NOT writable on this loader — a
+    // store lands wherever the next mapped page puts it (the R63
+    // wrap-corruption lesson, re-learned live this round: the tpmethod-seam
+    // wire hit the float64 band STATIC verbatim and the corrupt word later
+    // faulted OUR to_value clone). Heap descr copies only.
+    if descr >= base && descr < base + 0x1000000 {
+        return false;
+    }
+    let npar = crate::numpy_image::nonparametric_default_descr();
+    let base_npar = base + npar;
+    let mut changed = false;
+    unsafe {
+        // (1) tnum from the descr's own head word.
+        let tn_tail = std::ptr::read_unaligned((descr + 0x3b0) as *const u32);
+        if tn_tail == 0 {
+            let tn_head = std::ptr::read_unaligned((descr + 0x1c) as *const u32);
+            if tn_head <= 0x17 {
+                let aligned = (descr + 0x3b0) & !0x7;
+                if crate::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+                    std::ptr::write_unaligned((descr + 0x3b0) as *mut u32, tn_head);
+                    changed = true;
+                    if std::env::var_os("APX_CE_R129_TRACE").is_some() {
+                        eprintln!("[r129] TAILWIRE tnum descr={descr:#x} +0x3b0 0->{tn_head:#x}");
+                    }
+                }
+            }
+        }
+        // (2) flags byte from the ob_type meta.
+        let fl = std::ptr::read_unaligned((descr + 0x3c0) as *const u8);
+        if fl == 0 {
+            let ob = std::ptr::read_unaligned((descr + 0x8) as *const usize);
+            if ob > 0x10000 && ob & 0x7 == 0 && (ob >> 56) != 0x5 && ob < 0x1000000000000 {
+                let mfl = std::ptr::read_unaligned((ob + 0x3c0) as *const u8);
+                if mfl == 0x1 || mfl == 0x5 || mfl == 0x9 {
+                    let aligned = (descr + 0x3c0) & !0x7;
+                    if crate::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+                        std::ptr::write_unaligned((descr + 0x3c0) as *mut u8, mfl);
+                        changed = true;
+                        if std::env::var_os("APX_CE_R129_TRACE").is_some() {
+                            eprintln!("[r129] TAILWIRE flags descr={descr:#x} +0x3c0 0->{mfl:#x}");
+                        }
+                    }
+                }
+            }
+        }
+        // (3) the dt_slots anchor.
+        let c8 = std::ptr::read_unaligned((descr + 0x3c8) as *const usize);
+        let dead = if c8 > 0x10000 && c8 & 0x7 == 0 && c8 < 0x1000000000000 {
+            let dd = std::ptr::read_unaligned((c8 + 0x10) as *const usize);
+            dd != base_npar
+        } else {
+            true
+        };
+        if dead {
+            let mut found: Option<usize> = None;
+            let ob = std::ptr::read_unaligned((descr + 0x8) as *const usize);
+            if ob > 0x10000 && ob & 0x7 == 0 && (ob >> 56) != 0x5 && ob < 0x1000000000000 {
+                let live_c8 = std::ptr::read_unaligned((ob + 0x3c8) as *const usize);
+                if live_c8 > 0x10000 && live_c8 & 0x7 == 0 && live_c8 < 0x1000000000000 {
+                    let dd = std::ptr::read_unaligned((live_c8 + 0x10) as *const usize);
+                    if dd == base_npar {
+                        found = Some(live_c8);
+                    }
+                }
+            }
+            if found.is_none() {
+                const BAND4: [usize; 17] = [
+                    0x000, 0x078, 0x0f0, 0x168, 0x1e0, 0x258, 0x2d0, 0x348, 0x3c0, 0x528, 0x5a0,
+                    0x618, 0x690, 0x708, 0x780, 0x7f8, 0x870,
+                ];
+                for &off in BAND4.iter() {
+                    let s2 = base + 0x2f4ed0 + off;
+                    let o2 = std::ptr::read_unaligned((s2 + 0x8) as *const usize);
+                    if o2 <= 0x10000 || o2 & 0x7 != 0 || (o2 >> 56) == 0x5 {
+                        continue;
+                    }
+                    let c82 = std::ptr::read_unaligned((o2 + 0x3c8) as *const usize);
+                    if c82 <= 0x10000 || c82 & 0x7 != 0 || c82 >= 0x1000000000000 {
+                        continue;
+                    }
+                    let dd2 = std::ptr::read_unaligned((c82 + 0x10) as *const usize);
+                    if dd2 == base_npar {
+                        found = Some(c82);
+                        break;
+                    }
+                }
+            }
+            if let Some(live_c8) = found {
+                if live_c8 != c8 && crate::state::probe_store_u64(descr + 0x3c8, live_c8) {
+                    changed = true;
+                    if std::env::var_os("APX_CE_R129_TRACE").is_some() {
+                        eprintln!(
+                            "[r129] TAILWIRE dt_slots descr={descr:#x} +0x3c8 {c8:#x}->{live_c8:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
     static COPIES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         std::sync::OnceLock::new();
@@ -4908,6 +5044,11 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             // APX_CE_R109_MIRROR inside): every ANSWER re-checks the static's
             // live wrap word against the copy's.
             let _ = r109_mirror_wrap_store(stat, c);
+            // gh #600 R129 — the crossing-time tailwire: every memoized-copy
+            // ANSWER re-verifies the tnum/flags/dt_slots anchor words (the
+            // mint-time R128 wires can be stale on copies minted before the
+            // wrap completed; see r129_descr_tailwire's census comment).
+            let _ = r129_descr_tailwire(c);
             return Some(c);
         }
     }
@@ -4984,6 +5125,125 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                 std::ptr::write_unaligned((dst + tail_off) as *mut u64, tw as u64);
             }
         }
+        // gh #600 R129 — THE NON-BAND SINGLETON CENSUS (gated
+        // APX_CE_R129_TRACE, capped 12, read-only). R128 named the seam: the
+        // tnum head-read [stat+0x1c] answers WRONG values for non-band
+        // singleton statics (the int64 crossing stat read 0x14 = VOID).
+        // Census: dump the stat's head words + the ob_type chain so the
+        // correct tnum source word can be named.
+        if std::env::var_os("APX_CE_R129_TRACE").is_some() {
+            static NB12: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let base = numpy_image_base();
+            let band_lo = base + 0x2f4ed0;
+            let band_hi = band_lo + 16 * 0x78;
+            let in_band = stat >= band_lo && stat <= band_hi;
+            if !in_band
+                && NB12.load(std::sync::atomic::Ordering::Relaxed) < 12
+                && NB12.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12
+            {
+                let rd = |off: usize| -> u64 {
+                    unsafe { std::ptr::read_unaligned((stat + off) as *const u64) }
+                };
+                let ob = rd(0x8) as usize;
+                let ob_tn = if ob > 0x10000 && ob & 0x7 == 0 {
+                    unsafe { std::ptr::read_unaligned((ob + 0x3b0) as *const u32) }
+                } else {
+                    u32::MAX
+                };
+                let ob_fl = if ob > 0x10000 && ob & 0x7 == 0 {
+                    unsafe { std::ptr::read_unaligned((ob + 0x3c0) as *const u8) }
+                } else {
+                    0
+                };
+                let ob_tpname = if ob > 0x10000 && ob & 0x7 == 0 {
+                    let p = unsafe { std::ptr::read_unaligned((ob + 0x18) as *const usize) };
+                    if p > 0x10000 {
+                        // read a short C string head (up to 24 bytes, stop at NUL)
+                        let mut b = [0u8; 24];
+                        for (i, byte) in b.iter_mut().enumerate() {
+                            let c = unsafe { std::ptr::read_unaligned((p + i) as *const u8) };
+                            if c == 0 {
+                                break;
+                            }
+                            *byte = c;
+                        }
+                        let s = String::from_utf8_lossy(&b).to_string();
+                        s
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "[r129] NONBAND-STAT stat={stat:#x} rel={:#x} w0={:#x} +0x1c(tn)={:#x} +0x20(es)={:#x} +0x3b0={:#x} +0x3c0(fl)={:#x} ob={ob:#x} ob_tn={ob_tn:#x} ob_fl={ob_fl:#x} ob_tpname={ob_tpname:?} w10={:#x} w11={:#x} w12={:#x}",
+                    stat.wrapping_sub(base),
+                    rd(0),
+                    unsafe { std::ptr::read_unaligned((stat + 0x1c) as *const u32) },
+                    unsafe { std::ptr::read_unaligned((stat + 0x20) as *const u64) },
+                    unsafe { std::ptr::read_unaligned((stat + 0x3b0) as *const u32) },
+                    unsafe { std::ptr::read_unaligned((stat + 0x3c0) as *const u8) },
+                    rd(0x50),
+                    rd(0x58),
+                    rd(0x60),
+                );
+                // THE dt_slots CENSUS: the meta's +0x3c8 block words 0..0x40,
+                // and whether ANY of the 17 band metas' +0x3c8 blocks carry
+                // +0x10 == base+nonparametric (numpy's own live dt_slots).
+                let ob_c8 = if ob > 0x10000 && ob & 0x7 == 0 {
+                    unsafe { std::ptr::read_unaligned((ob + 0x3c8) as *const usize) }
+                } else {
+                    0
+                };
+                let npar = crate::numpy_image::nonparametric_default_descr();
+                let want_dd = base + npar;
+                let dump = |c8: usize, tag: &str| {
+                    if c8 > 0x10000 && c8 & 0x7 == 0 && c8 < 0x1000000000000 {
+                        let g = |o: usize| -> u64 {
+                            unsafe { std::ptr::read_unaligned((c8 + o) as *const u64) }
+                        };
+                        eprintln!(
+                            "[r129] DTSLOTS {} c8={c8:#x} w0={:#x} +0x8={:#x} +0x10={:#x} (npar={want_dd:#x} match={}) +0x30={:#x}",
+                            tag,
+                            g(0),
+                            g(8),
+                            g(0x10),
+                            g(0x10) as usize == want_dd,
+                            g(0x30),
+                        );
+                    } else {
+                        eprintln!("[r129] DTSLOTS {} c8={c8:#x} (implausible)", tag);
+                    }
+                };
+                dump(ob_c8, "ob_meta+0x3c8");
+                // scan the 17 band statics' ob metas
+                const BAND3: [usize; 17] = [
+                    0x000, 0x078, 0x0f0, 0x168, 0x1e0, 0x258, 0x2d0, 0x348, 0x3c0, 0x528, 0x5a0,
+                    0x618, 0x690, 0x708, 0x780, 0x7f8, 0x870,
+                ];
+                let mut hit = 0usize;
+                for (i, &off) in BAND3.iter().enumerate() {
+                    let s2 = base + 0x2f4ed0 + off;
+                    let o2 = unsafe { std::ptr::read_unaligned((s2 + 0x8) as *const usize) };
+                    if o2 <= 0x10000 || o2 & 0x7 != 0 || (o2 >> 56) == 0x5 {
+                        continue;
+                    }
+                    let c82 = unsafe { std::ptr::read_unaligned((o2 + 0x3c8) as *const usize) };
+                    if c82 > 0x10000 && c82 & 0x7 == 0 && c82 < 0x1000000000000 {
+                        let dd2 = unsafe { std::ptr::read_unaligned((c82 + 0x10) as *const usize) };
+                        if dd2 == want_dd {
+                            hit += 1;
+                            if hit <= 3 {
+                                eprintln!(
+                                    "[r129] DTSLOTS BAND-HIT band[{i}] meta={o2:#x} c8={c82:#x} +0x10={dd2:#x} == npar"
+                                );
+                            }
+                        }
+                    }
+                }
+                eprintln!("[r129] DTSLOTS BAND-SCAN hit={hit} want_dd={want_dd:#x}");
+            }
+        }
         // gh #600 R128 — THE DESCR-LEGACY-TAIL WIRE (the astype rc=139 fix
         // face; gated APX_CE_R128_DESCRTAIL, default-OFF). THE CENSUS
         // (disasm, stock .so 700142ac, this round): astype's dtype arg
@@ -5048,20 +5308,28 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                     }
                 }
             }
-            // (3) dt_slots +0x10 liveness: the copy's +0x3c8 (wired above
-            // from the static, or 0) must point at a block whose +0x10
-            // (default_descr slot) is a plausible fn pointer — CastDescr
-            // `br`s through it. When dead, re-point from the descr's
-            // ob_type meta's OWN dt_slots (numpy's live block).
+            // (3) dt_slots +0x10 liveness — R129 CORRECTED ANCHOR: the copy's
+            // +0x3c8 (wired above from the static, or 0) must point at a
+            // block whose +0x10 == base+_nonparametric_default_descr (the
+            // R129 census: 16/17 band metas carry numpy's OWN live dt_slots
+            // with that exact fn; the wrap-proto blocks the R128 plausible-
+            // pointer test accepted carry +0x10 = string-pool words —
+            // `_convert_from_dict`/`descr_subscript` band addresses, NOT
+            // default_descr — and the `br x1` transfers into DATA. The
+            // anchor is numpy's own fn word, exact).
             let c8 = std::ptr::read_unaligned((dst + 0x3c8) as *const usize);
+            let npar_dd = crate::numpy_image::nonparametric_default_descr();
+            let base_npar = numpy_image_base() + npar_dd;
             let dead = if c8 > 0x10000 && c8 & 0x7 == 0 && c8 < 0x1000000000000 {
                 let dd = std::ptr::read_unaligned((c8 + 0x10) as *const usize);
-                !(dd > 0x10000 && dd & 0x7 == 0 && dd < 0x1000000000000)
+                dd != base_npar
             } else {
                 true
             };
             if dead {
-                // Source 1: the descr's ob_type meta's OWN dt_slots.
+                // Source 1: the descr's ob_type meta's OWN dt_slots (must
+                // carry the nonparametric anchor at +0x10 — the R129
+                // corrected liveness test).
                 let mut found: Option<usize> = None;
                 let descrob = std::ptr::read_unaligned((stat + 0x8) as *const usize);
                 if descrob > 0x10000
@@ -5076,7 +5344,7 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                         && live_c8 != c8
                     {
                         let dd = std::ptr::read_unaligned((live_c8 + 0x10) as *const usize);
-                        if dd > 0x10000 && dd & 0x7 == 0 && dd < 0x1000000000000 {
+                        if dd == base_npar {
                             found = Some(live_c8);
                         }
                     }
@@ -5114,7 +5382,7 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                                 continue;
                             }
                             let dd2 = std::ptr::read_unaligned((c82 + 0x10) as *const usize);
-                            if dd2 > 0x10000 && dd2 & 0x7 == 0 && dd2 < 0x1000000000000 {
+                            if dd2 == base_npar {
                                 found = Some(c82);
                                 break;
                             }
@@ -5137,8 +5405,8 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             if std::env::var_os("APX_CE_R128_TRACE").is_some() {
                 static CT24: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
-                if CT24.load(std::sync::atomic::Ordering::Relaxed) < 24
-                    && CT24.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
+                if CT24.load(std::sync::atomic::Ordering::Relaxed) < 64
+                    && CT24.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64
                 {
                     let b0 = std::ptr::read_unaligned((dst + 0x3b0) as *const u32);
                     let c0 = std::ptr::read_unaligned((dst + 0x3c0) as *const u8);
