@@ -6784,19 +6784,45 @@ pub fn r106_scalar_result_register(self_ptr: usize, ret: usize, type_num_hint: u
     if !crate::chain_gates::r124_gate_on("APX_CE_R106_SCALARRESULT") {
         return;
     }
-    if ret < 0x1000 || ret & 0x7 != 0 || is_minted(ret as CeHandle) {
-        return;
+    // gh #600 R136 — the register-seam census (capped 40, always-on): the
+    // stock tiny band's op answers DO cross this seam, but the census shows
+    // only 2 REGISTER lines per probe run (the dot f32 + one deleg f64) —
+    // name WHICH decline rejects the sum/min/max population.
+    macro_rules! r136_decline {
+        ($why:expr) => {{
+            static DC40: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if DC40.load(std::sync::atomic::Ordering::Relaxed) < 40
+                && DC40.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40
+            {
+                eprintln!("[r136] R106-DECLINE ret={ret:#x} why={}", $why);
+            }
+            return;
+        }};
+    }
+    if ret < 0x1000 || ret & 0x7 != 0 {
+        r136_decline!("addr");
+    }
+    if is_minted(ret as CeHandle) {
+        let org: &str = mint_origin_of(ret).unwrap_or("?");
+        static MC40: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if MC40.load(std::sync::atomic::Ordering::Relaxed) < 40
+            && MC40.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40
+        {
+            let pw = unsafe { std::ptr::read_unaligned((ret + 0x10) as *const usize) };
+            eprintln!("[r136] R106-MINTED ret={ret:#x} origin={org:?} w2={pw:#x}");
+        }
+        r136_decline!("minted");
     }
     // Fault-free readability probe: the vm_read-backed word dump face
     // (foreign_block_word_dump — a null resolution or an ok!=1 window
     // answers the empty vec). One 2-word read covers the head.
     if crate::exports_pyfunc::foreign_block_word_dump(ret as CeHandle, 2).len() < 2 {
-        return;
+        r136_decline!("probe");
     }
     let w0 = unsafe { std::ptr::read_unaligned(ret as *const usize) };
     let w8 = unsafe { std::ptr::read_unaligned((ret + 0x8) as *const usize) };
     if w0 != 0 || w8 != 0 {
-        return;
+        r136_decline!("head-nonzero");
     }
     // The receiver descr (numpy's own PyArray_DESCR word). Mapped-ness of
     // the self block: the vm_read-backed dump face (fault-free).
@@ -10302,12 +10328,24 @@ pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
     // real sum passes; garbage pointers fail the finite check). Fault-free:
     // all reads probe-gated by rdw.
     let descr = rdw(0x38)? as usize;
-    if std::env::var_os("APX_CE_R121_TRACE").is_some() {
-        eprintln!(
-            "[r121] SCALARDEC-GATE block={addr:#x} w0={:#x} w8={:#x} descr={descr:#x}",
-            rdw(0).unwrap_or(0),
-            rdw(8).unwrap_or(0)
-        );
+    // gh #600 R136 — THE STOCK-BAND CENSUS (always-on, capped 24 per
+    // process; the census is the round's deliverable and must fire WITHOUT
+    // any env arm — a trace-armed run exercises a DIFFERENT population,
+    // the R136 first-hand finding). The gate line + a 4-word dump at every
+    // FIRE (the answer actually returned) — gate-only lines flood.
+    {
+        static C24: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if C24.load(std::sync::atomic::Ordering::Relaxed) < 24
+            && C24.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
+        {
+            let d0 = rdw(0).unwrap_or(0);
+            let d8 = rdw(8).unwrap_or(0);
+            let d10 = rdw(0x10).unwrap_or(0);
+            let d18 = rdw(0x18).unwrap_or(0);
+            eprintln!(
+                "[r136] SC121-GATE block={addr:#x} w0={d0:#x} w8={d8:#x} descr={descr:#x} w2={d10:#x} w3={d18:#x}"
+            );
+        }
     }
     if descr < 0x1000 || descr & 0x7 != 0 {
         let w2 = rdw(0x10)?;
@@ -10335,6 +10373,22 @@ pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
         }
         if std::env::var_os("APX_CE_R121_TRACE").is_some() {
             eprintln!("[r121] SCALARDECODE-TINY block={addr:#x} w2={w2:#x} f={f}");
+        }
+        // gh #600 R136 — the always-on FIRE census (capped 12): every tiny
+        // answer actually returned, with 3 neighbor words (the fire is the
+        // census unit; a gate line without the fire is not evidence).
+        {
+            static F12: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if F12.load(std::sync::atomic::Ordering::Relaxed) < 12
+                && F12.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12
+            {
+                let n3 = rdw(0x18).unwrap_or(0);
+                let n4 = rdw(0x20).unwrap_or(0);
+                let n5 = rdw(0x28).unwrap_or(0);
+                eprintln!(
+                    "[r136] SC121-FIRE block={addr:#x} f={f} w2={w2:#x} w3={n3:#x} w4={n4:#x} w5={n5:#x}"
+                );
+            }
         }
         return Some(ap_obj::value::Value::Float(f));
     }
@@ -10477,7 +10531,32 @@ pub fn r134_tiny_plaus_decode(addr: usize) -> Option<ap_obj::value::Value> {
     // answer never NaN/inf.
     let seed_plausible = (data & 0x7ff0000000000000) != 0x7ff0000000000000
         && (w18 & 0x7ff0000000000000) != 0x7ff0000000000000;
-    let sig18b = f20.is_finite() && w18 == 0 && seed_plausible;
+    // gh #600 R136 — THE STOCK-BAND ROOT (the census, first-hand, capped
+    // always-on arms, .scratch/t5r136/fail_samples.json): the ~12%
+    // stock-default garbage fires ALL rode sig18b, and every garbage
+    // block is a FREED float-sized numpy alloc (w0=0/w8=0 heads — free()
+    // zeroed them) whose stale payload words carry old small-int digits
+    // (0x3/0x6/0x9) or old string tails ('numpy.li' / 'b.shape'). A LIVE
+    // tiny product's answer word is a REAL computed f64 (biased exponent
+    // != 0 for every value this band answers except exact 0.0, which
+    // routes through the data==0 sigs) and its w28 neighbor is 0 or a
+    // real aligned pointer (descr/next). THE TIGHTENING (gated
+    // APX_CE_R136_TIGHTSIG, absent=>ON on the flipped branch, =0 opts
+    // out): the answer word must be a normal float or exact-zero bits,
+    // and w28 must be 0 or an aligned plausible pointer. Decline keeps
+    // the standing synthetic (byte-identical OFF posture).
+    let tight = crate::chain_gates::r136_tight_sig_on();
+    let ans_normal = (w20 & 0x7ff0000000000000) != 0 || w20 == 0;
+    let w28_plausible = w28 == 0
+        || (w28 >= 0x1000
+            && w28 & 0x7 == 0
+            && !crate::exports_pyfunc::foreign_block_word_dump(w28 as CeHandle, 1).is_empty());
+    let sig18b_raw = f20.is_finite() && w18 == 0 && seed_plausible;
+    let sig18b = if tight {
+        sig18b_raw && ans_normal && w28_plausible
+    } else {
+        sig18b_raw
+    };
     // sig20: the answer at +0x20 with a clean +0x10 (PRODINIT-class).
     let sig20 = f20.is_finite() && w18 == 0 && w28 == 0 && data == 0;
     // sig20b: the SUM-class w2-packed layout where the answer sits at
@@ -10489,7 +10568,56 @@ pub fn r134_tiny_plaus_decode(addr: usize) -> Option<ap_obj::value::Value> {
         && w18 == 0
         && f20.is_finite()
         && (w28 & 0x7ff0000000000000) == 0x7ff0000000000000;
-    let tiny_signature = sig10 || sig18 || sig18b || sig20 || sig20b;
+    let tiny_signature = if tight {
+        // gh #600 R136 — V2, THE PAYLOAD-POSITION-ONLY DECODE (the census
+        // verdict, .scratch/t5r136/fail_samples.json): these blocks are
+        // PyArray_Scalar-shaped — numpy copies ONLY the elsize payload bytes
+        // to +0x10; the +0x18/+0x20/+0x28 words are UNINITIALIZED malloc
+        // memory (stale previous-occupant bytes: 'numpy.li', 0x3/0x6/0x9,
+        // freelist words). The R134 neighbor-position sigs (sig18/sig18b/
+        // sig20/sig20b) decoded those uninitialized words as answers — the
+        // ~12% stock garbage band; and the sig10 neighbor-zero condition
+        // declined healthy answers whose neighbors were stale (the
+        // synthetic '<foreign object>' band). THE CENSUS PROOF: every
+        // garbage fire carried the CORRECT answer at +0x10 (run4: data=12.0
+        // answered 1.5e-323 from w20=0x3; run15: data=1.0 answered 4.4e-323
+        // from w20=0x9; run27: data=4.0 answered 3e-323; run68: data=9.0
+        // answered 3e-323) — the payload position was RIGHT all along.
+        // V2: answer the +0x10 word when it decodes FINITE; decline
+        // everything else (no neighbor conditions, no neighbor answers).
+        // Finiteness is the only structural property numpy's own copy
+        // guarantees (a real f64 payload; garbage pointers/ASCII words
+        // that pass finiteness are the residual named band).
+        f.is_finite()
+    } else {
+        sig10 || sig18 || sig18b || sig20 || sig20b
+    };
+    if tight {
+        static V2F12: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if V2F12.load(std::sync::atomic::Ordering::Relaxed) < 12
+            && V2F12.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12
+        {
+            eprintln!("[r136] TP-V2 block={addr:#x} data={data:#x} f={f} accept={tiny_signature}");
+        }
+        if !tiny_signature {
+            return None;
+        }
+        return Some(ap_obj::value::Value::Float(f));
+    }
+    // gh #600 R136 — THE ALWAYS-ON STOCK-BAND CENSUS (capped 24; fires
+    // with ZERO env — a trace-armed run exercises a different population,
+    // the R136 first-hand finding). Every gate evaluation that passes the
+    // word probes, with the sig that matched and the raw words.
+    {
+        static C24: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if C24.load(std::sync::atomic::Ordering::Relaxed) < 24
+            && C24.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
+        {
+            eprintln!(
+                "[r136] TP-GATE block={addr:#x} data={data:#x} f={f} w18={w18:#x} w20={w20:#x} w28={w28:#x} sig10={sig10} sig18={sig18} sig18b={sig18b} sig20={sig20} sig20b={sig20b}"
+            );
+        }
+    }
     if std::env::var_os("APX_CE_R134_TRACE").is_some() {
         eprintln!(
             "[r134] TINYPLAUS-GATE block={addr:#x} w0={w0:#x} w8={w8:#x} data={data:#x} f={f} w18={w18:#x} w20={w20:#x} w28={w28:#x} sig={tiny_signature}"
@@ -10497,6 +10625,18 @@ pub fn r134_tiny_plaus_decode(addr: usize) -> Option<ap_obj::value::Value> {
     }
     if !tiny_signature {
         return None;
+    }
+    // gh #600 R136 — the FIRE census (capped 12): every tinyplaus answer
+    // actually returned, with which sig matched.
+    {
+        static F12: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if F12.load(std::sync::atomic::Ordering::Relaxed) < 12
+            && F12.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12
+        {
+            eprintln!(
+                "[r136] TP-FIRE block={addr:#x} sig10={sig10} sig18={sig18} sig18b={sig18b} sig20={sig20} sig20b={sig20b}"
+            );
+        }
     }
     Some(ap_obj::value::Value::Float(if sig10 {
         f

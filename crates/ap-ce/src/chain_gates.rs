@@ -17,3 +17,15 @@ pub fn r124_gate_on(var: &str) -> bool {
         Err(_) => true, // absent => default-ON (the R124 flip)
     }
 }
+
+/// gh #600 R136 — THE TINY-SIG TIGHTENING gate (the stock-band fix, the
+/// census root: freed float-sized numpy allocs decoding stale words through
+/// the loose sig18b). Absent => ON on the flipped branch (the census-named
+/// garbage class dies by construction); explicit `APX_CE_R136_TIGHTSIG=0`
+/// opts out (the A/B arm — the pre-fix ~12% garbage band reproduces).
+pub fn r136_tight_sig_on() -> bool {
+    match std::env::var("APX_CE_R136_TIGHTSIG") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    }
+}
