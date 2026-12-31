@@ -1,0 +1,15 @@
+
+import numpy as np
+x = np.array((1.0, 2.0, 3.0, 4.0))
+print("MULREDUCE", repr(np.multiply.reduce(x)))
+print("PROD_M", repr(x.prod()))
+print("SUM_M", repr(x.sum()))
+print("MIN_M", repr(x.min()))
+print("MAX_M", repr(x.max()))
+print("MEAN_M", repr(x.mean()))
+print("DOT_M", repr(np.array((1.0,2.0)).dot(np.array((3.0,4.0)))))
+kd = x.sum(keepdims=True)
+print("KEEPDIMS", repr(kd), repr(kd.shape))
+print("PRODINIT1", repr(x.prod(initial=1.0)))
+print("PRODINIT5", repr(np.prod((1.0, 2.0), initial=5.0)))
+print("NUMPYOK", np.__version__)
