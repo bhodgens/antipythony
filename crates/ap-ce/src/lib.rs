@@ -21,6 +21,7 @@
 
 pub mod api;
 pub mod capsule_ctx;
+pub mod chain_gates;
 pub mod exports;
 pub mod exports_alias;
 pub mod exports_buffer;

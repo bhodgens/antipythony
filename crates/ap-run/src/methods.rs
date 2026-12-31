@@ -1393,7 +1393,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             if o.name == "numpy.ndarray"
                 && (o.kind == ap_obj::ObjKind::UserClass
                     || (o.kind == ap_obj::ObjKind::UserInstance
-                        && std::env::var_os("APX_CE_R119_INSTANCE").is_some()))
+                        && ap_ce::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE")))
                 && std::env::var_os("APX_CE_R110_SUBSCRIPT").is_some() =>
         {
             // gh #600 R121 — THE 2-D ROW VIEW (gated APX_CE_R121_ROWVIEW,

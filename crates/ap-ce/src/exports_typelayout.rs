@@ -737,7 +737,7 @@ unsafe extern "C" fn pytype_type_tp_new(
     // the R119 arm) + the UserInstance method-surface face (classes.rs)
     // + the from_value mint-park round-trip (state.rs:7211) then complete
     // the ctor->instance crossing with the EXISTING identity economy.
-    if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+    if crate::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE") {
         let ob_type_w = std::ptr::read_unaligned((raw as usize + 0x8) as *const usize);
         let ptt = cell_address_pub("PyType_Type");
         if ob_type_w > 0x1000 && ob_type_w != ptt {
@@ -805,7 +805,7 @@ pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
     // method-surface face (classes.rs) + the from_value mint-park
     // round-trip (state.rs:7211) then complete the ctor->instance
     // crossing with the EXISTING identity economy.
-    if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+    if crate::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE") {
         let ob_type_w = std::ptr::read_unaligned((raw as usize + 0x8) as *const usize);
         let ptt = cell_address_pub("PyType_Type");
         if ob_type_w > 0x1000 && ob_type_w != ptt {

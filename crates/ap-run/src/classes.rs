@@ -5180,7 +5180,7 @@ pub fn attr_get_opt(
             // None (the caller raises CPython-exact) instead of the
             // type_ref walk's SystemError. Gate keeps every posture
             // without the env byte-identical.
-            if std::env::var_os("APX_CE_R119_INSTANCE").is_some()
+            if ap_ce::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE")
                 && o.type_ref
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
@@ -8275,7 +8275,7 @@ pub fn attr_set_protocol(
             // instance dict — park on the token attrs (the same economy the
             // Opaque tokens use). Gate keeps every posture without the env
             // byte-identical.
-            if std::env::var_os("APX_CE_R119_INSTANCE").is_some()
+            if ap_ce::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE")
                 && o.type_ref
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
@@ -9818,7 +9818,7 @@ pub fn instantiate(
         // one numeric arg, answer that arg's numeric Value (Bool->Int, the
         // same identity-economy the C bridge token face uses). Gated
         // APX_CE_R106_SCALARRESULT (the same A/B arm as the crossing).
-        if std::env::var_os("APX_CE_R106_SCALARRESULT").is_some()
+        if ap_ce::chain_gates::r124_gate_on("APX_CE_R106_SCALARRESULT")
             && args.len() == 1
             && matches!(cls, Value::Obj(vo) if {
                 let n = vo.name.as_str();

@@ -97,7 +97,7 @@ pub fn is_scalar_family_tail(name: &str) -> bool {
 /// name ('numpy.float32', 'float32', ...), probe-gated. Returns 0 = miss
 /// (the caller keeps the exact prior posture).
 pub fn scalar_class_singleton(name: &str) -> usize {
-    if std::env::var_os("APX_CE_R103_SCALARCLASS").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R103_SCALARCLASS") {
         return 0;
     }
     if !is_scalar_family_tail(name) {
@@ -163,7 +163,7 @@ pub fn scalar_class_singleton(name: &str) -> usize {
     // can store into (the static band is NOT writable on our image — the
     // R63 round proved the wrap's `str x20,[x21,#0x8]` lands where the next
     // mapped page puts it). The copy mints + memoizes on first call.
-    if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_some() {
+    if crate::chain_gates::r124_gate_on("APX_CE_R63_WRITABLE_DESCR") {
         if let Some(copy) = crate::state::writable_descr_copy_for(stat) {
             return copy;
         }

@@ -1447,7 +1447,7 @@ pub fn wire_numpy_static_descr_tails() {
     // with the whole face set (APX_CE_R63_WRITABLE_DESCR owns the
     // posture). Probe-first: each band static must carry the
     // static-immortal tag before a copy is minted over it.
-    if bulk_allowed && std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_some() {
+    if bulk_allowed && crate::chain_gates::r124_gate_on("APX_CE_R63_WRITABLE_DESCR") {
         let base = numpy_image_base();
         if base > 0x10000 && base & 0xfff == 0 {
             const BAND_OFFS: [usize; 17] = [
@@ -4286,7 +4286,7 @@ pub fn dtypemeta_class_block(name: &str) -> Option<usize> {
 /// (APX_CE_R63_WRITABLE_DESCR owns the posture) so the default posture is
 /// byte-identical to landed main.
 pub fn warm_writable_descr_copy_for_family(name: &str) -> Option<usize> {
-    if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R63_WRITABLE_DESCR") {
         return None;
     } // The same family table the two answer sites use (the R63 band offsets;
       // one table, kept in sync by construction — the answer sites spell it
@@ -4333,7 +4333,7 @@ pub fn warm_writable_descr_copy_for_family(name: &str) -> Option<usize> {
 /// before any converter query. Env-gated with the face set
 /// (APX_CE_R63_WRITABLE_DESCR owns the posture); a no-op otherwise.
 pub fn warm_all_family_descr_copies() {
-    if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R63_WRITABLE_DESCR") {
         return;
     }
     let base = numpy_image_base();
@@ -4465,7 +4465,7 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
                 eprintln!("[r61] singleton-answer seed META-REJECT s={s:#x} meta={meta:#x}");
             }
         }
-        if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_some() {
+        if crate::chain_gates::r124_gate_on("APX_CE_R63_WRITABLE_DESCR") {
             // The answer identity: the FAMILY's band static (the same block
             // the staticfb arm resolves) — the copy face keys on it.
             let band_last = name.rsplit('.').next().unwrap_or(name);
@@ -4609,7 +4609,7 @@ pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
         // exact, and the family->copy mapping memoized (one copy per
         // family per process; numpy's wrap expects ONE descr identity per
         // family — every answer hands the SAME block).
-        if std::env::var_os("APX_CE_R63_WRITABLE_DESCR").is_some() {
+        if crate::chain_gates::r124_gate_on("APX_CE_R63_WRITABLE_DESCR") {
             if let Some(copy) = writable_descr_copy_for(stat) {
                 if std::env::var_os("APX_CE_R58_TRACE").is_some() {
                     eprintln!(
@@ -4878,7 +4878,7 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
             // the word numpy itself stored — registration-mirror class,
             // never an unwired answer, DNR-21).
             // GATE: APX_CE_R105_WRAPMIRROR (default-OFF; the A/B arm).
-            if std::env::var_os("APX_CE_R105_WRAPMIRROR").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R105_WRAPMIRROR") {
                 let cur = unsafe { std::ptr::read_unaligned((c + 0x8) as *const usize) };
                 let live = unsafe { std::ptr::read_unaligned((stat + 0x8) as *const usize) };
                 if live > 0x10000
@@ -5708,7 +5708,7 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
 /// same per-copy mirror. Gated APX_CE_R105_WRAPMIRROR (the same env as
 /// the answer-seam arm); a handful of sweeps per run is plenty.
 pub fn wrapmirror_sweep_all(_trace: bool) {
-    if std::env::var_os("APX_CE_R105_WRAPMIRROR").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R105_WRAPMIRROR") {
         return;
     }
     static SWEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -6343,7 +6343,7 @@ pub fn r106_scalar_results(
 /// the foreign block (read-only classification; the payload stays
 /// numpy's own).
 pub fn r106_scalar_result_register(self_ptr: usize, ret: usize, type_num_hint: u32) {
-    if std::env::var_os("APX_CE_R106_SCALARRESULT").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R106_SCALARRESULT") {
         return;
     }
     if ret < 0x1000 || ret & 0x7 != 0 || is_minted(ret as CeHandle) {
@@ -7080,7 +7080,7 @@ pub fn from_value(v: &Value) -> CeHandle {
             // from_value handles (identity economy: the item blocks are
             // numpy's own to read). The CePayload::Tuple twin stays for
             // our own Rust-side readers on the fallback path.
-            if std::env::var_os("APX_CE_R116_SHAPEWIRE").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R116_SHAPEWIRE") {
                 let block = crate::exports_pyfunc::mint_pytuple_block(&items);
                 if block as usize > 0x1000 {
                     return block;
@@ -7194,7 +7194,7 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // class-shaped mint; gated APX_CE_R119_INSTANCE).
                     o.kind == ap_obj::ObjKind::UserInstance
                         && o.name == "numpy.ndarray"
-                        && std::env::var_os("APX_CE_R119_INSTANCE").is_some()
+                        && crate::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE")
                 } =>
         {
             // T5-R71 — THE NDARRAY INSTANCE ROUND-TRIP FACE. The ndarray
@@ -7276,7 +7276,7 @@ pub fn from_value(v: &Value) -> CeHandle {
             // R58 trace row; the same bytes numpy's own converter
             // consumes on a healthy image). No synthesis: the answer IS
             // numpy's registered descr (probe-gated shape, R61).
-            if std::env::var_os("APX_CE_R103_SCALARCLASS").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R103_SCALARCLASS") {
                 let s = crate::r103_scalarclass::scalar_class_singleton(&o.name.clone());
                 if s > 0x1000 {
                     if std::env::var_os("APX_CE_R103_TRACE").is_some() {
@@ -7653,7 +7653,7 @@ pub fn r114_operand_tnum_wire(arr: usize) {
 }
 
 pub fn r113_matmul_result_tnum_wire(ret: usize) {
-    if std::env::var_os("APX_CE_R113_UFUNCCALL").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R113_UFUNCCALL") {
         return;
     }
     if ret < 0x1000 || crate::exports_pyfunc::foreign_block_word_dump(ret as CeHandle, 8).len() < 8
@@ -8628,7 +8628,7 @@ pub fn r108_fill_results() -> &'static std::sync::Mutex<std::collections::HashMa
 /// The R108 fill face. Returns true when a fill landed. Called at the
 /// ndarray method-call seam (interp.rs marker arm) BEFORE the C call.
 pub fn r108_fill_register(mname: &str, self_ptr: usize, args: &[Value]) -> bool {
-    if std::env::var_os("APX_CE_R108_FILL").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R108_FILL") {
         return false;
     }
     if (mname != "fill" && mname != "copyto") || self_ptr < 0x1000 || args.len() != 1 {
@@ -8874,7 +8874,7 @@ pub fn r108_fill_register(mname: &str, self_ptr: usize, args: &[Value]) -> bool 
 ///       miss is parent-exact-safe: it just re-enters the declining C loop).
 /// Returns true when a fill/copy landed AND the caller may skip the C call.
 pub fn r112_copyto_fill(dst_ptr: usize, args: &[Value]) -> bool {
-    if std::env::var_os("APX_CE_R112_COPYTO").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R112_COPYTO") {
         return false;
     }
     if dst_ptr < 0x1000 || args.is_empty() {

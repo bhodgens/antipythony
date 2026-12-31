@@ -9858,7 +9858,7 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             // Token recognition: registration-scoped only when cheaply
             // available — the operands here are the interp Values; the
             // numpy-module attribute fetch is numpy's own registration.
-            if std::env::var_os("APX_CE_R122_MATMUL").is_some() {
+            if ap_ce::chain_gates::r124_gate_on("APX_CE_R122_MATMUL") {
                 let is_arr = |v: &Value| -> bool {
                     matches!(v, Value::Obj(o)
                         if o.kind == ap_obj::ObjKind::UserInstance
@@ -10791,7 +10791,7 @@ fn call_value_inner_impl(
                                         Value::Obj(io) if io.name == "copyto"
                                     );
                                     if imp_is_copyto
-                                        && std::env::var_os("APX_CE_R112_COPYTO").is_some()
+                                        && ap_ce::chain_gates::r124_gate_on("APX_CE_R112_COPYTO")
                                     {
                                         if let Some(Value::Obj(dsto)) = call_args.first() {
                                             let dst_h =
@@ -17727,7 +17727,7 @@ fn call_value_inner_impl(
                     // matmul executes in numpy's own code, the result
                     // crosses to_value as a real ndarray.
                     if ufname == "matmul"
-                        && std::env::var_os("APX_CE_R113_UFUNCCALL").is_some()
+                        && ap_ce::chain_gates::r124_gate_on("APX_CE_R113_UFUNCCALL")
                         && args.len() == 2
                     {
                         // THE ROW IS THE UFUNC OBJECT ITSELF (the census
@@ -18197,7 +18197,7 @@ fn call_value_inner_impl(
                             // economy: the fn is numpy's OWN registration —
                             // no synthesis.
                             let mut vecwire_used = false;
-                            if std::env::var_os("APX_CE_R115_VECWIRE").is_some() {
+                            if ap_ce::chain_gates::r124_gate_on("APX_CE_R115_VECWIRE") {
                                 // re-walk the capsule for the PyUFunc_Type
                                 // block (the real_tp_call closure returns only
                                 // the slot word; the wire needs the type):

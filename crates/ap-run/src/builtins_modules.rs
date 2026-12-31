@@ -34949,7 +34949,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             // THEIR parts[0] — re-park it in front so the call face
             // resolves the row identity (R119_INSTANCE-gated; the Opaque
             // legacy tokens keep the with_self shape).
-            if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+            if ap_ce::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE") {
                 if let Value::Obj(inst) = &obj {
                     let defb = inst
                         .slice_parts

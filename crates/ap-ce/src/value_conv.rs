@@ -466,7 +466,7 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         // BuiltinFn markers minted here. Must run BEFORE the baseline
         // opaque-instance token (the token shape the method-surface
         // instance face and the round-trip both key on is THIS mint).
-        if std::env::var_os("APX_CE_R119_INSTANCE").is_some() {
+        if crate::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE") {
             // SAFETY: h passed is_heaptype_instance — our own live minted
             // block; +0x8 is the ob_type word the mint wrote.
             let ob_type_w =
