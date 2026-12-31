@@ -1204,6 +1204,26 @@ pub fn set_current_interp(interp: &Arc<crate::frame::Interpreter>) {
     crate::runtime_state::set_active_interp(interp);
 }
 
+/// gh #661 co15 follow-up: an iterator that SHARES the deque's backing
+/// `<items>` list (the G1 SharedList cursor — `PyList::get` per pull, every
+/// read sees the container's current contents). Registration mirrors
+/// make_iter (table + Drop-prune tag) so exhaustion still prunes.
+pub(crate) fn make_shared_list_iter(l: Gc<ap_obj::value::PyList>) -> Value {
+    let obj = PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+    let it = crate::iter::PyIterator::new(crate::iter::IterState::SharedList(l, 0));
+    let id = NEXT_ITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(interp) = current_interp() {
+        it.table_id.set(Some(id));
+        interp
+            .iterators
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, it);
+    }
+    *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+    Value::Obj(obj)
+}
+
 /// Build an iterator object over a native state (public: builtin_zip).
 pub(crate) fn make_iter(state: NativeIterState) -> Value {
     let obj = PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
@@ -12188,8 +12208,16 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 let recv = args
                     .first()
                     .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
-                let (items, _) = deque_state(recv)?;
-                Ok(make_iter(NativeIterState::Seq(items.into_iter())))
+                // gh #661 co15 follow-up: CPython's deque iterator is a LIVE
+                // index cursor over the deque's block storage — a d[i]=v write
+                // between pulls IS observed (oracle: iter reads 'M' after the
+                // store). The old arm snapshotted <items> into a Seq, so the
+                // write was invisible. Iterate the SHARED backing list (the
+                // same G1 SharedList cursor lists use; append/shrink visible,
+                // O(1) per-pull get — no per-pull materialization).
+                let l = deque_items_list(recv)
+                    .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                Ok(make_shared_list_iter(l))
             }
             // gh #661 co14: `d += iterable` — CPython's nb_inplace_add slot:
             // extend in place (maxlen honored) and return SELF (not None).
@@ -42653,6 +42681,17 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             ));
         }
         if o.name == "deque" {
+            // gh #661 co15 follow-up: CPython's deque iterator is a LIVE
+            // cursor over the deque's backing storage - a d[i]=v write
+            // between pulls IS observed (oracle: next(it); d[1]='M';
+            // list(it) -> ['M','c']). The old Seq snapshot made the write
+            // invisible. Iterate the SHARED backing list (the G1
+            // SharedList cursor lists use; PyList::get per pull, O(1)).
+            if let Some(l) = deque_items_list(v) {
+                return Some(crate::iter::PyIterator::new(
+                    crate::iter::IterState::SharedList(l, 0),
+                ));
+            }
             let items = deque_state(v).ok()?.0;
             return Some(crate::iter::PyIterator::new(
                 crate::iter::IterState::Native(Box::new(NativeIterState::Seq(items.into_iter()))),
