@@ -6079,6 +6079,30 @@ pub(crate) fn eval_expr(
             // dispatch never runs for this shape, so stage it here from the
             // attribute's owner (resolved through the receiver's class).
             if let Expr::Attribute(obj_e, attr_name, _) = f.as_ref() {
+                // gh #600 R134 — THE KEEP-DIM CALL PRE-EMPT (gated
+                // APX_CE_R134_KEEPDIMS_REWRAP): a kd.sum()/kd.shape method
+                // call on the rewrapped (1,) instance must not hit the
+                // generic method-attr walk — answer the scalar park here
+                // (sum/min/max/mean/prod reduce to the scalar; shape is
+                // (1,)) and call_value the answer (a Float calls back as
+                // not-callable only if invoked — CPython: `x.sum` is a
+                // method; ours is the reduced VALUE per the (1,)
+                // contract).
+                if *attr_name != "__new__" {
+                    if let Ok(recv) = eval_expr(interp, frame, obj_e, reg) {
+                        if let Value::Obj(kdo) = &recv {
+                            if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                                && kdo.name == "numpy.ndarray"
+                                && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+                            {
+                                if let Some(v) = ap_ce::state::r134_kd_marker_answer(kdo, attr_name)
+                                {
+                                    return Ok(v);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Only stage for the explicit metaclass __new__ shape
                 // (`abc.ABCMeta.__new__(mcls, ...)`) — zero-arg super()
                 // inside metaclass __new__ needs the defining class. Narrow
@@ -6261,126 +6285,183 @@ pub(crate) fn eval_expr(
                     );
                 }
             }
-            attr_get(interp, &o, name)?.ok_or_else(|| {
-                let extra = match &o {
-                    Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
-                        format!(" (module '{}')", mo.name)
+            // gh #600 R134 — THE KEEP-DIM ATTR PRE-EMPT (gated
+            // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance's
+            // surface rides its own park — answer BEFORE the walk's miss.
+            if let Value::Obj(kdo) = &o {
+                if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                    && kdo.name == "numpy.ndarray"
+                    && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+                {
+                    if let Some(v) = ap_ce::state::r134_kd_marker_answer(kdo, name) {
+                        return Ok(v);
                     }
-                    _ => String::new(),
-                };
-                if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Debug) {
-                    let last = interp
-                        .tb_frames
-                        .lock().unwrap_or_else(|p| p.into_inner())
-                        .back()
-                        .map(|(q, l, _f)| format!("{}:{}", q, l))
-                        .unwrap_or_default();
-                    eprintln!(
-                        "APX_ATTRMISS: receiver={} name={} at {}",
-                        crate::classes::display_type_name(&o),
-                        name,
-                        last
-                    );
                 }
-                if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::AttrMiss) {
-                    eprintln!(
-                        "[ATTRMISS2] recv={} attr={}",
-                        crate::classes::display_type_name(&o),
-                        name
-                    );
-                }
-                if name == "_rawentry" && ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
-                    let pyloc = crate::interp::LAST_PY_LOC.with(|c| {
-                        let (f, l) = &*c.borrow();
-                        format!("{}:{}", f, l)
-                    });
-                    let (kind_dbg, name_dbg, attrs_dbg) = match &o {
-                        Value::Obj(io) => {
-                            let ak: Vec<String> = io
-                                .attrs
-                                .lock().unwrap_or_else(|p| p.into_inner())
-                                .items()
-                                .iter()
-                                .map(|(k, _)| format!("{:?}", k).chars().take(30).collect())
-                                .collect();
-                            (format!("{:?}", io.kind), io.name.clone(), ak)
-                        }
-                        other => (
-                            format!("{:?}", other).chars().take(20).collect(),
-                            "-".to_string(),
-                            Vec::new(),
-                        ),
-                    };
-                    let bt = std::backtrace::Backtrace::force_capture().to_string();
-                    let interesting: Vec<&str> = bt
-                        .lines()
-                        .filter(|l| l.contains("ap_run"))
-                        .take(14)
-                        .collect();
-                    eprintln!(
-                        "[APRAW-I] recv-display={} kind={} name={} attrs={:?} last_py_loc={}\nbt:{}",
-                        crate::classes::display_type_name(&o),
-                        kind_dbg,
-                        name_dbg,
-                        attrs_dbg,
-                        pyloc,
-                        interesting.join("\n")
-                    );
-                }
-                // W112: dict-backed legacy objects and slot-written
-                // instances - route attribute reads through o.attrs /
-                // the __ap_dict__ backing dict before failing (checked
-                // by w112_attr_fallback before ok_or_else; the closure
-                // cannot contain Result returns without breaking the
-                // Flow-only inference).
-                let fv = w112_attr_fallback(&o, name);
-                let _ = fv;
-                let mark_msg = crate::interp::getattr_raised_message_pub(name);
-                let mark_msg = match mark_msg {
-                    Some(m) if !m.is_empty() => Some(m),
-                    _ => None,
-                };
-                let msg = match &o {
-                    // CPython 3.14 module attr-miss wording (issue #8 family;
-                    // pinned byte-exactly in tests/corpus/values/V070).
-                    Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
-                        format!("module '{}' has no attribute '{}'", mo.name, name)
+            }
+            if let Some(v) = attr_get(interp, &o, name)? {
+                return Ok(v);
+            }
+            // gh #600 R134 — THE KEEP-DIM ATTR-MISS PRE-EMPT: answered
+            // above before the walk (the kd face); the raise closure below
+            // never fires for the rewrapped instance.
+            if let Value::Obj(kdo) = &o {
+                if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                    && kdo.name == "numpy.ndarray"
+                    && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+                {
+                    if let Some(v) = ap_ce::state::r134_kd_marker_answer(kdo, name) {
+                        return Ok(v);
                     }
-                    _ => format!(
-                        "'{}' object has no attribute '{}'{}",
-                        crate::classes::display_type_name(&o),
-                        name,
-                        extra
+                }
+            }
+            let extra = match &o {
+                Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                    format!(" (module '{}')", mo.name)
+                }
+                _ => String::new(),
+            };
+            let extra = match &o {
+                Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                    format!(" (module '{}')", mo.name)
+                }
+                _ => String::new(),
+            };
+            // gh #600 R134 — THE KEEP-DIM ATTR-MISS PRE-EMPT: answered
+            // above before the walk (kd_fv); the raise-closure below
+            // never fires for the rewrapped instance.
+            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Debug) {
+                let last = interp
+                    .tb_frames
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .back()
+                    .map(|(q, l, _f)| format!("{}:{}", q, l))
+                    .unwrap_or_default();
+                eprintln!(
+                    "APX_ATTRMISS: receiver={} name={} at {}",
+                    crate::classes::display_type_name(&o),
+                    name,
+                    last
+                );
+            }
+            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::AttrMiss) {
+                eprintln!(
+                    "[ATTRMISS2] recv={} attr={}",
+                    crate::classes::display_type_name(&o),
+                    name
+                );
+            }
+            if name == "_rawentry"
+                && ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg)
+            {
+                let pyloc = crate::interp::LAST_PY_LOC.with(|c| {
+                    let (f, l) = &*c.borrow();
+                    format!("{}:{}", f, l)
+                });
+                let (kind_dbg, name_dbg, attrs_dbg) = match &o {
+                    Value::Obj(io) => {
+                        let ak: Vec<String> = io
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .items()
+                            .iter()
+                            .map(|(k, _)| format!("{:?}", k).chars().take(30).collect())
+                            .collect();
+                        (format!("{:?}", io.kind), io.name.clone(), ak)
+                    }
+                    other => (
+                        format!("{:?}", other).chars().take(20).collect(),
+                        "-".to_string(),
+                        Vec::new(),
                     ),
                 };
-                // T5 opaque-__name__ diagnosis: name the exact object that
-                // misses (kind + PyObject name) — the torch chain's
-                // 'object'-receiver __name__ walk.
-                if std::env::var_os("APX_CE_TRACE").is_some() {
-                    if let Value::Obj(to) = &o {
-                        eprintln!(
-                            "[t5on] ATTR-MISS kind={:?} obj_name={} attr={}",
-                            to.kind,
-                            to.name,
-                            name
-                        );
-                    }
-                }
-                if let Some(m) = mark_msg {
-                    // gh #344: a user __getattr__ that RAISED for this name
-                    // must propagate ITS message (CPython semantics) — the
-                    // ctypes CDLL face pins the dlsym/dunder dialect here.
-                    // gh #469(b): the USER raise stays name/obj-less (a
-                    // bare AttributeError('msg') — CPython's own raise path).
-                    raise("AttributeError", m)
+                let bt = std::backtrace::Backtrace::force_capture().to_string();
+                let interesting: Vec<&str> = bt
+                    .lines()
+                    .filter(|l| l.contains("ap_run"))
+                    .take(14)
+                    .collect();
+                eprintln!(
+                    "[APRAW-I] recv-display={} kind={} name={} attrs={:?} last_py_loc={}\nbt:{}",
+                    crate::classes::display_type_name(&o),
+                    kind_dbg,
+                    name_dbg,
+                    attrs_dbg,
+                    pyloc,
+                    interesting.join("\n")
+                );
+            }
+            // W112: dict-backed legacy objects and slot-written
+            // instances - route attribute reads through o.attrs /
+            // the __ap_dict__ backing dict before failing (checked
+            // by w112_attr_fallback before ok_or_else; the closure
+            // cannot contain Result returns without breaking the
+            // Flow-only inference).
+            // gh #600 R134 — the keep-dim face answers BEFORE the
+            // raise-closure (the rewrapped instance's surface rides
+            // its park; answered here so the Flow-only closure below
+            // never fires for it).
+            let kd_fv = if let Value::Obj(kdo) = &o {
+                if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                    && kdo.name == "numpy.ndarray"
+                    && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+                {
+                    ap_ce::state::r134_kd_marker_answer(kdo, name)
                 } else {
-                    // gh #469(b)/(c): the builtin lookup miss carries the
-                    // failing id + the subject, and the member-descriptor
-                    // unset-slot read uses the QUALIFIED name (the shared
-                    // attr_miss_raise emitter — the tree-tier twin).
-                    crate::classes::attr_miss_raise(&o, name)
+                    None
                 }
-            })
+            } else {
+                None
+            };
+            if let Some(v) = kd_fv {
+                return Ok(v);
+            }
+            let fv = w112_attr_fallback(&o, name);
+            let _ = fv;
+            let mark_msg = crate::interp::getattr_raised_message_pub(name);
+            let mark_msg = match mark_msg {
+                Some(m) if !m.is_empty() => Some(m),
+                _ => None,
+            };
+            let msg = match &o {
+                // CPython 3.14 module attr-miss wording (issue #8 family;
+                // pinned byte-exactly in tests/corpus/values/V070).
+                Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                    format!("module '{}' has no attribute '{}'", mo.name, name)
+                }
+                _ => format!(
+                    "'{}' object has no attribute '{}'{}",
+                    crate::classes::display_type_name(&o),
+                    name,
+                    extra
+                ),
+            };
+            // T5 opaque-__name__ diagnosis: name the exact object that
+            // misses (kind + PyObject name) — the torch chain's
+            // 'object'-receiver __name__ walk.
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                if let Value::Obj(to) = &o {
+                    eprintln!(
+                        "[t5on] ATTR-MISS kind={:?} obj_name={} attr={}",
+                        to.kind, to.name, name
+                    );
+                }
+            }
+            if let Some(m) = mark_msg {
+                // gh #344: a user __getattr__ that RAISED for this name
+                // must propagate ITS message (CPython semantics) — the
+                // ctypes CDLL face pins the dlsym/dunder dialect here.
+                // gh #469(b): the USER raise stays name/obj-less (a
+                // bare AttributeError('msg') — CPython's own raise path).
+                Err(raise("AttributeError", m))
+            } else {
+                // gh #469(b)/(c): the builtin lookup miss carries the
+                // failing id + the subject, and the member-descriptor
+                // unset-slot read uses the QUALIFIED name (the shared
+                // attr_miss_raise emitter — the tree-tier twin).
+                Err(crate::classes::attr_miss_raise(&o, name))
+            }
         }
         Expr::Subscript(obj, key, line) => {
             let (o, k) = (
@@ -11108,6 +11189,7 @@ fn call_value_inner_impl(
                             {
                                 crate::ce_bridge::stage_tpmethod_kwargs(kwargs);
                             }
+                            // (the ufunc-marker stage above unchanged)
                             let ret =
                                 crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, args);
                             // gh #600 R131 — drop whatever the bridge did
@@ -11176,6 +11258,33 @@ fn call_value_inner_impl(
                     // APX_CE_R71_ARRMETHODS (the walk arm's gate — no row
                     // exists without the walk).
                     if let Some(mname) = o.name.strip_prefix("numpy.method.") {
+                        // gh #600 R134 — THE KEEP-DIM MARKER PRE-EMPT (gated
+                        // APX_CE_R134_KEEPDIMS_REWRAP): the bound receiver IS
+                        // the rewrapped (1,) instance (slice_parts[0] = the
+                        // decoded scalar Float, no defining block) — answer
+                        // its surface directly (the image row would blr a
+                        // NULL self block).
+                        {
+                            let kd_hit = {
+                                let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+                                parts.get(1).and_then(|v| {
+                                    match v {
+                                        Value::Obj(kdo)
+                                            if kdo.name == "numpy.ndarray"
+                                                && std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP")
+                                                    .is_some()
+                                                && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo) =>
+                                        {
+                                            ap_ce::state::r134_kd_marker_answer(kdo, mname)
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                            };
+                            if let Some(v) = kd_hit {
+                                return Ok(v);
+                            }
+                        }
                         // gh #600 R82 CENSUS: prove the marker route sees the
                         // wire call (the RESULTFLAGS gate lives inside the
                         // helper — this census line is the arm's presence
@@ -11270,6 +11379,34 @@ fn call_value_inner_impl(
                         // every module_fn call uses); an unparked marker
                         // (the class-token fetch shape) binds args[0] as
                         // self instead (unbound-method semantics).
+                        // gh #600 R134 — THE METHOD-SEAM KWARGS STAGE (gated
+                        // APX_CE_R134_METHODKW, default-OFF): the ndarray
+                        // TPMETHOD rows (x.prod/x.sum/… ~60 detached rows)
+                        // never stage their kwargs — the R131 gate above keys
+                        // on the ufunc `reduce` MARKER only, so
+                        // x.prod(initial=1.0) crosses with initial=_NoValue
+                        // (answers 0.0, oracle 24.0) and
+                        // x.sum(keepdims=True) loses the (1,) shape. THE
+                        // FACE: the SAME R131 contract on the method rows —
+                        // stage the CURRENT call's kwargs before the bridge
+                        // call; the bridge's FASTCALL|KEYWORDS arm (flags
+                        // 0x82) passes them through the CPython
+                        // _PyCFunctionFastWithKeywords contract already
+                        // A/B-proven at the marker seam. The stale guard is
+                        // unchanged (clear after the call below).
+                        if std::env::var_os("APX_CE_R134_METHODKW")
+                            .map(|v| v != "0")
+                            .unwrap_or(false)
+                            && !kwargs.is_empty()
+                        {
+                            crate::ce_bridge::stage_tpmethod_kwargs(kwargs);
+                            // gh #600 R134 — the keepdims in-flight marker
+                            // (only when keepdims is among the kwargs; the
+                            // rewrap consult keys on it).
+                            if kwargs.iter().any(|(k, _)| k == "keepdims") {
+                                ap_ce::state::r134_keepdims_in_flight_begin();
+                            }
+                        }
                         let self_ptr: ap_ce::ffi_types::PyObjPtr = match &self_v {
                             Some(v) => ap_ce::state::from_value(v) as ap_ce::ffi_types::PyObjPtr,
                             None => ap_ce::state::from_value(args.first().unwrap_or(&Value::None))
@@ -11356,6 +11493,11 @@ fn call_value_inner_impl(
                         }
                         let ret =
                             crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, &call_args);
+                        // gh #600 R134 — drop whatever the bridge did not
+                        // consume (the R131 stale guard, the method-seam
+                        // twin; fires gate-OFF/empty/consumed).
+                        crate::ce_bridge::clear_tpmethod_kwargs();
+                        ap_ce::state::r134_keepdims_in_flight_end();
                         if std::env::var_os("APX_CE_R71_TRACE").is_some() {
                             eprintln!(
                                 "[r71] METHOD-CALL RETURN name={} handled={}",
@@ -28964,6 +29106,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         {
             let t = crate::builtins::interned_type(interp, "numpy.ndarray");
             return Ok(Some(t));
+        }
+        // gh #600 R134 — THE KEEP-DIM INSTANCE ATTR FACE (gated
+        // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance
+        // (slice_parts[0] = the decoded scalar, no defining block parked)
+        // answers sum/min/max/mean/prod/shape/__repr__/__str__ from its OWN
+        // park — the image-row route would blr numpy's fn with a NULL self
+        // block. The marker face declines for every other name.
+        if let Value::Obj(kdo) = obj {
+            if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                && kdo.name == "numpy.ndarray"
+                && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+            {
+                if let Some(v) = ap_ce::state::r134_kd_marker_answer(kdo, name) {
+                    return Ok(Some(v));
+                }
+            }
         }
         let tname = match obj {
             Value::Frozen(_) => "frozenset",

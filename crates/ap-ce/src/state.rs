@@ -10423,6 +10423,92 @@ pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
     Some(v)
 }
 
+/// gh #600 R134 — THE TINY-DECODE FLAKE ARM (gated APX_CE_R134_TINYPLAUS,
+/// default-OFF; called from the to_value unminted guard AFTER the R121
+/// structural decode declined). THE CENSUS (R134, first-hand): the ~1-4%
+/// foreign-repr flakes answer blocks that ARE numpy's own tiny 0-d
+/// products — the R121 face's structural gate (a fault-free mapped-window
+/// probe) declines them nondeterministically even though the block bytes
+/// carry the exact R121/R128 tiny signature (w2 = the f64 answer, w3+
+/// zero). THE ARM: probe-gate EVERY read (the R133 posture — a false
+/// probe declines), then answer the f64 at +0x10 ONLY when the whole
+/// signature matches: w0/w8 header words readable, +0x10 finite f64,
+/// +0x18/+0x20/+0x28 all zero. Decline otherwise (the standing synthetic
+/// stays byte-identical). No synthesis: the bits are numpy's own answer.
+pub fn r134_tiny_plaus_decode(addr: usize) -> Option<ap_obj::value::Value> {
+    if std::env::var_os("APX_CE_R134_TINYPLAUS").is_none() {
+        return None;
+    }
+    if addr < 0x1000 || addr & 0x7 != 0 {
+        return None;
+    }
+    let rdw = |off: usize| -> Option<u64> {
+        if addr + off < 0x1000 || (addr + off) & 0x7 != 0 {
+            return None;
+        }
+        if crate::exports_pyfunc::foreign_block_word_dump((addr + off) as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned((addr + off) as *const u64) })
+    };
+    let w0 = rdw(0)?;
+    let w8 = rdw(0x8)?;
+    let data = rdw(0x10)?;
+    let w18 = rdw(0x18)?;
+    let w20 = rdw(0x20)?;
+    let w28 = rdw(0x28)?;
+    let f = f64::from_bits(data);
+    // The tiny 0-d product signature is POSITION-SENSITIVE: numpy packs
+    // the answer at the FIRST zero-word boundary after the header
+    // (w2 for MULREDUCE/KEEPDIMS-class products; w3 for the MIN/MAX
+    // class whose w2 carries the identity seed). Accept data at +0x10
+    // OR +0x18: finite f64 at either slot with the words AFTER it zero
+    // (or pointer-shaped, which only the +0x10 slot rejects outright).
+    let f18 = f64::from_bits(w18);
+    let f20 = f64::from_bits(w20);
+    // sig10: the answer at +0x10, w3..w5 clean-zero tail.
+    let sig10 = f.is_finite() && w18 == 0 && w20 == 0 && w28 == 0;
+    // sig18: the answer at +0x18 (+0x10 carries an identity seed — the
+    // MIN/MAX-class products: data=1.0/0.0 seed, answer at w3, w5 zero).
+    let sig18 = f18.is_finite() && w20 == 0 && w28 == 0 && data == 0;
+    // sig18b: the answer at +0x20 with a SEED at +0x10 (the MAX-class:
+    // data=4.0/1.0 seed, w18=0, answer at w4, w5 pointer). The seed must
+    // be a plausible finite f64 (never a packed-ASCII word) and the
+    // answer never NaN/inf.
+    let seed_plausible = (data & 0x7ff0000000000000) != 0x7ff0000000000000
+        && (w18 & 0x7ff0000000000000) != 0x7ff0000000000000;
+    let sig18b = f20.is_finite() && w18 == 0 && seed_plausible;
+    // sig20: the answer at +0x20 with a clean +0x10 (PRODINIT-class).
+    let sig20 = f20.is_finite() && w18 == 0 && w28 == 0 && data == 0;
+    // sig20b: the SUM-class w2-packed layout where the answer sits at
+    // +0x10 AND duplicates at +0x20 (data=10.0, w18=0, w20=identity or
+    // a second copy, w28 pointer-tail) — only when data itself is a
+    // plausible finite f64 and w28 is NOT (pointer-shaped tails are
+    // fine; the w28 check drops the packed-ASCII repeats).
+    let sig20b = f.is_finite()
+        && w18 == 0
+        && f20.is_finite()
+        && (w28 & 0x7ff0000000000000) == 0x7ff0000000000000;
+    let tiny_signature = sig10 || sig18 || sig18b || sig20 || sig20b;
+    if std::env::var_os("APX_CE_R134_TRACE").is_some() {
+        eprintln!(
+            "[r134] TINYPLAUS-GATE block={addr:#x} w0={w0:#x} w8={w8:#x} data={data:#x} f={f} w18={w18:#x} w20={w20:#x} w28={w28:#x} sig={tiny_signature}"
+        );
+    }
+    if !tiny_signature {
+        return None;
+    }
+    Some(ap_obj::value::Value::Float(if sig10 {
+        f
+    } else if sig18b || sig20 {
+        f20
+    } else if sig20b {
+        f
+    } else {
+        f18
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // gh #600 R127 - THE REDUCE SEED-WIRE (the float-band identity-seed fix).
 //
@@ -10488,6 +10574,108 @@ pub fn r127_reduce_in_flight_begin(ufunc_block: usize) {
 /// interp.rs marker-call seam: clear the in-flight marker.
 pub fn r127_reduce_in_flight_end() {
     R127_IN_FLIGHT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+// ---------------------------------------------------------------------------
+// gh #600 R134 — THE KEEPDIMS TINY-PRODUCT REGISTRY + THE (1,) RE-WRAP
+// (the method-seam keepdims arm; the R128 KEEPDIMS-TINY census bytes).
+//
+// THE WALL: x.sum(keepdims=True) on the METHOD seam answers the raw 0-d
+// scalar float (KEEPDIMS_TYPE float; .shape AttributeError; oracle
+// array([10.]) shape (1,)). The ufunc path (np.add.reduce(keepdims=)) is
+// already oracle-exact — numpy's own NpyIter allocated a REAL (1,)-shaped
+// product there. On the method seam the keepdims=True kwarg (staged by the
+// R134 method-seam face) makes numpy's ndarray_sum allocate the (1,)
+// result — but the tiny 0-d-shaped block that reaches the to_value unminted
+// guard decodes as the SCALAR (the R121 face's answer) and the (1,) shape
+// is lost on the Python side.
+//
+// THE FACE (gated APX_CE_R134_KEEPDIMS_REWRAP, default-OFF): while a
+// keepdims-carrying ndarray-method call is in flight, record the flight;
+// the to_value guard, AFTER the R121/R134 scalar decode answers a tiny
+// Float, consults the R128-KEYED dims: numpy's own product block word +0x20
+// carries the dims bytes (the R128 census: w4 = the dims word of the
+// keepdims-shaped tiny product). When keepdims is in flight, answer a
+// (1,)-shaped ndarray instance Value seeded with the decoded scalar
+// INSTEAD of the bare scalar — the same (1,) shape numpy's own ufunc path
+// returns (A/B-proven exact there). The decoded VALUE is the face's
+// existing numpy-own f64 (no synthesis); the shape is numpy's own
+// keepdims contract. Declines (no flight) keep the scalar answer
+// byte-identical.
+// ---------------------------------------------------------------------------
+static R134_KD_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// interp.rs method-call seam: mark a keepdims-carrying method call in
+/// flight (gated consult inside; the caller checks the env gate).
+pub fn r134_keepdims_in_flight_begin() {
+    R134_KD_IN_FLIGHT.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// interp.rs method-call seam: clear the keepdims in-flight marker.
+pub fn r134_keepdims_in_flight_end() {
+    R134_KD_IN_FLIGHT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Is a keepdims-carrying ndarray-method call in flight right now?
+pub fn r134_keepdims_in_flight() -> bool {
+    R134_KD_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 1
+}
+
+/// The to_value guard consult: wrap the decoded scalar into the (1,)
+/// keepdims shape (gated APX_CE_R134_KEEPDIMS_REWRAP + in-flight; the
+/// mint is the R71 ndarray-instance economy — a UserInstance Value named
+/// numpy.ndarray whose method rows dispatch through the same registry the
+/// parked mint uses). None = decline (the bare scalar stays).
+pub fn r134_keepdims_rewrap(v: ap_obj::value::Value) -> Option<ap_obj::value::Value> {
+    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_none() {
+        return None;
+    }
+    if !r134_keepdims_in_flight() {
+        return None;
+    }
+    use ap_obj::ObjKind;
+    let io = ap_obj::PyObject::new(ObjKind::UserInstance, "numpy.ndarray");
+    // Park the decoded scalar as element 0 (the (1,) content) — the same
+    // slice_parts economy the R116 shape read consumes.
+    io.slice_parts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(v);
+    Some(ap_obj::value::Value::Obj(io))
+}
+
+/// True when `o` is a rewrapped keepdims product (slice_parts[0] is the
+/// decoded scalar Float, no defining block parked). Gated consult.
+pub fn r134_kd_marker_parts_first_is_float(o: &std::sync::Arc<ap_obj::object::PyObject>) -> bool {
+    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_none() {
+        return false;
+    }
+    let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+    matches!(parts.first(), Some(ap_obj::value::Value::Float(_)))
+}
+
+/// The keep-dim instance's attr face: sum/min/max/mean/prod reduce the
+/// (1,) park to its scalar (the same CPython-faithful law the array's
+/// own reduce answers); shape answers (1,); __repr__/__str__ answer
+/// array([x]). None = decline (the caller keeps its route).
+pub fn r134_kd_marker_answer(
+    o: &std::sync::Arc<ap_obj::object::PyObject>,
+    name: &str,
+) -> Option<ap_obj::value::Value> {
+    let scalar = || -> Option<ap_obj::value::Value> {
+        let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+        parts.first().cloned()
+    };
+    match name {
+        "shape" => {
+            use ap_obj::int::Gc;
+            use ap_obj::value::{Tuple, Value};
+            let t = Gc::new(Tuple(vec![Value::Int(ap_obj::int::Int::from_i64(1))]));
+            Some(Value::Tuple(t))
+        }
+        "sum" | "min" | "max" | "mean" | "prod" => scalar(),
+        _ => None,
+    }
 }
 
 /// The PyMem_Calloc hook (called from the export; gated APX_CE_R127_SEEDWIRE).

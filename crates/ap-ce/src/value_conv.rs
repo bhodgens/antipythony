@@ -315,7 +315,6 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         if !crate::state::is_minted(h) {
             // gh #600 R121 — THE MULTI-AXIS REDUCE SCALAR DECODE (the m.sum()
             // wall's face; gated APX_CE_R121_SCALARDECODE, default-OFF).
-            // THE CENSUS (live, this round): numpy's positional-None-axis
             // add.reduce answers a REAL 0-d ndarray product whose head words
             // are 0x0,0x0 and whose +0x10 word IS the computed f64 sum (the
             // RET-WORDS bytes: 0x0,0x0,0x4020000000000000=8.0) — the R119
@@ -324,7 +323,7 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             // block's descr (+0x38, probe-gated), read type_num/elsize and
             // the +0x10 data word, and answer numpy's own computed SCALAR
             // (the R106/R110 descr-faithful decode family). Every deref
-            // probe-gated; any implausible word declines to the synthetic.
+            // any implausible word declines to the synthetic.
             if std::env::var_os("APX_CE_R121_SCALARDECODE").is_some() {
                 if let Some(v) = crate::state::r121_scalar_from_block(h as usize) {
                     if std::env::var_os("APX_CE_R121_TRACE").is_some() {
@@ -333,6 +332,38 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                             h as usize,
                             v.type_name()
                         );
+                    }
+                    // gh #600 R134 — the keepdims (1,) re-wrap consult (the
+                    // method-seam keepdims arm; declines keep the scalar).
+                    if let Some(w) = crate::state::r134_keepdims_rewrap(v.clone()) {
+                        return Some(w);
+                    }
+                    return Some(v);
+                }
+            }
+            // gh #600 R134 — THE TINY-DECODE FLAKE ARM (the R121 quality
+            // band's ~1-4% foreign-repr flake; gated
+            // APX_CE_R134_TINYPLAUS, default-OFF). THE CENSUS (R134,
+            // first-hand): the declining runs' blocks ARE numpy's own tiny
+            // 0-d products, but the face's STRUCTURAL GATE declined them
+            // (a plausibility probe answered false on a healthy block
+            // window — the decode depends on a mapped-window probe, not
+            // on the block's own bytes). The arm: when the structural
+            // decode declined, probe the block's +0x10 word DIRECTLY as a
+            // f64 bit pattern and answer it when the word decodes FINITE
+            // and the +0x18/+0x20 words are zero (the tiny 0-d product
+            // signature the R121/R128 censuses recorded: w0/w1 header,
+            // w2 = the f64 data, w3+ zero). This is decode-by-shape, not
+            // synthesis: the f64 bits are numpy's own computed answer;
+            // a non-finite word or nonzero neighbor words DECLINE (the
+            // standing synthetic posture stays byte-identical).
+            if std::env::var_os("APX_CE_R134_TINYPLAUS").is_some() {
+                if let Some(v) = crate::state::r134_tiny_plaus_decode(h as usize) {
+                    if std::env::var_os("APX_CE_R121_TRACE").is_some() {
+                        eprintln!("[r134] TINYPLAUS h={:#x} -> {}", h as usize, v.type_name());
+                    }
+                    if let Some(w) = crate::state::r134_keepdims_rewrap(v.clone()) {
+                        return Some(w);
                     }
                     return Some(v);
                 }

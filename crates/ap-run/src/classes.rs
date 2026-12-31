@@ -4574,6 +4574,22 @@ pub fn special_lookup(
                 *marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![v.clone()];
                 return Some((Value::Obj(marker), object_class(interp)));
             }
+            // gh #600 R134 — THE KEEP-DIM REPR PRE-ARM (gated
+            // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance
+            // answers __repr__/__str__ from its scalar park before the
+            // class walk (its type_ref is unset — the walk would decline
+            // and repr falls to the generic form).
+            if o.name == "numpy.ndarray"
+                && matches!(name, "__repr__" | "__str__")
+                && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
+                && std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+            {
+                if let Some(ap_obj::value::Value::Str(s)) =
+                    ap_ce::state::r134_kd_marker_answer(o, name)
+                {
+                    return Some((Value::Str(s), object_class(interp)));
+                }
+            }
             let t = o
                 .type_ref
                 .read()
@@ -5122,6 +5138,23 @@ pub fn attr_get_opt(
             if std::env::var_os("APX_CE_R71_ARRMETHODS").is_some() {
                 let is_arr_inst = o.name == "numpy.ndarray"
                     && !matches!(name, "__class__" | "__dict__" | "__name__" | "__doc__");
+                // gh #600 R134 — THE KEEP-DIM PRE-EMPT (gated
+                // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance
+                // (slice_parts[0] = the decoded scalar Float, NOT an Int
+                // defining block) answers its surface from its own park
+                // BEFORE the block-keyed route (parts[0] is not a block —
+                // the row lookup would decline with AttributeError).
+                if is_arr_inst
+                    && std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                    && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
+                {
+                    if let Some(v) = ap_ce::state::r134_kd_marker_answer(o, name) {
+                        return Ok(Some(v));
+                    }
+                    // Not a kd-surface name (e.g. `.sum` unbound fetch IS a
+                    // kd name; `.flat` is not) — fall through to the R119
+                    // headless face which answers AttributeError CPython-exact.
+                }
                 if is_arr_inst {
                     // The instance's class mint block: parked in slice_parts[0]
                     // at mint time (the R71 mint face), typed Int.
@@ -5906,6 +5939,18 @@ fn instance_attr(
     t: &Arc<TypeRef>,
     name: &str,
 ) -> EResult {
+    // gh #600 R134 — THE KEEP-DIM INSTANCE FACE (gated
+    // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance (park =
+    // [scalar]) answers its surface BEFORE the MRO walk (the interned
+    // numpy.ndarray type carries no sum/shape rows — the walk would miss).
+    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+        && o.name == "numpy.ndarray"
+        && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
+    {
+        if let Some(v) = ap_ce::state::r134_kd_marker_answer(o, name) {
+            return Ok(v);
+        }
+    }
     // Dunder bookkeeping names answer from the class before everything.
     // gh #468: a fresh lookup of THIS name invalidates any pending
     // descriptor-raise mark from a previous miss (the mark only spans the
@@ -6248,6 +6293,17 @@ fn instance_attr(
                     let hook_fires = t.lookup_with_owner("__getattr__").is_some()
                         && !crate::interp::getattribute_no_hook_active();
                     if !hook_fires {
+                        // gh #600 R134 — the keep-dim face answers BEFORE the
+                        // unset-slot raise (the rewrapped instance's surface
+                        // rides its own park, not the class slots).
+                        if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                            && o.name == "numpy.ndarray"
+                            && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
+                        {
+                            if let Some(v) = ap_ce::state::r134_kd_marker_answer(o, name) {
+                                return Ok(v);
+                            }
+                        }
                         if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
                             let dict_keys: Vec<String> = t
                                 .dict

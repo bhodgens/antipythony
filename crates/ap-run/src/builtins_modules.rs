@@ -34937,6 +34937,18 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             if std::env::var_os("APX_CE_R71_TRACE").is_some() {
                 eprintln!("[r71] INSTANCE-ATTR name={name}");
             }
+            // gh #600 R134 — THE KEEP-DIM MARKER (gated
+            // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance
+            // (slice_parts[0] = the decoded scalar Float, no defining
+            // block parked) answers .sum()/repr/shape from its OWN park —
+            // numpy's sum row would read a NULL self block. The marker
+            // face below returns the scalar-carrying park's methods
+            // BEFORE the image-row route.
+            if ap_ce::state::r134_kd_marker_parts_first_is_float(o) {
+                if let Some(v) = ap_ce::state::r134_kd_marker_answer(o, name) {
+                    return Some(v);
+                }
+            }
             let marker = PyObject::with_self(
                 ap_obj::ObjKind::BuiltinFn,
                 format!("numpy.method.{name}"),

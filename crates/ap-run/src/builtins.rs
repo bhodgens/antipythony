@@ -7837,6 +7837,18 @@ pub fn builtin_getattr(interp: &Interpreter, args: &[Value]) -> BResult {
         _ => return Err(raise("TypeError", "attribute name must be string")),
     };
     let dflt = args.get(2).cloned();
+    // gh #600 R134 — THE KEEP-DIM GETATTR PRE-EMPT (gated
+    // APX_CE_R134_KEEPDIMS_REWRAP; the same arm builtin_hasattr carries).
+    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some() {
+        if let Value::Obj(kdo) = obj {
+            if kdo.name == "numpy.ndarray" && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+            {
+                if let Some(v) = ap_ce::state::r134_kd_marker_answer(kdo, &name) {
+                    return Ok(v);
+                }
+            }
+        }
+    }
     match crate::interp::attr_get_public(&interp.rc(), obj, &name) {
         Ok(Some(v)) => Ok(v),
         Ok(None) => match dflt {
@@ -7859,6 +7871,19 @@ pub fn builtin_hasattr(interp: &Interpreter, args: &[Value]) -> BResult {
         Some(Value::Str(x)) => x.as_str().to_string(),
         _ => return Err(raise("TypeError", "attribute name must be string")),
     };
+    // gh #600 R134 — THE KEEP-DIM HASATTR PRE-EMPT (gated
+    // APX_CE_R134_KEEPDIMS_REWRAP): hasattr routes attr_get_public which
+    // consults the type-driven arm; the rewrapped (1,) instance answers
+    // there, but its Float park defeats that arm — answer here first.
+    if let Value::Obj(kdo) = obj {
+        if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+            && kdo.name == "numpy.ndarray"
+            && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+            && ap_ce::state::r134_kd_marker_answer(kdo, &name).is_some()
+        {
+            return Ok(Value::Bool(true));
+        }
+    }
     Ok(Value::Bool(matches!(
         crate::interp::attr_get_public(&interp.rc(), obj, &name),
         Ok(Some(_))

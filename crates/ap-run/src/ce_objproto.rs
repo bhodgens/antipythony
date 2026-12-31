@@ -190,6 +190,20 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     // has no primitive-receiver arms, so every C-API attr read on a
     // str/bytes/int receiver (PyObject_VectorcallMethod / PyObject_GetAttr)
     // raised AttributeError while the same lookup worked from Python code.
+    // gh #600 R134 — THE KEEP-DIM C-FACE PRE-EMPT (gated
+    // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance answers
+    // BEFORE the walk (numpy's own PyObject_GetAttr on the kd product
+    // lands HERE — the walk's arms all decline on the Float park).
+    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some() {
+        if let Value::Obj(kdo) = obj {
+            if kdo.name == "numpy.ndarray" && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
+            {
+                if let Some(v) = ap_ce::state::r134_kd_marker_answer(kdo, name) {
+                    return ap_ce::exports_objproto::OpRes::val(v);
+                }
+            }
+        }
+    }
     match crate::interp::attr_get_public(&interp, obj, name) {
         Ok(Some(v)) => return ap_ce::exports_objproto::OpRes::val(v),
         // Walk miss/AttributeError: fall back to attr_get_opt so any
