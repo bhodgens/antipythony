@@ -7090,6 +7090,27 @@ pub fn from_value(v: &Value) -> CeHandle {
         }
         Value::List(l) => {
             let items: Vec<CeHandle> = l.items().iter().map(from_value).collect();
+            // gh #600 R125 — THE LIST-BLOCK MACRO-PARITY FACE (gated
+            // APX_CE_R125_LISTWIRE, default-OFF; the R116 SHAPEWIRE twin for
+            // the LIST arm). Census (this round, live): np.array((1.0,2.0))
+            // mints a CORRECT (2,) array — the tuple arm above mints the real
+            // CPython-layout tuple block — while np.array([1.0,2.0]) mints
+            // SHAPE (0,) / size 0 / nbytes 0: the list arm crossed as the
+            // plain CeKind::List CeObject (PayloadSlot@0x10, no ob_item), so
+            // numpy's sequence-discovery macros (PySequence_Fast /
+            // PyList_GET_SIZE inline reads, the R118 ob_item lesson) read
+            // ob_size=0 and the array ctor allocates an empty axis. Face:
+            // mirror the tuple arm — mint the REAL CPython-layout
+            // PyListObject block (mint_layout_list; the same block the
+            // addloop/AddLoop band already publishes, ob_item@0x18 a real
+            // slot array). The CePayload::List twin stays on the fallback
+            // path. Default-OFF until the per-face A/B proves it.
+            if std::env::var_os("APX_CE_R125_LISTWIRE").is_some() {
+                let block = crate::exports_pyfunc::mint_layout_list(items.clone());
+                if block as usize > 0x1000 {
+                    return block;
+                }
+            }
             new_handle(CeKind::List, CePayload::List(items))
         }
         Value::Dict(d) => new_handle(CeKind::Dict, CePayload::Dict(d.clone())),

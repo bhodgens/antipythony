@@ -350,6 +350,21 @@ pub fn find_method_foreign_for_typename(
         .map(|m| (m.flags, m.f))
 }
 
+/// gh #600 R125 — the PyUFunc_Type IMAGE BLOCK address (the walked rows'
+/// base_block whose readable tp_name is "numpy.ufunc"). None = no row
+/// walked yet (the caller keeps its standing posture).
+pub fn ufunc_type_image_block() -> Option<usize> {
+    let tab = method_registry().lock().unwrap_or_else(|p| p.into_inner());
+    tab.iter()
+        .find(|m| {
+            m.foreign
+                && m.base_block > 0x1000
+                && crate::exports_pyfunc::foreign_type_name(m.base_block as CeHandle).as_deref()
+                    == Some("numpy.ufunc")
+        })
+        .map(|m| m.base_block)
+}
+
 /// T5-R71 (the heaptype-class face): FIRST foreign row named `name`,
 /// regardless of defining block — the heaptype class token carries no
 /// block identity on the Python side, so the fetch gate answers on

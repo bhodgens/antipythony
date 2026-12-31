@@ -31814,7 +31814,87 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // band (_add_newdocs' getattr(new, attr)) gates on
                     // EXISTENCE, and the parked attrs override where numpy
                     // wrote one.
-                    "identity" => Ok(Some(Value::Int(ap_obj::Int::from_i64(0)))),
+                    // gh #600 R125 — THE UFUNC IDENTITY FACE (gated
+                    // APX_CE_R125_UFUNCIDENT, default-OFF; the prod wall's
+                    // census bytes: np.multiply.identity answers the hardcoded
+                    // 0 here while oracle answers 1 — and multiply.reduce
+                    // seeds its accumulator from OUR answer through numpy's
+                    // Python-level wrappers, so m.prod() answered 0.0 while
+                    // add.reduce answered oracle-exact). CPython ground truth
+                    // (numpy 2.4.3 ufuncobject.h): identity i32 @ +0x1c —
+                    // PyUFunc_Zero=0, PyUFunc_One=1, PyUFunc_MinusOne=2,
+                    // PyUFunc_None=-1, PyUFunc_ReorderableNone=-2,
+                    // PyUFunc_IdentityValue=-3 (identity_value PyObject*
+                    // field). Face: read the REAL i32 off the ufunc token's
+                    // own PyUFuncObject block (the same block the R120
+                    // marker-call face blrs through — the token name carries
+                    // the address; probe-before-deref) and answer the
+                    // CPython-exact Python value. No synthesis: the field is
+                    // numpy's own registration. Gate default-OFF until the
+                    // per-face A/B proves it.
+                    "identity" => {
+                        if std::env::var_os("APX_CE_R125_UFUNCIDENT").is_some() {
+                            let block: usize = o
+                                .name
+                                .rsplit_once(" at 0x")
+                                .and_then(|(_, hex)| {
+                                    usize::from_str_radix(hex.trim_end_matches('>'), 16).ok()
+                                })
+                                .unwrap_or(0);
+                            if block > 0x1000
+                                && block & 0x7 == 0
+                                && !ap_ce::exports_pyfunc::foreign_block_word_dump(
+                                    block as ap_ce::state::CeHandle,
+                                    4,
+                                )
+                                .is_empty()
+                            {
+                                // gh #600 R125 rev-2 — THE GETTER-DELEGATION
+                                // ARM: numpy 2.4.3's identity field reads
+                                // PyUFunc_IdentityValue (-3) on EVERY ufunc —
+                                // the real value lives in the identity_value
+                                // PyObject field whose offset is build-private
+                                // (never guessed). CPython-faithful face:
+                                // call numpy's OWN tp_getset `identity` getter
+                                // off the PyUFunc_Type image block with this
+                                // token as self (the exact getter CPython
+                                // calls; the value comes from numpy's own
+                                // struct, no synthesis). None = decline to
+                                // the standing hardcoded posture.
+                                if let Some(tblock) = ap_ce::api::ufunc_type_image_block() {
+                                    let self_handle = ap_ce::state::from_value(&obj.clone());
+                                    if let Some(r) = crate::ce_bridge::call_foreign_getset_get(
+                                        tblock,
+                                        self_handle,
+                                        "identity",
+                                    ) {
+                                        if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                                            eprintln!(
+                                                "[r125] UFUNCIDENT getter tblock={tblock:#x} self={:#x}",
+                                                block
+                                            );
+                                        }
+                                        if let Ok(v) = r {
+                                            return Ok(Some(v));
+                                        }
+                                    }
+                                }
+                                // rev-1 direct-field arm kept as the census
+                                // (build-private offset — recorded, not
+                                // trusted): idv @ +0x1c.
+                                let idv = unsafe {
+                                    std::ptr::read_unaligned((block + 0x1c) as *const i32)
+                                };
+                                if std::env::var_os("APX_CE_R125_TRACE").is_some() {
+                                    eprintln!(
+                                        "[r125] UFUNCIDENT getter declined block={block:#x} id={idv}"
+                                    );
+                                }
+                            }
+                            // Decline (the standing hardcoded posture) — never guess.
+                        }
+                        Ok(Some(Value::Int(ap_obj::Int::from_i64(0))))
+                    }
                     "nargs" => Ok(Some(Value::Int(ap_obj::Int::from_i64(3)))),
                     "nin" => Ok(Some(Value::Int(ap_obj::Int::from_i64(2)))),
                     "nout" => Ok(Some(Value::Int(ap_obj::Int::from_i64(1)))),
