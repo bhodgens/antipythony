@@ -181,3 +181,77 @@ print(p.expandvars.__module__)
 "#,
     );
 }
+
+/// gh #669 green-pin (leaf 669osp): pathlib stays FULLY GREEN while the
+/// posixpath VENDORED_WINS band flips expandvars/defpath. Mirrors probe
+/// cases op07-op12 (.scratch/stdfix6/): construction, name/suffix/stem/
+/// parents, fs checks, glob over a real tree, read/write/resolve, and
+/// exception texts — byte-exact vs the oracle. (The pathlib probe cases
+/// were GREEN on the pre-fix binary too; this pin freezes that so a later
+/// importer seam change cannot regress the sibling face unnoticed — the
+/// gh #655 sibling-pin discipline.)
+#[test]
+fn pathlib_face_stays_green() {
+    common::interpreter_gate();
+    // op07 + op08: pure-string faces (no filesystem).
+    assert_differential(
+        r#"
+from pathlib import Path
+p = Path('a') / 'b' / 'c.txt'
+print(p)
+print(Path('/abs') / 'x')
+print(Path('a', 'b'))
+print(str(Path('.')), repr(Path('.')))
+print(Path('/a/b/c.txt').name, Path('/a/b/c.txt').suffix)
+q = Path('/a/b/c.tar.gz')
+print(q.stem, q.suffix, q.suffixes)
+print(q.parent, list(q.parents))
+print(Path('noext').stem, Path('.hidden').stem, Path('.hidden').suffix)
+print(Path('/').parent)
+"#,
+    );
+    // op09 + op11 + op12: filesystem faces under an isolated temp cwd.
+    // op10 (glob) rides inside op09's tree.
+    let tmp = std::env::temp_dir().join(format!("ap_gh669_pathlib_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir pathlib pin tree");
+    let tree = format!(
+        r#"
+import os
+from pathlib import Path
+base = {tmp:?}
+os.chdir(base)
+d = Path('pglob')
+(d / 'sub').mkdir(parents=True, exist_ok=True)
+(d / 'a.txt').write_text('A')
+(d / 'b.txt').write_text('BB')
+(d / 'sub' / 'c.txt').write_text('C')
+print(sorted(x.name for x in d.glob('*.txt')))
+print(sorted(x.name for x in d.glob('**/*.txt')))
+print(sorted(x.name for x in d.iterdir()))
+print((d / 'a.txt').read_text())
+print((d / 'nope.txt').exists())
+f = Path('pfile')
+f.write_text('héllo')
+print(f.read_text())
+print(f.read_bytes())
+print(f.resolve().name)
+print(Path('rel/../x').resolve().name)
+f.unlink()
+print(Path('/etc').is_dir(), Path('/etc/hosts').is_file())
+print(Path('/nope/xyz').exists(), Path('/etc/hosts').exists())
+print(Path('/etc/hosts').is_dir())
+try:
+    Path('/nope/x/y').read_text()
+except FileNotFoundError as e:
+    print('FileNotFoundError:', e)
+try:
+    (Path('/etc') / 'hosts').mkdir()
+except FileExistsError as e:
+    print('FileExistsError:', e)
+"#,
+        tmp = tmp,
+    );
+    assert_differential(&tree);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
