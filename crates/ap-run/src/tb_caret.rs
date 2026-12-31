@@ -1269,6 +1269,50 @@ pub(crate) fn caret_band_for_frame(
     exc_class: &str,
     exc_msg: &str,
 ) -> Option<String> {
+    caret_band_for_frame_inner(
+        dedented_line,
+        is_innermost,
+        name_family_name,
+        exc_class,
+        exc_msg,
+        None,
+    )
+}
+
+/// dt14 (gh #672 residual): the band for a frame the exception propagated
+/// THROUGH whose line nests the DEEPER frame's callee call —
+/// `print(datetime.strptime(...))` with the next frame `datetime.strptime`:
+/// CPython anchors the band on the call that RAISED (the callee whose frame
+/// appears directly below), not the outer statement call (probed 3.14.7:
+/// `~` over the full dotted callee, `^` from its `(` through its matching
+/// `)`). `next_frame_fn` = the NEXT (deeper) traceback frame's qualname;
+/// None keeps the plain outer-call anchor.
+pub(crate) fn caret_band_for_frame_with_next(
+    dedented_line: &str,
+    is_innermost: bool,
+    name_family_name: Option<&str>,
+    exc_class: &str,
+    exc_msg: &str,
+    next_frame_fn: Option<&str>,
+) -> Option<String> {
+    caret_band_for_frame_inner(
+        dedented_line,
+        is_innermost,
+        name_family_name,
+        exc_class,
+        exc_msg,
+        next_frame_fn,
+    )
+}
+
+fn caret_band_for_frame_inner(
+    dedented_line: &str,
+    is_innermost: bool,
+    name_family_name: Option<&str>,
+    exc_class: &str,
+    exc_msg: &str,
+    next_frame_fn: Option<&str>,
+) -> Option<String> {
     let ded = dedented_line;
     // ASCII-exact lane: CPython's display-width pass is a deferred shape.
     if !ded.is_ascii() {
@@ -1449,6 +1493,17 @@ pub(crate) fn caret_band_for_frame(
     }
     // CALL-ANCHOR band: frames the exception propagated through raise
     // from a call dispatch whose source is the frame's call statement.
+    // dt14: when the DEEPER frame's callee appears on this line as a
+    // (possibly dotted) call, CPython anchors the band on THAT call —
+    // `print(datetime.strptime('100%', '%%d%%'))` with the next frame
+    // `datetime.strptime` bands `datetime.strptime(...)` (~ over the
+    // callee, ^ from `(` through the matching `)`), NOT the outer
+    // print(...) (probed 3.14.7). Match BEFORE the outer-call anchor.
+    if let Some(nfn) = next_frame_fn {
+        if let Some(b) = next_frame_callee_band(ded, nfn) {
+            return Some(b);
+        }
+    }
     let (callee_start, paren_col) = call_statement(ded)?;
     let _ = callee_start;
     let close = match_paren(ded, paren_col)?;
@@ -1490,6 +1545,49 @@ pub(crate) fn caret_band_for_frame(
         "~".repeat(paren_col),
         "^".repeat(end - paren_col)
     ))
+}
+
+/// dt14: the next-frame-callee anchor. Find `next_frame_fn`'s text on the
+/// frame line followed immediately by `(` (outside string literals), band
+/// that call: `~` over the matched (possibly dotted) callee text, `^` from
+/// its `(` through its matching `)`. The qualname `datetime.strptime`
+/// matches its dotted text; a bare function frame matches the bare name.
+fn next_frame_callee_band(ded: &str, next_fn: &str) -> Option<String> {
+    let mask = string_mask(ded);
+    let chars: Vec<char> = ded.chars().collect();
+    if chars.len() != mask.len() {
+        return None;
+    }
+    let callee: Vec<char> = next_fn.chars().collect();
+    // Longest-match first: the qualname may itself be a suffix of a longer
+    // dotted chain on the line; scanning left-to-right and requiring the
+    // `(` right after the match plus an ident break BEFORE it keeps the
+    // anchor on the exact callee text.
+    let mut i = 0usize;
+    while i + callee.len() <= chars.len() {
+        if !mask[i]
+            && chars[i..i + callee.len()] == callee[..]
+            && i + callee.len() < chars.len()
+            && chars[i + callee.len()] == '('
+            // the match must not extend a longer identifier/dotted chain to
+            // its left (e.g. `my_datetime.strptime(` would falsely anchor on
+            // the `datetime.strptime` suffix)
+            && (i == 0
+                || !(is_ident_cont(chars[i - 1]) || chars[i - 1] == '.'))
+        {
+            let paren_col = i + callee.len();
+            let close = match_paren(ded, paren_col)?;
+            let end = close + 1;
+            return Some(format!(
+                "{}{}{}",
+                " ".repeat(i),
+                "~".repeat(callee.len()),
+                "^".repeat(end - paren_col)
+            ));
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The failing attribute NAME for `'X' object has no attribute 'NAME'`

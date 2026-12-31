@@ -598,7 +598,14 @@ class _IsoRangeError(ValueError):
     """gh #672: marks a COMPONENT-RANGE ValueError raised during ISO parsing
     so fromisoformat can re-raise it unchanged (CPython: the C parser routes
     components through the range-checked ctor, so the canonical range
-    message wins over the generic 'Invalid isoformat string' wrapper)."""
+    message wins over the generic 'Invalid isoformat string' wrapper).
+
+    gh #672 residual (RD-REDS): the sentinel class must NEVER escape to
+    Python faces — type(e).__name__/__mro__ must render the plain
+    ValueError the oracle answers. The three fromisoformat wrappers below
+    convert a caught sentinel to a PLAIN ValueError with the same args
+    (`raise ValueError(*e.args) from None`) instead of re-raising it; the
+    blanket-wrap arm keeps wrapping structural parse errors."""
 
 
 def _check_tzinfo_arg(tz):
@@ -1067,8 +1074,11 @@ class date:
 
         try:
             comps = _parse_isoformat_date(date_string)
-        except _IsoRangeError:
-            raise
+        except _IsoRangeError as _ire:
+            # RD-REDS residual: convert the sentinel to a PLAIN ValueError
+            # (same args) — type(e).__name__/__mro__ must answer ValueError
+            # exactly as the C oracle; the sentinel never escapes.
+            raise ValueError(*_ire.args) from None
         except Exception:
             raise ValueError(f'Invalid isoformat string: {date_string!r}') from None
         try:
@@ -1654,8 +1664,11 @@ class time:
         comps = None
         try:
             comps = _parse_isoformat_time(time_string)[0]
-        except _IsoRangeError:
-            raise
+        except _IsoRangeError as _ire:
+            # RD-REDS residual: convert the sentinel to a PLAIN ValueError
+            # (same args) — type(e).__name__/__mro__ must answer ValueError
+            # exactly as the C oracle; the sentinel never escapes.
+            raise ValueError(*_ire.args) from None
         except Exception:
             raise ValueError(f'Invalid isoformat string: {time_string!r}') from None
         try:
@@ -1982,8 +1995,11 @@ class datetime(date):
             tstr = date_string[(separator_location+1):]
 
             date_components = _parse_isoformat_date(dstr)
-        except _IsoRangeError:
-            raise
+        except _IsoRangeError as _ire:
+            # RD-REDS residual: convert the sentinel to a PLAIN ValueError
+            # (same args) — type(e).__name__/__mro__ must answer ValueError
+            # exactly as the C oracle; the sentinel never escapes.
+            raise ValueError(*_ire.args) from None
         except Exception:
             raise ValueError(
                 f'Invalid isoformat string: {date_string!r}') from None

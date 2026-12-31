@@ -748,7 +748,11 @@ fn render_exc_section(
                 // Computed in DEDENTED coords (the echo re-indents 4);
                 // None for the deferred shapes (module header discloses).
                 let dedented = trimmed;
-                let band = crate::tb_caret::caret_band_for_frame(
+                // dt14 (gh #672 residual): the DEEPER frame's qualname —
+                // the nested-callee anchor matches CPython's band on the
+                // call whose frame appears directly below this one.
+                let next_fn = frames.get(idx + 1).map(|(q, _, _)| q.as_str());
+                let band = crate::tb_caret::caret_band_for_frame_with_next(
                     dedented,
                     idx == last_idx,
                     if idx == last_idx {
@@ -758,6 +762,7 @@ fn render_exc_section(
                     },
                     &exc.class,
                     &exc.py_str().unwrap_or_default(),
+                    next_fn,
                 );
                 if let Some(band) = band {
                     out.push_str("    ");
