@@ -3942,6 +3942,52 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
                         }
                         return Some(Ok(Value::None));
                     }
+                    // R123 — THE RECEIVER TYPE tp_doc/tp_dict PLAUSIBILITY GATE (the residual
+                    // stock-venv import SIGSEGV band, ~5-10%/run, .ips R122-era
+                    // `_platform_strcmp <- arr_add_docstring+0xe26b0` first-hand disassembly):
+                    // the C TYPE arm reads the RECEIVER TYPE's tp_doc (+0xb0) and strcmp()s it
+                    // against the new doc, then walks tp_dict (+0x108) as a PyDictObject
+                    // ([tp_dict+8] ob_type == PyDict_Type). The R75 gate passed when +0x108
+                    // merely held a PLAUSIBLE-BUT-WRONG word (first-hand R123 census, trace
+                    // fail run: w33 = 0x6975622065726120 = live ASCII doc text — a STRING
+                    // pointer, not a dict) and the strcmp/PyDict walks faulted on the
+                    // garbage. Face: probe-before-deref (the R48/R52/R74/R75 precedent —
+                    // numpy's function_base._add_docstring try/except makes a skipped attach
+                    // parent-exact): the tp_doc word must be 0 or a fault-free-readable
+                    // printable C string (foreign_cstr_plausible), and the tp_dict word must
+                    // be 0 or point at a block whose ob_type (+8) IS our PyDict_Type layout
+                    // cell (the CPython-faithful dict identity). Either implausible -> skip
+                    // the C call. Identity-true: the gate keys on the WORD SHAPES numpy's own
+                    // C arm dereferences, not a name pattern.
+                    let tp_doc = words.get(22).copied().unwrap_or(0); // 0xb0 / 8
+                    let tp_dict_word = words[33];
+                    let doc_ok = tp_doc == 0
+                        || ap_ce::exports_pyfunc::foreign_cstr_plausible(tp_doc as usize);
+                    let dict_cell =
+                        ap_ce::exports_typelayout::layout_cell_address("PyDict_Type") as u64;
+                    let dict_ok = tp_dict_word == 0 || {
+                        let tgt = ap_ce::exports_pyfunc::foreign_block_word_dump(
+                            tp_dict_word as ap_ce::state::CeHandle,
+                            2,
+                        );
+                        tgt.len() > 1 && tgt[1] == dict_cell
+                    };
+                    if !doc_ok || !dict_ok {
+                        if std::env::var_os("APX_CE_R123_TRACE").is_some() {
+                            eprintln!(
+                                "[r123] add_docstring SKIPPED (receiver {:#x} {} kind={:?} tp_doc={:#x} doc_ok={} tp_dict={:#x} dict_ok={} dict_cell={:#x})",
+                                h,
+                                o.name,
+                                o.kind,
+                                tp_doc,
+                                doc_ok,
+                                tp_dict_word,
+                                dict_ok,
+                                dict_cell
+                            );
+                        }
+                        return Some(Ok(Value::None));
+                    }
                     if std::env::var_os("APX_CE_R75_TRACE").is_some() {
                         eprintln!(
                             "[r75] add_docstring PROCEED (tp_dict plausible block {:#x} {} w33={:#x})",
