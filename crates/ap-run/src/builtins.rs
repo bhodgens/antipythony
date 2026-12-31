@@ -7444,12 +7444,80 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             None,
         )
         .expect("io abc mro");
-        for m in ["close", "flush"] {
+        // gh #673 (zip/tar band): the ABCs previously carried ONLY the
+        // IOBase METHOD DEFAULTS were absent, so any pure-Python subclass
+        // (gzip.py GzipFile via _streams.BaseStream(io.BufferedIOBase),
+        // tarfile.ExFileObject(io.BufferedReader), _WriteBufferStream,
+        // DecompressReader) inherited NO tell/seekable/closed surface and
+        // tarfile's `self.offset = self.fileobj.tell()` died with
+        // AttributeError at EVERY gz/bz2/xz open. Give each face the
+        // CPython IOBase defaults; calls route through interp's
+        // "__ap_io_base_" arm. Semantics per oracle 3.14.7 probe:
+        //   tell -> instance attr <iobase_pos> if present, else
+        //           UnsupportedOperation('seek')
+        //   seek -> UnsupportedOperation('seek')
+        //   readable/writable/seekable -> False
+        //   closed -> instance attr <iobase_closed> if present, else False
+        //   fileno -> UnsupportedOperation('fileno')
+        //   isatty -> False
+        //   truncate -> UnsupportedOperation('truncate')
+        // RawIOBase.read -> NotImplementedError (CPython: the raw default);
+        // BufferedIOBase/TextIOBase read -> UnsupportedOperation('read').
+        // Subclass overrides (GzipFile.tell, BufferedReader impls, ...)
+        // always win — these are MRO defaults.
+        let raw_read_not_impl = name == "RawIOBase";
+        // gh #673: `closed` is a DATA GETSET on CPython's IOBase — as an
+        // attribute (not a method) it must ride a Descriptor whose fget
+        // answers the instance attr (native stream <closed> / the
+        // io-base marker for user subclasses).
+        {
+            let fget = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_io_base_closed__");
+            let fset =
+                ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_io_base_set_closed__");
+            let d = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "property");
+            *d.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) = Some("property".to_string());
+            *d.self_value.lock().unwrap_or_else(|p| p.into_inner()) = Some(Value::Obj(fget));
+            *d.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(Value::Obj(fset));
+            let _ = t
+                .dict
+                .set(Value::Str(PyString::new("closed")), Value::Obj(d));
+        }
+        for m in [
+            "close",
+            "flush",
+            "tell",
+            "seek",
+            "readable",
+            "writable",
+            "seekable",
+            "fileno",
+            "isatty",
+            "truncate",
+            "readline",
+            "writelines",
+        ] {
             let _ = t.dict.set(
                 Value::Str(PyString::new(m)),
                 Value::Obj(ap_obj::PyObject::new(
                     ap_obj::ObjKind::BuiltinFn,
                     format!("__ap_io_base_{m}__"),
+                )),
+            );
+        }
+        if raw_read_not_impl {
+            let _ = t.dict.set(
+                Value::Str(PyString::new("read")),
+                Value::Obj(ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    "__ap_io_base_read__",
+                )),
+            );
+        } else {
+            let _ = t.dict.set(
+                Value::Str(PyString::new("read")),
+                Value::Obj(ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    "__ap_io_base_read_unsup__",
                 )),
             );
         }

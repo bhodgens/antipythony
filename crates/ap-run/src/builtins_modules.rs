@@ -25976,6 +25976,42 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                     }
                     None => flate2::Compression::default(),
                 };
+                // gh #673: compressobj([level[, method[, wbits[, memLevel[, strategy]]]]])
+                let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
+                let wbits = match kw_wbits {
+                    Some(v) => as_int_i64(v)?,
+                    None => match args.get(2) {
+                        Some(v) => as_int_i64(v)?,
+                        None => 15,
+                    },
+                };
+                enum CmpFmtLocal {
+                    Zlib(flate2::Compress),
+                    Raw(flate2::Compress),
+                    Gz(Box<flate2::write::GzEncoder<std::io::Cursor<Vec<u8>>>>),
+                }
+                let cmp_fmt =
+                    match wbits {
+                        0 | 9..=15 => CmpFmtLocal::Zlib(flate2::Compress::new(level, true)),
+                        -15..=-9 => CmpFmtLocal::Raw(flate2::Compress::new(level, false)),
+                        25..=31 => CmpFmtLocal::Gz(Box::new(flate2::write::GzEncoder::new(
+                            std::io::Cursor::new(Vec::new()),
+                            level,
+                        ))),
+                        // CPython inflateInit2 mirror: out-of-range wbits ->
+                        // zlib.error (same dialect as the decompressobj arm).
+                        _ => return Err(zlib_error(
+                            "Error -2 while preparing to compress data: inconsistent stream state"
+                                .to_string(),
+                        )),
+                    };
+                // Map the local face onto the shared CmpFmt engine enum
+                // (the Zlib/Raw/Gz variance is identical).
+                let cmp_fmt = match cmp_fmt {
+                    CmpFmtLocal::Zlib(c) => CmpFmt::Zlib(c),
+                    CmpFmtLocal::Raw(c) => CmpFmt::Raw(c),
+                    CmpFmtLocal::Gz(e) => CmpFmt::Gz(e),
+                };
                 let inst = PyObject::new(ap_obj::ObjKind::Opaque, "zlib.compressobj");
                 static ZCMP_NEXT: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
@@ -25988,7 +26024,9 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 map.insert(
                     id,
                     ZCmpState {
-                        cmp: flate2::Compress::new(level, true),
+                        // gh #673: the format-selected engine (zlib-wrapped /
+                        // raw deflate / gzip-wrapped per wbits above).
+                        fmt: cmp_fmt,
                         pending: Vec::new(),
                         done: false,
                     },
@@ -26001,13 +26039,28 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             // (wbits 25..=47) rides zlib_header=false + a MultiGzDecoder
             // probe is NOT attempted (error dialect preserved: -3 family).
             "_ZlibDecompressor" => {
-                let wbits = match args.first() {
-                    Some(v) => as_int_i64(v)?,
-                    None => 15,
+                // gh #673: read the wbits KEYWORD too (compression/_common
+                // _streams.py builds `self._decomp_factory(**decomp_args)`
+                // with decomp_args={'wbits': -zlib.MAX_WBITS} — the kwarg
+                // path was ignored and the raw deflate stream fed a
+                // zlib-header decoder: "incorrect header check").
+                let wbits = match _kwargs.iter().find(|(k, _)| k == "wbits") {
+                    Some((_, v)) => as_int_i64(v)?,
+                    None => match args.first() {
+                        Some(v) => as_int_i64(v)?,
+                        None => 15,
+                    },
                 };
                 let zlib_header = match wbits {
                     9..=15 | 0 => true,
                     -15..=-9 => false,
+                    // gh #673: gzip-wbit decompressors (gzip.py passes
+                    // _ZlibDecompressor via decomp_factory with
+                    // wbits=-zlib.MAX_WBITS raw; the 25..=47 band is the
+                    // gzip-container probe CPython allows here — treat it as
+                    // raw-deflate over an already-header-stripped stream, the
+                    // MultiGzDecoder multi-member semantics stay unattempted).
+                    25..=47 => false,
                     _ => return Err(zlib_error(
                         "Error -2 while preparing to decompress data: inconsistent stream state"
                             .to_string(),
@@ -26054,7 +26107,22 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                     )
                 })?)?;
                 let max_length = match args.get(2) {
-                    Some(v) => Some(as_int_i64(v)? as usize),
+                    Some(v) => {
+                        let n = as_int_i64(v)?;
+                        // gh #673: gzip.py's readall() loop passes
+                        // read(sys.maxsize) — decompress(data, max_length)
+                        // with an absurd max_length must NOT mint a 2^63
+                        // output buffer. CPython allocates for what arrives;
+                        // treat non-positive as unbounded and CLAMP the
+                        // allocation at the loop site (cap formula below
+                        // already bounds by pending*4+1KiB; a huge positive
+                        // cap would still vec![0u8; huge] — bound it here).
+                        if n <= 0 {
+                            None
+                        } else {
+                            Some((n as usize).min(1 << 30))
+                        }
+                    }
                     None => None,
                 };
                 let mut map = zdec_states();
@@ -26131,7 +26199,18 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                     )
                 })?)?;
                 let max_length = match args.get(2) {
-                    Some(v) => Some(as_int_i64(v)? as usize),
+                    Some(v) => {
+                        let n = as_int_i64(v)?;
+                        // gh #673: same sys.maxsize clamp as the
+                        // _ZlibDecompressor arm (gzip.decompress's
+                        // decompressobj(wbits=-15).decompress(data) has no
+                        // max_length, but the readall path can pass one).
+                        if n <= 0 {
+                            None
+                        } else {
+                            Some((n as usize).min(1 << 30))
+                        }
+                    }
                     None => None,
                 };
                 let mut map = zdec_states();
@@ -26219,23 +26298,19 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                     ));
                 }
                 st.pending.extend_from_slice(&data);
+                let staged = std::mem::take(&mut st.pending);
                 let mut out: Vec<u8> = Vec::new();
-                loop {
-                    let mut outcap = vec![0u8; st.pending.len() * 2 + 4096];
-                    let before_out = st.cmp.total_out();
-                    let before_in = st.cmp.total_in();
-                    let status = st
-                        .cmp
-                        .compress(&st.pending, &mut outcap, flate2::FlushCompress::None)
-                        .map_err(|e| zlib_error(e.to_string()))?;
-                    let produced = (st.cmp.total_out() - before_out) as usize;
-                    let consumed = (st.cmp.total_in() - before_in) as usize;
-                    out.extend_from_slice(&outcap[..produced]);
-                    st.pending.drain(..consumed);
-                    if consumed == 0 && produced == 0 || st.pending.is_empty() {
-                        break;
-                    }
+                if let Err(e) = st
+                    .fmt
+                    .compress(&staged, flate2::FlushCompress::None, &mut out)
+                {
+                    return Err(zlib_error(e));
                 }
+                // gh #673: CmpFmt::compress consumes ALL staged input (its
+                // outcap is sized to never stall); the pending buffer stays
+                // empty after each compress() call.
+                st.pending = staged;
+                st.pending.clear();
                 zcmp_store(map);
                 Ok(Value::Bytes(Gc::new(out)))
             }
@@ -26253,28 +26328,16 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 if st.done {
                     return Ok(Value::Bytes(Gc::new(Vec::new())));
                 }
+                let staged = std::mem::take(&mut st.pending);
                 let mut out: Vec<u8> = Vec::new();
-                loop {
-                    let mut outcap = vec![0u8; st.pending.len() + 4096];
-                    let before_out = st.cmp.total_out();
-                    let before_in = st.cmp.total_in();
-                    let status = st
-                        .cmp
-                        .compress(&st.pending, &mut outcap, flate2::FlushCompress::Finish)
-                        .map_err(|e| zlib_error(e.to_string()))?;
-                    let produced = (st.cmp.total_out() - before_out) as usize;
-                    let consumed = (st.cmp.total_in() - before_in) as usize;
-                    out.extend_from_slice(&outcap[..produced]);
-                    st.pending.drain(..consumed);
-                    if let flate2::Status::StreamEnd = status {
-                        st.done = true;
-                        break;
-                    }
-                    if produced == 0 && consumed == 0 {
-                        break;
-                    }
+                if let Err(e) = st
+                    .fmt
+                    .compress(&staged, flate2::FlushCompress::Finish, &mut out)
+                {
+                    return Err(zlib_error(e));
                 }
                 st.pending.clear();
+                st.done = true;
                 zcmp_store(map);
                 Ok(Value::Bytes(Gc::new(out)))
             }
@@ -26288,8 +26351,74 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
 }
 
 /// gh #326: compressobj streaming state (flate2 Compress + pending input).
+/// gh #673: `fmt` carries the wbits-selected engine — Zlib (zlib header),
+/// Raw (no header; zipfile ZIP_DEFLATED), Gz (gzip header via GzEncoder).
+enum CmpFmt {
+    Zlib(flate2::Compress),
+    Raw(flate2::Compress),
+    // gh #673: gzip-wrapped (wbits 25..=31) — the GzEncoder writes the
+    // header/trailer around the deflate stream into the inner Vec; the
+    // finish arm reads it back out.
+    Gz(Box<flate2::write::GzEncoder<std::io::Cursor<Vec<u8>>>>),
+}
+
+impl CmpFmt {
+    /// Feed `data` through the engine with `flush`; append produced bytes
+    /// to `out`. Consumes ALL of `data` (the outcap is sized 2x+4KiB so
+    /// FlushCompress::None never stalls on output; incompressible stored
+    /// blocks expand by <6 bytes per 64KiB block). The Gz arm buffers into
+    /// the encoder and emits the container (header + trailer) at Finish.
+    fn compress(
+        &mut self,
+        data: &[u8],
+        flush: flate2::FlushCompress,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        match self {
+            CmpFmt::Zlib(c) | CmpFmt::Raw(c) => {
+                let mut consumed_total = 0usize;
+                loop {
+                    let mut outcap = vec![0u8; data.len() * 2 + 4096];
+                    let before_out = c.total_out();
+                    let before_in = c.total_in();
+                    let status = c
+                        .compress(&data[consumed_total..], &mut outcap, flush)
+                        .map_err(|e| e.to_string())?;
+                    let produced = (c.total_out() - before_out) as usize;
+                    let consumed = (c.total_in() - before_in) as usize;
+                    consumed_total += consumed;
+                    out.extend_from_slice(&outcap[..produced]);
+                    let stream_end = matches!(status, flate2::Status::StreamEnd);
+                    if stream_end || consumed == 0 || consumed_total == data.len() {
+                        break;
+                    }
+                }
+                if consumed_total != data.len() {
+                    return Err("internal: compressor did not drain input".to_string());
+                }
+                Ok(())
+            }
+            CmpFmt::Gz(enc) => {
+                use std::io::{Read, Write};
+                if !data.is_empty() {
+                    enc.write_all(data).map_err(|e| e.to_string())?;
+                }
+                if flush == flate2::FlushCompress::Finish {
+                    // try_finish() finalizes the container (trailer) in place;
+                    // the gzip bytes ride the inner Vec cursor (header +
+                    // deflate + crc/size trailer).
+                    enc.try_finish().map_err(|e| e.to_string())?;
+                    let mut inner = enc.get_mut().get_mut();
+                    out.append(&mut inner);
+                }
+                Ok(())
+            }
+        }
+    }
+}
 struct ZCmpState {
-    cmp: flate2::Compress,
+    // gh #673: wbits-selected engine (replaces the hardcoded-zlib `cmp`).
+    fmt: CmpFmt,
     pending: Vec<u8>,
     done: bool,
 }
@@ -31971,8 +32100,32 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             }
             "BufferedReader" | "BufferedWriter" | "BufferedRWPair" | "BufferedRandom" => {
                 let inner = required(args, name)?;
-                let (data, pos, enc) = stream_parts(inner)?;
-                Ok(make_stream(name, data, enc).tap_set_pos(pos))
+                // gh #673: CPython's buffered layer PROXIES the wrapped raw
+                // (read() pulls raw.read/readinto, write() pushes raw.write).
+                // A native stream inner carries <buf> and is snapshotted (the
+                // old shape); a non-stream raw (a USER class — gzip.py's
+                // _GzipReader via BufferedReader(_GzipReader(...)) and
+                // _WriteBufferStream via BufferedWriter(...)) must be PARKED
+                // as <raw> and every read/write DELEGATES to it.
+                if stream_parts(inner).is_ok()
+                    && matches!(inner, Value::Obj(o)
+                        if matches!(o.name.as_str(),
+                            "BytesIO" | "StringIO" | "TextIOWrapper" | "FileIO"
+                                | "BufferedReader" | "BufferedWriter" | "BufferedRWPair"
+                                | "BufferedRandom"))
+                {
+                    let (data, pos, enc) = stream_parts(inner)?;
+                    return Ok(make_stream(name, data, enc).tap_set_pos(pos));
+                }
+                let st = make_stream(name, Vec::new(), None);
+                if let Value::Obj(so) = &st {
+                    so.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<raw>"), inner.clone())
+                        .unwrap_or_else(|_| ());
+                }
+                Ok(st)
             }
             "FileIO" => {
                 let path = str_arg(required(args, "FileIO")?, "FileIO")?;
@@ -32190,6 +32343,46 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             }
             "read" | "readline" => {
                 let v = required(args, name)?;
+                // gh #673: raw-proxy streams (<raw> parked user class — the
+                // BufferedReader(_GzipReader(...)) shape) DELEGATE every read
+                // to the raw's own read/readline face.
+                if let Value::Obj(o) = &v {
+                    let raw = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("<raw>"))
+                        .map(|x| x.clone());
+                    if let Some(raw) = raw {
+                        let mut call_args: Vec<Value> = vec![raw.clone()];
+                        if let Some(a) = args.get(1) {
+                            call_args.push(a.clone());
+                        }
+                        let m = if name == "read" { "read" } else { "readline" };
+                        let r = crate::builtins::call_method_pub(&raw, m, &call_args[1..])?;
+                        // gh #673: advance the proxy's own <pos> by the
+                        // byte count (CPython: the buffered layer tracks
+                        // the logical position; tarfile.next()'s
+                        // fileobj.tell() reads it after each header read).
+                        if let Value::Bytes(b) = &r {
+                            if let Value::Obj(so) = &v {
+                                let pos = so
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get_str("<pos>")
+                                    .and_then(|x| x.as_int().and_then(|n| n.to_i64()))
+                                    .unwrap_or(0);
+                                let _ = so
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .set(s("<pos>"), i(pos + b.len() as i64));
+                            }
+                        }
+                        return Ok(r);
+                    }
+                }
                 // 02.08-full part 1: write-mode streams are not readable.
                 if let Value::Obj(o) = &v {
                     let nr = o
@@ -32364,6 +32557,21 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "write" => {
                 let v = required(args, "write")?;
                 if let Value::Obj(o) = v {
+                    // gh #673: raw-proxy streams (<raw> parked user class —
+                    // the BufferedWriter(_WriteBufferStream(gzip_file)) shape)
+                    // DELEGATE the write to the raw's own write face.
+                    let raw = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("<raw>"))
+                        .map(|x| x.clone());
+                    if let Some(raw) = raw {
+                        let data_v = args.get(1).ok_or_else(|| {
+                            raise("TypeError", "write() missing required argument")
+                        })?;
+                        return crate::builtins::call_method_pub(&raw, "write", &[data_v.clone()]);
+                    }
                     // gh #519 face band: a CLOSED stream's write raises
                     // CPython's "I/O operation on closed file" ValueError —
                     // print(file=closed) surfaces it with or without
@@ -32715,6 +32923,29 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     .transpose()?
                     .ok_or_else(|| raise("TypeError", "seek() missing required argument"))?;
                 let whence = args.get(2).map(as_int_i64).transpose()?.unwrap_or(0);
+                // gh #673: raw-proxy streams (<raw> parked user class) DELEGATE
+                // the seek to the raw (GzipFile.seek READ ->
+                // _buffer.seek -> DecompressReader.seek rewinds the
+                // decompressor state; a proxy-only <pos> reset desynced the
+                // raw and tarfile rereads returned stale bytes).
+                if let Value::Obj(o) = &v {
+                    let raw = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("<raw>"))
+                        .map(|x| x.clone());
+                    if let Some(raw) = raw {
+                        let r = crate::builtins::call_method_pub(
+                            &raw,
+                            "seek",
+                            &[Value::Int(ap_obj::Int::from_i64(off)), i(whence)],
+                        )?;
+                        let np = r.as_int().and_then(|n| n.to_i64()).unwrap_or(0);
+                        stream_set_pos(v, np.max(0) as usize);
+                        return Ok(i(np.max(0)));
+                    }
+                }
                 let (data, pos, _) = stream_parts(v)?;
                 let np = match whence {
                     0 => off,

@@ -6396,6 +6396,18 @@ fn instance_attr(
                 if let Value::Obj(mo) = &entry {
                     if mo.kind == ap_obj::ObjKind::BuiltinFn
                         && (mo.name.starts_with("__ap_mbc__.")
+                            // gh #673 (zip/tar band): the io ABC method-default
+                            // markers bind to the instance so the io-base arm
+                            // receives the receiver at args[0] (GzipFile.tell
+                            // -> super().tell() shape; unbound, the handler
+                            // saw empty args and answered UnsupportedOperation
+                            // unconditionally).
+                            || mo.name.starts_with("__ap_io_base_")
+                            // gh #673: the BZ2File/LZMAFile method markers
+                            // bind to the instance (unbound, the file
+                            // engine lost the receiver).
+                            || mo.name.starts_with("__ap_bz2_file_")
+                            || mo.name.starts_with("__ap_lzma_file_")
                             // 02.08 copy-gate (s030): namedtuple class-level
                             // native methods (_replace/__replace__/__repr__)
                             // bind to the instance — unbound, the handler has
@@ -8907,6 +8919,21 @@ fn is_user_function(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Function)
 }
 
+/// gh #673: is `v` a native module ctor marker (`__ap_<mod>_file_init__`
+/// shape)? Returns the marker name for the dispatch site.
+fn inf_marker_module(v: &Value) -> Option<String> {
+    match v {
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::BuiltinFn
+                && (o.name.starts_with("__ap_bz2_file_")
+                    || o.name.starts_with("__ap_lzma_file_")) =>
+        {
+            Some(o.name.clone())
+        }
+        _ => None,
+    }
+}
+
 pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<(), Flow> {
     match obj {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => {
@@ -9715,7 +9742,24 @@ pub fn instantiate(
     // (possibly empty) args first.
     if let Some(sb) = stream_base.as_ref().filter(|_| init_f.is_none()).cloned() {
         let native = builtins::interned_type(interp, &sb);
-        return call_value(interp, &module_frame(interp), &native, args, kwargs);
+        let r = call_value(interp, &module_frame(interp), &native, args, kwargs)?;
+        // gh #673: the native stream ctor mints a bare stream Opaque whose
+        // class payload is the BASE (type(E(BufferedReader)) answered the
+        // base face, CPython answers the subclass). Re-tag the result with
+        // the SUBCLASS class_ref when the MRO proves derivation.
+        if let Value::Obj(oo) = &r {
+            if let Some(Value::Obj(cv)) = interp
+                .type_objects
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&t.name)
+                .cloned()
+            {
+                *(oo.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+                let _ = cv;
+            }
+        }
+        return Ok(r);
     }
     let new_f = new_lookup.as_ref().map(|(v, _)| v.clone());
     // CPython 3.14 observed (e013): when BOTH __new__ and __init__ are
@@ -10995,6 +11039,19 @@ pub fn instantiate(
             let r = call_value(interp, &module_frame(interp), inf, &a, kwargs);
             // 02.03b: call_function balances the staged ctx itself (see the
             // custom-__new__ path note).
+            let r = qualify_newinit_error(r, "__init__", &t.name)?;
+            check_init_return(&r, inf)?;
+        } else if inf_marker_module(inf).is_some() && (!args.is_empty() || !kwargs.is_empty()) {
+            // gh #673: a NATIVE module ctor marker (__ap_<mod>_file_init__ —
+            // bz2.BZ2File / lzma.LZMAFile) parked on the class dict: the
+            // marker call face receives (self, *args) like CPython's
+            // tp_init. Previously this fell into the generic
+            // "takes no arguments" wall. Call through call_value_pub (the
+            // BuiltinFn marker dispatch handles __ap_bz2_file_*__ names).
+            let mut a: Vec<Value> = vec![obj.clone()];
+            a.extend_from_slice(args);
+            let kw2: Vec<(String, Value)> = kwargs.to_vec();
+            let r = crate::interp::call_value_pub(interp, inf, &a, &kw2);
             let r = qualify_newinit_error(r, "__init__", &t.name)?;
             check_init_return(&r, inf)?;
         } else if !args.is_empty() || !kwargs.is_empty() {

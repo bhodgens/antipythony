@@ -14449,7 +14449,32 @@ fn call_value_inner_impl(
                                     // is a BytesIO-like stream.
                                     let buf_key = Value::Str(PyString::new("<buf>".to_string()));
                                     if let Some(Value::Obj(b)) = args.get(1) {
-                                        if let Some(Value::Bytes(bt)) = b
+                                        // gh #673: a NON-native raw (a user
+                                        // class — tarfile.ExFileObject's
+                                        // super().__init__(_FileInFile(...)))
+                                        // parks as <raw> so the stream's
+                                        // read/seek delegate to it (the
+                                        // BytesIO-snapshot path below would
+                                        // lose the raw's laziness).
+                                        let is_native_stream = matches!(
+                                            b.name.as_str(),
+                                            "BytesIO"
+                                                | "StringIO"
+                                                | "TextIOWrapper"
+                                                | "FileIO"
+                                                | "BufferedReader"
+                                                | "BufferedWriter"
+                                                | "BufferedRWPair"
+                                                | "BufferedRandom"
+                                        );
+                                        if !is_native_stream {
+                                            let attrs =
+                                                so.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                            let _ = attrs.set(
+                                                Value::Str(PyString::new("<raw>".to_string())),
+                                                Value::Obj(b.clone()),
+                                            );
+                                        } else if let Some(Value::Bytes(bt)) = b
                                             .attrs
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner())
@@ -16798,12 +16823,66 @@ fn call_value_inner_impl(
                         }
                     }
                     if o.name.starts_with("__ap_") || o.name == "__dict__new__" {
+                        // gh #673: BZ2File/LZMAFile ctor + streaming method
+                        // markers — route to the bz2/lzma file engine BEFORE
+                        // the generic io-base/NameError arms (the marker
+                        // names are `__ap_bz2_file_*__`/`__ap_lzma_file_*__`).
+                        if o.name.starts_with("__ap_bz2_file_")
+                            || o.name.starts_with("__ap_lzma_file_")
+                        {
+                            if let Some(r) =
+                                crate::bz2_lzma::call_bz2lzma_file_marker(&o.name, args, kwargs)
+                            {
+                                return r;
+                            }
+                        }
                         // gh #325: io ABC base protocol markers — close/flush
                         // are no-ops at the BASE level (the subclass's
                         // override does the real work), __enter__ returns
                         // self, __exit__ CALLS self.close() (CPython
                         // IOBase.__exit__ semantics) then returns False.
+                        // gh #673: the IOBase METHOD DEFAULTS (tell/seek/
+                        // readable/writable/seekable/closed/fileno/isatty/
+                        // truncate/readline/writelines/read) answer with the
+                        // CPython IOBase semantics — a subclass instance's
+                        // `<iobase_pos>`/`<iobase_closed>` attrs (seeded by
+                        // the vendored gzip/tarfile paths via the io-arm
+                        // writers) feed tell/closed; without them the
+                        // oracle answers UnsupportedOperation('seek').
                         if let Some(rest) = o.name.strip_prefix("__ap_io_base_") {
+                            let recv = args.first().cloned().unwrap_or(Value::None);
+                            let recv_pos = || -> Option<i64> {
+                                if let Value::Obj(ro) = &recv {
+                                    ro.attrs
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get_str("<iobase_pos>")
+                                        .and_then(|v| v.as_int().and_then(|n| n.to_i64()))
+                                } else {
+                                    None
+                                }
+                            };
+                            let recv_closed = || -> bool {
+                                if let Value::Obj(ro) = &recv {
+                                    ro.attrs
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get_str("<iobase_closed>")
+                                        .and_then(|v| match v {
+                                            Value::Bool(b) => Some(b),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                }
+                            };
+                            let unsupported = |what: &str| {
+                                Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                                    "io.UnsupportedOperation",
+                                    vec![Value::Str(PyString::new(what))],
+                                )))
+                            };
                             return match rest {
                                 "enter__" => Ok(args.first().cloned().unwrap_or(Value::None)),
                                 "exit__" => {
@@ -16815,6 +16894,106 @@ fn call_value_inner_impl(
                                         }
                                     }
                                     Ok(Value::Bool(false))
+                                }
+                                // no-op base defaults (subclass does the work)
+                                "close__" | "flush__" => Ok(Value::None),
+                                "tell__" => {
+                                    // gh #673: CPython's _IOBase.tell on a
+                                    // BufferedIOBase subclass (GzipFile.tell's
+                                    // super().tell()) delegates to the wrapped
+                                    // buffer's own tell; only a BARE base
+                                    // answers UnsupportedOperation. Walk
+                                    // self._buffer / <raw> for the delegate.
+                                    if let Value::Obj(ro) = &recv {
+                                        let delegate = {
+                                            let a =
+                                                ro.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                            a.get_str("_buffer")
+                                                .or_else(|| a.get_str("<raw>"))
+                                                .map(|x| x.clone())
+                                        };
+                                        if let Some(dv) = delegate {
+                                            if let Ok(Some(tf)) =
+                                                attr_get_public(interp, &dv, "tell")
+                                            {
+                                                return call_value_pub(interp, &tf, &[], &[]);
+                                            }
+                                        }
+                                        if let Some(p) = recv_pos() {
+                                            return Ok(Value::Int(ap_obj::Int::from_i64(p)));
+                                        }
+                                    }
+                                    unsupported("seek")
+                                }
+                                "seek__" => unsupported("seek"),
+                                "truncate__" => unsupported("truncate"),
+                                "fileno__" => unsupported("fileno"),
+                                "readable__" | "writable__" | "seekable__" | "isatty__" => {
+                                    Ok(Value::Bool(false))
+                                }
+                                "closed__" => {
+                                    // gh #673: IOBase.closed reads the
+                                    // instance state: a NATIVE stream's
+                                    // <closed> attr, else <iobase_closed>
+                                    // (set via the closed-setter), else
+                                    // False.
+                                    if let Value::Obj(ro) = &recv {
+                                        let a = ro.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                        if let Some(v) =
+                                            a.get(&Value::Str(PyString::new("<closed>")))
+                                        {
+                                            let c = matches!(v, Value::Bool(true));
+                                            drop(a);
+                                            return Ok(Value::Bool(c));
+                                        }
+                                    }
+                                    Ok(Value::Bool(recv_closed()))
+                                }
+                                "set_closed__" => {
+                                    // gh #673: zipfile._ZipWriteFile.__init__
+                                    // does self.closed = False — the closed
+                                    // getset stores <iobase_closed>.
+                                    if let (Some(Value::Obj(ro)), Some(val)) =
+                                        (args.first(), args.get(1))
+                                    {
+                                        let c = matches!(val, Value::Bool(true));
+                                        let _ =
+                                            ro.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                                Value::Str(PyString::new("<iobase_closed>")),
+                                                Value::Bool(c),
+                                            );
+                                    }
+                                    Ok(Value::None)
+                                }
+                                // CPython: RawIOBase.read raises
+                                // NotImplementedError (the raw default);
+                                // BufferedIOBase/TextIOBase raise
+                                // UnsupportedOperation('read').
+                                "read__" => Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                                    "NotImplementedError",
+                                    vec![],
+                                ))),
+                                "read_unsup__" => unsupported("read"),
+                                // IOBase.readline default = read until \n via
+                                // the instance's own read(); a bare base has
+                                // no data — CPython answers b'' semantics
+                                // ride the subclass. Serve the empty read.
+                                "readline__" => Ok(Value::Bytes(Gc::new(Vec::new()))),
+                                "writelines__" => {
+                                    // CPython IOBase.writelines: one write()
+                                    // dispatch per item.
+                                    let items: Vec<Value> = match args.get(1) {
+                                        Some(Value::List(l)) => l.items().to_vec(),
+                                        Some(Value::Tuple(t)) => t.0.iter().cloned().collect(),
+                                        _ => Vec::new(),
+                                    };
+                                    for item in items {
+                                        if let Ok(Some(w)) = attr_get_public(interp, &recv, "write")
+                                        {
+                                            call_value_pub(interp, &w, &[item], &[])?;
+                                        }
+                                    }
+                                    Ok(Value::None)
                                 }
                                 _ => Ok(Value::None),
                             };
@@ -31772,7 +31951,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // receiver and the thread state could never park.
                         if let Value::Obj(eo) = &entry {
                             if eo.kind == ap_obj::ObjKind::BuiltinFn
-                                && eo.name.starts_with("__ap_threading__.")
+                                && (eo.name.starts_with("__ap_threading__.")
+                                    // gh #673: io ABC method-default markers
+                                    // reached through super() (GzipFile.tell
+                                    // -> super().tell()) bind to the SUBJECT
+                                    // so the io-base arm receives the
+                                    // receiver at args[0] and can delegate
+                                    // tell to self._buffer.
+                                    || eo.name.starts_with("__ap_io_base_"))
                             {
                                 let bm = ap_obj::PyObject::with_self(
                                     ap_obj::ObjKind::BoundMethod,

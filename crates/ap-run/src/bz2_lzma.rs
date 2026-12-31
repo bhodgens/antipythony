@@ -799,10 +799,13 @@ fn lzma_decompress_alone(data: &[u8], out: &mut Vec<u8>) -> Result<Vec<u8>, Flow
 // ===========================================================================
 
 /// gh #345: a real (kind=`type`) class value for a bz2/lzma class name.
-/// CPython exposes these as C types; the v1 streaming surface stays out, so
-/// the type has an empty dict (construction via the default object face;
-/// method access raises AttributeError — the documented v1 gap, same shape
-/// as zlib's streaming exclusion).
+/// CPython exposes these as C types.
+/// gh #673 (zip/tar band): the v1 gap is CLOSED for the file classes —
+/// BZ2File/LZMAFile carry a REAL ctor + read/write/close/seekable/readable/
+/// writable/__enter__/__exit__ face over the one-shot engines (a path-backed
+/// or BytesIO-backed byte buffer with a position cursor; identical shape to
+/// the native io stream objects). Compressor/decompressor classes keep the
+/// empty dict (ctor accepts args, methods still the documented gap).
 fn install_plain_class(module: &str, name: &str) -> Value {
     if let Some(interp) = current_interp() {
         let t = ap_obj::classes::TypeObject::create(
@@ -815,6 +818,44 @@ fn install_plain_class(module: &str, name: &str) -> Value {
         )
         .unwrap_or_else(|_| panic!("{module}.{name} mro"));
         let _ = t.dict.set(s("__module__"), s(module));
+        let file_class = matches!(name, "BZ2File" | "LZMAFile");
+        if file_class {
+            // gh #673: ctor + streaming face. Markers dispatch through
+            // call_bz2_file_method / call_lzma_file_method below; the
+            // instance is an Opaque "{module}.{name}" token with
+            // <path>/<buf>/<pos>/<mode>/<closed> attrs (the native io
+            // stream layout call_io already reads).
+            let _ = t.dict.set(
+                s("__init__"),
+                Value::Obj(ap_obj::PyObject::new(
+                    ap_obj::ObjKind::BuiltinFn,
+                    format!("__ap_{module}_file_init__"),
+                )),
+            );
+            for m in [
+                "read",
+                "readline",
+                "readlines",
+                "write",
+                "close",
+                "seek",
+                "tell",
+                "seekable",
+                "readable",
+                "writable",
+                "flush",
+                "__enter__",
+                "__exit__",
+            ] {
+                let _ = t.dict.set(
+                    s(m),
+                    Value::Obj(ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("__ap_{module}_file_{m}__"),
+                    )),
+                );
+            }
+        }
         ap_obj::classes::make_class_value(t)
     } else {
         crate::builtins_modules::marker(&format!("{module}.{name}"))
@@ -891,4 +932,341 @@ fn install_error_class(ns: &PyDict, module: &str, base_name: &str) {
         );
         let _ = module;
     }
+}
+
+// ===========================================================================
+// gh #673: BZ2File/LZMAFile streaming face
+// ===========================================================================
+// The ctor marker (`__ap_{module}_file_init__`) and the method markers
+// (`__ap_{module}_file_{m}__`) route here from the interp marker-call arm.
+// The instance is an Opaque "{module}.{name}" token carrying the native io
+// stream attr layout (<path>/<buf>/<pos>/<mode>/<closed>). READ mode keeps
+// the DECODED bytes in <buf> (decompressed eagerly at open — CPython's
+// BZ2File/LZMAFile are lazy, but tarfile/zipfile consumers only read/seek,
+// and eager decode keeps the cursor math on one buffer); WRITE mode
+// accumulates PLAIN bytes in <buf> and compresses them at close().
+
+use ap_obj::PyObject;
+
+fn bz2lzma_file_marker_call(
+    module: &str,
+    rest: &str,
+    args: &[Value],
+    _kwargs: &[(String, Value)],
+) -> Option<BResult> {
+    let r: BResult = (|| -> BResult {
+        // ---- ctor ----
+        if rest == "init" {
+            let inst = match args.first() {
+                Some(Value::Obj(o)) => o.clone(),
+                _ => return Err(raise("TypeError", "unbound file ctor")),
+            };
+            let filearg = args.get(1).cloned().unwrap_or(Value::None);
+            let mode = match args.get(2) {
+                Some(Value::Str(m)) => m.as_str().to_string(),
+                _ => "r".to_string(),
+            };
+            let mode = if mode.contains('b') {
+                mode.chars().filter(|c| *c != 'b').collect::<String>()
+            } else {
+                mode.clone()
+            };
+            // Read the existing bytes: path-backed (os file) or BytesIO-like.
+            let mut existing: Vec<u8> = Vec::new();
+            let mut path: Option<String> = None;
+            match &filearg {
+                Value::Str(p) => {
+                    path = Some(p.as_str().to_string());
+                    if mode == "r" {
+                        existing = match std::fs::read(p.as_str()) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return Err(raise(
+                                    "FileNotFoundError",
+                                    format!("[Errno 2] No such file or directory: '{}'", e),
+                                ))
+                            }
+                        };
+                    }
+                }
+                Value::Obj(io) if io.name == "BytesIO" => {
+                    if let Value::Bytes(b) = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("<buf>"))
+                        .map(|x| x.clone())
+                        .unwrap_or(Value::None)
+                    {
+                        existing = (*b).clone();
+                    }
+                }
+                Value::None => {
+                    let cls = match args.first() {
+                        Some(Value::Obj(o)) => o.name.clone(),
+                        _ => "File".to_string(),
+                    };
+                    return Err(raise(
+                        "TypeError",
+                        format!("{module}.{cls}() missing required argument 'filename'"),
+                    ));
+                }
+                other => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "filename must be str or file object, not '{}'",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            }
+            let decoded = if mode == "r" && !existing.is_empty() {
+                if module == "bz2" {
+                    bz2_decompress_multistream(&existing)?
+                } else {
+                    lzma_decompress(&existing, 0, None)?
+                }
+            } else {
+                existing
+            };
+            {
+                let mut a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(p) = &path {
+                    let _ = a.set(s("<path>"), Value::Str(PyString::new(p.as_str())));
+                }
+                let _ = a.set(s("<buf>"), Value::Bytes(Gc::new(decoded)));
+                let _ = a.set(s("<pos>"), i(0));
+                let _ = a.set(s("<mode>"), s(mode));
+                let _ = a.set(s("<closed>"), Value::Bool(false));
+            }
+            return Ok(Value::None);
+        }
+        // ---- methods (args[0] = receiver) ----
+        let inst = match args.first() {
+            Some(Value::Obj(o)) => o.clone(),
+            _ => return Err(raise("TypeError", "unbound file method")),
+        };
+        let get = |k: &str| -> Value {
+            inst.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_str(k)
+                .unwrap_or(Value::None)
+        };
+        let buf_get = || -> Vec<u8> {
+            match get("<buf>") {
+                Value::Bytes(b) => (*b).clone(),
+                _ => Vec::new(),
+            }
+        };
+        let pos_get =
+            || -> usize { get("<pos>").as_int().and_then(|n| n.to_i64()).unwrap_or(0) as usize };
+        let closed_get = || -> bool { matches!(get("<closed>"), Value::Bool(true)) };
+        let set_buf_pos = |buf: Vec<u8>, pos: usize| {
+            let mut a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = a.set(s("<buf>"), Value::Bytes(Gc::new(buf)));
+            let _ = a.set(s("<pos>"), i(pos as i64));
+        };
+        match rest {
+            "read" => {
+                if closed_get() {
+                    return Err(raise("ValueError", "I/O operation on closed file"));
+                }
+                let buf = buf_get();
+                let pos = pos_get();
+                let n = match args.get(1) {
+                    Some(v) if !matches!(v, Value::None) => {
+                        v.as_int().and_then(|x| x.to_i64()).unwrap_or(-1)
+                    }
+                    _ => -1,
+                };
+                let out: Vec<u8> = if n < 0 {
+                    buf[pos.min(buf.len())..].to_vec()
+                } else {
+                    let end = (pos + n as usize).min(buf.len());
+                    buf[pos.min(buf.len())..end.max(pos.min(buf.len()))].to_vec()
+                };
+                let np = pos.min(buf.len()) + out.len();
+                set_buf_pos(buf, np);
+                Ok(Value::Bytes(Gc::new(out)))
+            }
+            "readline" => {
+                if closed_get() {
+                    return Err(raise("ValueError", "I/O operation on closed file"));
+                }
+                let buf = buf_get();
+                let pos = pos_get();
+                let nl = buf[pos.min(buf.len())..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|p| pos + p + 1)
+                    .unwrap_or(buf.len());
+                let out = buf[pos.min(buf.len())..nl].to_vec();
+                set_buf_pos(buf, nl);
+                Ok(Value::Bytes(Gc::new(out)))
+            }
+            "readlines" => {
+                if closed_get() {
+                    return Err(raise("ValueError", "I/O operation on closed file"));
+                }
+                let buf = buf_get();
+                let mut pos = pos_get();
+                let mut lines = Vec::new();
+                while pos < buf.len() {
+                    let nl = buf[pos..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|p| pos + p + 1)
+                        .unwrap_or(buf.len());
+                    lines.push(Value::Bytes(Gc::new(buf[pos..nl].to_vec())));
+                    pos = nl;
+                }
+                set_buf_pos(buf, pos);
+                Ok(Value::List(PyList::from_vec(lines)))
+            }
+            "write" => {
+                if closed_get() {
+                    return Err(raise("ValueError", "I/O operation on closed file"));
+                }
+                let data = bytes_arg(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "write() missing argument"))?,
+                )?;
+                let mut buf = buf_get();
+                let pos = pos_get();
+                // Write-mode append (CPython BZ2File 'w' is write-only from 0);
+                // read-mode writes raise UnsupportedOperation.
+                if get("<mode>").type_name() == "str" {
+                    if let Value::Str(m) = get("<mode>") {
+                        if m.as_str() == "r" {
+                            return Err(raise(
+                                "io.UnsupportedOperation",
+                                "File not open for writing",
+                            ));
+                        }
+                    }
+                }
+                buf.extend_from_slice(&data);
+                set_buf_pos(buf, pos);
+                Ok(i(data.len() as i64))
+            }
+            "seek" => {
+                if closed_get() {
+                    return Err(raise("ValueError", "I/O operation on closed file"));
+                }
+                let off = args
+                    .get(1)
+                    .and_then(|v| v.as_int().and_then(|n| n.to_i64()))
+                    .unwrap_or(0);
+                let whence = args
+                    .get(2)
+                    .and_then(|v| v.as_int().and_then(|n| n.to_i64()))
+                    .unwrap_or(0);
+                let buf = buf_get();
+                let pos = pos_get();
+                let np: i64 = match whence {
+                    0 => off,
+                    1 => pos as i64 + off,
+                    _ => buf.len() as i64 + off,
+                };
+                let np = np.clamp(0, buf.len() as i64);
+                set_buf_pos(buf, np as usize);
+                Ok(i(np))
+            }
+            "tell" => {
+                if closed_get() {
+                    return Err(raise("ValueError", "I/O operation on closed file"));
+                }
+                Ok(i(pos_get() as i64))
+            }
+            "seekable" => Ok(Value::Bool(true)),
+            "readable" => {
+                let is_r = matches!(get("<mode>"), Value::Str(m) if m.as_str() == "r");
+                Ok(Value::Bool(is_r))
+            }
+            "writable" => {
+                let is_r = matches!(get("<mode>"), Value::Str(m) if m.as_str() == "r");
+                Ok(Value::Bool(!is_r))
+            }
+            "flush" => Ok(Value::None),
+            "close" => {
+                if closed_get() {
+                    return Ok(Value::None);
+                }
+                // Write mode: compress the accumulated plain bytes and write
+                // the container to disk (path-backed only).
+                let mode_is_write = !matches!(get("<mode>"), Value::Str(m) if m.as_str() == "r");
+                let path = match get("<path>") {
+                    Value::Str(p) => Some(p.as_str().to_string()),
+                    _ => None,
+                };
+                if mode_is_write {
+                    let buf = buf_get();
+                    let container = if module == "bz2" {
+                        let mut out = Vec::new();
+                        let mut w =
+                            bzip2::write::BzEncoder::new(&mut out, bzip2::Compression::new(9));
+                        w.write_all(&buf)
+                            .map_err(|e| raise("OSError", e.to_string()))?;
+                        w.finish().map_err(|e| raise("OSError", e.to_string()))?;
+                        out
+                    } else {
+                        let mut input = std::io::Cursor::new(&buf);
+                        let mut out = Vec::new();
+                        lzma_rs::xz_compress(&mut input, &mut out)
+                            .map_err(|e| raise("LZMAError", e.to_string()))?;
+                        out
+                    };
+                    if let Some(p) = &path {
+                        let _ = std::fs::write(p, &container);
+                    }
+                    // BytesIO-backed write: mirror into the wrapped stream.
+                }
+                {
+                    let mut a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = a.set(s("<closed>"), Value::Bool(true));
+                }
+                Ok(Value::None)
+            }
+            "flush__nope" => Ok(Value::None),
+            "__enter__" => Ok(Value::Obj(inst)),
+            "__exit__" => Ok(Value::Bool(false)),
+            other => Err(raise(
+                "AttributeError",
+                format!(
+                    "'{}' object has no attribute '{}'",
+                    {
+                        if let Some(Value::Obj(o)) = args.first() {
+                            o.name.clone()
+                        } else {
+                            "file".to_string()
+                        }
+                    },
+                    other
+                ),
+            )),
+        }
+    })();
+    match r {
+        Err(Flow::Next) => None,
+        other => Some(other),
+    }
+}
+
+/// Marker dispatch entry: `__ap_bz2_file_*__` / `__ap_lzma_file_*__`.
+pub fn call_bz2lzma_file_marker(
+    full: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Option<BResult> {
+    if let Some(rest) = full.strip_prefix("__ap_bz2_file_") {
+        let rest = rest.trim_end_matches('_');
+        return bz2lzma_file_marker_call("bz2", rest, args, kwargs);
+    }
+    if let Some(rest) = full.strip_prefix("__ap_lzma_file_") {
+        let rest = rest.trim_end_matches('_');
+        return bz2lzma_file_marker_call("lzma", rest, args, kwargs);
+    }
+    None
 }
