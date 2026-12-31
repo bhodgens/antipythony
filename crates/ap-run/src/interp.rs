@@ -9049,6 +9049,101 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // gh #662 lane (re-flag IntFlag semantics): the native re face's flag
+    // constants are Opaque markers carrying <int_value> (gh #671). CPython's
+    // re.RegexFlag is an IntFlag: `re.VERBOSE | re.DOTALL` composes (the
+    // vendored _pydecimal does exactly this at import time), and the composite
+    // repr lists the set members in DEFINITION order (NOFLAG, ASCII,
+    // IGNORECASE, LOCALE, UNICODE, MULTILINE, DOTALL, VERBOSE, DEBUG) with
+    // anonymous bits as the _numeric_repr_ hex tail (`re.LOCALE|re.VERBOSE|0x1`).
+    // int(marker) keeps the numeric face. Handle BEFORE the generic dunder
+    // walk (the Opaque markers have no __or__ slot).
+    if matches!(op, BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor) {
+        let re_flag_bits = |v: &Value| -> Option<i64> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::Opaque && o.name.starts_with("re.") {
+                    return o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<int_value>")))
+                        .and_then(|iv| match iv {
+                            Value::Int(n) => n.to_i64(),
+                            _ => None,
+                        });
+                }
+            }
+            None
+        };
+        let plain_int_of = |v: &Value| -> Option<i64> {
+            match v {
+                Value::Int(n) => n.to_i64(),
+                Value::Bool(x) => Some(*x as i64),
+                _ => None,
+            }
+        };
+        let a_bits = re_flag_bits(a);
+        let b_bits = re_flag_bits(b);
+        if a_bits.is_some() || b_bits.is_some() {
+            // The partner composes through its int value (CPython
+            // Flag.__or__(int): an int partner participates; a non-int
+            // partner is out of the v0 scope here — the TypeError path
+            // below keeps the legacy behavior).
+            let av = a_bits.or_else(|| plain_int_of(a)).unwrap_or(0);
+            let bv = b_bits.or_else(|| plain_int_of(b)).unwrap_or(0);
+            let combined = match op {
+                BinOp::BitOr => av | bv,
+                BinOp::BitAnd => av & bv,
+                _ => av ^ bv,
+            };
+            // CPython RegexFlag member DEFINITION order (the repr orders by
+            // it, not by value).
+            const MEMBERS: &[(&str, i64)] = &[
+                ("ASCII", 256),
+                ("IGNORECASE", 2),
+                ("LOCALE", 4),
+                ("UNICODE", 32),
+                ("MULTILINE", 8),
+                ("DOTALL", 16),
+                ("VERBOSE", 64),
+                ("DEBUG", 128),
+            ];
+            let mut text = String::from("re.");
+            let mut first = true;
+            let mut named_bits = 0i64;
+            for (name, bit) in MEMBERS {
+                if combined & bit != 0 {
+                    named_bits |= bit;
+                    if !first {
+                        text.push_str("|re.");
+                    }
+                    text.push_str(name);
+                    first = false;
+                }
+            }
+            let anon = combined & !named_bits;
+            if anon != 0 {
+                if !first {
+                    text.push('|');
+                }
+                text.push_str(&format!("{anon:#x}"));
+            }
+            if combined == 0 {
+                // CPython: RegexFlag(0) reprs as "re.NOFLAG".
+                text.push_str("NOFLAG");
+            }
+            let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "re.RegexFlag");
+            *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+            {
+                let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = at.set(
+                    Value::Str(PyString::new("<int_value>")),
+                    Value::Int(ap_obj::Int::from_i64(combined)),
+                );
+            }
+            return Ok(Value::Obj(o));
+        }
+    }
     // gh #490: the dict-view set-op matrix (keys/items set-like, values
     // NOT) resolves in ONE place before every legacy arm and the builtin
     // fallback (the fallback names Opaque views 'object' in the operand
@@ -31709,6 +31804,21 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             ap_obj::ObjKind::BuiltinFn,
                             format!("__{}__new__", cls.name),
                         );
+                        return Ok(Some(Value::Obj(m)));
+                    }
+                    // gh #662/#668 lane (re-flag / _pydecimal chain): int twin
+                    // of the tuple/list arm — a SUBJECT-MRO scan over an
+                    // int-derived class (re.RegexFlag member ops, user
+                    // `class A(int): super().__new__(cls, v)`) reaches the
+                    // synthesized int base (NO dict __new__); without this
+                    // the chain fell through to object.__new__, which drops
+                    // the payload arg, and the later int() coercion raised
+                    // "int() argument must be ... not 'object'". Mint the
+                    // __int__new__ marker (interp.rs 14371 arm) so
+                    // super().__new__(cls, v) allocates the UserInstance with
+                    // the __ap_int__ payload exactly like int.__new__(cls, v).
+                    if name == "__new__" && subject_is_class && cls.name == "int" {
+                        let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__int__new__");
                         return Ok(Some(Value::Obj(m)));
                     }
                     if cls.name == "object" && name == "__new__" && subject_is_class {
