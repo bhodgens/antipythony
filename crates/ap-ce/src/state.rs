@@ -4984,6 +4984,176 @@ pub(crate) fn writable_descr_copy_for(stat: usize) -> Option<usize> {
                 std::ptr::write_unaligned((dst + tail_off) as *mut u64, tw as u64);
             }
         }
+        // gh #600 R128 — THE DESCR-LEGACY-TAIL WIRE (the astype rc=139 fix
+        // face; gated APX_CE_R128_DESCRTAIL, default-OFF). THE CENSUS
+        // (disasm, stock .so 700142ac, this round): astype's dtype arg
+        // crosses as THIS copy; numpy's own find_descriptor_from_array
+        // (@0xd50ac) reads [dtype+0x3c0] flags byte, then [dtype+0x3b0]
+        // type_num, and (non-VOID) tail-calls _PyArray_CastDescrToDType
+        // (@0xe72cc) which reads [dtype+0x3c8] -> [dt_slots+0x10] and
+        // `br x1` — the default_descr slot. The R64 copy carries ONLY the
+        // 0x78 struct + the R65 0x3a8/0x3c8 wires: +0x3b0 (type_num) and
+        // +0x3c0 (flags byte) are ZERO on every copy. When the copy's
+        // +0x3c8 wire landed on the WALK SHELL (a zero-allocated 0x200
+        // block whose +0x10 = 0) or on a block whose +0x10 is 0, the
+        // `br x1` transfers to NULL — the astype rc=139 with fault pc 0x0
+        // (.ips antipythony-2026-12-30-182436: frame0 pc=0x0, frame1
+        // find_descriptor_from_array+100 = the bl return site 0xd5110).
+        // THE WIRE (probe-before-STORE, never clobber): (1) wire
+        // [dst+0x3b0] := the static's LIVE type_num ([stat+0x3b0] when
+        // in-range 0..=0x17, else the descr-head type_num [stat+0x1c]);
+        // (2) wire the flags byte [dst+0x3c0] := [stat+0x3c0] when the
+        // live byte reads 0x1/0x5/0x9 (the oracle-verified meta-flag
+        // band); (3) verify [dst+0x3c8]+0x10: when the block the copy's
+        // dt_slots word points at carries a NULL +0x10, re-point
+        // [dst+0x3c8] := the DESCR's ob_type meta's OWN live dt_slots
+        // ([descrob+0x3c8] — numpy's own per-family dt_slots the wrap
+        // minted; same source the working f64 copy carries). Every value
+        // read from numpy's own live blocks — no synthesis (DNR-21).
+        {
+            // (1) type_num: prefer the static's own tail word when in range.
+            let mut tnum = std::ptr::read_unaligned((stat + 0x3b0) as *const u32);
+            if tnum > 0x17 {
+                // tail unwired/garbage on the static — the descr HEAD
+                // type_num ([stat+0x1c] i32, the R114 census offset).
+                tnum = std::ptr::read_unaligned((stat + 0x1c) as *const u32);
+            }
+            if tnum <= 0x17 {
+                let cur = std::ptr::read_unaligned((dst + 0x3b0) as *const u32);
+                if cur != tnum {
+                    let aligned = (dst + 0x3b0) & !0x7;
+                    if crate::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+                        std::ptr::write_unaligned((dst + 0x3b0) as *mut u32, tnum);
+                        if std::env::var_os("APX_CE_R128_TRACE").is_some() {
+                            eprintln!(
+                                "[r128] DESCR-TAIL tnum wire copy={dst:#x} stat={stat:#x} +0x3b0 {cur:#x}->{tnum:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+            // (2) flags byte from the static's live meta-flag word.
+            let fl = std::ptr::read_unaligned((stat + 0x3c0) as *const u8);
+            if fl == 0x1 || fl == 0x5 || fl == 0x9 {
+                let cur = std::ptr::read_unaligned((dst + 0x3c0) as *const u8);
+                if cur != fl {
+                    let aligned = (dst + 0x3c0) & !0x7;
+                    if crate::exports_pyfunc::apx_foreign_dest_writable(aligned, 8) {
+                        std::ptr::write_unaligned((dst + 0x3c0) as *mut u8, fl);
+                        if std::env::var_os("APX_CE_R128_TRACE").is_some() {
+                            eprintln!(
+                                "[r128] DESCR-TAIL flags wire copy={dst:#x} +0x3c0 {cur:#x}->{fl:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+            // (3) dt_slots +0x10 liveness: the copy's +0x3c8 (wired above
+            // from the static, or 0) must point at a block whose +0x10
+            // (default_descr slot) is a plausible fn pointer — CastDescr
+            // `br`s through it. When dead, re-point from the descr's
+            // ob_type meta's OWN dt_slots (numpy's live block).
+            let c8 = std::ptr::read_unaligned((dst + 0x3c8) as *const usize);
+            let dead = if c8 > 0x10000 && c8 & 0x7 == 0 && c8 < 0x1000000000000 {
+                let dd = std::ptr::read_unaligned((c8 + 0x10) as *const usize);
+                !(dd > 0x10000 && dd & 0x7 == 0 && dd < 0x1000000000000)
+            } else {
+                true
+            };
+            if dead {
+                // Source 1: the descr's ob_type meta's OWN dt_slots.
+                let mut found: Option<usize> = None;
+                let descrob = std::ptr::read_unaligned((stat + 0x8) as *const usize);
+                if descrob > 0x10000
+                    && descrob & 0x7 == 0
+                    && (descrob >> 56) != 0x5
+                    && descrob < 0x1000000000000
+                {
+                    let live_c8 = std::ptr::read_unaligned((descrob + 0x3c8) as *const usize);
+                    if live_c8 > 0x10000
+                        && live_c8 & 0x7 == 0
+                        && live_c8 < 0x1000000000000
+                        && live_c8 != c8
+                    {
+                        let dd = std::ptr::read_unaligned((live_c8 + 0x10) as *const usize);
+                        if dd > 0x10000 && dd & 0x7 == 0 && dd < 0x1000000000000 {
+                            found = Some(live_c8);
+                        }
+                    }
+                }
+                // Source 2 (the shared-legacy-slots economy): every built-in
+                // legacy numeric family's wrapped meta carries THE SAME
+                // dt_slots block (oracle ground truth this round: int64 meta
+                // +0x3c8 = 0x10083fc30, an image-shared block whose +0x10
+                // default_descr is live). Scan the 17 band statics' ob_type
+                // metas for the first whose +0x3c8 has a live +0x10 fn and
+                // take THAT value — numpy's own shared slots, no synthesis.
+                if found.is_none() {
+                    let base = numpy_image_base();
+                    if base > 0x10000 && base & 0xfff == 0 {
+                        const BAND2: [usize; 17] = [
+                            0x000, 0x078, 0x0f0, 0x168, 0x1e0, 0x258, 0x2d0, 0x348, 0x3c0, 0x528,
+                            0x5a0, 0x618, 0x690, 0x708, 0x780, 0x7f8, 0x870,
+                        ];
+                        for &off in BAND2.iter() {
+                            let stat2 = base + 0x2f4ed0 + off;
+                            let ob2 = std::ptr::read_unaligned((stat2 + 0x8) as *const usize);
+                            if ob2 <= 0x10000
+                                || ob2 & 0x7 != 0
+                                || (ob2 >> 56) == 0x5
+                                || ob2 >= 0x1000000000000
+                            {
+                                continue;
+                            }
+                            let c82 = std::ptr::read_unaligned((ob2 + 0x3c8) as *const usize);
+                            if c82 <= 0x10000
+                                || c82 & 0x7 != 0
+                                || c82 >= 0x1000000000000
+                                || c82 == c8
+                            {
+                                continue;
+                            }
+                            let dd2 = std::ptr::read_unaligned((c82 + 0x10) as *const usize);
+                            if dd2 > 0x10000 && dd2 & 0x7 == 0 && dd2 < 0x1000000000000 {
+                                found = Some(c82);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(live_c8) = found {
+                    if crate::state::probe_store_u64(dst + 0x3c8, live_c8) {
+                        if std::env::var_os("APX_CE_R128_TRACE").is_some() {
+                            eprintln!(
+                                "[r128] DESCR-TAIL dt_slots re-point copy={dst:#x} +0x3c8 {c8:#x}->{live_c8:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+            // THE CENSUS (gated APX_CE_R128_TRACE, capped 24): the copy's
+            // tail words as the dtype arg crosses — the astype wall's
+            // ground truth.
+            if std::env::var_os("APX_CE_R128_TRACE").is_some() {
+                static CT24: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if CT24.load(std::sync::atomic::Ordering::Relaxed) < 24
+                    && CT24.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
+                {
+                    let b0 = std::ptr::read_unaligned((dst + 0x3b0) as *const u32);
+                    let c0 = std::ptr::read_unaligned((dst + 0x3c0) as *const u8);
+                    let w8 = std::ptr::read_unaligned((dst + 0x3c8) as *const usize);
+                    let dd = if w8 > 0x10000 {
+                        std::ptr::read_unaligned((w8 + 0x10) as *const usize)
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                        "[r128] COPY-TAIL copy={dst:#x} stat={stat:#x} tn={b0:#x} fl={c0:#x} c8={w8:#x} dd={dd:#x}"
+                    );
+                }
+            }
+        }
         // gh #600 R81 — THE COPY OB_TYPE SEED (the '<foreign>' converter
         // decline at the _sanity_check empty() crossing). Ground truth (this
         // round's live census): the copy's +0x8 carries the STATIC's LIVE
@@ -9876,6 +10046,24 @@ pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
         let f = f64::from_bits(w2);
         if !f.is_finite() {
             return None;
+        }
+        // gh #600 R128 — THE KEEPDEIMS TINY-PRODUCT CENSUS (gated
+        // APX_CE_R128_TRACE, capped 12, read-only): dump words 3..7 of the
+        // tiny-alloc product so the keepdims-shaped-product face can key
+        // on numpy's own dims bytes.
+        if std::env::var_os("APX_CE_R128_TRACE").is_some() {
+            static KC12: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if KC12.load(std::sync::atomic::Ordering::Relaxed) < 12
+                && KC12.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12
+            {
+                let w3 = rdw(0x18).unwrap_or(0);
+                let w4 = rdw(0x20).unwrap_or(0);
+                let w5 = rdw(0x28).unwrap_or(0);
+                let w6 = rdw(0x30).unwrap_or(0);
+                eprintln!(
+                    "[r128] KEEPDIMS-TINY block={addr:#x} w2={w2:#x} f={f} w3={w3:#x} w4={w4:#x} w5={w5:#x} w6={w6:#x}"
+                );
+            }
         }
         if std::env::var_os("APX_CE_R121_TRACE").is_some() {
             eprintln!("[r121] SCALARDECODE-TINY block={addr:#x} w2={w2:#x} f={f}");
