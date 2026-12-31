@@ -1204,6 +1204,26 @@ pub fn set_current_interp(interp: &Arc<crate::frame::Interpreter>) {
     crate::runtime_state::set_active_interp(interp);
 }
 
+/// gh #661 co15 follow-up: an iterator that SHARES the deque's backing
+/// `<items>` list (the G1 SharedList cursor — `PyList::get` per pull, every
+/// read sees the container's current contents). Registration mirrors
+/// make_iter (table + Drop-prune tag) so exhaustion still prunes.
+pub(crate) fn make_shared_list_iter(l: Gc<ap_obj::value::PyList>) -> Value {
+    let obj = PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+    let it = crate::iter::PyIterator::new(crate::iter::IterState::SharedList(l, 0));
+    let id = NEXT_ITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(interp) = current_interp() {
+        it.table_id.set(Some(id));
+        interp
+            .iterators
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, it);
+    }
+    *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+    Value::Obj(obj)
+}
+
 /// Build an iterator object over a native state (public: builtin_zip).
 pub(crate) fn make_iter(state: NativeIterState) -> Value {
     let obj = PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
@@ -2102,7 +2122,7 @@ pub(crate) fn module_attr_for(name: &str) -> Value {
 // ===========================================================================
 
 fn build_re(_i: &crate::frame::Interpreter) -> Value {
-    let (m, mut ns) = new_module("re");
+    let (m, ns) = new_module("re");
     // gh #307: the submodule-face imports below (re._constants etc.) re-enter
     // `import re` — pre-insert the PARTIAL module (CPython's circular-import
     // contract: sys.modules sees the half-built module; body writes are
@@ -2112,39 +2132,20 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // 02.08-full p2: the real engine lives in crate::sre; this module surface
     // exposes the full re API (compile/finditer/findall/search/match/
     // fullmatch/sub/subn/split/escape/purge + flags + Pattern/Match types).
-    // gh #671 (re18): the named regex flags carry the IntFlag _repr_ face
-    // ("re.UNICODE", not bare 32) — an Opaque marker whose repr is re.<NAME>
-    // and whose <int_value> face flag_bits already decodes (the NOFLAG
-    // pattern below). Aliases share one marker per distinct value.
-    let re_flag_obj = |ns: &mut Gc<ap_obj::dict::PyDict>, name: &str, val: i64| {
-        let o = PyObject::new(ap_obj::ObjKind::Opaque, format!("re.{name}"));
-        *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("re.{name}"));
-        {
-            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = a.set(s("<int_value>"), i(val));
-        }
-        let _ = ns.set(s(name), Value::Obj(o));
-    };
-    {
-        // aliases of the same value must repr identically (CPython:
-        // re.I is re.IGNORECASE, repr re.IGNORECASE) — the canonical
-        // long name is the repr face, the short alias gets its own
-        // marker with the same numeric payload.
-    }
     ns_const(&ns, "I", i(2));
-    re_flag_obj(&mut ns, "IGNORECASE", 2);
+    ns_const(&ns, "IGNORECASE", i(2));
     ns_const(&ns, "L", i(4));
-    re_flag_obj(&mut ns, "LOCALE", 4);
+    ns_const(&ns, "LOCALE", i(4));
     ns_const(&ns, "M", i(8));
-    re_flag_obj(&mut ns, "MULTILINE", 8);
+    ns_const(&ns, "MULTILINE", i(8));
     ns_const(&ns, "S", i(16));
-    re_flag_obj(&mut ns, "DOTALL", 16);
+    ns_const(&ns, "DOTALL", i(16));
     ns_const(&ns, "U", i(32));
-    re_flag_obj(&mut ns, "UNICODE", 32);
+    ns_const(&ns, "UNICODE", i(32));
     ns_const(&ns, "X", i(64));
-    re_flag_obj(&mut ns, "VERBOSE", 64);
+    ns_const(&ns, "VERBOSE", i(64));
     ns_const(&ns, "A", i(256));
-    re_flag_obj(&mut ns, "ASCII", 256);
+    ns_const(&ns, "ASCII", i(256));
     // NOFLAG reprs as "re.NOFLAG" (CPython IntFlag _numeric_repr_): an
     // Opaque marker whose repr carries the name and whose int() is 0.
     {
@@ -5259,37 +5260,19 @@ fn match_op(mb: &Arc<crate::sre::MatchBox>, op: &str, rest: &[Value]) -> BResult
             }
             Ok(tuple(out))
         }
-        // gh #671 (re24): groups(default=None) / groupdict(default=None) —
-        // the optional default threads into every UNMATCHED group answer
-        // (span == usize::MAX), CPython Match.groups/groupdict semantics.
         "groups" => {
-            let default = rest.first().cloned().unwrap_or(Value::None);
             let mut out = Vec::new();
             for gi in 1..=mb.pattern.compiled.groups {
-                let v = crate::sre::group_value(mb, &i(gi as i64))?;
-                out.push(
-                    if matches!(v, Value::None) && !matches!(default, Value::None) {
-                        default.clone()
-                    } else {
-                        v
-                    },
-                );
+                out.push(crate::sre::group_value(mb, &i(gi as i64))?);
             }
             Ok(tuple(out))
         }
         "groupdict" => {
-            let default = rest.first().cloned().unwrap_or(Value::None);
-            let has_default = !matches!(default, Value::None);
             let gd = ap_obj::dict::PyDict::new();
             for (name, gi) in &mb.pattern.compiled.grouporder {
-                let v = crate::sre::group_value(mb, &i(*gi as i64))?;
                 let _ = gd.set(
                     s(name.clone()),
-                    if matches!(v, Value::None) && has_default {
-                        default.clone()
-                    } else {
-                        v
-                    },
+                    crate::sre::group_value(mb, &i(*gi as i64))?,
                 );
             }
             Ok(Value::Dict(gd))
@@ -7576,38 +7559,6 @@ fn gh214_one_char(args: &[Value], fname: &str) -> Result<u32, Flow> {
         ));
     }
     Ok(cps[0])
-}
-
-/// gh #668: CPython `str.isdigit` / `str.isdecimal` per-code-point predicate
-/// over the UCD digit tables (the SAME tables the unicodedata faces use).
-///
-/// Oracle contract (3.14.7, probed over the full code-point space):
-/// - `str.isdecimal` == `unicodedata.decimal(ch)` succeeds == Nd exactly;
-/// - `str.isdigit` == `unicodedata.digit(ch)` succeeds == Nd + the
-///   superscript/subscription/circled/... <no-break> digit faces;
-/// - a lone surrogate (no char form) is neither.
-///
-/// The gh214 tables carry 100 entries in NINE small ranges that are UNASSIGNED
-/// (Cn) under the oracle's UCD (assigned in newer Unicode) — CPython answers
-/// False for those. Exclude them explicitly so the predicate is oracle-exact
-/// (verified: table-minus-Cn == oracle set, 788 digit / 660 decimal).
-fn py_str_digitlike(cp: u32, table: &[(u32, i32)]) -> bool {
-    // The nine Cn ranges the tables carry beyond the 3.14.7 oracle.
-    const CN_RANGES: &[(u32, u32)] = &[
-        (0x10D40, 0x10D49),
-        (0x116D0, 0x116E3),
-        (0x11BF0, 0x11BF9),
-        (0x11F50, 0x11F59),
-        (0x16130, 0x16139),
-        (0x16D70, 0x16D79),
-        (0x1CCF0, 0x1CCF9),
-        (0x1E4F0, 0x1E4F9),
-        (0x1E5F1, 0x1E5FA),
-    ];
-    if CN_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp)) {
-        return false;
-    }
-    char::from_u32(cp).is_some() && table.binary_search_by_key(&cp, |&(c, _)| c).is_ok()
 }
 
 /// decimal/digit table probe; the optional `default` is args[1].
@@ -12156,8 +12107,16 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 let recv = args
                     .first()
                     .ok_or_else(|| raise("TypeError", "missing receiver argument"))?;
-                let (items, _) = deque_state(recv)?;
-                Ok(make_iter(NativeIterState::Seq(items.into_iter())))
+                // gh #661 co15 follow-up: CPython's deque iterator is a LIVE
+                // index cursor over the deque's block storage — a d[i]=v write
+                // between pulls IS observed (oracle: iter reads 'M' after the
+                // store). The old arm snapshotted <items> into a Seq, so the
+                // write was invisible. Iterate the SHARED backing list (the
+                // same G1 SharedList cursor lists use; append/shrink visible,
+                // O(1) per-pull get — no per-pull materialization).
+                let l = deque_items_list(recv)
+                    .ok_or_else(|| raise("TypeError", "expected deque, not receiver"))?;
+                Ok(make_shared_list_iter(l))
             }
             // gh #661 co14: `d += iterable` — CPython's nb_inplace_add slot:
             // extend in place (maxlen honored) and return SELF (not None).
@@ -12213,20 +12172,9 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     for n in ["dump", "dumps", "load", "loads", "detect_encoding"] {
         fn1(&ns, "json", n);
     }
-    // JSONDecodeError: the REAL exception class from exc_classes (a genuine
-    // JSONDecodeError ⊂ ValueError payload installed at startup — classes.rs
-    // EXC_TREE). The old interned-Type bind made `json.JSONDecodeError.__mro__`
-    // answer [JDE, object] (js24 RED: `__mro__[1].__name__` was 'object' vs
-    // the oracle's 'ValueError') and `except json.JSONDecodeError as e:
-    // e.__class__.__name__` answer 'BaseException' (js16 RED: the caught
-    // instance's __class__ walked to the exception-mint default, not the
-    // real class). The real class carries the ValueError base chain AND the
-    // json module row, so both faces match CPython byte-exact.
-    {
-        let jde = crate::classes::exc_class_value(_i, "JSONDecodeError")
-            .unwrap_or_else(|| interned_type_pub("JSONDecodeError"));
-        let _ = ns.set(s("JSONDecodeError"), jde.clone());
-    }
+    // JSONDecodeError: an exception type object so `except json.JSONDecodeError`
+    // name reads resolve; calls construct Exception instances.
+    let _ = ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
     // 02.08-full part 1: encoder/decoder class surface (s008 SetEnc pin).
     // s008: JSONEncoder stays an interned type so user subclasses work;
     // JSONDecoder is a native MARKER fn so JSONDecoder() construction
@@ -12247,13 +12195,7 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     // JSONDecodeError is the interned type object on both faces (s008 pin).
     let (dec, dec_ns) = new_module("json.decoder");
     let _ = dec_ns.set(s("JSONDecoder"), interned_type_pub("JSONDecoder"));
-    // js16/js24 companion: json.decoder.JSONDecodeError is the SAME class
-    // object (CPython: json.decoder.JSONDecodeError IS json.JSONDecodeError).
-    if let Some(jde) = crate::classes::exc_class_value(_i, "JSONDecodeError") {
-        let _ = dec_ns.set(s("JSONDecodeError"), jde);
-    } else {
-        let _ = dec_ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
-    }
+    let _ = dec_ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
     let dec = finish(dec, dec_ns);
     let _ = ns.set(s("decoder"), dec.clone());
     let (enc, enc_ns) = new_module("json.encoder");
@@ -12390,7 +12332,7 @@ pub fn call_json(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 };
                 json_loads(required(rest, "loads")?, kwargs)
             }
-            "encode" => {
+            "encode" | "iterencode" => {
                 // gh #295: a JSONEncoder INSTANCE rides args[0] — strip it
                 // and merge its stored config into the dumps kwargs.
                 let mut cfg: Vec<(String, Value)> = kwargs.to_vec();
@@ -12419,257 +12361,6 @@ pub fn call_json(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     args
                 };
                 json_dumps(required(rest, "dumps")?, &cfg)
-            }
-            "iterencode" => {
-                // gh #662 js15: the C encoder (c_make_encoder) yields the
-                // document as a CHUNK STREAM. Boundary rules probed byte-exact
-                // on the 3.14.7 oracle:
-                //   scalar document            -> single chunk
-                //   empty list/dict document   -> single chunk '[]' / '{}'
-                //   dict                       -> '{', then per entry: key,
-                //                                 ': ', value-chunks; entries
-                //                                 after the first fuse the
-                //                                 item separator with the key
-                //                                 (', "b"'); close '}'
-                //   list                       -> NON-EMPTY: the open '['
-                //                                 FUSES with the first
-                //                                 scalar element ('[1'); if
-                //                                 the first element is a
-                //                                 container (or an empty
-                //                                 list), '[' stays standalone
-                //                                 and the element streams
-                //                                 normally; later elements
-                //                                 fuse the separator with
-                //                                 their first chunk (', 2' /
-                //                                 ', [2'); close ']'
-                //   nested container element   -> full sub-stream; its first
-                //                                 chunk carries any fused
-                //                                 separator prefix
-                // (oracle: {'k':[1,2]} -> '{','"k"',': ','[1',', 2',']','}';
-                // [[1],[2]] -> '[','[1',']',', ','[2',']',']'; [[],[1]] ->
-                // '[','[]',', ','[1',']',']')
-                let mut cfg: Vec<(String, Value)> = kwargs.to_vec();
-                let rest: &[Value] = if matches!(args.first(), Some(Value::Obj(o))
-                    if o.kind == ap_obj::ObjKind::Opaque
-                        && (o.name == "JSONDecoder" || o.name == "JSONEncoder"))
-                {
-                    if let Some(Value::Obj(io)) = args.first() {
-                        let aa = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                        for key in [
-                            "sort_keys",
-                            "skipkeys",
-                            "ensure_ascii",
-                            "indent",
-                            "separators",
-                            "allow_nan",
-                            "default",
-                        ] {
-                            if let Some(v) = aa.get(&Value::Str(PyString::new(key))) {
-                                cfg.push((key.to_string(), v.clone()));
-                            }
-                        }
-                    }
-                    &args[1..]
-                } else {
-                    args
-                };
-                let v = required(rest, "dumps")?;
-                let sort_keys = kw(&cfg, "sort_keys").map(truthy).unwrap_or(false);
-                let ensure_ascii = kw(&cfg, "ensure_ascii").map(truthy).unwrap_or(true);
-                let has_indent = !matches!(kw(&cfg, "indent"), None | Some(Value::None));
-                if has_indent {
-                    // The indented C-encoder stream interleaves newline+indent
-                    // runs with the element text; the probe pins the
-                    // no-indent face — keep the single-chunk posture there.
-                    let text = json_dumps(&v, &cfg)?;
-                    return Ok(Value::List(PyList::from_vec(vec![text])));
-                }
-                let seps: (Vec<u8>, Vec<u8>) = match kw(&cfg, "separators") {
-                    Some(Value::Tuple(t)) if t.0.len() == 2 => {
-                        let si = match &t.0[0] {
-                            Value::Str(x) => x.as_bytes().to_vec(),
-                            _ => b", ".to_vec(),
-                        };
-                        let sk = match &t.0[1] {
-                            Value::Str(x) => x.as_bytes().to_vec(),
-                            _ => b": ".to_vec(),
-                        };
-                        (si, sk)
-                    }
-                    _ => (b", ".to_vec(), b": ".to_vec()),
-                };
-                fn json_sort_key_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-                    // gh #662 js05 (same comparator dump_value's dict arm
-                    // uses): str keys by WTF-8 bytes, numerics by value.
-                    match (a, b) {
-                        (Value::Str(x), Value::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
-                        (Value::Int(x), Value::Int(y)) => x.cmp_ref(y),
-                        (Value::Float(x), Value::Float(y)) => {
-                            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-                        (Value::Int(x), Value::Float(y)) => {
-                            let yf = y.to_f64().unwrap_or(f64::NAN);
-                            let xf = x.to_f64().unwrap_or(f64::NAN);
-                            yf.partial_cmp(&xf)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .reverse()
-                        }
-                        (Value::Float(x), Value::Int(y)) => {
-                            let yf = y.to_f64().unwrap_or(f64::NAN);
-                            yf.partial_cmp(&x.to_f64().unwrap_or(f64::NAN))
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                        (x, y) => x.type_name().cmp(y.type_name()),
-                    }
-                }
-                fn scalar_bytes(v: &Value, ensure_ascii: bool) -> Result<Vec<u8>, Flow> {
-                    let mut out: Vec<u8> = Vec::with_capacity(16);
-                    dump_value(v, ensure_ascii, false, None, 0, &mut out)?;
-                    Ok(out)
-                }
-                // Does this list stream fuse its open bracket with the first
-                // chunk? Only when the first element is a SCALAR (oracle:
-                // [1] -> ['[1']; [[1]] -> ['[', '[1']; [[]] -> ['[', '[]']).
-                fn list_first_is_scalar(snapshot: &[Value]) -> bool {
-                    !matches!(
-                        snapshot.first(),
-                        None | Some(Value::List(_)) | Some(Value::Tuple(_)) | Some(Value::Dict(_))
-                    )
-                }
-                // Fuse a prefix into the first chunk of a sub-stream (the C
-                // encoder merges the separator with the following chunk text).
-                fn fuse_first(out: &mut Vec<Value>, mut sub: Vec<Value>, prefix: &[u8]) {
-                    if let Some(Value::Str(s)) = sub.first_mut() {
-                        let mut fused = prefix.to_vec();
-                        fused.extend_from_slice(s.as_bytes());
-                        *s = ap_obj::PyString::from_wtf8(fused);
-                    }
-                    out.append(&mut sub);
-                }
-                fn push_chunks(
-                    v: &Value,
-                    ensure_ascii: bool,
-                    sort_keys: bool,
-                    seps: &(Vec<u8>, Vec<u8>),
-                    out: &mut Vec<Value>,
-                ) -> Result<(), Flow> {
-                    match v {
-                        Value::Dict(d) => {
-                            let mut items = d.items();
-                            if sort_keys {
-                                items.sort_by(|(a, _), (b, _)| json_sort_key_cmp(a, b));
-                            }
-                            if items.is_empty() {
-                                out.push(Value::Str(PyString::from_wtf8(b"{}".to_vec())));
-                                return Ok(());
-                            }
-                            out.push(Value::Str(PyString::from_wtf8(b"{".to_vec())));
-                            for (i, (k, val)) in items.iter().enumerate() {
-                                if i > 0 {
-                                    // later entries fuse the item separator
-                                    // with the key text (', "b"').
-                                    let mut kc = seps.0.clone();
-                                    dump_value(k, ensure_ascii, false, None, 0, &mut kc)?;
-                                    out.push(Value::Str(PyString::from_wtf8(kc)));
-                                } else {
-                                    let kt = scalar_bytes(k, ensure_ascii)?;
-                                    out.push(Value::Str(PyString::from_wtf8(kt)));
-                                }
-                                out.push(Value::Str(PyString::from_wtf8(seps.1.clone())));
-                                push_chunks(val, ensure_ascii, sort_keys, seps, out)?;
-                            }
-                            out.push(Value::Str(PyString::from_wtf8(b"}".to_vec())));
-                            Ok(())
-                        }
-                        Value::List(_) | Value::Tuple(_) => {
-                            let snapshot = match v {
-                                Value::List(l) => l.items().to_vec(),
-                                Value::Tuple(t) => t.0.clone(),
-                                _ => unreachable!(),
-                            };
-                            if snapshot.is_empty() {
-                                out.push(Value::Str(PyString::from_wtf8(b"[]".to_vec())));
-                                return Ok(());
-                            }
-                            let fuse_open = list_first_is_scalar(&snapshot);
-                            if !fuse_open {
-                                out.push(Value::Str(PyString::from_wtf8(b"[".to_vec())));
-                            }
-                            for (i, item) in snapshot.iter().enumerate() {
-                                let prefix: Vec<u8> = if i == 0 {
-                                    if fuse_open {
-                                        b"[".to_vec()
-                                    } else {
-                                        Vec::new()
-                                    }
-                                } else {
-                                    seps.0.clone()
-                                };
-                                match item {
-                                    Value::Dict(_) => {
-                                        if prefix.is_empty() {
-                                            push_chunks(item, ensure_ascii, sort_keys, seps, out)?;
-                                        } else {
-                                            let mut sub: Vec<Value> = Vec::new();
-                                            push_chunks(
-                                                item,
-                                                ensure_ascii,
-                                                sort_keys,
-                                                seps,
-                                                &mut sub,
-                                            )?;
-                                            fuse_first(out, sub, &prefix);
-                                        }
-                                    }
-                                    Value::List(sub_l) => {
-                                        let sub_snap = sub_l.items().to_vec();
-                                        if prefix.is_empty() && !list_first_is_scalar(&sub_snap) {
-                                            push_chunks(item, ensure_ascii, sort_keys, seps, out)?;
-                                        } else {
-                                            let mut sub: Vec<Value> = Vec::new();
-                                            push_chunks(
-                                                item,
-                                                ensure_ascii,
-                                                sort_keys,
-                                                seps,
-                                                &mut sub,
-                                            )?;
-                                            fuse_first(out, sub, &prefix);
-                                        }
-                                    }
-                                    Value::Tuple(_) => {
-                                        let mut sub: Vec<Value> = Vec::new();
-                                        push_chunks(item, ensure_ascii, sort_keys, seps, &mut sub)?;
-                                        fuse_first(out, sub, &prefix);
-                                    }
-                                    other => {
-                                        let mut chunk = prefix.clone();
-                                        dump_value(
-                                            other,
-                                            ensure_ascii,
-                                            false,
-                                            None,
-                                            0,
-                                            &mut chunk,
-                                        )?;
-                                        out.push(Value::Str(PyString::from_wtf8(chunk)));
-                                    }
-                                }
-                            }
-                            out.push(Value::Str(PyString::from_wtf8(b"]".to_vec())));
-                            Ok(())
-                        }
-                        other => {
-                            let txt = scalar_bytes(other, ensure_ascii)?;
-                            out.push(Value::Str(PyString::from_wtf8(txt)));
-                            Ok(())
-                        }
-                    }
-                }
-                let mut chunks: Vec<Value> = Vec::new();
-                push_chunks(&v, ensure_ascii, sort_keys, &seps, &mut chunks)?;
-                return Ok(Value::List(PyList::from_vec(chunks)));
             }
             "loads" => json_loads(required(args, "loads")?, kwargs),
             "dumps" => json_dumps(required(args, "dumps")?, kwargs),
@@ -16384,39 +16075,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     return Err(raise("ValueError", "illegal environment variable name"));
                 }
                 std::env::set_var(&k, &v);
-                // gh #669: the environ sync must cover EVERY os face shape —
-                // the plain-dict face AND the vendored _Environ instance (an
-                // Obj whose `_data` dict is bytes-keyged) — and BOTH os face
-                // objects: the module-cache face (os_environ) and the
-                // sys.modules face. The startup sys.modules['os'] face and the
-                // lazily-built cache face can differ (the vendored os.py
-                // augment exec's `import os as _os_mod` resolves through
-                // sys.modules mid-build), and the vendored
-                // posixpath.expandvars globals captured whichever os face its
-                // exec saw — a write visible only on one face left the other
-                // reading a stale env.
-                for env_face in os_environ_faces() {
-                    match env_face {
-                        Value::Dict(env) => {
-                            let _ = env.set(s(&k), s(&v));
-                        }
-                        Value::Obj(envo) => {
-                            if let Some(data) = envo
-                                .attrs
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_str("_data")
-                            {
-                                if let Value::Dict(d) = data {
-                                    let _ = d.set(
-                                        Value::Bytes(Gc::new(k.as_bytes().to_vec())),
-                                        Value::Bytes(Gc::new(v.as_bytes().to_vec())),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Value::Dict(env) = os_environ()? {
+                    let _ = env.set(s(k), s(v));
                 }
                 Ok(Value::None)
             }
@@ -16436,27 +16096,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     }
                 };
                 std::env::remove_var(&k);
-                // gh #669: mirror the putenv sync — every environ face (both
-                // shapes and both os faces), see the putenv arm comment.
-                for env_face in os_environ_faces() {
-                    match env_face {
-                        Value::Dict(env) => {
-                            let _ = env.pop(&s(&k));
-                        }
-                        Value::Obj(envo) => {
-                            if let Some(data) = envo
-                                .attrs
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_str("_data")
-                            {
-                                if let Value::Dict(d) = data {
-                                    let _ = d.pop(&Value::Bytes(Gc::new(k.as_bytes().to_vec())));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Value::Dict(env) = os_environ()? {
+                    let _ = env.pop(&s(k));
                 }
                 Ok(Value::None)
             }
@@ -18149,31 +17790,6 @@ fn os_environ() -> Result<Value, Flow> {
         }
     }
     Err(raise("SystemError", "os.environ lost"))
-}
-
-/// gh #669: every environ face a putenv/unsetenv write must reach — the
-/// module-cache os face AND the sys.modules os face (they can be distinct
-/// objects; see the putenv arm comment). Deduped by pointer identity so a
-/// shared face writes once.
-fn os_environ_faces() -> Vec<Value> {
-    let mut faces: Vec<Value> = Vec::with_capacity(2);
-    let mut seen: Vec<usize> = Vec::with_capacity(2);
-    if let Ok(v) = os_environ() {
-        seen.push(ap_obj::value::addr_of_value(&v));
-        faces.push(v);
-    }
-    if let Some(m) = crate::importer::sys_modules_get("os") {
-        if let Value::Obj(o) = &m {
-            if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-                if let Some(v) = ns.get(&s("environ")) {
-                    if !seen.contains(&ap_obj::value::addr_of_value(&v)) {
-                        faces.push(v);
-                    }
-                }
-            }
-        }
-    }
-    faces
 }
 
 /// A-1 item 5/6: raw-errno io::Error -> OSError Flow.
@@ -20230,17 +19846,6 @@ fn build_time(_i: &crate::frame::Interpreter) -> Value {
 }
 
 fn make_struct_time(fields: [i64; 9]) -> Value {
-    // gh #672: the classic 9-field mints (gmtime face) carry CPython's
-    // HAVE_TZINFO structseq defaults: tm_gmtoff 0 / tm_zone 'UTC'.
-    make_struct_time_tz(fields, 0, "UTC")
-}
-
-/// gh #672 (dt24): CPython's time.localtime() result is the platform
-/// HAVE_TZINFO structseq — it additionally carries tm_gmtoff (UTC offset
-/// seconds) and tm_zone (tz abbreviation) beyond the 9 classic tm_* fields.
-/// `_pydatetime._local_timezone` reads both attributes; without them the
-/// naive `astimezone()` band dies on AttributeError.
-fn make_struct_time_tz(fields: [i64; 9], gmtoff: i64, zone: &str) -> Value {
     let obj = PyObject::new(ap_obj::ObjKind::Opaque, "struct_time");
     {
         let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -20251,8 +19856,6 @@ fn make_struct_time_tz(fields: [i64; 9], gmtoff: i64, zone: &str) -> Value {
         for (k, v) in names.iter().zip(fields.iter()) {
             let _ = attrs.set(s(*k), i(*v));
         }
-        let _ = attrs.set(s("tm_gmtoff"), i(gmtoff));
-        let _ = attrs.set(s("tm_zone"), s(zone));
         let _ = attrs.set(s("<fields>"), list(names.iter().map(|n| s(*n)).collect()));
         let _ = attrs.set(s("<values>"), list(fields.iter().map(|v| i(*v)).collect()));
     }
@@ -20360,20 +19963,8 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let epoch = match args.first() {
                     None => now_epoch(),
                     Some(Value::None) => now_epoch(),
-                    // CPython time.gmtime accepts floats; the float->time_t
-                    // conversion raises OverflowError
-                    // "timestamp out of range for platform time_t" for
-                    // inf/nan/out-of-band values (gh #672 dt10: Rust `as`
-                    // SATURATES silently — check before the cast).
-                    Some(Value::Float(x)) => {
-                        if !x.is_finite() || x.abs() >= 9.0e18 {
-                            return Err(raise(
-                                "OverflowError",
-                                "timestamp out of range for platform time_t",
-                            ));
-                        }
-                        x.round() as i64
-                    }
+                    // CPython time.gmtime accepts floats (rounds via time_t conversion)
+                    Some(Value::Float(f)) => f.round() as i64,
                     Some(v) => as_int_i64(v)?,
                 };
                 Ok(make_struct_time(civil_fields(epoch)))
@@ -20382,22 +19973,11 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let epoch = match args.first() {
                     None => now_epoch(),
                     Some(Value::None) => now_epoch(),
-                    // CPython time.localtime accepts floats; same time_t
-                    // OverflowError band as gmtime (gh #672).
-                    Some(Value::Float(x)) => {
-                        if !x.is_finite() || x.abs() >= 9.0e18 {
-                            return Err(raise(
-                                "OverflowError",
-                                "timestamp out of range for platform time_t",
-                            ));
-                        }
-                        x.round() as i64
-                    }
+                    // CPython time.localtime accepts floats (rounds via time_t conversion)
+                    Some(Value::Float(f)) => f.round() as i64,
                     Some(v) => as_int_i64(v)?,
                 };
-                let off = live_local_offset(epoch);
-                let zone = live_local_zone(epoch);
-                Ok(make_struct_time_tz(civil_fields(epoch + off), off, &zone))
+                Ok(make_struct_time(civil_fields(epoch + local_utc_offset())))
             }
             "mktime" => {
                 let st = required(args, "mktime")?;
@@ -21034,39 +20614,6 @@ fn live_local_offset(epoch: i64) -> i64 {
     tm.tm_gmtoff as i64
 }
 
-/// gh #672 (dt24): the tz abbreviation (tm_zone face) for the CURRENT epoch,
-/// read through localtime_r(3) + the tzname band (same normalization as
-/// tz_band_values: a whitespace dst slot collapses to the std name).
-fn live_local_zone(epoch: i64) -> String {
-    let t = epoch as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r(3) with a valid stack tm buffer (thread-safe form).
-    let rc = unsafe { libc::localtime_r(&t, &mut tm) };
-    if rc.is_null() {
-        return "UTC".to_string();
-    }
-    // SAFETY: tzset(3) reads only the process environment; the extern
-    // globals below are libc-owned and valid after tzset.
-    unsafe {
-        tzset();
-    }
-    let idx = if tm.tm_isdst > 0 { 1 } else { 0 };
-    // SAFETY: tzname is a libc-owned [2] array of NUL-terminated char*.
-    let name = unsafe {
-        let p = tzname[idx];
-        if p.is_null() {
-            "UTC".to_string()
-        } else {
-            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-        }
-    };
-    if name.trim().is_empty() {
-        "UTC".to_string()
-    } else {
-        name
-    }
-}
-
 /// asctime fields from a tuple/struct_time arg (gh #210). CPython:
 /// <9 members -> TypeError "asctime(): illegal time tuple argument";
 /// members go through PyTime ints (float -> same TypeError).
@@ -21232,16 +20779,6 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
                     .as_bytes(),
             ),
             Some(b'j') => out.extend_from_slice(format!("{:03}", f9[7]).as_bytes()),
-            // gh #672: %U (Sunday-based week of year) / %W (Monday-based),
-            // POSIX semantics per CPython Modules/timemodule.c: days before
-            // the first Sunday/Monday of the year are week 0 (00-53).
-            // Internal wday is Mon=0..Sun=6: Sunday-based = (wday+1)%7.
-            Some(b'U') => out.extend_from_slice(
-                format!("{:02}", (f9[7] + 6 - (f9[6] + 1).rem_euclid(7)) / 7).as_bytes(),
-            ),
-            Some(b'W') => out.extend_from_slice(
-                format!("{:02}", (f9[7] + 6 - f9[6].rem_euclid(7)) / 7).as_bytes(),
-            ),
             Some(b'p') => out.extend_from_slice(if f9[3] < 12 { b"AM" } else { b"PM" }),
             Some(b'%') => out.push(b'%'),
             Some(other) => {
@@ -34937,53 +34474,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             if std::env::var_os("APX_CE_R71_TRACE").is_some() {
                 eprintln!("[r71] INSTANCE-ATTR name={name}");
             }
-            // gh #600 R134 — THE KEEP-DIM MARKER (gated
-            // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance
-            // (slice_parts[0] = the decoded scalar Float, no defining
-            // block parked) answers .sum()/repr/shape from its OWN park —
-            // numpy's sum row would read a NULL self block. The marker
-            // face below returns the scalar-carrying park's methods
-            // BEFORE the image-row route.
-            if ap_ce::state::r134_kd_marker_parts_first_is_float(o) {
-                if let Some(v) = ap_ce::state::r134_kd_marker_answer(o, name) {
-                    return Some(v);
-                }
-            }
             let marker = PyObject::with_self(
                 ap_obj::ObjKind::BuiltinFn,
                 format!("numpy.method.{name}"),
                 obj.clone(),
             );
-            // gh #600 R119 — park the DEFINING BLOCK as parts[0] (the
-            // marker-call face reads parts[0] as the Int block address and
-            // parts[1] as the instance self). with_self parks the instance
-            // at parts[0]; the R119 UserInstance tokens carry the block in
-            // THEIR parts[0] — re-park it in front so the call face
-            // resolves the row identity (R119_INSTANCE-gated; the Opaque
-            // legacy tokens keep the with_self shape).
-            if ap_ce::chain_gates::r124_gate_on("APX_CE_R119_INSTANCE") {
-                if let Value::Obj(inst) = &obj {
-                    let defb = inst
-                        .slice_parts
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .first()
-                        .and_then(|v| match v {
-                            Value::Int(i) => Some(i.to_i64().unwrap_or(0) as usize),
-                            _ => None,
-                        });
-                    if let Some(b) = defb {
-                        if b > 0x1000 {
-                            let mut parts =
-                                marker.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
-                            parts.insert(
-                                0,
-                                ap_obj::Value::Int(ap_obj::int::Int::from_i64(b as i64)),
-                            );
-                        }
-                    }
-                }
-            }
             return Some(Value::Obj(marker));
         }
         // gh #600 R70 - THE CONTEXTVAR TOKEN METHOD FACE: the C-side
@@ -35924,14 +35419,8 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     Some(Value::Obj(bm))
                 }
                 "JSONEncoder" | "JSONDecoder" => match name {
-                    // s008: json.decoder.JSONDecodeError is json.JSONDecodeError
-                    // (js16/js24: the REAL exc-class value, same object the
-                    // json module face binds — the __class__/__mro__ faces).
-                    "JSONDecodeError" => Some(
-                        current_interp()
-                            .and_then(|rc| crate::classes::exc_class_value(&rc, "JSONDecodeError"))
-                            .unwrap_or_else(|| interned_type_pub("JSONDecodeError")),
-                    ),
+                    // s008: json.decoder.JSONDecodeError is json.JSONDecodeError.
+                    "JSONDecodeError" => Some(interned_type_pub("JSONDecodeError")),
                     "decode" | "encode" | "default" | "iterencode" | "__enter__" | "__exit__" => {
                         let mname = format!("json.{}", name);
                         let bm = PyObject::with_self(
@@ -37986,18 +37475,7 @@ pub fn call_builtin_values(
                                 .iter()
                                 .all(|&c| ch(c).map(|x| x.is_alphabetic()).unwrap_or(false))
                     }
-                    // gh #668: the CPython contract is the Nd category + the
-                    // <no-break> exponent digits (² ³ ¹) + the circled/
-                    // subscript/... digit faces — exactly the unicodedata
-                    // DIGIT table (probed oracle-exact over the full space).
-                    // The old ASCII-0x30..=0x39 band rejected ² and every
-                    // non-ASCII Nd digit (٣ ० 𝟏).
-                    "isdigit" => {
-                        !cps.is_empty()
-                            && cps
-                                .iter()
-                                .all(|&cp| py_str_digitlike(cp, gh214_tables::DIGIT))
-                    }
+                    "isdigit" => !cps.is_empty() && cps.iter().all(|&c| (0x30..=0x39).contains(&c)),
                     "isalnum" => {
                         !cps.is_empty()
                             && cps
@@ -39979,13 +39457,9 @@ pub fn call_builtin_values(
                     let ok = !cps.is_empty()
                         && cps.iter().all(|&cp| match char::from_u32(cp) {
                             Some(c) => match fname {
-                                // gh #668: CPython isdecimal == Nd exactly
-                                // (unicodedata.decimal succeeds) — the old
-                                // `is_ascii_digit()` conjunct rejected every
-                                // non-ASCII Nd digit (٣ ०). Route through the
-                                // UCD DECIMAL table (oracle-exact, see
-                                // py_str_digitlike).
-                                "isdecimal" => py_str_digitlike(cp, gh214_tables::DECIMAL),
+                                "isdecimal" => {
+                                    c.is_numeric() && c.is_alphanumeric() && c.is_ascii_digit()
+                                }
                                 _ => c.is_numeric(),
                             },
                             None => false,
@@ -42621,9 +42095,15 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             ));
         }
         if o.name == "deque" {
-            let items = deque_state(v).ok()?.0;
+            // gh #661 co15 follow-up: CPython's deque iterator is a LIVE
+            // index cursor — a d[i]=v write between pulls IS observed. The
+            // old arm snapshotted <items> into a Seq (the store was
+            // invisible to an open iterator). Share the backing list via
+            // the G1 SharedList cursor (same face list() uses; O(1)
+            // per-pull get, append/shrink visible, no per-pull copy).
+            let l = deque_items_list(v)?;
             return Some(crate::iter::PyIterator::new(
-                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(items.into_iter()))),
+                crate::iter::IterState::SharedList(l, 0),
             ));
         }
         // A-4 item 1: bytearray iterates its bytes as ints.
