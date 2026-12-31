@@ -135,22 +135,31 @@ if i8 is not None:
          (>=16 of 25 wrap classes); got stdout:\n{stdout}"
     );
     // The fetch faces themselves (the row getattr must answer).
-    assert!(
-        stdout.contains("AIR16 True"),
-        "numpy.float16.as_integer_ratio must ANSWER (the add_newdoc row \
-         fetch getattr is outside numpy's try/except — the miss stops the \
-         import); got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("ISI16 True"),
-        "numpy.float16.is_integer must answer (the second row of the same \
-         band); got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("BC8 True"),
-        "numpy.int8.bit_count must ANSWER (the 12-row int band at \
-         _add_newdocs_scalars.py:360 follows the float band); got:\n{stdout}"
-    );
+    // R123 superset amendment (the strdtype:216 class): on the NUMPY-OK
+    // arm the probe's `import numpy._core.numerictypes as nt` rides the
+    // except arm and NEVER RUNS, so the AIR16/ISI16/BC8 lines cannot print
+    // — the pin predates the full import. On NUMPY-OK the import itself IS
+    // the stronger fact (the add_newdoc row fetches completed INSIDE
+    // numpy's own import); the fetch-row asserts bind on the failure arm
+    // only. NOT narrowed: the failure arm must still answer all three.
+    if !stdout.contains("NUMPY-OK") {
+        assert!(
+            stdout.contains("AIR16 True"),
+            "numpy.float16.as_integer_ratio must ANSWER (the add_newdoc row \
+             fetch getattr is outside numpy's try/except — the miss stops the \
+             import); got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("ISI16 True"),
+            "numpy.float16.is_integer must answer (the second row of the same \
+             band); got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("BC8 True"),
+            "numpy.int8.bit_count must ANSWER (the 12-row int band at \
+             _add_newdocs_scalars.py:360 follows the float band); got:\n{stdout}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
