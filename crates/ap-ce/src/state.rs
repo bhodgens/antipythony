@@ -10545,6 +10545,11 @@ pub fn r127_seedwire_fill(ptr: usize, nelem: usize, elsize: usize) {
     if trace {
         eprintln!("[r127] SEEDWIRE ptr={ptr:#x} es={elsize} iv={iv} ufunc={ufunc:#x} LANDED");
     }
+    // gh #600 R130 — THE RESULT-WIRE: numpy's own identity into the
+    // iterator's loop-visible accumulator (gated APX_CE_R130_RESULTWIRE,
+    // default-OFF). The value is the SAME numpy-own identity just stored
+    // into the scratch — no new decode, no synthesis.
+    r130_resultwire_fill(ptr, iv, elsize);
 }
 
 /// The identity Value -> i64 (the R126 decode arms produce Int/None only).
@@ -10553,6 +10558,265 @@ fn ident_to_i64(v: &ap_obj::value::Value) -> Option<i64> {
         ap_obj::value::Value::Int(i) => i.to_i64(),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// gh #600 R130 - THE RESULT-WIRE (the loop-visible accumulator fix).
+//
+// THE CENSUS (this round, first-hand — .scratch/t5r130/REPORT.md):
+// the R127 SEEDWIRE store lands in the seed scratch (byte-confirmed) yet the
+// answer stays 0.0 — numpy's own seed->result transfer
+// (raw_array_assign_scalar @1c6b2c, the R108-named GDTF class: runs
+// fault-free, its STORE into the float receiver never lands) leaves the
+// ITERATOR-ALLOCATED 0-d result at allocator-zero; the mul loop then
+// multiplies onto 0 (the sign matrix: [-1.0] -> -0.0 proves the loop ran on
+// a zero accumulator). The result op's DATA block (8 bytes for f64) is
+// PyDataMem_NEW'd through PyMem_RawMalloc INSIDE the reduce window BEFORE
+// the seed calloc — so the malloc seam can record candidates and the seed
+// calloc seam can wire numpy's OWN identity into the loop-visible
+// accumulator. numpy's own inert assign then runs on the same block (its
+// store never lands — our bytes survive); the loop multiplies onto the
+// identity. int band: the transfer lands normally and overwrites with the
+// same value (inert-equal); add: identity 0 = calloc-zero (inert-equal);
+// min/max: no seed path (no calloc -> no wire). NO synthesis: the value is
+// numpy's own identity (the R126 decode of the live ufunc's identity_value,
+// the same bytes numpy's own Pack stores into the seed scratch).
+// ---------------------------------------------------------------------------
+
+/// In-flight result-data candidates (the malloc(8) blocks seen inside the
+/// reduce window before the seed calloc). Ring of 4; last = most recent.
+static R130_CANDIDATES: std::sync::Mutex<(usize, [usize; 4])> = std::sync::Mutex::new((0, [0; 4]));
+
+/// PyMem_Malloc hook: record size==8 blocks while a reduce is in flight.
+pub fn r130_result_malloc_candidate(ptr: usize, size: usize) {
+    if R127_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
+    // The full in-flight malloc census (gated, capped): which sizes numpy
+    // allocates inside the reduce window — the 0-d result data (8) vs the
+    // iterator internals vs the npy_alloc_cache free-list hits.
+    if std::env::var_os("APX_CE_R130_TRACE").is_some() {
+        static MC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if MC.load(std::sync::atomic::Ordering::Relaxed) < 64
+            && MC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64
+        {
+            eprintln!("[r130] MALLOC-IN-FLIGHT ptr={ptr:#x} size={size}");
+        }
+    }
+    if size != 8 || ptr < 0x1000 || ptr & 0x7 != 0 {
+        return;
+    }
+    if let Ok(mut slot) = R130_CANDIDATES.lock() {
+        let idx = slot.0 & 3;
+        slot.1[idx] = ptr;
+        slot.0 = slot.0.wrapping_add(1);
+    }
+    if std::env::var_os("APX_CE_R130_TRACE").is_some() {
+        eprintln!("[r130] RESULT-CANDIDATE ptr={ptr:#x} size=8");
+    }
+}
+
+/// The seed-seam wire (called from r127_seedwire_fill AFTER the identity is
+/// decoded and the scratch is filled; gated APX_CE_R130_RESULTWIRE,
+/// default-OFF). Wire numpy's own identity bytes into the most recent
+/// result-data candidate — the loop-visible accumulator — probe-before-STORE.
+pub fn r130_resultwire_fill(ptr: usize, iv: i64, elsize: usize) {
+    if std::env::var_os("APX_CE_R130_RESULTWIRE").is_none() {
+        return;
+    }
+    let trace = std::env::var_os("APX_CE_R127_TRACE").is_some();
+    let cand = {
+        match R130_CANDIDATES.lock() {
+            Ok(slot) => {
+                if slot.0 == 0 {
+                    0
+                } else {
+                    slot.1[(slot.0.wrapping_sub(1)) & 3]
+                }
+            }
+            Err(_) => 0,
+        }
+    };
+    if cand < 0x1000 || cand & 0x7 != 0 {
+        if trace {
+            eprintln!("[r130] RESULTWIRE decline no-candidate");
+        }
+        return;
+    }
+    // The candidate must still be fresh-writable (probe-before-STORE).
+    if crate::exports_pyfunc::foreign_block_word_dump(cand as CeHandle, 1).is_empty() {
+        if trace {
+            eprintln!("[r130] RESULTWIRE decline unreadable cand={cand:#x}");
+        }
+        return;
+    }
+    if !crate::state::probe_store_u64(cand, (iv as u64) as usize) {
+        if trace {
+            eprintln!("[r130] RESULTWIRE decline store cand={cand:#x}");
+        }
+        return;
+    }
+    if trace {
+        eprintln!(
+            "[r130] RESULTWIRE cand={cand:#x} iv={iv} es={elsize} LANDED (the loop accumulator)"
+        );
+    }
+    let _ = ptr; // (buf ptr kept for trace symmetry)
+}
+
+// ---------------------------------------------------------------------------
+// gh #600 R130 - THE REDUCE SEAM CENSUS + THE SEED-TRANSFER FACE.
+//
+// THE CENSUS BASE (this round, source + disasm + live trace —
+// .scratch/t5r130/REPORT.md):
+// PyUFunc_ReduceWrapper (reduction.c @v2.4.3, stock .so 700142ac):
+//   1c69a4 NpyIter_AdvancedNew (BUFFERED|EXTERNAL_LOOP|GROWINNER|ZEROSIZE_OK|
+//          REFS_OK|DELAY_BUFALLOC|DONT_NEGATE_STRIDES|COPY_IF_OVERLAP;
+//          op_flags[0] = READWRITE|ALIGNED|ALLOCATE|NO_SUBTYPE) — the RESULT
+//          op[0] is allocated BY THE ITERATOR (GetOperandArray[0] @1c69cc).
+//   1c6a0c PyMem_Calloc(1, op_dtypes[0]->elsize) — the SEED SCRATCH.
+//   1c6a28 PyArray_Pack(op_dtypes[0], scratch, initial) when initial!=None,
+//          else get_reduction_initial(context, empty, scratch) via
+//          dt_slots[+0x48] blr @1c6a50 (the disasm checks the +0x48 slot at
+//          1c69f4 BEFORE the calloc: a dead +0x48 skips the whole seed block).
+//   1c6b2c raw_array_assign_scalar(...) — scratch -> the iterator's result op.
+//   NpyIter_Reset @1c6b40, then reduce_loop; the copy-out is
+//   npyiter_copy_from_buffers (@13e174) -> PyArray_TransferStridedToNDim
+//   @13e310 at Deallocate.
+// The live SEEDWIRE bytes (this round): the R127 store lands (SEEDWIRE …
+// LANDED) yet the answer stays 0.0 and the scratch is consumed/reused by the
+// return seam (SEEDWIRE-POST words no longer f64 1.0) — the seed the LOOP saw
+// is whatever numpy's OWN Pack/get_reduction_initial left in the scratch, so
+// the break is INSIDE numpy's own identity pack on the float descr (the R108
+// pack-band class), not in the copy-out (whose source is the loop accumulator
+// itself). The two slots numpy walks to land the seed are dt_slots +0x30
+// (setitem, the PyArray_Pack transfer @0xd49a0-0xd4a24) and +0x48
+// (get_reduction_initial @1c6a50).
+// ---------------------------------------------------------------------------
+
+/// The reduce-seam census (gated APX_CE_R130_TRACE, read-only, fault-free):
+/// dump the operand block's descr -> meta -> dt_slots +0x30 (setitem) and
+/// +0x48 (get_reduction_initial) words at the marker-call seam — the two
+/// slots numpy's own seed path walks. Called from interp.rs for
+/// mname=="reduce" with the from_value operand block.
+pub fn r130_reduce_seed_census(operand_block: usize) {
+    if std::env::var_os("APX_CE_R130_TRACE").is_none() {
+        return;
+    }
+    static C130: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if C130.load(std::sync::atomic::Ordering::Relaxed) >= 12 {
+        return;
+    }
+    C130.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if operand_block < 0x1000 || operand_block & 0x7 != 0 {
+        eprintln!("[r130] SEEDCENSUS op={operand_block:#x} (not a block)");
+        return;
+    }
+    let rd = |addr: usize| -> Option<usize> {
+        if addr < 0x1000 || addr & 0x7 != 0 {
+            return None;
+        }
+        if crate::exports_pyfunc::foreign_block_word_dump(addr as CeHandle, 1).is_empty() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(addr as *const usize) })
+    };
+    let descr = match rd(operand_block + 0x38) {
+        Some(d) if d > 0x1000 => d,
+        _ => {
+            eprintln!("[r130] SEEDCENSUS op={operand_block:#x} descr UNREADABLE");
+            return;
+        }
+    };
+    let meta = rd(descr + 0x8).unwrap_or(0);
+    let w18 = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const u64) };
+    let tn = (w18 >> 32) as u32;
+    let es = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const u64) };
+    let slots = if meta > 0x1000 {
+        rd(meta + 0x3c8).unwrap_or(0)
+    } else {
+        0
+    };
+    let s30 = if slots > 0x1000 {
+        rd(slots + 0x30).unwrap_or(0)
+    } else {
+        0
+    };
+    let s48 = if slots > 0x1000 {
+        rd(slots + 0x48).unwrap_or(0)
+    } else {
+        0
+    };
+    // gh #600 R130 — the FULL dt_slots word window +0x00..+0x78 (ours vs the
+    // oracle ctypes table; the R111 census named only +0x00/+0x08/+0x30/+0x58).
+    // ALSO the legacy ArrFuncs pointer word: the stock-2.4.3
+    // _PyDataType_GetArrFuncs disasm reads [descr+0x8]->[+0x3c8] and ADDS
+    // 0x70 (ArrFuncs = the dt_slots+0x70 REGION, not a pointer at +0x70).
+    let base = crate::state::numpy_image_base();
+    let off = |w: usize| -> String {
+        if w > 0x10000 && base > 0x10000 {
+            format!("{:#x}", (w as isize - base as isize) as usize)
+        } else {
+            "??".to_string()
+        }
+    };
+    if slots > 0x1000 {
+        let mut dump = String::new();
+        for i in (0..0x80).step_by(8) {
+            let w = rd(slots + i).unwrap_or(0);
+            dump.push_str(&format!("+{i:#04x}={w:#x}({}) ", off(w)));
+        }
+        eprintln!("[r130] DTSLOTS descr={descr:#x} slots={slots:#x} base={base:#x} {dump}");
+        // gh #600 R130 — the same-dtype CAST ArrayMethod (slots+0x60) and the
+        // casting-dict (slots+0x68): the GDTF transfer band numpy's
+        // raw_array_assign_scalar consults for the seed->result transfer.
+        // The R110 IMPL60 census dump (the R94 ArrayMethod layout words).
+        let s60 = rd(slots + 0x60).unwrap_or(0);
+        let s68 = rd(slots + 0x68).unwrap_or(0);
+        if s60 > 0x1000 {
+            let mut m = String::new();
+            for i in (0..0xa0).step_by(8) {
+                let w = rd(s60 + i).unwrap_or(0);
+                m.push_str(&format!("+{i:#04x}={w:#x}({}) ", off(w)));
+            }
+            eprintln!("[r130] IMPL60 slots+60={s60:#x} {m}");
+        } else {
+            eprintln!("[r130] IMPL60 slots+60 DEAD ({s60:#x})");
+        }
+        if s68 > 0x1000 {
+            let mut d = String::new();
+            for i in (0..0x40).step_by(8) {
+                let w = rd(s68 + i).unwrap_or(0);
+                d.push_str(&format!("+{i:#04x}={w:#x}({}) ", off(w)));
+            }
+            eprintln!("[r130] CASTDICT slots+68={s68:#x} {d}");
+        } else {
+            eprintln!("[r130] CASTDICT slots+68 DEAD ({s68:#x})");
+        }
+    }
+    let arrf = slots.saturating_add(0x70);
+    let (a00, a08, a10, a18) = if arrf > 0x1000 {
+        (
+            rd(arrf).unwrap_or(0),
+            rd(arrf + 8).unwrap_or(0),
+            rd(arrf + 0x10).unwrap_or(0),
+            rd(arrf + 0x18).unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    eprintln!(
+        "[r130] ARRFUNCS descr={descr:#x} base={arrf:#x} getitem+00={a00:#x}(file {}) setitem+08={a08:#x}(file {}) copyswap+10={a10:#x}(file {}) copyswapn+18={a18:#x}(file {})",
+        off(a00),
+        off(a08),
+        off(a10),
+        off(a18)
+    );
+    eprintln!(
+        "[r130] SEEDCENSUS op={operand_block:#x} descr={descr:#x} tn={tn} es={es} meta={meta:#x} slots={slots:#x} setitem+30={s30:#x}(file {}) getinit+48={s48:#x}(file {})",
+        off(s30),
+        off(s48)
+    );
 }
 
 /// gh #600 R111 - THE PACK-WALK CENSUS (gated APX_CE_R111_PACKCENSUS,

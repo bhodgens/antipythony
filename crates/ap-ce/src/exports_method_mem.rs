@@ -704,7 +704,16 @@ pub unsafe extern "C" fn PyMem_Malloc(size: usize) -> *mut c_void {
     // SAFETY: the libc allocator has no preconditions beyond a non-zero
     // size (the .max(1) guard pins that); the returned block is owned by the
     // ce payload registry and released only through the matching free seam.
-    unsafe { libc::malloc(size.max(1)) }
+    let p = unsafe { libc::malloc(size.max(1)) };
+    // gh #600 R130 - THE RESULT-DATA CANDIDATE TRACKER (read-only; the wire
+    // itself lives in r130_resultwire_fill at the calloc seam). numpy's
+    // PyUFunc_ReduceWrapper allocates the iterator's 0-d result op's DATA
+    // (PyDataMem_NEW(nbytes)=8 for f64) through PyMem_RawMalloc BEFORE the
+    // seed calloc — the candidate list lets the seed seam wire numpy's own
+    // identity into the loop-visible accumulator when numpy's own
+    // raw_array_assign_scalar transfer store is inert (the R108 class).
+    crate::state::r130_result_malloc_candidate(p as usize, size);
+    p
 }
 
 /// PyMem_Calloc.

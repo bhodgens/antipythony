@@ -11079,6 +11079,18 @@ fn call_value_inner_impl(
                             // Only "reduce" (the GenericReduction path);
                             // accumulate/at have their own alloc shapes.
                             if mname == "reduce" {
+                                // gh #600 R130 — the reduce-seam census: the
+                                // operand descr's dt_slots setitem (+0x30)
+                                // and get_reduction_initial (+0x48) words —
+                                // the two slots numpy's own seed path walks
+                                // (Pack @1c6a28 / getinit blr @1c6a50).
+                                // Read-only, gated APX_CE_R130_TRACE.
+                                if let Some(a0) = args.first() {
+                                    let h = ap_ce::state::from_value(a0) as usize;
+                                    if h > 0x1000 && h & 0x7 == 0 {
+                                        ap_ce::state::r130_reduce_seed_census(h);
+                                    }
+                                }
                                 ap_ce::state::r127_reduce_in_flight_begin(self_a);
                             }
                             let ret =
