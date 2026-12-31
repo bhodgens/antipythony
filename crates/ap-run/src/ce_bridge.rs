@@ -2825,6 +2825,42 @@ pub(crate) fn call_foreign_tpmethod(
     self_ptr: PyObjPtr,
     args: &[Value],
 ) -> Option<Result<Value, Flow>> {
+    call_foreign_tpmethod_inner(f, flags, self_ptr, args)
+}
+
+/// gh #600 R131 — the kwargs thread-local for call_foreign_tpmethod (the
+/// ufunc-marker seam; the module-fn bridge's R109 handoff does not reach it
+/// because the marker seam in interp.rs calls this bridge directly). Set by
+/// interp.rs via stage_tpmethod_kwargs / clear_tpmethod_kwargs.
+thread_local! {
+    static TPMETHOD_KWARGS: std::cell::RefCell<Option<(Vec<String>, Vec<CeHandle>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// gh #600 R131 — stage the CURRENT call's kwargs for the next
+/// call_foreign_tpmethod on this thread (the names + value HANDLES; the
+/// values are crossed at from_value time so the mint order matches the
+/// positional mint order).
+pub fn stage_tpmethod_kwargs(kwargs: &[(String, Value)]) {
+    let staged: (Vec<String>, Vec<CeHandle>) = (
+        kwargs.iter().map(|(k, _)| k.clone()).collect(),
+        kwargs.iter().map(|(_, v)| from_value(v)).collect(),
+    );
+    TPMETHOD_KWARGS.with(|c| *c.borrow_mut() = Some(staged));
+}
+
+/// gh #600 R131 — drop any staged kwarg set (the stale guard; a set no
+/// consuming arm took dies here, exactly the R109 module-fn contract).
+pub fn clear_tpmethod_kwargs() {
+    TPMETHOD_KWARGS.with(|c| *c.borrow_mut() = None);
+}
+
+fn call_foreign_tpmethod_inner(
+    f: ap_ce::ffi_types::PyCFunctionRaw,
+    flags: i32,
+    self_ptr: PyObjPtr,
+    args: &[Value],
+) -> Option<Result<Value, Flow>> {
     // gh #600 R100 — THE RECEIVER-DESCR CENSUS (gated APX_CE_R100_TRACE,
     // read-only): the dot wall's dtype resolution reads [self+0x38]
     // (PyArray_DESCR — find_descriptor_from_array @0xd5120 disasm
@@ -3040,7 +3076,51 @@ pub(crate) fn call_foreign_tpmethod(
         }
         if flags & 0x80 != 0 {
             // METH_FASTCALL: (self, args**, n[, kwargs]).
-            let vec: Vec<CeHandle> = args.iter().map(from_value).collect();
+            let mut vec: Vec<CeHandle> = args.iter().map(from_value).collect();
+            // gh #600 R131 — THE KWARGS PASS (the explicit-initial crossing;
+            // gated APX_CE_R131_KWPASS, default-OFF). The CPython
+            // _PyCFunctionFastWithKeywords contract (the R109 mirror, named
+            // for the module-fn bridge): the kw VALUES ride args[n_pos..]
+            // and kwnames is the real tuple block of the kw name strings;
+            // nargsf = the POSITIONAL count. The ufunc.reduce row is
+            // flags 0x82 = FASTCALL|KEYWORDS — without this pass numpy's
+            // own parser answers initial=_NoValue for every kwarg
+            // (initial=3 answered 1*1*2, the identity; initial=5.0
+            // answered the identity product). The staged set comes from
+            // interp.rs's marker seam (stage_tpmethod_kwargs); the
+            // set-but-not-consumed case dies in the stale guard below.
+            let mut kwnames_block: PyObjPtr = std::ptr::null_mut();
+            let n_pos = vec.len();
+            let mut kw_pass = false;
+            if flags & 0x2 != 0
+                && std::env::var_os("APX_CE_R131_KWPASS").is_some()
+                && std::env::var_os("APX_CE_R131_KWPASS").unwrap_or_default() != "0"
+            {
+                let staged = TPMETHOD_KWARGS
+                    .with(|c| std::mem::take(&mut *c.borrow_mut()))
+                    .unwrap_or_default();
+                let (kw_names, kv) = staged;
+                if !kw_names.is_empty() && kv.len() == kw_names.len() {
+                    for h in kv {
+                        vec.push(h);
+                    }
+                    let name_handles: Vec<CeHandle> = kw_names
+                        .iter()
+                        .map(|nm| from_value(&Value::Str(PyString::new(nm.clone()))))
+                        .collect();
+                    kwnames_block =
+                        ap_ce::exports_pyfunc::mint_pytuple_block(&name_handles) as PyObjPtr;
+                    kw_pass = true;
+                    if std::env::var_os("APX_CE_R131_TRACE").is_some() {
+                        eprintln!(
+                            "[r131] KWPASS n_pos={n_pos} n_kw={} kwnames={:#x} names={:?}",
+                            kw_names.len(),
+                            kwnames_block as usize,
+                            kw_names
+                        );
+                    }
+                }
+            }
             let fast: ap_ce::ffi_types::FastcallRaw = std::mem::transmute::<
                 ap_ce::ffi_types::PyCFunctionRaw,
                 ap_ce::ffi_types::FastcallRaw,
@@ -3048,9 +3128,16 @@ pub(crate) fn call_foreign_tpmethod(
             let r = fast(
                 self_ptr,
                 vec.as_ptr() as *const PyObjPtr,
-                vec.len() as isize,
-                std::ptr::null_mut(),
+                n_pos as isize,
+                kwnames_block,
             );
+            // gh #600 R131 — the stale-kwargs guard: a staged set that a
+            // FASTCALL|KEYWORDS row did NOT consume (the gate OFF, a
+            // kwarg-less FASTCALL row, a stage/take mismatch) dies here —
+            // it must not leak into the next call (the R109 contract).
+            if !kw_pass {
+                clear_tpmethod_kwargs();
+            }
             // gh #600 R120 — the ufunc-reduce result census (read-only,
             // gated APX_CE_R120_TRACE): the sum chain's reduce returns and
             // the answer decodes NoneType — name the raw handle + head

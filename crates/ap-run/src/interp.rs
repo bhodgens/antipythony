@@ -11093,8 +11093,27 @@ fn call_value_inner_impl(
                                 }
                                 ap_ce::state::r127_reduce_in_flight_begin(self_a);
                             }
+                            // gh #600 R131 — THE KWARGS STAGE (gated
+                            // APX_CE_R131_KWPASS, default-OFF; consumed by
+                            // the bridge's FASTCALL|KEYWORDS arm). Without
+                            // it the ufunc.reduce kwargs (initial=, dtype=,
+                            // out=, where=) never reach numpy's own parser
+                            // (the explicit-initial drop: initial=3 answered
+                            // 1*1*2 — the identity, not 6).
+                            if mname == "reduce"
+                                && std::env::var_os("APX_CE_R131_KWPASS")
+                                    .map(|v| v != "0")
+                                    .unwrap_or(false)
+                                && !kwargs.is_empty()
+                            {
+                                crate::ce_bridge::stage_tpmethod_kwargs(kwargs);
+                            }
                             let ret =
                                 crate::ce_bridge::call_foreign_tpmethod(f, flags, self_ptr, args);
+                            // gh #600 R131 — drop whatever the bridge did
+                            // not consume (the stale guard, the R109
+                            // contract; also fires gate-OFF/empty).
+                            crate::ce_bridge::clear_tpmethod_kwargs();
                             // gh #600 R127 — clear the reduce in-flight
                             // marker + the post-call scratch dump (the
                             // wrong-alloc vs zeroed-after question).
