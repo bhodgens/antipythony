@@ -10356,9 +10356,23 @@ pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
         }
         return None;
     }
-    let tn_w = unsafe { std::ptr::read_unaligned((descr + 0x18) as *const u64) };
+    // gh #600 R133 — THE DESCR-BRANCH PROBE GATE (the co-arm rc=139 fix, part 1).
+    // THE CENSUS (R133, first-hand): the faulting runs' last face line is
+    // `[r121] SCALARDEC-GATE ... descr=0x726568` (ASCII 'her' — the tail of a
+    // foreign STRING block, not a descr) — a garbage descr word that PASSES the
+    // >=0x1000 alignment shape check but points at unmapped/foreign bytes. The
+    // descr-plausible branch below then read tn/elsize with RAW read_unaligned at
+    // descr+0x18 / descr+0x28 — UNGATED, unlike every other read in this face —
+    // and the unmapped descr deref is the rc=139 (fault pc inside the face, no
+    // banner). The KWPASS co-arm amplifies the RATE (the R131 kwnames tuple's
+    // value handles change the unminted-block population that reaches this
+    // guard: with KWPASS armed the guard ALSO walks the staged kw-value Str
+    // handles' neighborhood — 'her' = '...her' of a layout-str tail), but the
+    // FAULTING DEREF is this face's own ungated read. FIX: route both reads
+    // through rdw (probe-before-deref; a fault-free false probe declines).
+    let tn_w = rdw(descr + 0x18)?; // was: raw read_unaligned (the rc=139 deref)
     let tn = (tn_w >> 32) as u32;
-    let elsize_q = unsafe { std::ptr::read_unaligned((descr + 0x28) as *const u64) };
+    let elsize_q = rdw(descr + 0x28)?; // was: raw read_unaligned (the rc=139 deref)
     if elsize_q == 0 || elsize_q > 64 || tn > 0x14 {
         return None;
     }
