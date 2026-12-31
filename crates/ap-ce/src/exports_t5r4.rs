@@ -2123,7 +2123,7 @@ pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
     // answer as a CPython-layout PyFloatObject block (ob_fval@0x10 = the
     // bits, the payload CeObject co-allocated at +0x18; to_value restores
     // the Float through the pyfloat-block registry).
-    if std::env::var_os("APX_CE_R111_FLOATBLOCK").is_some() && !res.is_null() {
+    if crate::chain_gates::r124_gate_on("APX_CE_R111_FLOATBLOCK") && !res.is_null() {
         if let Some(Value::Float(x)) = number_value_of(a) {
             let blk = crate::exports_pyfunc::mint_pyfloat_layout_block(x);
             if !blk.is_null() {

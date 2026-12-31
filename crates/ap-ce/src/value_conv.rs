@@ -324,7 +324,7 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             // the +0x10 data word, and answer numpy's own computed SCALAR
             // (the R106/R110 descr-faithful decode family). Every deref
             // any implausible word declines to the synthetic.
-            if std::env::var_os("APX_CE_R121_SCALARDECODE").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R121_SCALARDECODE") {
                 if let Some(v) = crate::state::r121_scalar_from_block(h as usize) {
                     if std::env::var_os("APX_CE_R121_TRACE").is_some() {
                         eprintln!(
@@ -357,7 +357,7 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             // synthesis: the f64 bits are numpy's own computed answer;
             // a non-finite word or nonzero neighbor words DECLINE (the
             // standing synthetic posture stays byte-identical).
-            if std::env::var_os("APX_CE_R134_TINYPLAUS").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R134_TINYPLAUS") {
                 if let Some(v) = crate::state::r134_tiny_plaus_decode(h as usize) {
                     if std::env::var_os("APX_CE_R121_TRACE").is_some() {
                         eprintln!("[r134] TINYPLAUS h={:#x} -> {}", h as usize, v.type_name());
@@ -1081,9 +1081,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             // registry last). Gate ON = registry-first (see below). The
             // +TRACE census names every divergence (registry hit vs the
             // tp_name read) so the fix mechanism is observable, not assumed.
-            let regname_trace = std::env::var_os("APX_CE_R135_REGNAME").is_some()
+            let regname_trace = crate::chain_gates::r124_gate_on("APX_CE_R135_REGNAME")
                 && std::env::var_os("APX_CE_R135_TRACE").is_some();
-            if std::env::var_os("APX_CE_R135_REGNAME").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R135_REGNAME") {
                 let reg = crate::state::scalar_family_name_for_block(h as usize);
                 if regname_trace {
                     let tp = crate::exports_pyfunc::foreign_type_name(h);
@@ -1124,7 +1124,7 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         // (the nditer/flatiter/ndarray/dtype class mints — byte-identical
         // prior posture there).
         .or_else(|| {
-            if std::env::var_os("APX_CE_R135_REGNAME").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R135_REGNAME") {
                 crate::state::scalar_family_name_for_block(h as usize)
             } else {
                 None
@@ -1134,7 +1134,7 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         .or_else(|| {
             // R135 pre-fix posture (registry LAST) kept for the gate-OFF
             // byte-identical fallback.
-            if std::env::var_os("APX_CE_R135_REGNAME").is_some() {
+            if crate::chain_gates::r124_gate_on("APX_CE_R135_REGNAME") {
                 None
             } else {
                 crate::state::scalar_family_name_for_block(h as usize)

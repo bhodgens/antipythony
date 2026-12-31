@@ -1684,7 +1684,7 @@ pub fn pylong_block_payload(h: CeHandle) -> Option<CeHandle> {
 /// co-allocated at +0x18; ONLY the CeObject address is a runtime handle.
 /// Gated APX_CE_R111_FLOATBLOCK (default-OFF).
 pub fn mint_pyfloat_layout_block(v: f64) -> CeHandle {
-    if std::env::var_os("APX_CE_R111_FLOATBLOCK").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R111_FLOATBLOCK") {
         return std::ptr::null_mut();
     }
     let total = 0x18 + std::mem::size_of::<crate::state::CeObject>() + 64;

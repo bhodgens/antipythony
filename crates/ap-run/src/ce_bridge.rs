@@ -3093,8 +3093,8 @@ fn call_foreign_tpmethod_inner(
             let n_pos = vec.len();
             let mut kw_pass = false;
             if flags & 0x2 != 0
-                && std::env::var_os("APX_CE_R131_KWPASS").is_some()
-                && std::env::var_os("APX_CE_R131_KWPASS").unwrap_or_default() != "0"
+                && ap_ce::chain_gates::r124_gate_on("APX_CE_R131_KWPASS")
+                && ap_ce::chain_gates::r124_gate_on("APX_CE_R131_KWPASS")
             {
                 let staged = TPMETHOD_KWARGS
                     .with(|c| std::mem::take(&mut *c.borrow_mut()))

@@ -7953,7 +7953,9 @@ pub fn from_value(v: &Value) -> CeHandle {
                 // ndarray. Identity: the block, the Value, and the object
                 // C holds are one object — no synthesis.
                 if let Value::Obj(o) = other {
-                    if std::env::var_os("APX_CE_R120_NOVAL").is_some() && o.name == "_NoValueType" {
+                    if crate::chain_gates::r124_gate_on("APX_CE_R120_NOVAL")
+                        && o.name == "_NoValueType"
+                    {
                         let key = std::sync::Arc::as_ptr(o) as usize;
                         let mut c = r120_singleton_blocks()
                             .lock()
@@ -10274,7 +10276,7 @@ pub fn r126_ufunc_identity_value(block: usize) -> Option<ap_obj::value::Value> {
 /// the answer is the descr-faithful decode (the R106/R110 family). None =
 /// decline (the caller keeps its standing posture).
 pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
-    if std::env::var_os("APX_CE_R121_SCALARDECODE").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R121_SCALARDECODE") {
         return None;
     }
     if addr < 0x1000 || addr & 0x7 != 0 {
@@ -10436,7 +10438,7 @@ pub fn r121_scalar_from_block(addr: usize) -> Option<ap_obj::value::Value> {
 /// +0x18/+0x20/+0x28 all zero. Decline otherwise (the standing synthetic
 /// stays byte-identical). No synthesis: the bits are numpy's own answer.
 pub fn r134_tiny_plaus_decode(addr: usize) -> Option<ap_obj::value::Value> {
-    if std::env::var_os("APX_CE_R134_TINYPLAUS").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R134_TINYPLAUS") {
         return None;
     }
     if addr < 0x1000 || addr & 0x7 != 0 {
@@ -10627,7 +10629,7 @@ pub fn r134_keepdims_in_flight() -> bool {
 /// numpy.ndarray whose method rows dispatch through the same registry the
 /// parked mint uses). None = decline (the bare scalar stays).
 pub fn r134_keepdims_rewrap(v: ap_obj::value::Value) -> Option<ap_obj::value::Value> {
-    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP") {
         return None;
     }
     if !r134_keepdims_in_flight() {
@@ -10647,7 +10649,7 @@ pub fn r134_keepdims_rewrap(v: ap_obj::value::Value) -> Option<ap_obj::value::Va
 /// True when `o` is a rewrapped keepdims product (slice_parts[0] is the
 /// decoded scalar Float, no defining block parked). Gated consult.
 pub fn r134_kd_marker_parts_first_is_float(o: &std::sync::Arc<ap_obj::object::PyObject>) -> bool {
-    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_none() {
+    if !crate::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP") {
         return false;
     }
     let parts = o.slice_parts.lock().unwrap_or_else(|p| p.into_inner());

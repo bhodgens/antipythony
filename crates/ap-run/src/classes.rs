@@ -4582,7 +4582,7 @@ pub fn special_lookup(
             if o.name == "numpy.ndarray"
                 && matches!(name, "__repr__" | "__str__")
                 && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
-                && std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                && ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
             {
                 if let Some(ap_obj::value::Value::Str(s)) =
                     ap_ce::state::r134_kd_marker_answer(o, name)
@@ -5145,7 +5145,7 @@ pub fn attr_get_opt(
                 // BEFORE the block-keyed route (parts[0] is not a block —
                 // the row lookup would decline with AttributeError).
                 if is_arr_inst
-                    && std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                    && ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
                     && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
                 {
                     if let Some(v) = ap_ce::state::r134_kd_marker_answer(o, name) {
@@ -5943,7 +5943,7 @@ fn instance_attr(
     // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance (park =
     // [scalar]) answers its surface BEFORE the MRO walk (the interned
     // numpy.ndarray type carries no sum/shape rows — the walk would miss).
-    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+    if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
         && o.name == "numpy.ndarray"
         && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
     {
@@ -6296,7 +6296,7 @@ fn instance_attr(
                         // gh #600 R134 — the keep-dim face answers BEFORE the
                         // unset-slot raise (the rewrapped instance's surface
                         // rides its own park, not the class slots).
-                        if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+                        if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
                             && o.name == "numpy.ndarray"
                             && ap_ce::state::r134_kd_marker_parts_first_is_float(o)
                         {

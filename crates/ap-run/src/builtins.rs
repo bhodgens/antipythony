@@ -7839,7 +7839,7 @@ pub fn builtin_getattr(interp: &Interpreter, args: &[Value]) -> BResult {
     let dflt = args.get(2).cloned();
     // gh #600 R134 — THE KEEP-DIM GETATTR PRE-EMPT (gated
     // APX_CE_R134_KEEPDIMS_REWRAP; the same arm builtin_hasattr carries).
-    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some() {
+    if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP") {
         if let Value::Obj(kdo) = obj {
             if kdo.name == "numpy.ndarray" && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
             {
@@ -7876,7 +7876,7 @@ pub fn builtin_hasattr(interp: &Interpreter, args: &[Value]) -> BResult {
     // consults the type-driven arm; the rewrapped (1,) instance answers
     // there, but its Float park defeats that arm — answer here first.
     if let Value::Obj(kdo) = obj {
-        if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some()
+        if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
             && kdo.name == "numpy.ndarray"
             && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
             && ap_ce::state::r134_kd_marker_answer(kdo, &name).is_some()

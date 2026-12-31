@@ -194,7 +194,7 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     // APX_CE_R134_KEEPDIMS_REWRAP): the rewrapped (1,) instance answers
     // BEFORE the walk (numpy's own PyObject_GetAttr on the kd product
     // lands HERE — the walk's arms all decline on the Float park).
-    if std::env::var_os("APX_CE_R134_KEEPDIMS_REWRAP").is_some() {
+    if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP") {
         if let Value::Obj(kdo) = obj {
             if kdo.name == "numpy.ndarray" && ap_ce::state::r134_kd_marker_parts_first_is_float(kdo)
             {
