@@ -1,0 +1,43 @@
+RC=1 PEAK_RSS_KB=13344
+--- stdout
+--- stderr
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6938: UserWarning: add_newdoc was used on a pure-python object <built-in function size>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('size',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6941: UserWarning: add_newdoc was used on a pure-python object <built-in function strides>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('strides',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6946: UserWarning: add_newdoc was used on a pure-python object <built-in function __class_getitem__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'number', ('__class_getitem__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:299: UserWarning: add_newdoc was used on a pure-python object <built-in function is_integer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', "integer", ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:321: UserWarning: add_newdoc was used on a pure-python object <built-in function as_integer_ratio>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('as_integer_ratio',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:340: UserWarning: add_newdoc was used on a pure-python object <built-in function is_integer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:365: UserWarning: add_newdoc was used on a pure-python object <built-in function bit_count>. Prefer to attach it directly to the source.
+  f"""
+[r81] COPYOUT h=0x7441f7a20 w0=0x2 ob_type=0x10365c7c0 slot_word=0x0 origin=Some("new_handle")
+[r81] COPYOUT h=0x7441f7ac0 w0=0x2 ob_type=0x10365bac0 slot_word=0x0 origin=Some("new_handle")
+[r81] COPYOUT h=0x74b228e30 w0=0x1 ob_type=0x103659118 slot_word=0x0 origin=Some("untagged")
+[r81] COPYOUT h=0x7441f7980 w0=0x2 ob_type=0x10365c7c0 slot_word=0x0 origin=Some("new_handle")
+[r81] COPYOUT h=0x7441f78e0 w0=0x2 ob_type=0x10365bac0 slot_word=0x0 origin=Some("new_handle")
+[r81] COPYOUT h=0x74b22a5d0 w0=0x1 ob_type=0x103659118 slot_word=0x0 origin=Some("untagged")
+[r81] COPYOUT h=0x10364ca30 w0=0x7fffffffffffffff ob_type=0x1036592b8 slot_word=0x0 origin=Some("singleton")
+[r81] COPYOUT h=0x74a682940 w0=0x2 ob_type=0x103659118 slot_word=0x0 origin=Some("new_handle")
+[r81] COPYOUT h=0x74427bde0 w0=0x2 ob_type=0x103659118 slot_word=0x0 origin=Some("new_handle")
+Traceback (most recent call last):
+  File "/Volumes/tmp/apwt/t5r81/vendored_stdlib/os.py", line 32, in _Environ.__getitem__
+    value = self._data[self.encodekey(key)]
+KeyError: b'ENSUREPIP_OPTIONS'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Volumes/tmp/apwt/t5r81/.scratch/t5r81/probe_r81.py", line 3, in <module>
+    import numpy as np
+  File "/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/__init__.py", line 832, in <module>
+    _sanity_check()
+    ~~~~~~~~~~~~~^^
+  File "/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/__init__.py", line 822, in _sanity_check
+    if not abs(x.dot(x) - float32(2.0)) < 1e-5:
+TypeError: This function currently only supports native NumPy dtypes and old-style user dtypes, but the dtype was <foreign>.
+(The function may need to be updated to support arbitraryuser dtypes.)

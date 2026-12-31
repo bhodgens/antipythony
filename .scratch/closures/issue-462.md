@@ -1,0 +1,1 @@
+Verified LANDED on origin/main e9169355: PyErr_PrintEx print-and-clear restored, fire_dict_watch CLEAR emission present (4ec3e06b repair). g10+weakdict now enforcing in ce-s1 battery. Note: weakdict line-order interleaving under unbuffered capture is a test-harness artifact (content-exact), recorded on the battery tail.

@@ -1,0 +1,45 @@
+/Users/caimlas/.hermes/skills/software-development/antipythany/scripts/fence-run.sh: line 28:  6799 Segmentation fault: 11     "$BIN" "$@" > "$OUT" 2> "$ERR"
+RC=139 PEAK_RSS_KB=12608
+--- stdout
+--- stderr
+[r63] singleton-answer WRITABLE COPY name="numpy.longdouble" stat=0x10c425560 copy=0xc43d34f00
+[r58fv] singleton HIT name="numpy.longdouble" s=0xc43d34f00
+[r63] singleton-answer WRITABLE COPY name="numpy.longdouble" stat=0x10c425560 copy=0xc43d34f00
+[r58fv] singleton HIT name="numpy.longdouble" s=0xc43d34f00
+[r58all] a=0xc43305800 b=0x104fe8468 fa=0 fb=0 descr=0x10c431510 meta=0x10c432468 lr=0x1026661b8
+[r58fv] singleton MISS name="numpy.complex64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.complex64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.complex128" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.complex128" blk=None +3a8=0x0
+[r63] singleton-answer WRITABLE COPY name="numpy.clongdouble" stat=0x10c4256c8 copy=0xc43d35e00
+[r58fv] singleton HIT name="numpy.clongdouble" s=0xc43d35e00
+[r63] singleton-answer WRITABLE COPY name="numpy.clongdouble" stat=0x10c4256c8 copy=0xc43d35e00
+[r58fv] singleton HIT name="numpy.clongdouble" s=0xc43d35e00
+[r58all] a=0xc43305800 b=0x104fe8468 fa=0 fb=0 descr=0x10c431510 meta=0x10c432468 lr=0x1026661b8
+[r58fv] singleton MISS name="numpy.object_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.object_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.str_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.str_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bytes_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bytes_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.void" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.void" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.datetime64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.datetime64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.timedelta64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.timedelta64" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:299: UserWarning: add_newdoc was used on a pure-python object <built-in function is_integer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', "integer", ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:321: UserWarning: add_newdoc was used on a pure-python object <built-in function as_integer_ratio>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('as_integer_ratio',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:340: UserWarning: add_newdoc was used on a pure-python object <built-in function is_integer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:365: UserWarning: add_newdoc was used on a pure-python object <built-in function bit_count>. Prefer to attach it directly to the source.
+  f"""
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10c425470 copy=0xc43d34500
+[r58fv] singleton HIT name="numpy.float32" s=0xc43d34500
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10c425470 copy=0xc43d34500
+[r58fv] singleton HIT name="numpy.float32" s=0xc43d34500
+[r58all] a=0x104fe7288 b=0x10c427e10 fa=0 fb=0 descr=0x10c431510 meta=0x10c432468 lr=0x1026661b8
+[r58all] a=0xc43305800 b=0x10c432468 fa=0 fb=0 descr=0x10c431510 meta=0x10c432468 lr=0x1026661b8
+WRC=0

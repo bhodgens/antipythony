@@ -1,0 +1,17 @@
+{
+  "status": "blocked_at_approval",
+  "vmid": 140,
+  "ip": "not_assigned",
+  "container": "not_created",
+  "denied_at": "step 1: pct create",
+  "last_attempt": "2026-12-11 (session 3 - one-command-per-approval discipline lane)",
+  "attempted_command": "ssh bastion sudo -n pct create 140 packages:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst -hostname antipyth-build -unprivileged 1 -cores 4 -memory 12288 -swap 2048 -rootfs vms-zfs:40 -net0 name=eth0,bridge=vmbr0,ip=dhcp -features nesting=1 -ostype ubuntu -description antipythony-build-gate-lane",
+  "block_reason": "Owner approval gate DENIED the pct create command even when issued as a single unchained mutating command (the exact owner-approved spec, one command per prompt). Per lane hard rule the command was not retried, not rephrased, and no alternate route (pvesh, API, direct ssh) was attempted. No changes made to bastion or the CT host; the only prior successful call in this lane was the read-only 'pct list' (confirmed VMID 140 free).",
+  "note": "Third denial across three sessions (session 1: chained create; session 2: read-only survey probe; session 3: single unchained pct create). The container is off the table for this session per instructions.",
+  "credential_path": "not_attempted",
+  "clone_head": "not_attempted",
+  "rust": "not_installed",
+  "python314": "not_installed",
+  "build_duration": "not_started",
+  "usage_lines": "not_applicable"
+}

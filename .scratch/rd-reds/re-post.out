@@ -1,0 +1,31 @@
+ORACLE: Python 3.14.7
+APX: /Volumes/tmp/aptarget/rd-reds/release/antipythony
+
+[GREEN] re01_literal_match_search
+[GREEN] re02_match_none_group_fail
+[GREEN] re03_charclass
+[GREEN] re04_anchors
+[GREEN] re05_groups_basic
+[GREEN] re06_named_groups
+[GREEN] re07_backrefs
+[GREEN] re08_alternation
+[GREEN] re09_quantifiers_greedy_lazy
+[GREEN] re10_lookahead
+[GREEN] re11_lookbehind
+[GREEN] re12_flags_i
+[GREEN] re13_flags_m
+[GREEN] re14_flags_s
+[GREEN] re15_flags_x
+[GREEN] re16_escaped_metachars
+[GREEN] re17_dot_meta
+[GREEN] re18_compile_reuse
+[GREEN] re19_split
+[GREEN] re20_sub
+[GREEN] re21_subn_count
+[GREEN] re22_sub_named_repl
+[GREEN] re23_finditer_spans
+[GREEN] re24_match_object_surface
+
+TOTAL: 24 cases | GREEN 24 | RED 0
+
+=== RED CASE DETAIL ===

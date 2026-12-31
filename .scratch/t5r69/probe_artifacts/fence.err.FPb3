@@ -1,0 +1,986 @@
+[r63] writable-descr copy minted stat=0x10e834ed0 copy=0x75842f200 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e834f48 copy=0x757676300 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e834fc0 copy=0x757676800 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835038 copy=0x7581b5e00 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e8350b0 copy=0x7581b6300 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835128 copy=0x7581b6800 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e8351a0 copy=0x7581b6d00 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835218 copy=0x7581b7700 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835290 copy=0x7581b7200 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e8353f8 copy=0x7581b5900 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835470 copy=0x7581b5400 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e8354e8 copy=0x7581b4000 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835560 copy=0x7581b4500 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e8355d8 copy=0x7581b4a00 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835650 copy=0x757835400 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e8356c8 copy=0x757835900 w0=0x50000c0000000 ob_type=0x7544e9800
+[r63] writable-descr copy minted stat=0x10e835740 copy=0x757835e00 w0=0x50000c0000000 ob_type=0x7544e9800
+[r69] converter-band warm: 17 family copies memoized
+[r69] post-exec converter-band warm: 17 family copies memoized
+[r58fv] singleton MISS name="AxisError" blk=None +3a8=0x0
+[r58fv] singleton MISS name="ComplexWarning" blk=None +3a8=0x0
+[r58fv] singleton MISS name="DTypePromotionError" blk=None +3a8=0x0
+[r58fv] singleton MISS name="TooHardError" blk=None +3a8=0x0
+[r58fv] singleton MISS name="VisibleDeprecationWarning" blk=None +3a8=0x0
+[r58fv] singleton MISS name="_CopyMode" blk=None +3a8=0x0
+[r58fv] singleton MISS name="_ArrayMemoryError" blk=None +3a8=0x0
+[r58fv] singleton MISS name="_UFuncBinaryResolutionError" blk=None +3a8=0x0
+[r58fv] singleton MISS name="_UFuncInputCastingError" blk=None +3a8=0x0
+[r58fv] singleton MISS name="_UFuncNoLoopError" blk=None +3a8=0x0
+[r58fv] singleton MISS name="_UFuncOutputCastingError" blk=None +3a8=0x0
+[r58all] a=0x10e846d18 b=0x10e841510 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83aba8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83ad48 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e2588 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83aba8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83ad48 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83aba8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83ad48 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83aba8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e83ad48 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1100 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton HIT name="numpy.dtypes.Int64DType" s=0x10e835218
+[r58all] a=0x10e839828 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a388 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a528 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a868 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83aba8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83ad48 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e840408 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e3288 b=0x10e83a6c8 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x1073e1780 b=0x10e840a40 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r69] post-exec converter-band warm: 17 family copies memoized
+[r58fv] singleton MISS name="numpy._ArrayFunctionDispatcher" blk=Some(4538502512) +3a8=0x16d
+[r58fv] singleton MISS name="numpy._ArrayFunctionDispatcher" blk=Some(4538502512) +3a8=0x16d
+[r58fv] singleton MISS name="numpy.flatiter" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.flatiter" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:71: UserWarning: add_newdoc was used on a pure-python object <built-in function base>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'flatiter', ('base',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:85: UserWarning: add_newdoc was used on a pure-python object <built-in function coords>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'flatiter', ('coords',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:103: UserWarning: add_newdoc was used on a pure-python object <built-in function index>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'flatiter', ('index',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:123: UserWarning: add_newdoc was used on a pure-python object <built-in function __array__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'flatiter', ('__array__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:134: UserWarning: add_newdoc was used on a pure-python object <built-in function copy>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'flatiter', ('copy',
+[r58fv] singleton MISS name="numpy.nditer" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.nditer" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:447: UserWarning: add_newdoc was used on a pure-python object <built-in function operands>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('operands',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:456: UserWarning: add_newdoc was used on a pure-python object <built-in function copy>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('copy',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:479: UserWarning: add_newdoc was used on a pure-python object <built-in function debug_print>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('debug_print',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:490: UserWarning: add_newdoc was used on a pure-python object <built-in function enable_external_loop>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('enable_external_loop',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:503: UserWarning: add_newdoc was used on a pure-python object <built-in function iternext>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('iternext',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:521: UserWarning: add_newdoc was used on a pure-python object <built-in function remove_axis>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('remove_axis',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:533: UserWarning: add_newdoc was used on a pure-python object <built-in function remove_multi_index>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('remove_multi_index',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:545: UserWarning: add_newdoc was used on a pure-python object <built-in function reset>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('reset',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:556: UserWarning: add_newdoc was used on a pure-python object <built-in function close>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nditer', ('close',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:573: UserWarning: add_newdoc was used on a pure-python object <built-in function nested_iters>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'nested_iters',
+[r58fv] singleton MISS name="numpy.broadcast" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.broadcast" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:707: UserWarning: add_newdoc was used on a pure-python object <built-in function index>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('index',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:727: UserWarning: add_newdoc was used on a pure-python object <built-in function iters>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('iters',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:751: UserWarning: add_newdoc was used on a pure-python object <built-in function ndim>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('ndim',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:766: UserWarning: add_newdoc was used on a pure-python object <built-in function nd>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('nd',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:782: UserWarning: add_newdoc was used on a pure-python object <built-in function numiter>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('numiter',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:797: UserWarning: add_newdoc was used on a pure-python object <built-in function shape>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('shape',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:812: UserWarning: add_newdoc was used on a pure-python object <built-in function size>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('size',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:829: UserWarning: add_newdoc was used on a pure-python object <built-in function reset>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'broadcast', ('reset',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:870: UserWarning: add_newdoc was used on a pure-python object <built-in function array>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'array',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1033: UserWarning: add_newdoc was used on a pure-python object <built-in function asarray>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'asarray',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1127: UserWarning: add_newdoc was used on a pure-python object <built-in function asanyarray>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'asanyarray',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1205: UserWarning: add_newdoc was used on a pure-python object <built-in function ascontiguousarray>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ascontiguousarray',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1270: UserWarning: add_newdoc was used on a pure-python object <built-in function asfortranarray>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'asfortranarray',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1336: UserWarning: add_newdoc was used on a pure-python object <built-in function empty>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'empty',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1398: UserWarning: add_newdoc was used on a pure-python object <built-in function scalar>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'scalar',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1412: UserWarning: add_newdoc was used on a pure-python object <built-in function zeros>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'zeros',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1476: UserWarning: add_newdoc was used on a pure-python object <built-in function set_typeDict>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'set_typeDict',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1486: UserWarning: add_newdoc was used on a pure-python object <built-in function fromstring>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'fromstring',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1546: UserWarning: add_newdoc was used on a pure-python object <built-in function compare_chararrays>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'compare_chararrays',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1587: UserWarning: add_newdoc was used on a pure-python object <built-in function fromiter>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'fromiter',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1645: UserWarning: add_newdoc was used on a pure-python object <built-in function fromfile>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'fromfile',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1733: UserWarning: add_newdoc was used on a pure-python object <built-in function frombuffer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'frombuffer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1796: UserWarning: add_newdoc was used on a pure-python object <built-in function from_dlpack>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'from_dlpack',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1846: UserWarning: add_newdoc was used on a pure-python object <built-in function correlate>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'correlate',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1849: UserWarning: add_newdoc was used on a pure-python object <built-in function arange>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'arange',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1968: UserWarning: add_newdoc was used on a pure-python object <built-in function _get_ndarray_c_version>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', '_get_ndarray_c_version',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1975: UserWarning: add_newdoc was used on a pure-python object <built-in function _reconstruct>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', '_reconstruct',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:1982: UserWarning: add_newdoc was used on a pure-python object <built-in function promote_types>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'promote_types',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2053: UserWarning: add_newdoc was used on a pure-python object <built-in function c_einsum>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'c_einsum',
+[r58fv] singleton MISS name="numpy.ndarray" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.ndarray" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2507: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_interface__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array_interface__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2511: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_priority__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array_priority__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2515: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_struct__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array_struct__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2519: UserWarning: add_newdoc was used on a pure-python object <built-in function base>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('base',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2541: UserWarning: add_newdoc was used on a pure-python object <built-in function ctypes>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('ctypes',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2619: UserWarning: add_newdoc was used on a pure-python object <built-in function data>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('data',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2623: UserWarning: add_newdoc was used on a pure-python object <built-in function dtype>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('dtype',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2662: UserWarning: add_newdoc was used on a pure-python object <built-in function imag>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('imag',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2678: UserWarning: add_newdoc was used on a pure-python object <built-in function itemsize>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('itemsize',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2695: UserWarning: add_newdoc was used on a pure-python object <built-in function flags>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('flags',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2766: UserWarning: add_newdoc was used on a pure-python object <built-in function flat>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('flat',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2809: UserWarning: add_newdoc was used on a pure-python object <built-in function nbytes>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('nbytes',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2836: UserWarning: add_newdoc was used on a pure-python object <built-in function ndim>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('ndim',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2853: UserWarning: add_newdoc was used on a pure-python object <built-in function real>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('real',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2873: UserWarning: add_newdoc was used on a pure-python object <built-in function shape>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('shape',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2922: UserWarning: add_newdoc was used on a pure-python object <built-in function size>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('size',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:2949: UserWarning: add_newdoc was used on a pure-python object <built-in function strides>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('strides',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3019: UserWarning: add_newdoc was used on a pure-python object <built-in function T>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('T',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3049: UserWarning: add_newdoc was used on a pure-python object <built-in function mT>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('mT',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3097: UserWarning: add_newdoc was used on a pure-python object <built-in function __array__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3119: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_finalize__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array_finalize__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3131: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_function__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array_function__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3143: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_ufunc__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array_ufunc__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3155: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_wrap__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__array_wrap__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3167: UserWarning: add_newdoc was used on a pure-python object <built-in function __class_getitem__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__class_getitem__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3199: UserWarning: add_newdoc was used on a pure-python object <built-in function __dlpack__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__dlpack__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3211: UserWarning: add_newdoc was used on a pure-python object <built-in function __dlpack_device__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__dlpack_device__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3224: UserWarning: add_newdoc was used on a pure-python object <built-in function __reduce__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__reduce__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3236: UserWarning: add_newdoc was used on a pure-python object <built-in function __reduce_ex__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__reduce_ex__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3248: UserWarning: add_newdoc was used on a pure-python object <built-in function __setstate__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('__setstate__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3273: UserWarning: add_newdoc was used on a pure-python object <built-in function dot>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('dot',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3289: UserWarning: add_newdoc was used on a pure-python object <built-in function argpartition>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('argpartition',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3307: UserWarning: add_newdoc was used on a pure-python object <built-in function partition>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'ndarray', ('partition',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_namespace__>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function __array_namespace__>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function __copy__>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function __copy__>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function __deepcopy__>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function __deepcopy__>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function all>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function all>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function any>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function any>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function argmax>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function argmax>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function argmin>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function argmin>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function argsort>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function argsort>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function astype>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function astype>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function byteswap>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function byteswap>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function choose>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function choose>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function clip>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function clip>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function compress>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function compress>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function conj>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function conj>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function conjugate>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function conjugate>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function copy>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function copy>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function cumprod>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function cumprod>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function cumsum>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function cumsum>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function diagonal>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function diagonal>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function dump>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function dump>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function dumps>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function dumps>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function fill>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function fill>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function flatten>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function flatten>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function getfield>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function getfield>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function item>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function item>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function max>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function max>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function min>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function min>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function prod>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function prod>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function sum>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function sum>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function mean>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function mean>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function nonzero>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function nonzero>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function put>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function put>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function ravel>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function ravel>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function repeat>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function repeat>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function reshape>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function reshape>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function resize>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function resize>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function round>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function round>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function searchsorted>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function searchsorted>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function setfield>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function setfield>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function setflags>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function setflags>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function sort>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function sort>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function squeeze>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function squeeze>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function std>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function std>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function var>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function var>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function swapaxes>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function swapaxes>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function take>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function take>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function to_device>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function to_device>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function tofile>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function tofile>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function tolist>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function tolist>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function tobytes>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function tobytes>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function trace>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function trace>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function transpose>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function transpose>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3412: UserWarning: add_newdoc was used on a pure-python object <built-in function view>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.multiarray", "ndarray", (name, doc_array))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:3417: UserWarning: add_newdoc was used on a pure-python object <built-in function view>. Prefer to attach it directly to the source.
+  add_newdoc("numpy._core.numerictypes", "generic", (name, doc_scalar))
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:4898: UserWarning: add_newdoc was used on a pure-python object <built-in function frompyfunc>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.umath', 'frompyfunc',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:4959: UserWarning: add_newdoc was used on a pure-python object <built-in function add_docstring>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'add_docstring',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:4969: UserWarning: add_newdoc was used on a pure-python object <built-in function _add_newdoc_ufunc>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.umath', '_add_newdoc_ufunc',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:4995: UserWarning: add_newdoc was used on a pure-python object <built-in function get_handler_name>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'get_handler_name',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5005: UserWarning: add_newdoc was used on a pure-python object <built-in function get_handler_version>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'get_handler_version',
+[r58fv] singleton MISS name="numpy._core._multiarray_umath._array_converter" blk=Some(4538500864) +3a8=0x0
+[r58fv] singleton MISS name="numpy._core._multiarray_umath._array_converter" blk=Some(4538500864) +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5028: UserWarning: add_newdoc was used on a pure-python object <built-in function scalar_input>. Prefer to attach it directly to the source.
+  add_newdoc(
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5036: UserWarning: add_newdoc was used on a pure-python object <built-in function as_arrays>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core._multiarray_umath', '_array_converter', ('as_arrays',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5052: UserWarning: add_newdoc was used on a pure-python object <built-in function result_type>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core._multiarray_umath', '_array_converter', ('result_type',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5069: UserWarning: add_newdoc was used on a pure-python object <built-in function wrap>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core._multiarray_umath', '_array_converter', ('wrap',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5091: UserWarning: add_newdoc was used on a pure-python object <built-in function _get_madvise_hugepage>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', '_get_madvise_hugepage',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5100: UserWarning: add_newdoc was used on a pure-python object <built-in function _set_madvise_hugepage>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', '_set_madvise_hugepage',
+[r58all] a=0x1073e0f60 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5186: UserWarning: add_newdoc was used on a pure-python object <built-in function identity>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('identity',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5206: UserWarning: add_newdoc was used on a pure-python object <built-in function nargs>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('nargs',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5231: UserWarning: add_newdoc was used on a pure-python object <built-in function nin>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('nin',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5250: UserWarning: add_newdoc was used on a pure-python object <built-in function nout>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('nout',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5274: UserWarning: add_newdoc was used on a pure-python object <built-in function ntypes>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('ntypes',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5301: UserWarning: add_newdoc was used on a pure-python object <built-in function types>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('types',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5329: UserWarning: add_newdoc was used on a pure-python object <built-in function signature>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('signature',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5367: UserWarning: add_newdoc was used on a pure-python object <built-in function reduce>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('reduce',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5496: UserWarning: add_newdoc was used on a pure-python object <built-in function accumulate>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('accumulate',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5577: UserWarning: add_newdoc was used on a pure-python object <built-in function reduceat>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('reduceat',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5688: UserWarning: add_newdoc was used on a pure-python object <built-in function outer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('outer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5762: UserWarning: add_newdoc was used on a pure-python object <built-in function at>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('at',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5816: UserWarning: add_newdoc was used on a pure-python object <built-in function resolve_dtypes>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('resolve_dtypes',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5891: UserWarning: add_newdoc was used on a pure-python object <built-in function _resolve_dtypes_and_context>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('_resolve_dtypes_and_context',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:5917: UserWarning: add_newdoc was used on a pure-python object <built-in function _get_strided_loop>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core', 'ufunc', ('_get_strided_loop',
+[r58fv] singleton MISS name="numpy.dtype" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.dtype" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6086: UserWarning: add_newdoc was used on a pure-python object <built-in function alignment>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('alignment',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6106: UserWarning: add_newdoc was used on a pure-python object <built-in function byteorder>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('byteorder',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6150: UserWarning: add_newdoc was used on a pure-python object <built-in function char>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('char',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6163: UserWarning: add_newdoc was used on a pure-python object <built-in function descr>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('descr',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6188: UserWarning: add_newdoc was used on a pure-python object <built-in function fields>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('fields',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6218: UserWarning: add_newdoc was used on a pure-python object <built-in function flags>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('flags',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6243: UserWarning: add_newdoc was used on a pure-python object <built-in function hasobject>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('hasobject',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6256: UserWarning: add_newdoc was used on a pure-python object <built-in function isbuiltin>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('isbuiltin',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6287: UserWarning: add_newdoc was used on a pure-python object <built-in function isnative>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('isnative',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6294: UserWarning: add_newdoc was used on a pure-python object <built-in function isalignedstruct>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('isalignedstruct',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6303: UserWarning: add_newdoc was used on a pure-python object <built-in function itemsize>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('itemsize',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6326: UserWarning: add_newdoc was used on a pure-python object <built-in function kind>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('kind',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6361: UserWarning: add_newdoc was used on a pure-python object <built-in function metadata>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('metadata',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6400: UserWarning: add_newdoc was used on a pure-python object <built-in function name>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('name',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6419: UserWarning: add_newdoc was used on a pure-python object <built-in function names>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('names',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6434: UserWarning: add_newdoc was used on a pure-python object <built-in function num>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('num',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6454: UserWarning: add_newdoc was used on a pure-python object <built-in function shape>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('shape',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6473: UserWarning: add_newdoc was used on a pure-python object <built-in function ndim>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('ndim',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6495: UserWarning: add_newdoc was used on a pure-python object <built-in function str>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('str',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6498: UserWarning: add_newdoc was used on a pure-python object <built-in function subdtype>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('subdtype',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6527: UserWarning: add_newdoc was used on a pure-python object <built-in function base>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('base',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6549: UserWarning: add_newdoc was used on a pure-python object <built-in function type>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('type',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6558: UserWarning: add_newdoc was used on a pure-python object <built-in function newbyteorder>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('newbyteorder',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6623: UserWarning: add_newdoc was used on a pure-python object <built-in function __class_getitem__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('__class_getitem__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6649: UserWarning: add_newdoc was used on a pure-python object <built-in function __ge__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('__ge__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6664: UserWarning: add_newdoc was used on a pure-python object <built-in function __le__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('__le__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6679: UserWarning: add_newdoc was used on a pure-python object <built-in function __gt__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('__gt__',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6695: UserWarning: add_newdoc was used on a pure-python object <built-in function __lt__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('__lt__',
+[r58fv] singleton MISS name="numpy.busdaycalendar" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.busdaycalendar" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6786: UserWarning: add_newdoc was used on a pure-python object <built-in function weekmask>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'busdaycalendar', ('weekmask',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6789: UserWarning: add_newdoc was used on a pure-python object <built-in function holidays>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'busdaycalendar', ('holidays',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6792: UserWarning: add_newdoc was used on a pure-python object <built-in function normalize_axis_index>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'normalize_axis_index',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6843: UserWarning: add_newdoc was used on a pure-python object <built-in function datetime_data>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'datetime_data',
+[r58fv] singleton MISS name="numpy.generic" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.generic" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6905: UserWarning: add_newdoc was used on a pure-python object <built-in function T>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('T',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6908: UserWarning: add_newdoc was used on a pure-python object <built-in function base>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('base',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6911: UserWarning: add_newdoc was used on a pure-python object <built-in function data>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('data',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6914: UserWarning: add_newdoc was used on a pure-python object <built-in function dtype>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('dtype',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6917: UserWarning: add_newdoc was used on a pure-python object <built-in function flags>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('flags',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6920: UserWarning: add_newdoc was used on a pure-python object <built-in function flat>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('flat',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6923: UserWarning: add_newdoc was used on a pure-python object <built-in function imag>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('imag',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6926: UserWarning: add_newdoc was used on a pure-python object <built-in function itemsize>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('itemsize',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6929: UserWarning: add_newdoc was used on a pure-python object <built-in function ndim>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('ndim',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6932: UserWarning: add_newdoc was used on a pure-python object <built-in function real>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('real',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6935: UserWarning: add_newdoc was used on a pure-python object <built-in function shape>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('shape',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6938: UserWarning: add_newdoc was used on a pure-python object <built-in function size>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('size',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6941: UserWarning: add_newdoc was used on a pure-python object <built-in function strides>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('strides',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6946: UserWarning: add_newdoc was used on a pure-python object <built-in function __class_getitem__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'number', ('__class_getitem__',
+[r58fv] singleton MISS name="numpy.number" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.number" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.integer" blk=Some(4538467520) +3a8=0x0
+[r58fv] singleton MISS name="numpy.integer" blk=Some(4538467520) +3a8=0x0
+[r58fv] singleton MISS name="numpy.signedinteger" blk=Some(4538467520) +3a8=0x0
+[r58fv] singleton MISS name="numpy.signedinteger" blk=Some(4538467520) +3a8=0x0
+[r58fv] singleton MISS name="numpy.unsignedinteger" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.unsignedinteger" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.inexact" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.inexact" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.floating" blk=Some(4538468768) +3a8=0x0
+[r58fv] singleton MISS name="numpy.floating" blk=Some(4538468768) +3a8=0x0
+[r58fv] singleton MISS name="numpy.complexfloating" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.complexfloating" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.flexible" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.flexible" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.character" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.character" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bool" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bool" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bool" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bool" blk=None +3a8=0x0
+[r63] singleton-answer WRITABLE COPY name="numpy.int8" stat=0x10e834f48 copy=0x757676300
+[r58fv] singleton HIT name="numpy.int8" s=0x757676300
+[r63] singleton-answer WRITABLE COPY name="numpy.int8" stat=0x10e834f48 copy=0x757676300
+[r58fv] singleton HIT name="numpy.int8" s=0x757676300
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.int16" stat=0x10e835038 copy=0x7581b5e00
+[r58fv] singleton HIT name="numpy.int16" s=0x7581b5e00
+[r63] singleton-answer WRITABLE COPY name="numpy.int16" stat=0x10e835038 copy=0x7581b5e00
+[r58fv] singleton HIT name="numpy.int16" s=0x7581b5e00
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.int32" stat=0x10e835128 copy=0x7581b6800
+[r58fv] singleton HIT name="numpy.int32" s=0x7581b6800
+[r63] singleton-answer WRITABLE COPY name="numpy.int32" stat=0x10e835128 copy=0x7581b6800
+[r58fv] singleton HIT name="numpy.int32" s=0x7581b6800
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.int64" stat=0x10e835218 copy=0x7581b7700
+[r58fv] singleton HIT name="numpy.int64" s=0x7581b7700
+[r63] singleton-answer WRITABLE COPY name="numpy.int64" stat=0x10e835218 copy=0x7581b7700
+[r58fv] singleton HIT name="numpy.int64" s=0x7581b7700
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.int64" stat=0x10e835218 copy=0x7581b7700
+[r58fv] singleton HIT name="numpy.int64" s=0x7581b7700
+[r63] singleton-answer WRITABLE COPY name="numpy.int64" stat=0x10e835218 copy=0x7581b7700
+[r58fv] singleton HIT name="numpy.int64" s=0x7581b7700
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.longlong" stat=0x10e835218 copy=0x7581b7700
+[r58fv] singleton HIT name="numpy.longlong" s=0x7581b7700
+[r63] singleton-answer WRITABLE COPY name="numpy.longlong" stat=0x10e835218 copy=0x7581b7700
+[r58fv] singleton HIT name="numpy.longlong" s=0x7581b7700
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.uint8" stat=0x10e834fc0 copy=0x757676800
+[r58fv] singleton HIT name="numpy.uint8" s=0x757676800
+[r63] singleton-answer WRITABLE COPY name="numpy.uint8" stat=0x10e834fc0 copy=0x757676800
+[r58fv] singleton HIT name="numpy.uint8" s=0x757676800
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.uint16" stat=0x10e8350b0 copy=0x7581b6300
+[r58fv] singleton HIT name="numpy.uint16" s=0x7581b6300
+[r63] singleton-answer WRITABLE COPY name="numpy.uint16" stat=0x10e8350b0 copy=0x7581b6300
+[r58fv] singleton HIT name="numpy.uint16" s=0x7581b6300
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.uint32" stat=0x10e8351a0 copy=0x7581b6d00
+[r58fv] singleton HIT name="numpy.uint32" s=0x7581b6d00
+[r63] singleton-answer WRITABLE COPY name="numpy.uint32" stat=0x10e8351a0 copy=0x7581b6d00
+[r58fv] singleton HIT name="numpy.uint32" s=0x7581b6d00
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.uint64" stat=0x10e835290 copy=0x7581b7200
+[r58fv] singleton HIT name="numpy.uint64" s=0x7581b7200
+[r63] singleton-answer WRITABLE COPY name="numpy.uint64" stat=0x10e835290 copy=0x7581b7200
+[r58fv] singleton HIT name="numpy.uint64" s=0x7581b7200
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.uint64" stat=0x10e835290 copy=0x7581b7200
+[r58fv] singleton HIT name="numpy.uint64" s=0x7581b7200
+[r63] singleton-answer WRITABLE COPY name="numpy.uint64" stat=0x10e835290 copy=0x7581b7200
+[r58fv] singleton HIT name="numpy.uint64" s=0x7581b7200
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.ulonglong" stat=0x10e835290 copy=0x7581b7200
+[r58fv] singleton HIT name="numpy.ulonglong" s=0x7581b7200
+[r63] singleton-answer WRITABLE COPY name="numpy.ulonglong" stat=0x10e835290 copy=0x7581b7200
+[r58fv] singleton HIT name="numpy.ulonglong" s=0x7581b7200
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.float16" stat=0x10e8353f8 copy=0x7581b5900
+[r58fv] singleton HIT name="numpy.float16" s=0x7581b5900
+[r63] singleton-answer WRITABLE COPY name="numpy.float16" stat=0x10e8353f8 copy=0x7581b5900
+[r58fv] singleton HIT name="numpy.float16" s=0x7581b5900
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10e835470 copy=0x7581b5400
+[r58fv] singleton HIT name="numpy.float32" s=0x7581b5400
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10e835470 copy=0x7581b5400
+[r58fv] singleton HIT name="numpy.float32" s=0x7581b5400
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.float64" stat=0x10e8354e8 copy=0x7581b4000
+[r58fv] singleton HIT name="numpy.float64" s=0x7581b4000
+[r63] singleton-answer WRITABLE COPY name="numpy.float64" stat=0x10e8354e8 copy=0x7581b4000
+[r58fv] singleton HIT name="numpy.float64" s=0x7581b4000
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r63] singleton-answer WRITABLE COPY name="numpy.longdouble" stat=0x10e835560 copy=0x7581b4500
+[r58fv] singleton HIT name="numpy.longdouble" s=0x7581b4500
+[r63] singleton-answer WRITABLE COPY name="numpy.longdouble" stat=0x10e835560 copy=0x7581b4500
+[r58fv] singleton HIT name="numpy.longdouble" s=0x7581b4500
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton MISS name="numpy.complex64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.complex64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.complex128" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.complex128" blk=None +3a8=0x0
+[r63] singleton-answer WRITABLE COPY name="numpy.clongdouble" stat=0x10e8356c8 copy=0x757835900
+[r58fv] singleton HIT name="numpy.clongdouble" s=0x757835900
+[r63] singleton-answer WRITABLE COPY name="numpy.clongdouble" stat=0x10e8356c8 copy=0x757835900
+[r58fv] singleton HIT name="numpy.clongdouble" s=0x757835900
+[r58all] a=0x7544e9800 b=0x1073e4468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58fv] singleton MISS name="numpy.object_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.object_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.str_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.str_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bytes_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.bytes_" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.void" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.void" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.datetime64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.datetime64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.timedelta64" blk=None +3a8=0x0
+[r58fv] singleton MISS name="numpy.timedelta64" blk=None +3a8=0x0
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:299: UserWarning: add_newdoc was used on a pure-python object <built-in function is_integer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', "integer", ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:321: UserWarning: add_newdoc was used on a pure-python object <built-in function as_integer_ratio>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('as_integer_ratio',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:340: UserWarning: add_newdoc was used on a pure-python object <built-in function is_integer>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', float_name, ('is_integer',
+/Users/caimlas/.venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs_scalars.py:365: UserWarning: add_newdoc was used on a pure-python object <built-in function bit_count>. Prefer to attach it directly to the source.
+  f"""
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10e835470 copy=0x7581b5400
+[r58fv] singleton HIT name="numpy.float32" s=0x7581b5400
+[r63] singleton-answer WRITABLE COPY name="numpy.float32" stat=0x10e835470 copy=0x7581b5400
+[r58fv] singleton HIT name="numpy.float32" s=0x7581b5400
+[r58all] a=0x1073e3288 b=0x10e837e10 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8
+[r58all] a=0x7544e9800 b=0x10e842468 fa=0 fb=0 descr=0x10e841510 meta=0x10e842468 lr=0x104a621b8

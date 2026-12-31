@@ -1,0 +1,6 @@
+print(','.join(['a', 'b', 'c']))
+print('-'.join(()), '-'.join(['solo']))
+print('abab'.replace('ab', 'xy'))
+print('aaaa'.replace('aa', 'b', 1))
+print('abc'.replace('z', 'q'))
+print('abc'.replace('', '-'))

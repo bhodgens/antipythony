@@ -1,0 +1,178 @@
+[
+ {
+  "run": 4,
+  "nonexact": [
+   "SUMINIT2 1.5e-323"
+  ],
+  "census": [
+   "[r136] SC121-GATE block=0x9e5528e00 w0=0x0 w8=0x0 descr=0x9db5172c0 w2=0x0 w3=0x0",
+   "[r136] TP-GATE block=0x9e5528e00 data=0x0 f=0 w18=0x0 w20=0x6 w28=0x9db516880 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] TP-FIRE block=0x9e5528e00 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] SC121-GATE block=0x9e55298e0 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e55298e0 f=0 w2=0x0 w3=0x0 w4=0x735f747865745f5f w5=0x65727574616e6769",
+   "[r136] SC121-GATE block=0x9e55296a0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e55296a0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x7365725f70615f5f w5=0x5f5f726564616572",
+   "[r136] SC121-GATE block=0x9e5529b60 w0=0x0 w8=0x0 descr=0x7869 w2=0x3ff0000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e5529b60 f=1 w2=0x3ff0000000000000 w3=0x0 w4=0x20657261706d6f43 w5=0x696d2e726f6a616d",
+   "[r136] SC121-GATE block=0x9e5529a20 w0=0x0 w8=0x0 descr=0x0 w2=0x4010000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e5529a20 f=4 w2=0x4010000000000000 w3=0x0 w4=0x646f635f70615f5f w5=0x697469736f705f65",
+   "[r136] SC121-GATE block=0x9e5529c20 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e5529c20 f=10 w2=0x4024000000000000 w3=0x0 w4=0x646f635f70615f5f w5=0x697469736f705f65",
+   "[r136] SC121-GATE block=0x9e552a0c0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e552a0c0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x657261706d6f635f w5=0x6c65725f6572705f",
+   "[r136] SC121-GATE block=0x9e552bd80 w0=0x0 w8=0x0 descr=0x0 w2=0x4038000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e552bd80 f=24 w2=0x4038000000000000 w3=0x0 w4=0x735f747865745f5f w5=0x65727574616e6769",
+   "[r136] SC121-GATE block=0x9e552af80 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e552af80 f=10 w2=0x4024000000000000 w3=0x0 w4=0x645f74696c70735f w5=0x6568637461707369",
+   "[r136] SC121-GATE block=0x9e552af20 w0=0x0 w8=0x0 descr=0x9e7516400 w2=0x4028000000000000 w3=0x0",
+   "[r136] TP-GATE block=0x9e552af20 data=0x4028000000000000 f=12 w18=0x0 w20=0x3 w28=0x9e7516400 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] TP-FIRE block=0x9e552af20 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] SC121-GATE block=0x9e55d8420 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e55d8420 f=0 w2=0x0 w3=0x0 w4=0x5f6d75736e616e5f w5=0x6863746170736964",
+   "[r136] SC121-GATE block=0x9e55d9120 w0=0x0 w8=0x0 descr=0x0 w2=0x4022000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9e55d9120 f=9 w2=0x4022000000000000 w3=0x0 w4=0x646f635f70615f5f w5=0x697469736f705f65"
+  ]
+ },
+ {
+  "run": 15,
+  "nonexact": [
+   "MIN_M 4.4e-323"
+  ],
+  "census": [
+   "[r136] SC121-GATE block=0x9f26774e0 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f26774e0 f=0 w2=0x0 w3=0x0 w4=0x414d5f59504d554e w5=0x55485f4553495644",
+   "[r136] SC121-GATE block=0x9f2677740 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2677740 f=0 w2=0x0 w3=0x0 w4=0x75665f7961727261 w5=0x645f6e6f6974636e",
+   "[r136] SC121-GATE block=0x9f2676160 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2676160 f=10 w2=0x4024000000000000 w3=0x0 w4=0x726169746c756d5f w5=0x74616d755f796172",
+   "[r136] SC121-GATE block=0x9f2677c80 w0=0x0 w8=0x0 descr=0x9f0490c90 w2=0x3ff0000000000000 w3=0x0",
+   "[r136] TP-GATE block=0x9f2677c80 data=0x3ff0000000000000 f=1 w18=0x0 w20=0x9 w28=0x9f0492070 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] TP-FIRE block=0x9f2677c80 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] SC121-GATE block=0x9f2675700 w0=0x0 w8=0x0 descr=0x0 w2=0x4010000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2675700 f=4 w2=0x4010000000000000 w3=0x0 w4=0x646f635f70615f5f w5=0x6d616e7261765f65",
+   "[r136] SC121-GATE block=0x9f2675680 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2675680 f=10 w2=0x4024000000000000 w3=0x0 w4=0x5f6d69646f77745f w5=0x706d695f65736162",
+   "[r136] SC121-GATE block=0x9f26753e0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f26753e0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x5f657571696e755f w5=0x707369645f6c6c61",
+   "[r136] SC121-GATE block=0x9f2674e00 w0=0x0 w8=0x0 descr=0x0 w2=0x4038000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2674e00 f=24 w2=0x4038000000000000 w3=0x0 w4=0x6e696c5f7465675f w5=0x706d61725f726165",
+   "[r136] SC121-GATE block=0x9f26763c0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f26763c0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x303074ef717f3f34 w5=0x1ed352",
+   "[r136] SC121-GATE block=0x9f2677600 w0=0x0 w8=0x0 descr=0x0 w2=0x4028000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2677600 f=12 w2=0x4028000000000000 w3=0x0 w4=0x303074ef717f2af4 w5=0x1eb9ac",
+   "[r136] SC121-GATE block=0x9f2676500 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2676500 f=0 w2=0x0 w3=0x0 w4=0x645f7265626d656d w5=0x6f74706972637365",
+   "[r136] SC121-GATE block=0x9f2676fa0 w0=0x0 w8=0x0 descr=0x7365 w2=0x4022000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0x9f2676fa0 f=9 w2=0x4022000000000000 w3=0x0 w4=0x6d5f796669726576 w5=0x5f676e6968637461"
+  ]
+ },
+ {
+  "run": 27,
+  "nonexact": [
+   "MAX_M 3e-323"
+  ],
+  "census": [
+   "[r136] SC121-GATE block=0xc84c09d80 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c09d80 f=0 w2=0x0 w3=0x0 w4=0x645f7265776f705f w5=0x6568637461707369",
+   "[r136] SC121-GATE block=0xc84c0a4a0 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0a4a0 f=0 w2=0x0 w3=0x0 w4=0x5f79617272615f5f w5=0x63617073656d616e",
+   "[r136] SC121-GATE block=0xc84c0ac20 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0ac20 f=10 w2=0x4024000000000000 w3=0x0 w4=0x6165725f7869665f w5=0x74675f7362615f6c",
+   "[r136] SC121-GATE block=0xc84c0b860 w0=0x0 w8=0x0 descr=0x0 w2=0x3ff0000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0b860 f=1 w2=0x3ff0000000000000 w3=0x0 w4=0x696c70736476685f w5=0x7461707369645f74",
+   "[r136] SC121-GATE block=0xc84c0b1c0 w0=0x0 w8=0x0 descr=0xc65a85340 w2=0x4010000000000000 w3=0x0",
+   "[r136] TP-GATE block=0xc84c0b1c0 data=0x4010000000000000 f=4 w18=0x0 w20=0x6 w28=0xc65a852c0 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] TP-FIRE block=0xc84c0b1c0 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] SC121-GATE block=0xc84c0ae00 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0ae00 f=10 w2=0x4024000000000000 w3=0x0 w4=0x700ee93e53c0257c w5=0x2b2902",
+   "[r136] SC121-GATE block=0xc84c0bdc0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0bdc0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x656c65725f736f5f w5=0x646e61635f657361",
+   "[r136] SC121-GATE block=0xc84c08b40 w0=0x0 w8=0x0 descr=0x0 w2=0x4038000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c08b40 f=24 w2=0x4038000000000000 w3=0x0 w4=0x6f72665f73636f64 w5=0x7461707369645f6d",
+   "[r136] SC121-GATE block=0xc84c0b5a0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0b5a0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x5f73656369646e69 w5=0x69746365735f726f",
+   "[r136] SC121-GATE block=0xc84c0b820 w0=0x0 w8=0x0 descr=0x7365 w2=0x4028000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0b820 f=12 w2=0x4028000000000000 w3=0x0 w4=0x6d5f796669726576 w5=0x5f676e6968637461",
+   "[r136] SC121-GATE block=0xc84c0be20 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0be20 f=0 w2=0x0 w3=0x0 w4=0x700ee93e53c0351c w5=0x2babea",
+   "[r136] SC121-GATE block=0xc84c0bfc0 w0=0x0 w8=0x0 descr=0x0 w2=0x4022000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xc84c0bfc0 f=9 w2=0x4022000000000000 w3=0x0 w4=0x700ee93e53c034bc w5=0x2bb3e4"
+  ]
+ },
+ {
+  "run": 42,
+  "nonexact": [],
+  "census": []
+ },
+ {
+  "run": 68,
+  "nonexact": [
+   "MAXINIT9 3e-323"
+  ],
+  "census": [
+   "[r136] SC121-GATE block=0xbf0001f60 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0001f60 f=0 w2=0x0 w3=0x0 w4=0x5f2e676e69707974 w5=0x41636972656e6547",
+   "[r136] SC121-GATE block=0xbf0003c80 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0003c80 f=0 w2=0x0 w3=0x0 w4=0x735f747865745f5f w5=0x65727574616e6769",
+   "[r136] SC121-GATE block=0xbf0003980 w0=0x0 w8=0x0 descr=0x72 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0003980 f=10 w2=0x4024000000000000 w3=0x0 w4=0x66695f6c6165725f w5=0x645f65736f6c635f",
+   "[r136] SC121-GATE block=0xbf0003940 w0=0x0 w8=0x0 descr=0x0 w2=0x3ff0000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0003940 f=1 w2=0x3ff0000000000000 w3=0x0 w4=0x3 w5=0x1",
+   "[r136] SC121-GATE block=0xbf0003e20 w0=0x0 w8=0x0 descr=0x0 w2=0x4010000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0003e20 f=4 w2=0x4010000000000000 w3=0x0 w4=0x735f747865745f5f w5=0x65727574616e6769",
+   "[r136] SC121-GATE block=0xbf0003700 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0003700 f=10 w2=0x4024000000000000 w3=0x0 w4=0x646f635f70615f5f w5=0x6d616e7261765f65",
+   "[r136] SC121-GATE block=0xbf0002b80 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0002b80 f=10 w2=0x4024000000000000 w3=0x0 w4=0x73692e7274737970 w5=0x696669746e656469",
+   "[r136] SC121-GATE block=0xbf0003640 w0=0x0 w8=0x0 descr=0x0 w2=0x4038000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0003640 f=24 w2=0x4038000000000000 w3=0x0 w4=0x646f635f70615f5f w5=0x5f73656e696c5f65",
+   "[r136] SC121-GATE block=0xbf0002040 w0=0x0 w8=0x0 descr=0x72 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0002040 f=10 w2=0x4024000000000000 w3=0x0 w4=0x66695f6c6165725f w5=0x645f65736f6c635f",
+   "[r136] SC121-GATE block=0xbf00039c0 w0=0x0 w8=0x0 descr=0x0 w2=0x4028000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf00039c0 f=12 w2=0x4028000000000000 w3=0x0 w4=0x646f635f70615f5f w5=0x697469736f705f65",
+   "[r136] SC121-GATE block=0xbf0000e20 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xbf0000e20 f=0 w2=0x0 w3=0x0 w4=0x5f6f745f6e616e5f w5=0x707369645f6d756e",
+   "[r136] SC121-GATE block=0xbf0000b00 w0=0x0 w8=0x0 descr=0xbe5b58280 w2=0x4022000000000000 w3=0x0",
+   "[r136] TP-GATE block=0xbf0000b00 data=0x4022000000000000 f=9 w18=0x0 w20=0x6 w28=0xbe5b58200 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] TP-FIRE block=0xbf0000b00 sig10=false sig18=false sig18b=true sig20=false sig20b=false"
+  ]
+ },
+ {
+  "run": 75,
+  "nonexact": [
+   "MEAN_M 1.6852792785155025e+199"
+  ],
+  "census": [
+   "[r136] SC121-GATE block=0xbc7bfaec0 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xbc7bfaec0 f=0 w2=0x0 w3=0x0 w4=0x1b w5=0xb9d8b9640",
+   "[r136] SC121-GATE block=0xbc7bfae40 w0=0x0 w8=0x0 descr=0x726f746172 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xbc7bfae40 f=0 w2=0x0 w3=0x0 w4=0x75646f6d5f746573 w5=0x61636f6c3c2e656c",
+   "[r136] SC121-GATE block=0xbc7bfa900 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbc7bfa900 f=10 w2=0x4024000000000000 w3=0x0 w4=0x6174736e6979705f w5=0x6f6f685f72656c6c",
+   "[r136] SC121-GATE block=0xbc7bfade0 w0=0x0 w8=0x0 descr=0x0 w2=0x3ff0000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbc7bfade0 f=1 w2=0x3ff0000000000000 w3=0x0 w4=0x1c w5=0xb9d8bba80",
+   "[r136] SC121-GATE block=0xbc7bfac80 w0=0x0 w8=0x0 descr=0x0 w2=0x4010000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbc7bfac80 f=4 w2=0x4010000000000000 w3=0x0 w4=0x4 w5=0xb9f7505c0",
+   "[r136] SC121-GATE block=0xbc7bfaf00 w0=0x0 w8=0x0 descr=0x6c70 w2=0x4024000000000000 w3=0x0",
+   "[r136] TP-GATE block=0xbc7bfaf00 data=0x4024000000000000 f=10 w18=0x0 w20=0x696c2e79706d756e w28=0x65706168735f2e62 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] TP-FIRE block=0xbc7bfaf00 sig10=false sig18=false sig18b=true sig20=false sig20b=false",
+   "[r136] SC121-GATE block=0xbaf20c8e0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbaf20c8e0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x0 w5=0x0",
+   "[r136] SC121-GATE block=0xbaf20c8c0 w0=0x0 w8=0x0 descr=0x0 w2=0x4038000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbaf20c8c0 f=24 w2=0x4038000000000000 w3=0x0 w4=0x0 w5=0x0",
+   "[r136] SC121-GATE block=0xbaf20c8a0 w0=0x0 w8=0x0 descr=0x0 w2=0x4024000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbaf20c8a0 f=10 w2=0x4024000000000000 w3=0x0 w4=0x0 w5=0x0",
+   "[r136] SC121-GATE block=0xbaf20c880 w0=0x0 w8=0x0 descr=0x0 w2=0x4028000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbaf20c880 f=12 w2=0x4028000000000000 w3=0x0 w4=0x0 w5=0x0",
+   "[r136] SC121-GATE block=0xbaf20c860 w0=0x0 w8=0x0 descr=0x0 w2=0x0 w3=0x0",
+   "[r136] SC121-FIRE block=0xbaf20c860 f=0 w2=0x0 w3=0x0 w4=0x0 w5=0x0",
+   "[r136] SC121-GATE block=0xbaf20c840 w0=0x0 w8=0x0 descr=0x0 w2=0x4022000000000000 w3=0x0",
+   "[r136] SC121-FIRE block=0xbaf20c840 f=9 w2=0x4022000000000000 w3=0x0 w4=0x0 w5=0x0"
+  ]
+ },
+ {
+  "run": 77,
+  "nonexact": [],
+  "census": []
+ }
+]

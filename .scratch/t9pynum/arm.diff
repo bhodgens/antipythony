@@ -1,0 +1,24 @@
+1d0
+< Python 3.14.7
+5c4
+< has-_decimal /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/decimal.py
+---
+> has-_decimal /Users/caimlas/git/antipythony/vendored_stdlib/_pydecimal.py
+16,17c15,16
+< OK case11 :: 3.1415926535897931|2.7182818284590451|6.2831853071795862
+< OK case12 :: 2.7182818284590451|2.3025850929940459|1.4142135623730951
+---
+> OK case11 :: 3.141592653589793|2.718281828459045|6.283185307179586
+> OK case12 :: 2.718281828459045|2.302585092994046|1.4142135623730951
+19a19
+> FAIL case14_int_max_str_digits :: ValueError: maxdigits must be 0 or larger than 640
+27c27
+< OK case22 :: 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000042|2.718281828459045|decimal|True
+---
+> FAIL case22_pickle_roundtrip :: PicklingError: Can't pickle type object
+31,32c31,32
+< OK case26 :: 0.125|-0.125|0.1250000000|1.250000e-01
+< TOTAL 26
+---
+> OK case26 :: 0|0|0.0000000000|0.000000e+00
+> TOTAL 27

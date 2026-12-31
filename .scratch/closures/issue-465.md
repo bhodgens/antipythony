@@ -1,0 +1,1 @@
+Landed on origin/main 7f8d59b0: CE_S1_ENFORCE_ALL=1 is now the workflow default for the ce-s1 battery step (ci.yml) - all 33 legs enforcing; any regression blocks CI. The stale tiering comment (gh #462 pending / 11 untriaged red) refreshed to reflect the zero-expected-red state verified first-hand at 9ec87c50. CI will confirm on this push.

@@ -1,0 +1,3 @@
+CLOSED (scope close-out 2026-12-20) - disposition: RECORDED-NOT-NOW.
+State: three disclosed residual faces from the T4-closing lane's ledger, ALL pre-existing and outside that lane's scope: (1) OrderedDict.copy() does not preserve the subclass; (2) defaultdict takes 1 ctor positional where CPython 3.14 takes (default_factory, **initial); (3) Thread-subclass daemon setter skips the started-thread RuntimeError validation. None is gate-blocking on any pinned suite; the T4 ladder is byte-exact (10/10).
+Revisit condition: the dict-subclass identity-fidelity lane or threading-hardening lane. Each face is small and independent.

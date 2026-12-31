@@ -1,0 +1,1 @@
+Verified FIXED on origin/main e9169355: PEP 585 alias has flat __args__, correct GenericAlias type + repr. Live binary probe.

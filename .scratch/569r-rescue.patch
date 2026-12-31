@@ -1,0 +1,106 @@
+diff --git a/crates/ap-run/src/interp.rs b/crates/ap-run/src/interp.rs
+index d21d3509..7b3a3068 100644
+--- a/crates/ap-run/src/interp.rs
++++ b/crates/ap-run/src/interp.rs
+@@ -24679,6 +24679,32 @@ pub fn user_compare_value_pub(
+     user_compare_value(interp, op, a, b)
+ }
+ 
++/// gh #569 remainder (plain-Enum face): does this value carry an INT-MIXIN
++/// enum/int-payload class (IntEnum/IntFlag member or int.__new__ payload
++/// instance)? The member-vs-primitive payload compare is CPython int-mixin
++/// semantics; a PLAIN Enum member keeps object identity (C.A == 1 False).
++pub(crate) fn int_mixin_member_pub(interp: &Arc<Interpreter>, v: &Value) -> bool {
++    let _ = interp;
++    if let Value::Obj(o) = v {
++        if o.kind == ap_obj::ObjKind::UserInstance {
++            return o
++                .class_ref
++                .read()
++                .unwrap_or_else(|p| p.into_inner())
++                .as_ref()
++                .map(|t| {
++                    t.mro
++                        .lock()
++                        .unwrap_or_else(|p| p.into_inner())
++                        .iter()
++                        .any(|m| m.name == "int")
++                })
++                .unwrap_or(false);
++        }
++    }
++    false
++}
++
+ fn user_compare_value(
+     interp: &Arc<Interpreter>,
+     op: CmpOp,
+@@ -24791,7 +24817,8 @@ fn user_compare_value(
+                     Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::Str(_),
+                     Value::Obj(_)
+                 )
+-            ) {
++            ) && (int_mixin_member_pub(interp, a) || int_mixin_member_pub(interp, b))
++            {
+                 let eq = ap_obj::ops::eq(av, bv);
+                 return Some(Ok(Value::Bool(if want { eq } else { !eq })));
+             }
+@@ -24830,13 +24857,20 @@ fn user_compare_value(
+             }
+             None
+         };
+-        if primitive_side(a) {
++        // gh #569 remainder (plain-Enum member-vs-int face): the payload
++        // arms below are INT-MIXIN semantics — CPython gates them on the
++        // member's class deriving from int (IntEnum members ARE ints).
++        // A PLAIN Enum member keeps object.__eq__/__ne__ identity semantics
++        // (C.A == 1 -> False, C.A != 1 -> True), exactly like the
++        // hash/ordering int-mixin gates (gh #312/#569 family 3/7).
++        let int_mixin_member = |v: &Value| -> bool { int_mixin_member_pub(interp, v) };
++        if primitive_side(a) && int_mixin_member(b) {
+             if let Some(pv) = member_payload(b) {
+                 let eq = ap_obj::ops::eq(a, &pv);
+                 return Some(Ok(Value::Bool(if want { eq } else { !eq })));
+             }
+         }
+-        if primitive_side(b) {
++        if primitive_side(b) && int_mixin_member(a) {
+             if let Some(pv) = member_payload(a) {
+                 let eq = ap_obj::ops::eq(&pv, b);
+                 return Some(Ok(Value::Bool(if want { eq } else { !eq })));
+diff --git a/crates/ap-run/src/tb_caret.rs b/crates/ap-run/src/tb_caret.rs
+index 28b7577f..ff61002b 100644
+--- a/crates/ap-run/src/tb_caret.rs
++++ b/crates/ap-run/src/tb_caret.rs
+@@ -1384,21 +1384,27 @@ pub(crate) fn caret_band_for_frame(
+                 // anchor machinery below cannot express the inner span, so
+                 // derive it here: the FIRST `X in Y` segment inside the
+                 // line's parens (the failing token is the left operand).
++                // gh #569 remainder (store-subscript anchor): a subscript STORE
++                // anchors the WHOLE subscript expression (CPython's store anchor
++                // — `d[E()] = 1` -> `~^^^^^`, `~` over the base, `^` from `[`
++                // through `]`). The call shape below must not hijack the `(...)`
++                // INSIDE the brackets, so the subscript arm runs FIRST when the
++                // line carries a subscript.
+                 if exc_msg.contains("as a dict key") && !ded.contains('=') {
+                     if let Some(in_col) = find_membership_span(ded, &mask) {
+                         return Some(in_col);
+                     }
+                 }
++                // Subscript store/contains face: band the first subscript.
++                if let Some(occ) = subscript_occurrences(ded, &mask).first() {
++                    return Some(subscript_band(occ));
++                }
+                 // set.add(x) / other call shapes: outer-call band (~ over
+                 // callee, ^ over the args — the call_anchor face, dotted
+                 // callee allowed).
+                 if let Some(b) = dotted_call_band(ded) {
+                     return Some(b);
+                 }
+-                // Bare subscript store: band the first subscript.
+-                if let Some(occ) = subscript_occurrences(ded, &mask).first() {
+-                    return Some(subscript_band(occ));
+-                }
+                 return None;
+             }
+         }

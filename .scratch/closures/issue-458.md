@@ -1,0 +1,1 @@
+Verified FIXED on origin/main e9169355: NameError instances carry .name (and correctly NOT .msg per 3.14.7 oracle). Live binary probe.

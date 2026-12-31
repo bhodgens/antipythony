@@ -1,0 +1,3 @@
+CLOSED (board close-out 2026-12-20) - disposition: PARKED, pricing record complete.
+State: the T5 R52 pricing doc (dtype instance-attr face: char + family dir()-diffs, costed bands) stands as the record; no code is owed by this issue itself. The live T5 scalar work (unlanded R48-R53 rounds + the protected stash chain r31-r36) is preserved per closed gh #530's handoff - that is where the campaign resumes.
+Reopen condition: T5 scalar campaign resumes.

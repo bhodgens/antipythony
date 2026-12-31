@@ -1,0 +1,6 @@
+{
+ "consec": 14,
+ "total": 14,
+ "binary": "/Volumes/tmp/aptarget/t5r137/release/antipythony (14:30 build, source = b11c6d2f5)",
+ "note": "re-verified 12/12 on the 15:22 rebuild of the same source; op set EXTENDED with MULREDUCE 24.0 + PROD_M 24.0; zero garbage in any op in either batch"
+}

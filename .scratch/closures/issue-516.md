@@ -1,0 +1,1 @@
+Verified LANDED on origin/main c1f24c63: io text-stream write boundary now stages errors= on the stream and rejects lone surrogates / non-strict ascii non-ASCII at the real encode boundary with CPython's exact message + codepoint position; surrogatepass/surrogateescape legal; StringIO stays in-memory WTF-8 (i48 pin green). Byte-exact vs 3.14.7 probes on both profiles.

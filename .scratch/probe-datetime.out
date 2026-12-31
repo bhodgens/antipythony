@@ -1,0 +1,87 @@
+ORACLE: Python 3.14.7
+APX: /Users/caimlas/git/antipythony/target-r20/release/antipythony
+
+[GREEN] dt01_date_isoformat
+[GREEN] dt02_date_today_weekday
+[RED] dt03_date_fromisoformat
+    stdout diverges at byte 34: oracle='2024-07-15\n2024-07-15\nValueError: month must be in 1..12, not 13\nValueErro' apx="2024-07-15\n2024-07-15\nValueError: Invalid isoformat string: '2024-13-01'\nV"
+[GREEN] dt04_date_replace_compare
+[GREEN] dt05_date_arith
+[GREEN] dt06_time_isoformat
+[GREEN] dt07_time_replace_tz
+[RED] dt08_time_fromisoformat
+    stdout diverges at byte 55: oracle='00\n13:45:30.123456\n13:45:30\nValueError: hour must be in 0..23, not 25\n' apx="00\n13:45:30.123456\n13:45:30\nValueError: Invalid isoformat string: '25:00'\n"
+[GREEN] dt09_datetime_now_utcnow
+[RED] dt10_datetime_fromtimestamp
+    stdout diverges at byte 52: oracle='0:00:00+00:00\n2023-11-14 22:13:20+00:00\nOverflowError\n' apx='0:00:00+00:00\n2023-11-14 22:13:20+00:00\nValueError\n'
+[GREEN] dt11_datetime_fromisoformat
+[RED] dt12_strptime_basic
+    stdout diverges at byte 0: oracle='2024-07-15 00:00:00\n2024-07-15 13:45:00\n' apx=''
+[RED] dt13_strptime_zeropad_nopad
+    stdout diverges at byte 0: oracle='2024-07-05 00:00:00\n2024-07-05 00:00:00\n' apx=''
+[RED] dt14_strptime_literal_percent
+    stderr diverges at byte 209: oracle="24-07-15 (Mon)', '%Y-%m-%d (%%a)'))\n          ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^" apx="24-07-15 (Mon)', '%Y-%m-%d (%%a)'))\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"
+[RED] dt15_strftime_codes
+    stdout diverges at byte 51: oracle='13:45:30\n123456\nMon Monday Jul July\n197\n28 29\n%2024\n' apx='13:45:30\n123456\nMon Monday Jul July\n197\n%U %W\n%2024\n'
+[GREEN] dt16_strftime_zone
+[GREEN] dt17_datetime_replace
+[GREEN] dt18_datetime_timestamp
+[GREEN] dt19_datetime_timedelta_arith
+[GREEN] dt20_timedelta_total_seconds
+[GREEN] dt21_timedelta_arith_normalize
+[GREEN] dt22_timedelta_divmod
+[GREEN] dt23_timezone_basics
+[RED] dt24_timezone_arith_convert
+    stdout diverges at byte 60: oracle='07:00\n2024-07-15 13:00:00+00:00\n0:00:00\n2024-07-15 18:00:00+00:00\n' apx='07:00\n2024-07-15 13:00:00+00:00\n0:00:00\n'
+
+TOTAL: 24 cases | GREEN 16 | RED 8
+
+=== RED CASE DETAIL ===
+--- dt03_date_fromisoformat
+  ORACLE stdout: "2024-07-15\n2024-07-15\nValueError: month must be in 1..12, not 13\nValueError: Invalid isoformat string: '2024-7-15'\n" rc=0
+  APX    stdout: "2024-07-15\n2024-07-15\nValueError: Invalid isoformat string: '2024-13-01'\nValueError: Invalid isoformat string: '2024-7-15'\n" rc=0
+  ORACLE stderr: ''
+  APX    stderr: ''
+  DIFF: stdout diverges at byte 34: oracle='2024-07-15\n2024-07-15\nValueError: month must be in 1..12, not 13\nValueErro' apx="2024-07-15\n2024-07-15\nValueError: Invalid isoformat string: '2024-13-01'\nV"
+--- dt08_time_fromisoformat
+  ORACLE stdout: '13:45:30\n13:45:00\n13:45:30.123456\n13:45:30\nValueError: hour must be in 0..23, not 25\n' rc=0
+  APX    stdout: "13:45:30\n13:45:00\n13:45:30.123456\n13:45:30\nValueError: Invalid isoformat string: '25:00'\n" rc=0
+  ORACLE stderr: ''
+  APX    stderr: ''
+  DIFF: stdout diverges at byte 55: oracle='00\n13:45:30.123456\n13:45:30\nValueError: hour must be in 0..23, not 25\n' apx="00\n13:45:30.123456\n13:45:30\nValueError: Invalid isoformat string: '25:00'\n"
+--- dt10_datetime_fromtimestamp
+  ORACLE stdout: '1970-01-01 00:00:00+00:00\n2023-11-14 22:13:20+00:00\nOverflowError\n' rc=0
+  APX    stdout: '1970-01-01 00:00:00+00:00\n2023-11-14 22:13:20+00:00\nValueError\n' rc=0
+  ORACLE stderr: ''
+  APX    stderr: ''
+  DIFF: stdout diverges at byte 52: oracle='0:00:00+00:00\n2023-11-14 22:13:20+00:00\nOverflowError\n' apx='0:00:00+00:00\n2023-11-14 22:13:20+00:00\nValueError\n'
+--- dt12_strptime_basic
+  ORACLE stdout: "2024-07-15 00:00:00\n2024-07-15 13:45:00\n2024-07-15 13:45:30\nValueError: time data 'junk' does not match format '%Y-%m-%d'\n" rc=0
+  APX    stdout: '' rc=1
+  ORACLE stderr: ''
+  APX    stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/dt12_strptime_basic.py", line 2, in <module>\n    print(datetime.strptime(\'2024-07-15\', \'%Y-%m-%d\'))\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/Users/caimlas/git/antipythony/vendored_stdlib/_pydatetime.py", line 2186, in datetime.strptime\n    import _strptime\nModuleNotFoundError: No module named \'_strptime\'\n'
+  DIFF: stdout diverges at byte 0: oracle='2024-07-15 00:00:00\n2024-07-15 13:45:00\n' apx=''
+--- dt13_strptime_zeropad_nopad
+  ORACLE stdout: '2024-07-05 00:00:00\n2024-07-05 00:00:00\n1900-01-05 00:00:00\n2024-07-15 05:03:02\n' rc=0
+  APX    stdout: '' rc=1
+  ORACLE stderr: "/Users/caimlas/git/antipythony/.scratch/dt13_strptime_zeropad_nopad.py:4: DeprecationWarning: Parsing dates involving a day of month without a year specified is ambiguous\nand fails to parse leap day. The default behavior will change in Python 3.15\nto either always raise an exception or to use a different default year (TBD).\nTo avoid trouble, add a specific year to the input & format.\nSee https://github.com/python/cpython/issues/70647.\n  print(datetime.strptime(' 5', '%d'))\n"
+  APX    stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/dt13_strptime_zeropad_nopad.py", line 2, in <module>\n    print(datetime.strptime(\'2024-7-5\', \'%Y-%m-%d\'))\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/Users/caimlas/git/antipythony/vendored_stdlib/_pydatetime.py", line 2186, in datetime.strptime\n    import _strptime\nModuleNotFoundError: No module named \'_strptime\'\n'
+  DIFF: stdout diverges at byte 0: oracle='2024-07-05 00:00:00\n2024-07-05 00:00:00\n' apx=''
+--- dt14_strptime_literal_percent
+  ORACLE stdout: '' rc=1
+  APX    stdout: '' rc=1
+  ORACLE stderr: '815, in _strptime_datetime_datetime\n    tt, fraction, gmtoff_fraction = _strptime(data_string, format)\n                                    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/_strptime.py", line 555, in _strptime\n    raise ValueError("time data %r does not match format %r" %\n                     (data_string, format))\nValueError: time data \'2024-07-15 (Mon)\' does not match format \'%Y-%m-%d (%%a)\'\n'
+  APX    stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/dt14_strptime_literal_percent.py", line 2, in <module>\n    print(datetime.strptime(\'2024-07-15 (Mon)\', \'%Y-%m-%d (%%a)\'))\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/Users/caimlas/git/antipythony/vendored_stdlib/_pydatetime.py", line 2186, in datetime.strptime\n    import _strptime\nModuleNotFoundError: No module named \'_strptime\'\n'
+  DIFF: stderr diverges at byte 209: oracle="24-07-15 (Mon)', '%Y-%m-%d (%%a)'))\n          ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^" apx="24-07-15 (Mon)', '%Y-%m-%d (%%a)'))\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"
+--- dt15_strftime_codes
+  ORACLE stdout: '2024-07-15\n13:45:30\n123456\nMon Monday Jul July\n197\n28 29\n%2024\n' rc=0
+  APX    stdout: '2024-07-15\n13:45:30\n123456\nMon Monday Jul July\n197\n%U %W\n%2024\n' rc=0
+  ORACLE stderr: ''
+  APX    stderr: ''
+  DIFF: stdout diverges at byte 51: oracle='13:45:30\n123456\nMon Monday Jul July\n197\n28 29\n%2024\n' apx='13:45:30\n123456\nMon Monday Jul July\n197\n%U %W\n%2024\n'
+--- dt24_timezone_arith_convert
+  ORACLE stdout: '2024-07-15 05:00:00-07:00\n2024-07-15 13:00:00+00:00\n0:00:00\n2024-07-15 18:00:00+00:00\n' rc=0
+  APX    stdout: '2024-07-15 05:00:00-07:00\n2024-07-15 13:00:00+00:00\n0:00:00\n' rc=1
+  ORACLE stderr: ''
+  APX    stderr: 'thony/.scratch/dt24_timezone_arith_convert.py", line 9, in <module>\n    print(n.astimezone(utc))\n    ~~~~~^^^^^^^^^^^^^^^^^^^\n  File "/Users/caimlas/git/antipythony/vendored_stdlib/_pydatetime.py", line 2100, in datetime.astimezone\n    mytz = self._local_timezone()\n  File "/Users/caimlas/git/antipythony/vendored_stdlib/_pydatetime.py", line 2088, in datetime._local_timezone\n    gmtoff = localtm.tm_gmtoff\n             ^^^^^^^^^^^^^^^^^\nAttributeError: \'object\' object has no attribute \'tm_gmtoff\'\n'
+  DIFF: stdout diverges at byte 60: oracle='07:00\n2024-07-15 13:00:00+00:00\n0:00:00\n2024-07-15 18:00:00+00:00\n' apx='07:00\n2024-07-15 13:00:00+00:00\n0:00:00\n'

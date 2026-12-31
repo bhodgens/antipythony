@@ -147,6 +147,107 @@ pub fn format_value(
             }
             format_float(*f, &p)?
         }
+        // gh #674 pn19: the complex face — CPython complex.__format__
+        // formats re and im with the SAME float spec and joins with the
+        // sign of im: f'{3+4j:.2f}' == '3.00+4.00j'. '.'-less default spec
+        // ('' / align-only) answers the repr face. Rejected combos per
+        // 3.14.7: '=' alignment, '0' flag, type codes outside
+        // e/E/f/F/g/G/n (d/s/% raise Unknown format code).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "complex" => {
+            let (re, im) = (|| {
+                let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let r = attrs.get(&Value::Str(PyString::new("real")));
+                let i = attrs.get(&Value::Str(PyString::new("imag")));
+                match (r, i) {
+                    (Some(Value::Float(re)), Some(Value::Float(im))) => Some((re, im)),
+                    _ => None,
+                }
+            })()
+            .ok_or_else(|| {
+                ap_obj::exc::PyException::new("SystemError", "malformed complex pair")
+            })?;
+            let t = p.type_char;
+            if p.align == Some('=') {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    "'=' alignment flag is not allowed in complex format specifier",
+                ));
+            }
+            if p.zero {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    "Zero padding is not allowed in complex format specifier",
+                ));
+            }
+            match t {
+                None | Some('e') | Some('E') | Some('f') | Some('F') | Some('g') | Some('G')
+                | Some('n') => {}
+                Some(other_t) => {
+                    return Err(ap_obj::exc::PyException::new(
+                        "ValueError",
+                        format!("Unknown format code '{other_t}' for object of type 'complex'"),
+                    ));
+                }
+            }
+            if p.alt {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!(
+                        "Invalid format specifier: '{}'",
+                        String::from_utf8_lossy(spec)
+                    ),
+                ));
+            }
+            let body = if t.is_none() {
+                // Default face: str(z) (the repr form), then pad. CPython
+                // complex.__format__ default alignment is '>' (3.14.7:
+                // format(3+4j,'10') == '    (3+4j)').
+                let s = crate::builtins_modules::complex_repr_text(re, im);
+                let mut pd = p.clone();
+                if pd.align.is_none() {
+                    pd.align = Some('>');
+                }
+                pad_str(s.as_bytes(), &pd)
+            } else {
+                // Presentation face: format each part with the float spec.
+                let part_spec = build_float_spec_from(&p);
+                let pre = parse_spec(part_spec.as_bytes(), "float")
+                    .map_err(|e| ap_obj::exc::PyException::new("ValueError", e.message))?;
+                let fre = format_float(re, &pre)?;
+                let fim = format_float(im.abs(), &pre)?;
+                // The sign char for the imaginary join follows im's sign;
+                // the real part keeps any spec sign.
+                let mut s = if p.sign == Some('-') {
+                    // '-' face: only negative re keeps the minus.
+                    let r = format_float(re, &pre)?;
+                    if r.first() == Some(&b'-') {
+                        String::from_utf8_lossy(&r).into_owned()
+                    } else {
+                        String::from_utf8_lossy(&r)
+                            .trim_start_matches('+')
+                            .to_string()
+                    }
+                } else if p.sign == Some(' ') {
+                    let r = format_float(re, &pre)?;
+                    if r.first() == Some(&b'-') {
+                        String::from_utf8_lossy(&r).into_owned()
+                    } else {
+                        format!(" {}", String::from_utf8_lossy(&r))
+                    }
+                } else {
+                    String::from_utf8_lossy(&format_float(re, &pre)?).into_owned()
+                };
+                s.push(if im < 0.0 || im.is_sign_negative() && im != 0.0 {
+                    '-'
+                } else {
+                    '+'
+                });
+                s.push_str(&String::from_utf8_lossy(&fim));
+                s.push('j');
+                pad_str(s.as_bytes(), &p)
+            };
+            body
+        }
         other => {
             // gh #260: a USER object (UserInstance/UserClass) with a class-
             // level __format__ (enum.Enum.__format__, user defs) dispatches
@@ -299,6 +400,27 @@ pub struct Spec {
     pub invalid_spec: bool,
     pub precision: Option<usize>,
     pub type_char: Option<char>,
+}
+
+/// gh #674 pn19: rebuild a FLOAT spec text from a parsed complex spec —
+/// the presentation face formats re and im each through the float arm with
+/// the original width/precision/type (sign handled by the complex join).
+fn build_float_spec_from(p: &Spec) -> String {
+    let mut s = String::new();
+    if p.sign.is_some() {
+        s.push('-');
+    }
+    if let Some(w) = p.width {
+        s.push_str(&w.to_string());
+    }
+    if let Some(prec) = p.precision {
+        s.push('.');
+        s.push_str(&prec.to_string());
+    }
+    if let Some(t) = p.type_char {
+        s.push(t);
+    }
+    s
 }
 
 fn parse_spec(spec: &[u8], type_name: &str) -> Result<Spec, ap_obj::exc::PyException> {
@@ -469,8 +591,18 @@ fn format_str(s: &[u8], p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
         }
     }
     // CPython's check order inside str.__format__ (unicodeobject.c
-    // _ParseFormatString → format_obj): '=' alignment first, then the
-    // "invalid specifier" grammar error, then sign, then alt form.
+    // _ParseFormatString → format_obj): the "invalid specifier" grammar
+    // error, then SIGN, then '=' alignment, then alt form. Empirical 3.14.7
+    // truth table (gh #674 st08): format('-5','=+7') -> "Sign not allowed",
+    // format('-5','=7') -> "'=' alignment not allowed", format('a','+7') ->
+    // "Sign not allowed" — the sign check fires BEFORE '=' when both are
+    // present, so the arms below run in that order.
+    if p.sign.is_some() {
+        return Err(ap_obj::exc::PyException::new(
+            "ValueError",
+            "Sign not allowed in string format specifier",
+        ));
+    }
     if p.align == Some('=') {
         return Err(ap_obj::exc::PyException::new(
             "ValueError",
@@ -487,12 +619,6 @@ fn format_str(s: &[u8], p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
                 format!("Cannot specify '{sep}' with 's'."),
             ));
         }
-    }
-    if p.sign.is_some() {
-        return Err(ap_obj::exc::PyException::new(
-            "ValueError",
-            "Sign not allowed in string format specifier",
-        ));
     }
     if p.alt {
         return Err(ap_obj::exc::PyException::new(
@@ -659,12 +785,15 @@ fn format_int(i: &Int, p: &Spec, int_spec_str: &[u8]) -> Result<Vec<u8>, ap_obj:
     // runs, and grouping the kernel output would break its one-pass shape.
 
     // Effective grouping of the digit string: '_' keeps '_' with
-    // 4-grouping on radix digits (x/X/o/b); any other grouped decimal arm
-    // groups ',' by 3. ('n' never reaches the grouped arms: the C locale
+    // 4-grouping on radix digits (x/X/o/b); '_' on the decimal arms keeps
+    // '_' with 3-grouping (CPython: format(1234567,'_') == '1_234_567',
+    // gh #674 pn08 — the old arm rendered ','); any other grouped decimal
+    // arm groups ',' by 3. ('n' never reaches the grouped arms: the C locale
     // has an empty thousands_sep.)
     let radix_t = matches!(t, Some('x') | Some('X') | Some('o') | Some('b'));
     let (gsep, gsize) = match p.grouping {
         Some('_') if radix_t => ('_', 4),
+        Some('_') => ('_', 3),
         _ => (',', 3),
     };
     let dec_sep = if p.grouping.is_some() {
@@ -678,9 +807,11 @@ fn format_int(i: &Int, p: &Spec, int_spec_str: &[u8]) -> Result<Vec<u8>, ap_obj:
             let digits = apply_grouping(&mag_clean, dec_sep, 3);
             (digits, "", t.is_none() || t == Some('d'))
         }
-        // ','/'_' as a bare TYPE means ',' grouping on the decimal form.
+        // ','/'_' as a bare TYPE means ','/'_' grouping on the decimal form
+        // (gh #674 pn08: '_' groups with '_' — the old arm hardcoded ',').
         // 'n' is the C locale (empty thousands_sep): plain digits.
-        Some(',') | Some('_') => (apply_grouping(&mag_clean, Some(','), 3), "", true),
+        Some(',') => (apply_grouping(&mag_clean, Some(','), 3), "", true),
+        Some('_') => (apply_grouping(&mag_clean, Some('_'), 3), "", true),
         Some('n') => {
             let d = if mag_clean.is_empty() {
                 mag.to_string_raw()
@@ -891,7 +1022,10 @@ fn format_int(i: &Int, p: &Spec, int_spec_str: &[u8]) -> Result<Vec<u8>, ap_obj:
     if p.zero && width > 0 && p.align != Some('<') && p.align != Some('^') {
         if let Some(sep) = p.grouping {
             let gsize = if radix_t && sep == '_' { 4 } else { 3 };
-            let sep_ch = if radix_t { sep } else { ',' };
+            // gh #674 pn08: '_' keeps '_' here too (clippy: if-else same
+            // arms); the sep passes through unchanged on both radix and
+            // decimal arms.
+            let sep_ch = sep;
             let head_len = sign_len + prefix.len();
             let room = width.saturating_sub(head_len);
             let raw_digits: String = if mag_clean.is_empty() {

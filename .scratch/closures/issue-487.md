@@ -1,0 +1,1 @@
+Verified LANDED on origin/main 2e2e85e9 (fix(interp) gh #486-#490 semantic singles). Gates re-run first-hand at the merged tip before landing. SimpleNamespace readonly gate is identity-based (Arc::ptr_eq against the live types.SimpleNamespace root), not the bare display name - user classes named 'SimpleNamespace' unaffected.

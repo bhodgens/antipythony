@@ -1,0 +1,1 @@
+Verified FIXED on origin/main e9169355: engine-minted union preserves TypedDict member identity. Live binary probe.

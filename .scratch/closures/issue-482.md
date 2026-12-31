@@ -1,0 +1,1 @@
+Verified LANDED on origin/main e9169355: full _contextvars matrix (no-default LookupError / default=None verbatim / set+reset) byte-exact vs 3.14.7 (dd48afb6).

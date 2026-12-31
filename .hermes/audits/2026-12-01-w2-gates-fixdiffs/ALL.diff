@@ -1,0 +1,1414 @@
+diff --git a/crates/ap-cli/tests/common/mod.rs b/crates/ap-cli/tests/common/mod.rs
+index 74227ebb..03f90ea2 100644
+--- a/crates/ap-cli/tests/common/mod.rs
++++ b/crates/ap-cli/tests/common/mod.rs
+@@ -280,22 +280,41 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
+     // buffer (the numpy-chain trace is ~1MB); an undrained pipe deadlocks
+     // the child mid-print and the fence deadline-kills a healthy run (the
+     // 02.05e race-harness lesson, ported to the ap-cli fence).
++    //
++    // G15 (gh #121) hardening: the drains report through mpsc channels so
++    // every join below is BOUNDED. The previous shape thread::spawn'd the
++    // readers and `join()`ed them unconditionally — a child that forks a
++    // descendant holding the pipe write end (or one killed while its
++    // group survives) kept the readers blocked past EOF and the FENCE
++    // itself hung forever in `join`, defeating its own deadline. A drain
++    // that misses its grace window is abandoned (the OS reclaims the
++    // handles) and reported as a fence violation instead.
+     let so = child.stdout.take().expect("fenced stdout pipe");
+     let se = child.stderr.take().expect("fenced stderr pipe");
+-    let so_handle = std::thread::spawn(move || {
++    let (so_tx, so_rx) = std::sync::mpsc::channel();
++    let (se_tx, se_rx) = std::sync::mpsc::channel();
++    std::thread::spawn(move || {
+         let mut buf = Vec::new();
+         let mut r = std::io::BufReader::new(so);
+         use std::io::Read;
+         let _ = r.read_to_end(&mut buf);
+-        buf
++        let _ = so_tx.send(buf);
+     });
+-    let se_handle = std::thread::spawn(move || {
++    std::thread::spawn(move || {
+         let mut buf = Vec::new();
+         let mut r = std::io::BufReader::new(se);
+         use std::io::Read;
+         let _ = r.read_to_end(&mut buf);
+-        buf
++        let _ = se_tx.send(buf);
+     });
++    // Grace window for the pipes to reach EOF after the child is gone/killed.
++    // Same order as ap-conform's DRAIN_GRACE (30s): a healthy killed child
++    // closes its pipes in milliseconds; anything still open past this is a
++    // descendant holder, and the fence must DECIDE, not hang.
++    const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
++    let drain_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Option<Vec<u8>> {
++        rx.recv_timeout(DRAIN_GRACE).ok()
++    };
+     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+     let mut rss_fail_count: u32 = 0;
+     const RSS_FAIL_LIMIT: u32 = 20; // 2s of sampling blindness -> kill
+@@ -343,19 +362,33 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
+         }
+     };
+     if let Some(why) = fence_violation {
+-        // Join the drainers so the killed child's pipes reach EOF before the
+-        // panic (avoids leaked blocked threads on the fence path).
+-        let _ = so_handle.join();
+-        let _ = se_handle.join();
++        // Drain the pipes BOUNDED (G15): on the fence path the killed
++        // child's pipes normally reach EOF immediately, but a descendant
++        // that inherited the write end can keep a reader blocked forever —
++        // the old unbounded `join()` here let the FENCE itself hang past
++        // its own deadline. Timeout = abandon the capture, keep the verdict.
++        let _ = drain_bounded(so_rx);
++        let _ = drain_bounded(se_rx);
+         panic!("fenced_output killed by fence: {why}");
+     }
+     let status = child.wait().expect("collect fenced status");
+-    let stdout = so_handle.join().unwrap_or_default();
+-    let stderr = se_handle.join().unwrap_or_default();
++    let stdout = drain_bounded(so_rx);
++    let stderr = drain_bounded(se_rx);
++    if stdout.is_none() || stderr.is_none() {
++        // G15: exited cleanly but a pipe never reached EOF within the grace
++        // window — a live descendant holds it. Report loudly instead of
++        // hanging or returning a truncated capture as if complete.
++        panic!(
++            "fenced_output: child exited (status {status}) but its stdout/stderr \
++             pipes did not reach EOF within {}s — a descendant is still \
++             holding the pipe write end",
++            DRAIN_GRACE.as_secs()
++        );
++    }
+     std::process::Output {
+         status,
+-        stdout,
+-        stderr,
++        stdout: stdout.unwrap_or_default(),
++        stderr: stderr.unwrap_or_default(),
+     }
+ }
+ 
+diff --git a/crates/ap-conform/src/lib.rs b/crates/ap-conform/src/lib.rs
+index ef4a1330..88fd6314 100644
+--- a/crates/ap-conform/src/lib.rs
++++ b/crates/ap-conform/src/lib.rs
+@@ -6,8 +6,6 @@
+ //! back to `python3`) and under the implementation under test, then compares
+ //! stdout bytes, stderr bytes, and exit code.
+ 
+-use std::process::ExitStatus;
+-
+ /// Outcome kind for a single corpus case.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum CaseOutcome {
+@@ -143,56 +141,151 @@ fn is_python_314(program: &str) -> bool {
+ ///
+ /// S-06-15 (harness contract): BOTH sides launch with a scrubbed environment
+ /// - only PATH/HOME pass through, plus the pinned locale LANG=C. LC_* is
+-///   excluded on purpose: CPython's UTF-8-mode auto-detection rewrites
+-///   LC_CTYPE in its own environment block, so a Python parent leaks it to
+-///   children and silently changes their locale. Without the scrub, the
+-///   reference and the implementation can run under different effective
+-///   locales, and the byte-exact verdict depends on the developer's shell.
++/// excluded on purpose: CPython's UTF-8-mode auto-detection rewrites
++/// LC_CTYPE in its own environment block, so a Python parent leaks it to
++/// children and silently changes their locale. Without the scrub, the
++/// reference and the implementation can run under different effective
++/// locales, and the byte-exact verdict depends on the developer's shell.
++///
++/// G13/G16 (gh #119 / gh #122): every leg goes through the same bounded
++/// spawn/drain machinery (`spawn_bounded`): deadline-bounded pipe joins and
++/// process-group termination, so neither a hanging builder nor a
++/// descendant holding the pipe write-end can wedge the harness past
++/// `timeout`.
+ pub fn run_with_timeout(
+     program: &str,
+     args: &[String],
+     script: &str,
+     timeout: std::time::Duration,
+ ) -> std::io::Result<RunResult> {
+-    use std::io::Read;
+-    use std::process::Stdio;
+-
+-    let mut child = std::process::Command::new(program)
+-        .args(args)
++    let mut cmd = std::process::Command::new(program);
++    cmd.args(args)
+         .arg(script)
+         .env_clear()
+         .env("PATH", std::env::var("PATH").unwrap_or_default())
+         .env("HOME", std::env::var("HOME").unwrap_or_default())
+-        .env("LANG", "C")
++        .env("LANG", "C");
++    spawn_bounded(&mut cmd, timeout)
++}
++
++/// Bounded pipe-drain grace after the direct child is gone (or killed):
++/// the pipes only stay open while a DESCENDANT holds the write end, which
++/// is exactly the G16 hang. 30s is generous for a well-behaved case and
++/// turns "join forever" into a decidable Timeout outcome.
++const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
++
++/// Run an already-configured command with the full timeout contract:
++/// deadline-bounded wait, concurrent (deadline-bounded) pipe drains, and
++/// process-group kill on timeout so descendant holders die with the child.
++///
++/// This is the seam the `--impl-binary` / `--impl-wasm` BUILD steps use too
++/// (G13, gh #119): a hanging compiler/launcher must yield a Timeout verdict
++/// for the case instead of blocking `Command::output()` forever.
++///
++/// `exit_code: None` signals timeout/kill (same contract as before). On the
++/// timeout path the captured bytes are discarded (a partial capture is
++/// never comparable).
++pub fn spawn_bounded(
++    cmd: &mut std::process::Command,
++    timeout: std::time::Duration,
++) -> std::io::Result<RunResult> {
++    use std::io::Read;
++    use std::process::Stdio;
++    use std::sync::mpsc;
++
++    // G16: put the child in its OWN process group so the timeout kill can
++    // reach descendants that inherited the stdout/stderr pipe handles (a
++    // forked child holding the write end keeps the drain threads past EOF
++    // forever once the direct parent dies). `process_group` is safe std on
++    // unix; on Windows the direct-children-only kill is the documented
++    // fallback (TerminateProcess does not sweep a tree here).
++    #[cfg(unix)]
++    {
++        use std::os::unix::process::CommandExt as _;
++        cmd.process_group(0);
++    }
++
++    let mut child = cmd
++        // stdin policy is the CALLER's (run_with_timeout inherits, matching
++        // the historical reference/impl legs; the build seams null it in
++        // main.rs so a builder can never block reading a terminal).
+         .stdout(Stdio::piped())
+         .stderr(Stdio::piped())
+         .spawn()?;
+ 
+-    // Pipe-draining threads so the child never blocks on a full pipe.
++    // Pipe-draining threads so the child never blocks on a full pipe. They
++    // report through channels so the joins can BOUND (G16): a thread still
++    // blocked at the deadline yields `None` instead of hanging the harness.
+     let mut stdout_handle = child.stdout.take().expect("stdout piped");
+     let mut stderr_handle = child.stderr.take().expect("stderr piped");
+-    let stdout_thread = std::thread::spawn(move || {
++    let (otx, orx) = mpsc::channel();
++    let (etx, erx) = mpsc::channel();
++    std::thread::spawn(move || {
+         let mut buf = Vec::new();
+         let _ = stdout_handle.read_to_end(&mut buf);
+-        buf
++        let _ = otx.send(buf);
+     });
+-    let stderr_thread = std::thread::spawn(move || {
++    std::thread::spawn(move || {
+         let mut buf = Vec::new();
+         let _ = stderr_handle.read_to_end(&mut buf);
+-        buf
++        let _ = etx.send(buf);
+     });
+ 
++    let recv_bounded =
++        |rx: mpsc::Receiver<Vec<u8>>, deadline: std::time::Instant| -> Option<Vec<u8>> {
++            let now = std::time::Instant::now();
++            let budget = deadline.saturating_duration_since(now).min(DRAIN_GRACE);
++            rx.recv_timeout(budget).ok()
++        };
++
+     let deadline = std::time::Instant::now() + timeout;
+-    let status: ExitStatus = loop {
++    loop {
+         match child.try_wait()? {
+-            Some(status) => break status,
++            Some(status) => {
++                // Direct child exited — but a live descendant may still
++                // hold the pipes open (G16: the OLD unbounded join here
++                // hung forever). Bounded drain, then a hard timeout
++                // verdict if the writers refuse to die.
++                let drain_deadline = std::time::Instant::now() + DRAIN_GRACE;
++                let stdout = recv_bounded(orx, drain_deadline);
++                let stderr = recv_bounded(erx, drain_deadline);
++                match (stdout, stderr) {
++                    (Some(o), Some(e)) => {
++                        return Ok(RunResult {
++                            stdout: o,
++                            stderr: e,
++                            exit_code: status.code(),
++                        })
++                    }
++                    _ => {
++                        // Pipes never reached EOF: descendant(s) outlived
++                        // the direct child. Kill the group so the next
++                        // case starts clean, and report the timeout shape.
++                        kill_process_group(child.id());
++                        let _ = child.wait();
++                        return Ok(RunResult {
++                            stdout: Vec::new(),
++                            stderr: Vec::new(),
++                            exit_code: None,
++                        });
++                    }
++                }
++            }
+             None => {
+                 if std::time::Instant::now() >= deadline {
++                    // Kill the whole group, not just the direct child:
++                    // descendants holding the pipe handles are what made
++                    // the old kill+join sequence hang (G16).
+                     let _ = child.kill();
++                    kill_process_group(child.id());
+                     let _ = child.wait();
+-                    // Join anyway; killed children close their pipes.
+-                    let _ = stdout_thread.join();
+-                    let _ = stderr_thread.join();
++                    // Give the drains a BOUNDED window to hit EOF after
++                    // the group kill; past it the threads are abandoned
++                    // (their pipes die with the OS handles) instead of
++                    // joining forever.
++                    let drain_deadline = std::time::Instant::now() + DRAIN_GRACE;
++                    let _ = recv_bounded(orx, drain_deadline);
++                    let _ = recv_bounded(erx, drain_deadline);
+                     return Ok(RunResult {
+                         stdout: Vec::new(),
+                         stderr: Vec::new(),
+@@ -202,17 +295,33 @@ pub fn run_with_timeout(
+                 std::thread::sleep(std::time::Duration::from_millis(10));
+             }
+         }
+-    };
++    }
++}
+ 
+-    let stdout = stdout_thread.join().unwrap_or_default();
+-    let stderr = stderr_thread.join().unwrap_or_default();
+-    Ok(RunResult {
+-        stdout,
+-        stderr,
+-        exit_code: status.code(),
+-    })
++/// SIGKILL the child's process group (G16). Safe-std implementation: spawn
++/// the `kill` utility with the negative PID (group target). `#![forbid(
++/// unsafe_code)]` on this crate rules out libc::killpg; if the external
++/// `kill` is unavailable the documented fallback is direct-children-only,
++/// which the bounded drain above still converts into a decidable Timeout
++/// verdict instead of a hang.
++#[cfg(unix)]
++fn kill_process_group(pid: u32) {
++    let _ = std::process::Command::new("kill")
++        .arg("-9")
++        .arg(format!("-{pid}"))
++        .stdin(std::process::Stdio::null())
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .spawn();
+ }
+ 
++/// Windows fallback (documented, per G16's allowance): unix process groups
++/// do not exist here, so only the direct child is signalled (via
++/// `Child::kill` at the timeout site). The bounded drain still converts a
++/// descendant-held pipe into a decidable Timeout verdict instead of a hang.
++#[cfg(not(unix))]
++fn kill_process_group(_pid: u32) {}
++
+ /// Compare two runs and produce a [`CaseResult`].
+ pub fn compare_case(
+     case: &str,
+diff --git a/crates/ap-conform/src/main.rs b/crates/ap-conform/src/main.rs
+index 9f395d7b..2f496950 100644
+--- a/crates/ap-conform/src/main.rs
++++ b/crates/ap-conform/src/main.rs
+@@ -200,6 +200,15 @@ fn run(
+                 .unwrap_or_else(|| "antipythony".to_string());
+             vec![default]
+         };
++        let reference = match ap_conform::find_reference_interpreter() {
++            Some(r) => r,
++            None => {
++                eprintln!("ap-conform: error: no reference interpreter found");
++                return std::process::ExitCode::from(2);
++            }
++        };
++        // G13 (gh #119) hygiene: create the temp dir AFTER the last early
++        // return so a refused precondition can never leak it.
+         let tmp = std::env::temp_dir().join(format!(
+             "apconform-wasm-{}-{}",
+             std::process::id(),
+@@ -209,28 +218,29 @@ fn run(
+                 .unwrap_or(0)
+         ));
+         let _ = std::fs::create_dir_all(&tmp);
+-        let reference = match ap_conform::find_reference_interpreter() {
+-            Some(r) => r,
+-            None => {
+-                eprintln!("ap-conform: error: no reference interpreter found");
+-                return std::process::ExitCode::from(2);
+-            }
+-        };
+         let mut results = Vec::with_capacity(files.len());
+         for (i, file) in files.iter().enumerate() {
+             let expected = ap_conform::run_with_timeout(&reference, &[], file, timeout);
+             // 1. Build the case to wasm (fail-closed per case: an emitter
+             //    refusal is an ERROR outcome, never a silent skip).
++            // G13 (gh #119): the build step goes through the SAME bounded
++            // runner as the runtime legs — a hanging builder (compiler bug,
++            // linker stall, user-provided --impl-wasm-builder wedged) now
++            // yields a Timeout verdict at `--timeout` instead of blocking
++            // on an unbounded `Command::output()`. Its stderr is retained
++            // in the case result (the old `Err(_)` discarded the reason).
+             let module_path = tmp.join(format!("conform-{i}.wasm"));
+             let mut b = std::process::Command::new(&builder[0]);
+             b.args(&builder[1..]);
++            b.stdin(std::process::Stdio::null());
+             b.arg("build")
+                 .arg("--wasm")
+                 .arg(file)
+                 .arg("-o")
+                 .arg(&module_path);
+-            let actual = match b.output() {
+-                Ok(o) if o.status.success() && module_path.exists() => {
++            let mut build_diagnostic: Option<String> = None;
++            let actual = match ap_conform::spawn_bounded(&mut b, timeout) {
++                Ok(o) if o.exit_code == Some(0) && module_path.exists() => {
+                     // 2. The wasm impl consumes the MODULE path (the final
+                     //    run_with_timeout argument — `ap-host run <mod>`).
+                     let module_str = module_path.to_string_lossy().into_owned();
+@@ -241,11 +251,23 @@ fn run(
+                         timeout,
+                     )
+                 }
+-                Ok(o) => Err(std::io::Error::other(format!(
+-                    "wasm build refused (rc {:?}): {}",
+-                    o.status.code(),
+-                    String::from_utf8_lossy(&o.stderr).trim()
+-                ))),
++                Ok(o) if o.exit_code.is_none() => {
++                    let msg = format!(
++                        "wasm build exceeded {timeout:?} or died on a signal \
++                         (killed/uncaptured)"
++                    );
++                    build_diagnostic = Some(msg.clone());
++                    Err(std::io::Error::other(msg))
++                }
++                Ok(o) => {
++                    let msg = format!(
++                        "wasm build refused (rc {:?}): {}",
++                        o.exit_code,
++                        String::from_utf8_lossy(&o.stderr).trim()
++                    );
++                    build_diagnostic = Some(msg.clone());
++                    Err(std::io::Error::other(msg))
++                }
+                 Err(e) => Err(std::io::Error::other(format!(
+                     "wasm build spawn failed: {e}"
+                 ))),
+@@ -260,7 +282,8 @@ fn run(
+             };
+             let outcome_is_timeout =
+                 |r: &Option<ap_conform::RunResult>| matches!(r, Some(r) if r.exit_code.is_none());
+-            let result = if outcome_is_timeout(&expected_res) || outcome_is_timeout(&actual_res) {
++            let mut result = if outcome_is_timeout(&expected_res) || outcome_is_timeout(&actual_res)
++            {
+                 ap_conform::CaseResult {
+                     case: file.clone(),
+                     outcome: ap_conform::CaseOutcome::Timeout,
+@@ -279,6 +302,12 @@ fn run(
+                     &reference,
+                 )
+             };
++            if let Some(reason) = build_diagnostic {
++                result.diff_summary = Some(match result.diff_summary.take() {
++                    Some(prev) => format!("{prev}; builder: {reason}"),
++                    None => format!("build step: {reason}"),
++                });
++            }
+             results.push(result);
+         }
+         let _ = std::fs::remove_dir_all(&tmp);
+@@ -289,6 +318,16 @@ fn run(
+     // files list is already filtered; build each into a numbered temp path
+     // (stable order — the nth case always maps to conform-<n>).
+     if !impl_binary.is_empty() {
++        // Resolve the reference BEFORE creating the temp dir (G13 hygiene:
++        // the early return below used to leak it) and BEFORE building (the
++        // build loop never needs it).
++        let reference = match ap_conform::find_reference_interpreter() {
++            Some(r) => r,
++            None => {
++                eprintln!("ap-conform: error: no reference interpreter found");
++                return std::process::ExitCode::from(2);
++            }
++        };
+         let tmp = std::env::temp_dir().join(format!(
+             "apconform-binary-{}-{}",
+             std::process::id(),
+@@ -303,9 +342,12 @@ fn run(
+             let out_path = tmp.join(format!("conform-{i}"));
+             let mut cmd = std::process::Command::new(&impl_binary[0]);
+             cmd.args(&impl_binary[1..]);
++            // G13 (gh #119): bounded build like the wasm twin above — the
++            // older native arm had the same unbounded `output()` defect.
++            cmd.stdin(std::process::Stdio::null());
+             cmd.arg("build").arg(file).arg("-o").arg(&out_path);
+-            let ok = match cmd.output() {
+-                Ok(o) if o.status.success() && out_path.exists() => {
++            let ok = match ap_conform::spawn_bounded(&mut cmd, timeout) {
++                Ok(o) if o.exit_code == Some(0) && out_path.exists() => {
+                     #[cfg(unix)]
+                     {
+                         use std::os::unix::fs::PermissionsExt;
+@@ -316,11 +358,18 @@ fn run(
+                     }
+                     true
+                 }
++                Ok(o) if o.exit_code.is_none() => {
++                    eprintln!(
++                        "ap-conform: build exceeded {timeout:?} or died on a signal for {file} \
++                         (killed/uncaptured)"
++                    );
++                    false
++                }
+                 Ok(o) => {
+                     eprintln!(
+                         "ap-conform: build refused {} (rc {:?}): {}",
+                         file,
+-                        o.status.code(),
++                        o.exit_code,
+                         String::from_utf8_lossy(&o.stderr).trim()
+                     );
+                     false
+@@ -334,13 +383,6 @@ fn run(
+         }
+         // Run the corpus case-by-case with per-case impl commands (the
+         // generic run_corpus takes ONE impl command — loop here instead).
+-        let reference = match ap_conform::find_reference_interpreter() {
+-            Some(r) => r,
+-            None => {
+-                eprintln!("ap-conform: error: no reference interpreter found");
+-                return std::process::ExitCode::from(2);
+-            }
+-        };
+         let mut results = Vec::with_capacity(files.len());
+         for (i, file) in files.iter().enumerate() {
+             let expected = ap_conform::run_with_timeout(&reference, &[], file, timeout);
+diff --git a/crates/xtask/src/pins.rs b/crates/xtask/src/pins.rs
+index a91b5825..5f993ef5 100644
+--- a/crates/xtask/src/pins.rs
++++ b/crates/xtask/src/pins.rs
+@@ -75,8 +75,16 @@ const MANIFEST_HEADER: &str = "\
+ #                      (or repo-relative path for non-corpus pin files)
+ #   family             corpus family dir name under tests/corpus/
+ #                      (omit for explicit-path cases)
+-#   hosts              per-host recorded pins: '<key>' or '<key>:<sha256>'
+-#                      (key = <os>-<arch>, e.g. darwin-aarch64)
++#   hosts              per-host recorded pins: '<key>' or '<key>:<spec>'
++#                      (key = <os>-<arch>, e.g. darwin-aarch64).
++#                      <spec> is either a bare sha256 — the stdout
++#                      (primary) channel ONLY — or the per-channel form
++#                      '<sha>,err=<sha>,rc=<sha>' style:
++#                      'out=<sha>,err=<sha>,rc=<sha>' (any subset; stdout/
++#                      stderr/exit aliases accepted). G12 (gh #118): each
++#                      recorded digest is checked against ITS channel's pin
++#                      file only — a bare stdout digest can never excuse a
++#                      drifted .err/.rc, and vice versa.
+ #   host_independent   true = bytes verified identical on every listed host
+ #   host_dependent     true = bytes carry host ABI dialect (errno numbers,
+ #                      select surface, libm ulp, interpreter paths) — every
+@@ -188,12 +196,38 @@ fn parse_string_list(v: &str) -> Result<Vec<String>, String> {
+         return Err(format!("value must be a bracketed list: {v}"));
+     };
+     let mut out = Vec::new();
+-    for part in inner.split(',') {
+-        let part = part.trim();
+-        if part.is_empty() {
++    // Quote-aware comma split: G12 per-channel specs carry commas INSIDE
++    // the quoted entry ("key:out=..,err=..,rc=.."), so a blind split(',')
++    // would shred them. Commas inside "..." are content.
++    let mut item = String::new();
++    let mut in_quote = false;
++    let mut escaped = false;
++    for c in inner.chars() {
++        if escaped {
++            item.push(c);
++            escaped = false;
+             continue;
+         }
+-        out.push(unquote(part)?);
++        match c {
++            '\\' if in_quote => {
++                item.push(c);
++                escaped = true;
++            }
++            '"' => {
++                item.push(c);
++                in_quote = !in_quote;
++            }
++            ',' if !in_quote => {
++                if !item.trim().is_empty() {
++                    out.push(unquote(&item)?);
++                }
++                item.clear();
++            }
++            _ => item.push(c),
++        }
++    }
++    if !item.trim().is_empty() {
++        out.push(unquote(&item)?);
+     }
+     Ok(out)
+ }
+@@ -202,14 +236,13 @@ fn parse_hosts_list(v: &str) -> Result<Vec<(String, Option<String>)>, String> {
+     let items = parse_string_list(v)?;
+     let mut out = Vec::new();
+     for item in items {
+-        // 'key' or 'key:sha256hex' — ':' only separates at the first colon
+-        // because host keys never contain one.
+-        if let Some((k, h)) = item.split_once(':') {
+-            let h = h.trim();
+-            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+-                return Err(format!("bad pin hash for host {k}: {h}"));
+-            }
+-            out.push((k.trim().to_string(), Some(h.to_lowercase())));
++        // 'key', 'key:sha256hex' (primary/stdout channel), or the G12
++        // per-channel form 'key:out=<hex>,err=<hex>,rc=<hex>' (any subset
++        // of channels; aliases stdout/stderr/exit accepted). ':' only
++        // separates at the first colon because host keys never contain one.
++        if let Some((k, spec)) = item.split_once(':') {
++            validate_host_spec(spec)?;
++            out.push((k.trim().to_string(), Some(spec.trim().to_lowercase())));
+         } else {
+             out.push((item.clone(), None));
+         }
+@@ -217,6 +250,106 @@ fn parse_hosts_list(v: &str) -> Result<Vec<(String, Option<String>)>, String> {
+     Ok(out)
+ }
+ 
++/// The three output channels a corpus case pins. `Out` is the primary
++/// channel (stdout); `None` suffixes (single-file `.txt` pins) belong to it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Channel {
++    /// stdout (`.out` / `.stdout` / `.txt` / suffix-less).
++    Out,
++    /// stderr (`.err` / `.stderr`).
++    Err,
++    /// exit code (`.rc` / `.exit`).
++    Rc,
++}
++
++impl Channel {
++    /// Suffixes (in probe order) that carry this channel within a case group.
++    pub fn suffixes(self) -> &'static [&'static str] {
++        match self {
++            Channel::Out => &[".out", ".stdout", ".txt", ""],
++            Channel::Err => &[".err", ".stderr"],
++            Channel::Rc => &[".rc", ".exit"],
++        }
++    }
++    fn from_spec_name(name: &str) -> Option<Channel> {
++        match name {
++            "out" | "stdout" => Some(Channel::Out),
++            "err" | "stderr" => Some(Channel::Err),
++            "rc" | "exit" => Some(Channel::Rc),
++            _ => None,
++        }
++    }
++    /// Canonical spec name for this channel (`out`/`err`/`rc`).
++    pub fn name(self) -> &'static str {
++        match self {
++            Channel::Out => "out",
++            Channel::Err => "err",
++            Channel::Rc => "rc",
++        }
++    }
++}
++
++impl std::fmt::Display for Channel {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(self.name())
++    }
++}
++
++fn is_sha_hex(h: &str) -> bool {
++    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++/// Validate a hosts-entry digest spec: either a bare 64-hex digest (legacy
++/// primary-channel form) or a comma-separated `channel=<64hex>` list.
++fn validate_host_spec(spec: &str) -> Result<(), String> {
++    let spec = spec.trim();
++    if spec.is_empty() {
++        return Err("empty pin digest spec".to_string());
++    }
++    if spec.contains('=') {
++        let mut seen: Vec<Channel> = Vec::new();
++        for part in spec.split(',') {
++            let Some((ch, hex)) = part.split_once('=') else {
++                return Err(format!("per-channel spec part must be channel=hex: {part}"));
++            };
++            let Some(channel) = Channel::from_spec_name(ch.trim()) else {
++                return Err(format!("unknown pin channel `{ch}` (out/err/rc)"));
++            };
++            if !is_sha_hex(hex.trim()) {
++                return Err(format!("bad pin hash for channel {ch}: {hex}"));
++            }
++            if seen.contains(&channel) {
++                return Err(format!("duplicate channel `{ch}` in pin spec"));
++            }
++            seen.push(channel);
++        }
++        Ok(())
++    } else {
++        if !is_sha_hex(spec) {
++            return Err(format!("bad pin hash: {spec}"));
++        }
++        Ok(())
++    }
++}
++
++/// Decompose a validated hosts-entry spec into per-channel digests.
++pub fn host_spec_digests(spec: &str) -> Vec<(Channel, String)> {
++    let spec = spec.trim();
++    if spec.contains('=') {
++        spec.split(',')
++            .filter_map(|part| {
++                let (ch, hex) = part.split_once('=')?;
++                Some((
++                    Channel::from_spec_name(ch.trim())?,
++                    hex.trim().to_lowercase(),
++                ))
++            })
++            .collect()
++    } else {
++        vec![(Channel::Out, spec.to_lowercase())]
++    }
++}
++
+ impl Manifest {
+     pub fn parse(text: &str) -> Result<Manifest, Vec<String>> {
+         let mut errors = Vec::new();
+@@ -626,6 +759,20 @@ pub struct SurveyCounts {
+     pub by_host: BTreeMap<String, usize>,
+ }
+ 
++/// The discovered pin file carrying `channel` within a case group (first
++/// suffix match in canonical probe order). `None` = the channel is not
++/// recorded on disk for this case.
++fn channel_file<'a>(group: &[&'a DiscoveredPin], channel: Channel) -> Option<&'a DiscoveredPin> {
++    for suf in channel.suffixes() {
++        for p in group {
++            if p.suffix == *suf {
++                return Some(*p);
++            }
++        }
++    }
++    None
++}
++
+ /// Pure check over (discovered pins, manifest, host). Deterministic; unit
+ /// tests drive this directly with synthetic fixtures.
+ pub fn check(pins: &[DiscoveredPin], m: &Manifest, host: &str) -> (Vec<Finding>, SurveyCounts) {
+@@ -680,48 +827,53 @@ pub fn check(pins: &[DiscoveredPin], m: &Manifest, host: &str) -> (Vec<Finding>,
+         // Hash enforcement: entries whose host key matches the CURRENT host
+         // (or host_independent cases, which carry one hash list for every
+         // host under `pin_sha256`-style keys) must equal the file bytes.
+-        // H10: the check used to hash the `.out` primary channel ONLY, so a
+-        // drifted `.err`/`.rc` pin slipped through. Every recorded hash is
+-        // now matched against EVERY discovered pin file; a hash that matches
+-        // no file is itself a finding (stale pin entry).
++        // G12 (gh #118): the H10 shape asked whether a recorded hash matched
++        // ANY discovered file in the group — an existential, so corrupting
++        // `.err`/`.rc` while leaving `.out` unchanged still passed (the
++        // stored stdout hash kept matching stdout). Enforcement is now
++        // per-channel: every recorded digest binds to the ONE channel it
++        // names (legacy bare digests bind to the primary/stdout channel —
++        // never to any file), and a recorded channel whose file is absent
++        // from the group is itself a finding. `--fix` records all three
++        // channels explicitly so regenerated entries police each one
++        // independently.
+         for (hk, sha) in &e.hosts {
+             let Some(sha) = sha else { continue };
+             let applies = hk == host || hk == "any" || e.host_independent;
+             if !applies {
+                 continue;
+             }
+-            let mut matched_here = false;
+-            for p in group.iter() {
+-                if &p.sha256 == sha {
+-                    matched_here = true;
++            for (channel, want) in host_spec_digests(sha) {
++                match channel_file(group, channel) {
++                    Some(p) if p.sha256 == want => {}
++                    Some(p) => findings.push(Finding::PinDrift {
++                        rel: p.rel.clone(),
++                        want,
++                        got: p.sha256.clone(),
++                    }),
++                    None => {
++                        // The recorded channel has no pin file on disk:
++                        // report against the primary channel for a stable
++                        // message, naming all available suffixes.
++                        let suffixes: Vec<&str> = group.iter().map(|p| p.suffix.as_str()).collect();
++                        let primary = channel_file(group, Channel::Out);
++                        findings.push(Finding::PinDrift {
++                            rel: primary
++                                .map(|p| p.rel.clone())
++                                .unwrap_or_else(|| map_key.clone()),
++                            want,
++                            got: format!(
++                                "no pin file for channel {channel} (suffixes present: {})",
++                                if suffixes.is_empty() {
++                                    "<none>".to_string()
++                                } else {
++                                    suffixes.join(",")
++                                }
++                            ),
++                        });
++                    }
+                 }
+             }
+-            if !matched_here {
+-                // No pin file carries this hash: either the pin drifted or
+-                // the entry is stale. Report against the primary channel for
+-                // a stable message, naming all available suffixes.
+-                let suffixes: Vec<&str> = group.iter().map(|p| p.suffix.as_str()).collect();
+-                let primary = group.iter().find(|p| {
+-                    p.suffix == ".out"
+-                        || p.suffix == ".stdout"
+-                        || p.suffix == ".txt"
+-                        || p.suffix.is_empty()
+-                });
+-                findings.push(Finding::PinDrift {
+-                    rel: primary
+-                        .map(|p| p.rel.clone())
+-                        .unwrap_or_else(|| map_key.clone()),
+-                    want: sha.clone(),
+-                    got: format!(
+-                        "no pin file matches (suffixes present: {})",
+-                        if suffixes.is_empty() {
+-                            "<none>".to_string()
+-                        } else {
+-                            suffixes.join(",")
+-                        }
+-                    ),
+-                });
+-            }
+         }
+         if let Some(src) = &e.source {
+             if !root_join_exists_placeholder(src) {
+@@ -882,9 +1034,25 @@ pub struct FixOutcome {
+     pub case: String,
+     pub wrote: Vec<String>,
+     pub primary_sha256: String,
++    /// G12 (gh #118): per-channel digests of the regenerated triple —
++    /// `--fix` prints these as a `key:out=<hex>,err=<hex>,rc=<hex>` hosts
++    /// spec so the manifest entry polices stdout, stderr AND exit
++    /// independently (the legacy bare-digest form binds only stdout).
++    pub channel_digests: Vec<(Channel, String)>,
+     pub host: String,
+ }
+ 
++impl FixOutcome {
++    /// The hosts-list entry value --fix re-recorded, ready to paste.
++    pub fn digest_spec(&self) -> String {
++        self.channel_digests
++            .iter()
++            .map(|(c, h)| format!("{c}={h}"))
++            .collect::<Vec<_>>()
++            .join(",")
++    }
++}
++
+ /// Regenerate one corpus triple from the live reference. Pure-filesystem
+ /// half factored into `run_fix` for testability at the CLI seam.
+ pub fn fix_case(root: &Path, case_name: &str) -> Result<FixOutcome, String> {
+@@ -936,10 +1104,16 @@ pub fn fix_case(root: &Path, case_name: &str) -> Result<FixOutcome, String> {
+     )
+     .map_err(|e| format!("write pin: {e}"))?;
+     wrote.push(format!("{rc_suf}"));
++    let channel_digests = vec![
++        (Channel::Out, sha256_hex(&masked_out)),
++        (Channel::Err, sha256_hex(&masked_err)),
++        (Channel::Rc, sha256_hex(rc_text.as_bytes())),
++    ];
+     Ok(FixOutcome {
+         case: case_name.to_string(),
+         wrote,
+         primary_sha256: sha256_hex(&masked_out),
++        channel_digests,
+         host: current_host_key(),
+     })
+ }
+@@ -1051,10 +1225,15 @@ pub fn run(argv: &[String], root: &Path) -> ! {
+                     &o.primary_sha256[..12],
+                     o.host
+                 );
++                println!(
++                    "pins --fix: per-channel digests (G12): hosts = [\"{}:{}\"] \\\n                     — record ALL three channels; a bare digest binds only the stdout channel.",
++                    o.host,
++                    o.digest_spec()
++                );
+                 println!(
+                     "pins --fix: .meta provenance NOT touched — re-run \
+                      tests/tools/_gen_meta.py <family> to update it, then add a \
+-                     `\"{host}:<sha>\"` hosts entry to tests/{MANIFEST_NAME}."
++                     `\"{host}:<spec>\"` hosts entry to tests/{MANIFEST_NAME}."
+                 );
+                 exit(0);
+             }
+@@ -1307,20 +1486,209 @@ mod tests {
+             .into(),
+         };
+         let (findings, _c) = check(&[p], &m, "linux-x86_64");
+-        // H10: a recorded hash that matches no pin file reports the drift
+-        // against the primary channel with a "no pin file matches" got
+-        // field (not the file's own hash — the file can't carry the stale
+-        // recorded hash by construction of this case).
++        // G12: a recorded (bare = stdout-channel) hash binds to the .out
++        // pin file ONLY — drift reports the stdout file's actual hash (the
++        // H10 shape instead asked "does ANY file carry this hash", which a
++        // matching .err/.rc could falsely satisfy).
+         assert_eq!(
+             findings,
+             vec![Finding::PinDrift {
+                 rel: "e/h.out".into(),
+                 want: "0".repeat(64),
+-                got: "no pin file matches (suffixes present: .out)".into(),
++                got: sha256_hex(b"hello\n"),
+             }]
+         );
+     }
+ 
++    #[test]
++    fn check_per_channel_missing_file_reports_absent_channel() {
++        // A spec recording the err channel while the group carries only
++        // .out is a finding (channel absent), reported against the primary
++        // file with the "no pin file for channel err" got shape.
++        let p = pin("e/h.out", "e", "h", ".out", b"hello\n");
++        let m = Manifest {
++            known_hosts: None,
++            cases: [(
++                "h".to_string(),
++                CaseEntry {
++                    name: "h".into(),
++                    family: String::new(),
++                    exp_dir: Some("e".into()),
++                    hosts: vec![("any".into(), Some(format!("err={}", "f".repeat(64))))],
++                    host_independent: true,
++                    host_dependent: false,
++                    source: None,
++                    note: String::new(),
++                },
++            )]
++            .into(),
++        };
++        let (findings, _c) = check(&[p], &m, "linux-x86_64");
++        assert_eq!(
++            findings,
++            vec![Finding::PinDrift {
++                rel: "e/h.out".into(),
++                want: "f".repeat(64),
++                got: "no pin file for channel err (suffixes present: .out)".into(),
++            }]
++        );
++    }
++
++    #[test]
++    fn check_bare_digest_cannot_be_satisfied_by_non_primary_channel() {
++        // G12 (gh #118) core case: the H10 existential searched EVERY file,
++        // so a recorded stdout hash matching the stderr (or rc) bytes would
++        // still "pass". Per-channel binding must catch the stdout drift even
++        // when another channel carries the recorded digest.
++        let out = pin("e/h.out", "e", "h", ".out", b"changed stdout\n");
++        let err = pin("e/h.err", "e", "h", ".err", b"hello\n"); // carries the OLD stdout hash
++        let m = Manifest {
++            known_hosts: None,
++            cases: [(
++                "h".to_string(),
++                CaseEntry {
++                    name: "h".into(),
++                    family: String::new(),
++                    exp_dir: Some("e".into()),
++                    hosts: vec![("any".into(), Some(sha256_hex(b"hello\n")))],
++                    host_independent: true,
++                    host_dependent: false,
++                    source: None,
++                    note: String::new(),
++                },
++            )]
++            .into(),
++        };
++        let (findings, _c) = check(&[out, err], &m, "linux-x86_64");
++        assert_eq!(
++            findings,
++            vec![Finding::PinDrift {
++                rel: "e/h.out".into(),
++                want: sha256_hex(b"hello\n"),
++                got: sha256_hex(b"changed stdout\n"),
++            }],
++            "stdout drift must report even when .err matches the recorded digest"
++        );
++    }
++
++    #[test]
++    fn check_per_channel_spec_detects_stderr_and_rc_corruption() {
++        // G12 mutation test: a full per-channel spec polices each channel
++        // independently. Corrupting ONLY .err (with .out/.rc unchanged)
++        // must fail; same for only .rc.
++        let (o, e, r) = (b"stdout bytes\n", b"stderr bytes\n", b"1\n");
++        let pins = vec![
++            pin("e/h.out", "e", "h", ".out", o),
++            pin("e/h.err", "e", "h", ".err", e),
++            pin("e/h.rc", "e", "h", ".rc", r),
++        ];
++        let spec = format!(
++            "out={},err={},rc={}",
++            sha256_hex(o),
++            sha256_hex(e),
++            sha256_hex(r)
++        );
++        let entry = |spec: String| CaseEntry {
++            name: "h".into(),
++            family: String::new(),
++            exp_dir: Some("e".into()),
++            hosts: vec![("any".into(), Some(spec))],
++            host_independent: true,
++            host_dependent: false,
++            source: None,
++            note: String::new(),
++        };
++        let m_ok = Manifest {
++            known_hosts: None,
++            cases: [("h".to_string(), entry(spec.clone()))].into(),
++        };
++        let (findings, _) = check(&pins, &m_ok, "linux-x86_64");
++        assert!(findings.is_empty(), "clean triple: {findings:?}");
++
++        // corrupt stderr on disk only
++        let mut corrupt: Vec<DiscoveredPin> = pins
++            .iter()
++            .map(|p| {
++                let mut q = p.clone();
++                if q.suffix == ".err" {
++                    q.sha256 = sha256_hex(b"CORRUPTED STDERR");
++                }
++                q
++            })
++            .collect();
++        let (findings, _) = check(&corrupt, &m_ok, "linux-x86_64");
++        assert_eq!(
++            findings,
++            vec![Finding::PinDrift {
++                rel: "e/h.err".into(),
++                want: sha256_hex(e),
++                got: sha256_hex(b"CORRUPTED STDERR"),
++            }],
++            "stderr corruption must be caught under a per-channel spec"
++        );
++
++        // corrupt rc on disk only
++        corrupt.iter_mut().for_each(|q| {
++            if q.suffix == ".err" {
++                q.sha256 = sha256_hex(e);
++            } else if q.suffix == ".rc" {
++                q.sha256 = sha256_hex(b"99\n");
++            }
++        });
++        let (findings, _) = check(&corrupt, &m_ok, "linux-x86_64");
++        assert_eq!(
++            findings,
++            vec![Finding::PinDrift {
++                rel: "e/h.rc".into(),
++                want: sha256_hex(r),
++                got: sha256_hex(b"99\n"),
++            }],
++            "exit-code corruption must be caught under a per-channel spec"
++        );
++    }
++
++    #[test]
++    fn hosts_spec_parses_legacy_and_per_channel_forms() {
++        // bare key
++        let items = parse_hosts_list("[\"linux-x86_64\"]").unwrap();
++        assert_eq!(items[0], ("linux-x86_64".into(), None));
++        // legacy bare digest -> stdout channel
++        let digest = "a".repeat(64);
++        let items = parse_hosts_list(&format!("[\"linux-x86_64:{digest}\"]")).unwrap();
++        assert_eq!(
++            host_spec_digests(items[0].1.as_deref().unwrap()),
++            vec![(Channel::Out, digest.clone())]
++        );
++        // per-channel spec (canonical + alias names)
++        let spec = format!(
++            "out={},stderr={},exit={}",
++            "b".repeat(64),
++            "c".repeat(64),
++            "d".repeat(64)
++        );
++        let items = parse_hosts_list(&format!("[\"linux-x86_64:{spec}\"]")).unwrap();
++        assert_eq!(
++            host_spec_digests(items[0].1.as_deref().unwrap()),
++            vec![
++                (Channel::Out, "b".repeat(64)),
++                (Channel::Err, "c".repeat(64)),
++                (Channel::Rc, "d".repeat(64)),
++            ]
++        );
++        // malformed specs rejected
++        let bogus = format!("[\"h:bogus={}\"]", "a".repeat(64));
++        assert!(
++            parse_hosts_list(&bogus).is_err(),
++            "unknown channel name must be rejected"
++        );
++        let dup = format!("[\"h:out={0},out={0}\"]", "b".repeat(64));
++        assert!(
++            parse_hosts_list(&dup).is_err(),
++            "duplicate channel must be rejected"
++        );
++        assert!(parse_hosts_list("[\"h:out=deadbeef\"]").is_err());
++    }
++
+     #[test]
+     fn check_reports_missing_host_sibling() {
+         let p = pin("e/h.out", "e", "h", ".out", b"x");
+diff --git a/scripts/cli_corpus_gate.py b/scripts/cli_corpus_gate.py
+index 0e3472c3..a972b2dd 100644
+--- a/scripts/cli_corpus_gate.py
++++ b/scripts/cli_corpus_gate.py
+@@ -6,6 +6,18 @@ CPython 3.14 pins (tests/corpus/<fam>/expected/).
+ Runs OUTSIDE cargo: the deliverable is that corpus cases run through the
+ CLI without a cargo test harness. Machine policy: no cargo involved here.
+ 
++G14 (gh #120) contract fixes:
++  * The expected-case list is derived from the SOURCE inventory
++    (tests/corpus/<family>/*.py of every mapped family), NOT from whatever
++    artifacts happen to exist in logs/wasm-corpus. An empty or incomplete
++    dump can no longer report green: a missing/never-emitted expected case
++    is a FAILED case, and zero expected cases aborts the gate (exit 2).
++  * Unknown-prefix modules are REPORT-ONLY probes: they never increment
++    `passed`. The verdict counts only pinned conformance cases.
++  * INT/FLT families (int_wasm/float_wasm) map like every other family —
++    if they are ever dumped to logs/wasm-corpus they are graded against
++    their pins instead of silently degrading to probes.
++
+ Usage: python3 crates/ap-host/src/ap-host  (see the actual path below)
+        python3 scripts/cli_corpus_gate.py <path-to-ap-host-binary>
+ """
+@@ -16,15 +28,69 @@ from pathlib import Path
+ 
+ REPO = Path(__file__).resolve().parent.parent
+ CORPUS = REPO / "tests" / "corpus"
++WASM_DIR = REPO / "logs" / "wasm-corpus"
++
++# family dir -> stem prefix (cli_corpus_dump.rs writes one .wasm per source
++# .py under DUMPED_FAMILIES; the prefix identifies the family from the stem)
++DUMPED_FAMILIES = [
++    ("CF", "controlflow_wasm"),
++    ("CLW", "classes_wasm"),
++    ("EXW", "exceptions_wasm"),
++    ("GE", "generators_wasm"),
++    ("MA", "match_wasm"),
++]
++
++# Families with pins on disk that the dump tool does NOT emit yet. If a
++# module with one of these prefixes ever appears in the dump it is GRADED
++# against its pins (the old shape silently treated it as an unverified
++# probe); it is not in the required inventory until the dump covers it.
++EXTRA_GRADED_FAMILIES = [
++    ("INT", "int_wasm"),
++    ("FLT", "float_wasm"),
++]
++
++FAMILIES = DUMPED_FAMILIES + EXTRA_GRADED_FAMILIES
+ 
+-# (family, binary filename in logs/wasm-corpus) — pins from expected/
+-FAMILIES = {
+-    "controlflow_wasm": ".stdout",  # pins: .stdout/.stderr/.exit
+-    "classes_wasm": ".out",         # pins: .out/.err/.rc
+-    "exceptions_wasm": ".out",
++# Drain probes from cli_corpus_dump.rs — report-only by design (their pins
++# live in cargo gates, not here). Listing them keeps them OUT of both the
++# expected-case inventory and the passed count.
++PROBE_STEMS = {
++    "hello",
++    "for-range",
++    "for-list",
++    "for-tuple-else",
++    "for-range-sum",
++    "for-break",
++    "drain-list-lit",
++    "drain-tuple-lit",
++    "sum-min",
++    "drain-gen-lit",
+ }
+ 
+ 
++def family_of(stem: str):
++    for prefix, fam in FAMILIES:
++        if stem.startswith(prefix):
++            return fam
++    return None
++
++
++def expected_cases():
++    """Source-case inventory: every .py under the DUMP families.
++
++    Returns {stem: family}. This is what the dump MUST contain; the gate
++    fails on any expected case missing from the dump (previously missing
++    cases simply vanished from the total)."""
++    inv = {}
++    for _, fam in DUMPED_FAMILIES:
++        fam_dir = CORPUS / fam
++        if not fam_dir.is_dir():
++            continue
++        for src in sorted(fam_dir.glob("*.py")):
++            inv[src.stem] = fam
++    return inv
++
++
+ def pin_set(fam_dir: Path, stem: str):
+     """Return (stdout, stderr, exit) pins, tolerating both naming schemes."""
+     for out_name, err_name, rc_name in (
+@@ -39,55 +105,106 @@ def pin_set(fam_dir: Path, stem: str):
+     raise FileNotFoundError(f"pins for {stem} in {fam_dir}/expected")
+ 
+ 
++def run_case(binary: Path, wasm: Path):
++    return subprocess.run(
++        [str(binary), "run", str(wasm)],
++        capture_output=True,
++        timeout=120,
++    )
++
++
++def grade(binary: Path, stem: str, fam: str, wasm: Path,
++          passed: int, failed: int, failures: list) -> tuple[int, int]:
++    """Run one dumped module and diff it against its family pins."""
++    proc = run_case(binary, wasm)
++    try:
++        want_out, want_err, want_rc = pin_set(CORPUS / fam, stem)
++    except FileNotFoundError as exc:
++        failed += 1
++        failures.append(f"{fam}/{stem}: {exc}")
++        return passed, failed
++    got_out = proc.stdout.replace(b"\r\n", b"\n")
++    ok = got_out == want_out and proc.stderr == want_err and proc.returncode == want_rc
++    if ok:
++        passed += 1
++    else:
++        failed += 1
++        failures.append(
++            f"{fam}/{stem}: MISMATCH\n"
++            f"  want out {want_out!r}\n  got  out {got_out!r}\n"
++            f"  want err {want_err!r}\n  got  err {proc.stderr!r}\n"
++            f"  want rc {want_rc}  got  rc {proc.returncode}"
++        )
++    return passed, failed
++
++
+ def main() -> int:
+-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / "target-0304c/debug/ap-host")
+-    wasm_dir = REPO / "logs" / "wasm-corpus"
+-    assert binary.exists(), f"ap-host binary missing: {binary}"
+-    assert wasm_dir.is_dir(), f"wasm dump missing: {wasm_dir}"
++    if len(sys.argv) < 2:
++        print(f"usage: {sys.argv[0]} <path-to-ap-host-binary>", file=sys.stderr)
++        return 2
++    binary = Path(sys.argv[1])
++    if not binary.exists():
++        print(f"cli_corpus_gate: ap-host binary missing: {binary}", file=sys.stderr)
++        return 2
+ 
+-    passed = failed = 0
+-    failures = []
+-    for wasm in sorted(wasm_dir.glob("*.wasm")):
+-        stem = wasm.stem
+-        # locate the corpus family by prefix
+-        if stem.startswith("CF"):
+-            fam = "controlflow_wasm"
+-        elif stem.startswith("CLW"):
+-            fam = "classes_wasm"
+-        elif stem.startswith("EXW"):
+-            fam = "exceptions_wasm"
+-        elif stem.startswith("GE"):
+-            fam = "generators_wasm"
+-        elif stem.startswith("MA"):
+-            fam = "match_wasm"
+-        else:
+-            fam = None  # drain probes: no pins here (covered by cargo gates)
+-
+-        proc = subprocess.run(
+-            [str(binary), "run", str(wasm)],
+-            capture_output=True,
+-            timeout=120,
++    expected = expected_cases()
++    if not expected:
++        # G14: an empty inventory means the checkout/families are broken —
++        # a gate that polices nothing must not report green.
++        print(
++            "cli_corpus_gate: FATAL: source-case inventory is empty "
++            f"(no .py under {[f for _, f in DUMPED_FAMILIES]})",
++            file=sys.stderr,
++        )
++        return 2
++
++    dumped = {w.stem for w in WASM_DIR.glob("*.wasm")} if WASM_DIR.is_dir() else set()
++    if not dumped:
++        print(
++            f"cli_corpus_gate: FATAL: no .wasm artifacts under {WASM_DIR} — "
++            "the gate has nothing to run (run the cli_corpus_dump test first)",
++            file=sys.stderr,
+         )
++        return 2
++
++    passed = failed = probes = graded_extra = 0
++    failures = []
++
++    # 1) Every EXPECTED case must be present and graded. Missing dumps are
++    #    failures, not omissions (the old shape counted only what existed).
++    for stem, fam in sorted(expected.items()):
++        if stem not in dumped:
++            failed += 1
++            failures.append(f"{fam}/{stem}: NOT DUMPED (missing {WASM_DIR / (stem + '.wasm')})")
++            continue
++        passed, failed = grade(binary, stem, fam, WASM_DIR / f"{stem}.wasm",
++                               passed, failed, failures)
++
++    # 2) Dumped modules outside the required inventory:
++    #    * a KNOWN family prefix (e.g. INT/FLT) that appeared in the dump is
++    #      GRADED against its pins — the old shape counted every unknown-
++    #      prefix module as a passed probe regardless of return code;
++    #    * anything else is a report-only probe and NEVER touches the
++    #      passed/failed verdict counts.
++    for stem in sorted(dumped):
++        if stem in expected:
++            continue
++        fam = family_of(stem)
+         if fam is None:
+-            # probes: report-only, verdict recorded in the session log
+-            print(f"[probe] {stem}: rc={proc.returncode} out={proc.stdout[:60]!r}")
+-            passed += 1
++            proc = run_case(binary, WASM_DIR / f"{stem}.wasm")
++            tag = "probe" if stem in PROBE_STEMS else "extra"
++            print(f"[{tag}] {stem}: rc={proc.returncode} out={proc.stdout[:60]!r}")
++            probes += 1
+             continue
+-        want_out, want_err, want_rc = pin_set(CORPUS / fam, stem)
+-        got_out = proc.stdout.replace(b"\r\n", b"\n")
+-        ok = got_out == want_out and proc.stderr == want_err and proc.returncode == want_rc
+-        if ok:
+-            passed += 1
+-        else:
+-            failed += 1
+-            failures.append(
+-                f"{fam}/{stem}: MISMATCH\n"
+-                f"  want out {want_out!r}\n  got  out {got_out!r}\n"
+-                f"  want err {want_err!r}\n  got  err {proc.stderr!r}\n"
+-                f"  want rc {want_rc}  got  rc {proc.returncode}"
+-            )
+-
+-    print(f"CLI corpus gate: {passed} passed, {failed} failed")
++        graded_extra += 1
++        passed, failed = grade(binary, stem, fam, WASM_DIR / f"{stem}.wasm",
++                               passed, failed, failures)
++
++    graded = len(expected) + graded_extra
++    print(
++        f"CLI corpus gate: {passed}/{graded} passed, {failed} failed "
++        f"(+{probes} report-only probes)"
++    )
+     for f in failures:
+         print(f)
+     return 1 if failed else 0
+diff --git a/scripts/fresh-machine-smoke.sh b/scripts/fresh-machine-smoke.sh
+index 9a2b953e..43bbda01 100755
+--- a/scripts/fresh-machine-smoke.sh
++++ b/scripts/fresh-machine-smoke.sh
+@@ -13,6 +13,17 @@ set -euo pipefail
+ TARGET="${1:?usage: fresh-machine-smoke.sh <target> <dist-dir>}"
+ DIST="${2:?}"
+ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
++# G04 (gh #112): canonicalize DIST BEFORE the chdir into the scratch dir
++# below. release.yml invokes this as `scripts/fresh-machine-smoke.sh
++# "$SMOKE_TARGET" dist` — DIST = "dist" is relative to the CALLER's cwd,
++# and once we `cd "$SCRATCH"` it resolves to the empty scratch dir, so the
++# `cp "$DIST/antipythony-..."` fails and the smoke dies before ever
++# running the installer. $PWD-relative expansion works for both relative
++# and absolute arguments (macOS has no realpath guarantee either way).
++case "$DIST" in
++    /*) ;;
++    *) DIST="$PWD/$DIST" ;;
++esac
+ 
+ step() { printf '\n=== smoke: %s\n' "$*"; }
+ fail() { printf '\n=== SMOKE FAIL: %s\n' "$*" >&2; exit 1; }
+diff --git a/scripts/install.sh b/scripts/install.sh
+index 9f8a06a1..36b0608f 100755
+--- a/scripts/install.sh
++++ b/scripts/install.sh
+@@ -171,6 +171,21 @@ if [ -f "$TMP/$NAME/libap_aot_crt_hybrid.a" ]; then
+     echo "install.sh: crt-hybrid -> $PREFIX/lib/antipythony/libap_aot_crt_hybrid.a"
+ fi
+ 
++# --- C-extension header (installed `build-ext` verb, Plan 10 10.03) -----------
++# G05 (gh #113): package-release.sh SHIPS include/apx_python.h in the archive
++# but the installer never unpacked it, so an installed binary on a checkout-
++# free machine could never locate its own advertised SDK header. ap-cli's
++# build_ext include_dir() probes `<ancestor>/include/apx_python.h` walking
++# up from the exe path (crates/ap-cli/src/build_ext.rs), and the installed
++# exe lives at $PREFIX/bin/antipythony — so $PREFIX/include/apx_python.h is
++# exactly the ancestor-layout path the lookup already supports (bin's
++# parent is $PREFIX). No ap-cli change needed.
++if [ -f "$TMP/$NAME/include/apx_python.h" ]; then
++    mkdir -p "$PREFIX/include"
++    install -m 0644 "$TMP/$NAME/include/apx_python.h" "$PREFIX/include/apx_python.h"
++    echo "install.sh: header    -> $PREFIX/include/apx_python.h"
++fi
++
+ # --- PATH + ANTIPTYHONY_STDLIB persistence ------------------------------------
+ STDLIB_DIR="$PREFIX/lib/antipythony/vendored_stdlib"
+ case ":${SHELL}:" in
+diff --git a/scripts/package-release.sh b/scripts/package-release.sh
+index c7b63628..93f8ffc1 100755
+--- a/scripts/package-release.sh
++++ b/scripts/package-release.sh
+@@ -47,11 +47,20 @@ cp "$ROOT/THIRD_PARTY_NOTICES" "$STAGE/$NAME/THIRD_PARTY_NOTICES"
+ # 04.03 state is recorded in NEXT-0403.md item D3 (making the installed
+ # binary self-sufficient needs a build.rs lookup extension — ap-cli is
+ # another agent's surface this leaf).
+-CRT_CANDIDATES=("$(cd "$ROOT" && ls target*/release/libap_aot_crt.a 2>/dev/null | head -1)" \
+-                "target/release/libap_aot_crt.a")
++# G02 (gh #111): the archive MUST carry the SAME-target staticlib the build
++# step just produced. $BIN_DIR is searched FIRST; the repo-root fallbacks are
++# restricted to the SAME target triple (the old unqualified `ls
++# target*/release/...` could package a stale NATIVE-arch archive for a
++# cross-target build — worse than no archive at all). No command
++# substitution anywhere: under `set -euo pipefail` the old
++# `A=("$(ls ... | head -1)" ...)` assignment aborted the script BEFORE the
++# WARNING fallback was reachable (verified shell semantics:
++# `set -euo pipefail; A=("$(false | true)" "x"); echo reached` exits 1).
+ CRT=""
+-for c in "${CRT_CANDIDATES[@]}"; do
+-    [ -n "$c" ] && [ -f "$ROOT/$c" ] && { CRT="$ROOT/$c"; break; }
++for c in "$BIN_DIR/libap_aot_crt.a" \
++         "$ROOT/target/$TARGET/release/libap_aot_crt.a" \
++         "$ROOT"/target-*/"$TARGET"/release/libap_aot_crt.a; do
++    [ -f "$c" ] && { CRT="$c"; break; }
+ done
+ if [ -n "$CRT" ]; then
+     cp "$CRT" "$STAGE/$NAME/libap_aot_crt.a"
+@@ -66,8 +75,9 @@ fi
+ # (a loud, not silent, limitation — the build verb names the path).
+ HYBRID_CRT=""
+ for c in "$BIN_DIR/libap_aot_crt_hybrid.a" \
+-         "$(cd "$ROOT" && ls target*/release/libap_aot_crt_hybrid.a 2>/dev/null | head -1)"; do
+-    [ -n "$c" ] && [ -f "$c" ] && { HYBRID_CRT="$c"; break; }
++         "$ROOT/target/$TARGET/release/libap_aot_crt_hybrid.a" \
++         "$ROOT"/target-*/"$TARGET"/release/libap_aot_crt_hybrid.a; do
++    [ -f "$c" ] && { HYBRID_CRT="$c"; break; }
+ done
+ if [ -n "$HYBRID_CRT" ]; then
+     cp "$HYBRID_CRT" "$STAGE/$NAME/libap_aot_crt_hybrid.a"

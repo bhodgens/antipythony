@@ -1,0 +1,1 @@
+Verified FIXED on origin/main e9169355: PEP 585 raw-str forward-ref posture == oracle (premise corrected by 8bdbee55; 16 collector sites restored during mrgwave2).

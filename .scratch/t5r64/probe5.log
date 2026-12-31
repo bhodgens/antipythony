@@ -1,0 +1,44 @@
+/Users/caimlas/.hermes/skills/software-development/antipythany/scripts/fence-run.sh: line 27: 34077 Segmentation fault: 11  "$BIN" "$@" > "$OUT" 2> "$ERR"
+RC=139 PEAK_RSS_KB=8016
+--- stdout
+--- stderr
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6679: UserWarning: add_newdoc was used on a pure-python object <built-in function __gt__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('__gt__',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6695: UserWarning: add_newdoc was used on a pure-python object <built-in function __lt__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'dtype', ('__lt__',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6786: UserWarning: add_newdoc was used on a pure-python object <built-in function weekmask>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'busdaycalendar', ('weekmask',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6789: UserWarning: add_newdoc was used on a pure-python object <built-in function holidays>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'busdaycalendar', ('holidays',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6792: UserWarning: add_newdoc was used on a pure-python object <built-in function normalize_axis_index>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'normalize_axis_index',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6843: UserWarning: add_newdoc was used on a pure-python object <built-in function datetime_data>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.multiarray', 'datetime_data',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6905: UserWarning: add_newdoc was used on a pure-python object <built-in function T>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('T',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6908: UserWarning: add_newdoc was used on a pure-python object <built-in function base>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('base',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6911: UserWarning: add_newdoc was used on a pure-python object <built-in function data>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('data',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6914: UserWarning: add_newdoc was used on a pure-python object <built-in function dtype>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('dtype',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6917: UserWarning: add_newdoc was used on a pure-python object <built-in function flags>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('flags',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6920: UserWarning: add_newdoc was used on a pure-python object <built-in function flat>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('flat',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6923: UserWarning: add_newdoc was used on a pure-python object <built-in function imag>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('imag',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6926: UserWarning: add_newdoc was used on a pure-python object <built-in function itemsize>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('itemsize',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6929: UserWarning: add_newdoc was used on a pure-python object <built-in function ndim>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('ndim',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6932: UserWarning: add_newdoc was used on a pure-python object <built-in function real>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('real',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6935: UserWarning: add_newdoc was used on a pure-python object <built-in function shape>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('shape',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6938: UserWarning: add_newdoc was used on a pure-python object <built-in function size>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('size',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6941: UserWarning: add_newdoc was used on a pure-python object <built-in function strides>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'generic', ('strides',
+/Volumes/tmp/t5r64-venv/lib/python3.14/site-packages/numpy/_core/_add_newdocs.py:6946: UserWarning: add_newdoc was used on a pure-python object <built-in function __class_getitem__>. Prefer to attach it directly to the source.
+  add_newdoc('numpy._core.numerictypes', 'number', ('__class_getitem__',

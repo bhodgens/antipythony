@@ -1,0 +1,1 @@
+Verified FIXED on origin/main e9169355: tuple(dict_view) and tuple(deque) iterate; 'X object is not iterable' carries real type names. Live binary probe.

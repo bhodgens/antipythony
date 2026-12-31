@@ -1,0 +1,3 @@
+progress: 261/500 exact=258 rc_bad=3 disagreements=52 nonclean=3
+progress: 392/500 exact=389 rc_bad=3 disagreements=74 nonclean=3
+bash: line 1: setsid: command not found

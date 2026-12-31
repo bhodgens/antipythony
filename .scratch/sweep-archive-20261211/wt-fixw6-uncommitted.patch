@@ -1,0 +1,54 @@
+diff --git a/plans/robustness-ci/04-fuzz/FUZZ_SEEDS.txt b/plans/robustness-ci/04-fuzz/FUZZ_SEEDS.txt
+index afd247c2..a9172229 100644
+--- a/plans/robustness-ci/04-fuzz/FUZZ_SEEDS.txt
++++ b/plans/robustness-ci/04-fuzz/FUZZ_SEEDS.txt
+@@ -5772,3 +5772,49 @@ search	"(?<![^ab])"	"\n x1@k中--١bä\nbcc@@k"	0
+ findall	"(?i)0??"	"x@xa1@0a1"	64
+ search	"(?:(?<=.))"	" 10c"	0
+ COMPILE_TEXT	"((?P<a>(?P<a>b)(?:x*)?(?P=a)))"	". akaa中..中-..1 k\nk@"	64
++subn1	"(?=a)"	"-ä-xb1.cx.a ab0@"	0
++subn1	"(b)\\1*|(?<!a)"	"-1. b.ßba.x1中@"	80
++subn1	"(aca)??"	".c-\nca中"	16
++subn1	"(?:a)"	"ßa@@ \na \nkka@ß-.1.k"	16
++subn1	"(?P<grp>\\W)"	"b中@b\n١\nß"	0
++subn1	"(?:.\\w)"	"\n-x١.1"	2
++subn1	"\\s*"	"中x١c-x b-0ßß b0"	0
++subn1	"\\S|[abc]"	"-中@0k\n"	0
++search	"(?<!\\w)"	"a1"	0
++COMPILE_TEXT	"\\b??|c+?|c"	"ßää中١kxk-bx\n@@c@中--中11\n"	0
++findall	"(?<!\\w)|\\D|0|c"	"-a-k-aß١-"	0
++search	"(?<=[^ab])"	"\n.-ß中١ --@ -0ßkxk1"	0
++search	"(?<=[^ab])"	"中 kbcää- "	0
++search	"(?<=.)"	"11١xxcx١1kä@@xa1١xa\na@xk中"	16
++findall	"(?<=.)|(?<=\\d)|c"	"\nä kbx010 0.1١1中c\n1 0"	10
++search	"(?<=\\w)"	"1b  \n  äx.k0-k\nßck"	16
++search	"(?<!\\w)"	"١中.-b käc中xkx"	0
++COMPILE_TEXT	"(?:\\B*?*)"	"xc .\nxa\n@ß.äkßc.c\ncä"	0
++search	"(?<=[^ab])"	"\nc\nä1\n١中"	0
++search	"(?:(?<=[^ab]))"	"x@\n"	8
++COMPILE_MISSED	"a+{2,}{1,2}"	"b\nx 0abß@k\n.ß-x@中aäc0"	0
++findall	"(\\Db)*?"	"a.中k1b\n 0 bß1xx01ac-\nx中-.@"	0
++COMPILE_TEXT	"\\A*+"	". 中a\n.xkc@aaac\n0 0a-ßk ß\n"	2
++COMPILE_MISSED	"[0-9]?{1,2}?"	" @\na-\n١1-١中b"	10
++subn1	"\\w"	"@ackxk 中1-b@"	16
++search	"(?<=[abc])"	"a١ca0ckk 0c-xa10a0a\n k \n10"	64
++subn1	"(?=[abc]|x|[^abc])"	"中-@\näx中. .cxb0\n中k-0-ä 1@kx"	0
++subn1	"[0-9]*"	"-k.@c.100"	0
++subn1	"(?<!b)"	"ak-.١c 0k"	64
++subn1	"a|x|[abc]?"	"1xb0ck1中x\nacc١k\nc\n中@.-bßk"	0
++subn1	"(?m)\\b"	"abb-b k-"	16
++subn1	"(?i:\\d)"	"١1ß中a-k1x100\n"	8
++subn1	"b*?"	"-x .c\n -@\nk\n1中xk0c中"	0
++findall	"a??"	"\nax.äk1-x中kcxbk中\nk10"	0
++search	"(?<![^ab])"	"0@١ k1aß1 äabb"	8
++search	"(?<=[^ab])"	"中äkxkkak"	0
++findall	"\\B|b"	"bax1bx"	0
++findall	"\\d*?"	"ac0-äkb.k中a中@bäc b"	0
++findall	"(a??[^abc])??"	"١ä-@ax-"	80
++search	"1|c|(?<!\\w)"	"١a\n-"	0
++search	"(?<![^ab])"	"中ß0xxäbcka-\nß--.-c0١1- ä@\n"	0
++search	"(?<=[^ab])"	"@x \n.١ k 中"	0
++findall	"[^abc]*?"	"k١a\n00äx1\n.0."	0
++search	"(?P<b>(?P<grp>[a-c]))"	"中 1b0ä\nbc\nßac-bba١1a中00中x"	0
++search	"\\b|10|(?<=[^ab])"	"-.xäx中ä\nx1\n-中ß.1b1c0"	8
++findall	"a*?"	"\n@.äxcxc1a-kcb."	0

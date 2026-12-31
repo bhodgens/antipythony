@@ -3685,6 +3685,23 @@ pub fn call_method(
             Some(Ok(Value::Float(*x)))
         }
         (Value::Float(_), "imag") => Some(Ok(Value::Float(0.0))),
+        // gh #674 pn19: complex method surface — conjugate() flips the
+        // imaginary part's sign (CPython complex.conjugate).
+        (
+            Value::Obj(o),
+            "conjugate",
+        ) if o.kind == ap_obj::ObjKind::Opaque && o.name == "complex" => {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let r = attrs.get(&ap_obj::value::Value::Str(ap_obj::value::PyString::new("real")));
+            let i = attrs.get(&ap_obj::value::Value::Str(ap_obj::value::PyString::new("imag")));
+            match (r, i) {
+                (
+                    Some(ap_obj::value::Value::Float(re)),
+                    Some(ap_obj::value::Value::Float(im)),
+                ) => Some(Ok(crate::builtins_modules::make_complex_value(re, -im))),
+                _ => None,
+            }
+        }
         (Value::Bytes(_), "from_bytes") | (Value::Int(_), "from_bytes") => None,
         (Value::Str(s), "encode") => {
             // gh #186: str.encode signature (encoding='utf-8',

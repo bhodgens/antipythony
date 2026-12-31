@@ -1,0 +1,1 @@
+Verified LANDED on origin/main e9169355: zero-arg super() frame context - deep expr-default chains (12-deep), wrapped/comprehension, router-shaped **kw chains all green (f380232e).

@@ -1,0 +1,1 @@
+Verified LANDED on origin/main 2e2e85e9 (fix(interp) gh #486-#490 semantic singles). Gates re-run first-hand at the merged tip before landing. object.__setattr__(module, '__dict__', d) and del now raise AttributeError: readonly attribute, byte-exact vs 3.14.7.

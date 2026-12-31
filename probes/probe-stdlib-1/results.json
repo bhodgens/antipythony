@@ -1,0 +1,738 @@
+{
+ "textwrap": [
+  {
+   "label": "tw-wrap-basic",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['hello world foo bar', 'baz qux quux']\n['hello', 'world foo', 'bar baz', 'qux quux']\n[]\n['a']\n",
+   "ref_stdout": "['hello world foo bar', 'baz qux quux']\n['hello', 'world foo', 'bar baz', 'qux quux']\n[]\n['a']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-wrap-longword",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['super', 'calif', 'ragil', 'istic']\n['aaa bb', 'supercalifragilistic', 'cc dd']\n['aaa bb s', 'upercali', 'fragilis', 'tic cc', 'dd']\n",
+   "ref_stdout": "['super', 'calif', 'ragil', 'istic']\n['aaa bb', 'supercalifragilistic', 'cc dd']\n['aaa bb s', 'upercali', 'fragilis', 'tic cc', 'dd']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-wrap-hyphens",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['state-of-', 'the-art', 'technology']\n['state-of-the', '-art', 'technology']\n",
+   "ref_stdout": "['state-of-', 'the-art', 'technology']\n['state-of-the', '-art', 'technology']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-wrap-maxlines-placeholder",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['one two', '[...]']\n['one two', 'three']\n",
+   "ref_stdout": "['one two', '[...]']\n['one two', 'three']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-fill",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "aaa bbb\nccc ddd\na b c d\n",
+   "ref_stdout": "aaa bbb\nccc ddd\na b c d\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-dedent",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "'\\na\\n  b\\nc\\n'\n'x\\ny\\n'\n'x\\n y\\n'\n'no indent\\nat all'\n'x\\ny'\n",
+   "ref_stdout": "'\\na\\n  b\\nc\\n'\n'x\\ny\\n'\n'x\\n y\\n'\n'no indent\\nat all'\n'x\\ny'\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-indent",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "'  a\\n  b\\n  c'\n'a\\n>> b'\n''\n",
+   "ref_stdout": "'  a\\n  b\\n  c'\n'a\\n>> b'\n''\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-shorten",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "hello [...]\nhello world~\nshort\nword\n",
+   "ref_stdout": "hello [...]\nhello world~\nshort\nword\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-TextWrapper-repr",
+   "match": false,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "<__main__.TextWrapper object at 0x8b2491510>\n42 >  \n",
+   "ref_stdout": "<textwrap.TextWrapper object at 0x104cf3cb0>\n42 >  \n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-TextWrapper-wrap",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['alpha beta', 'gamma', 'delta']\n['...']\n",
+   "ref_stdout": "['alpha beta', 'gamma', 'delta']\n['...']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-errors",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "ValueError: invalid width 0 (must be > 0)\nValueError: invalid width -1 (must be > 0)\n",
+   "ref_stdout": "ValueError: invalid width 0 (must be > 0)\nValueError: invalid width -1 (must be > 0)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-regex-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "True\nno-_wordsep_re\nno-_sentence_end_re\n['TextWrapper', 'wrap', 'fill', 'dedent', 'indent', 'shorten']\n",
+   "ref_stdout": "True\nno-_wordsep_re\nno-_sentence_end_re\n['TextWrapper', 'wrap', 'fill', 'dedent', 'indent', 'shorten']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "tw-wrap-kwargs",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['a b ', 'c d ', 'e f']\n['a b']\n['a\\nb']\n",
+   "ref_stdout": "['a b ', 'c d ', 'e f']\n['a b']\n['a\\nb']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ],
+ "statistics": [
+  {
+   "label": "st-basic-mean",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "2.5\n2.0\n4.5\nStatisticsError mean requires at least one data point\n2\n2.5\n",
+   "ref_stdout": "2.5\n2.0\n4.5\nStatisticsError mean requires at least one data point\n2\n2.5\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-median-variants",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "2\n3\n2\n2\n2\n[2, 4]\n",
+   "ref_stdout": "2\n3\n2\n2\n2\n[2, 4]\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-variance",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "1.118033988749895\n1.25\n1.2909944487\n1.6666666666666667\nStatisticsError stdev requires at least two data points\n",
+   "ref_stdout": "1.118033988749895\n1.25\n1.2909944487\n1.6666666666666667\nStatisticsError stdev requires at least two data points\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-quantiles",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "[2.25, 4.5, 6.75]\n[2.25, 4.5, 6.75]\n[2.75, 4.5, 6.25]\nStatisticsError n must be at least 1\n",
+   "ref_stdout": "[2.25, 4.5, 6.75]\n[2.25, 4.5, 6.75]\n[2.75, 4.5, 6.25]\nStatisticsError n must be at least 1\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-fmean-geometric",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "2.0\n2.0\nStatisticsError\n2.0\n",
+   "ref_stdout": "2.0\n2.0\nStatisticsError\n2.0\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-harmonic-mean",
+   "match": false,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "1.7142857142857142\n47.99999999999999\nStatisticsError harmonic_mean requires at least one data point\n0\n",
+   "ref_stdout": "1.7142857142857142\n48.0\nStatisticsError harmonic_mean requires at least one data point\n0\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-correlation",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "1.0\n5.0\n2.0 0.0\nStatisticsError correlation requires that both inputs have same number of data points\n",
+   "ref_stdout": "1.0\n5.0\n2.0 0.0\nStatisticsError correlation requires that both inputs have same number of data points\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-normal-dist",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "10.0 2.0\n0.19947114020071635\n0.8413447461\n10.0\nNormalDist(mu=10.0, sigma=2.0)\nNormalDist(mu=10.0, sigma=2.0)\n0.0 1.0\nStatisticsError sigma must be non-negative\n",
+   "ref_stdout": "10.0 2.0\n0.19947114020071635\n0.8413447461\n10.0\nNormalDist(mu=10.0, sigma=2.0)\nNormalDist(mu=10.0, sigma=2.0)\n0.0 1.0\nStatisticsError sigma must be non-negative\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-normal-dist-ops",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "15.0 2.23606797749979\n30.0 6.0\nTrue\n",
+   "ref_stdout": "15.0 2.23606797749979\n30.0 6.0\nTrue\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-Error-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "ValueError\ncaught boom\nstatistics\nTrue True\n",
+   "ref_stdout": "ValueError\ncaught boom\nstatistics\nTrue True\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-data-types",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "1\n2\n1\n",
+   "ref_stdout": "1\n2\n1\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "st-dir-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['Counter', 'Decimal', 'Fraction', 'LinearRegression', 'NormalDist', 'StatisticsError', 'acos', 'asin', 'atan', 'bisect_left', 'bisect_right', 'correlation', 'cos', 'cosh', 'count', 'covariance', 'defaultdict', 'erfc', 'exp', 'fabs', 'fmean', 'fsum', 'geometric_mean', 'groupby', 'harmonic_mean', 'hypot', 'isfinite', 'isinf', 'itemgetter', 'kde', 'kde_random', 'linear_regression', 'log', 'math', 'mean', 'median', 'median_grouped', 'median_high', 'median_low', 'mode', 'multimode', 'namedtuple', 'numbers', 'pi', 'pstdev', 'pvariance', 'quantiles', 'random', 'reduce', 'repeat', 'sin', 'sqrt', 'stdev', 'sumprod', 'sys', 'tan', 'tau', 'variance']\n",
+   "ref_stdout": "['Counter', 'Decimal', 'Fraction', 'LinearRegression', 'NormalDist', 'StatisticsError', 'acos', 'asin', 'atan', 'bisect_left', 'bisect_right', 'correlation', 'cos', 'cosh', 'count', 'covariance', 'defaultdict', 'erfc', 'exp', 'fabs', 'fmean', 'fsum', 'geometric_mean', 'groupby', 'harmonic_mean', 'hypot', 'isfinite', 'isinf', 'itemgetter', 'kde', 'kde_random', 'linear_regression', 'log', 'math', 'mean', 'median', 'median_grouped', 'median_high', 'median_low', 'mode', 'multimode', 'namedtuple', 'numbers', 'pi', 'pstdev', 'pvariance', 'quantiles', 'random', 'reduce', 'repeat', 'sin', 'sqrt', 'stdev', 'sumprod', 'sys', 'tan', 'tau', 'variance']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ],
+ "fractions": [
+  {
+   "label": "fr-basic",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "1/2\n3\n3/4\n1/2\n1/4\n1/2\n-1/2\nFraction(1, 2) 1/2\n",
+   "ref_stdout": "1/2\n3\n3/4\n1/2\n1/4\n1/2\n-1/2\nFraction(1, 2) 1/2\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-arithmetic",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "1/2 1/6 1/18 2\n1/9 3 -1/3\n3/4\nTrue True\n0 (2, Fraction(0, 1))\n",
+   "ref_stdout": "1/2 1/6 1/18 2\n1/9 3 -1/3\n3/4\nTrue True\n0 (2, Fraction(0, 1))\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-float-roundtrip",
+   "match": false,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "47.99999999999999\n1.6476709128826873e-20\n0.3333333333333333\n1.0\n-48.0\n",
+   "ref_stdout": "48.0\n0.16476709128826875\n0.3333333333333333\n1.0\n-48.0\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-props",
+   "match": false,
+   "rc_ours": 1,
+   "rc_ref": 0,
+   "our_stdout": "3 2\nTrue\n(3, 2)\n3 4\n",
+   "ref_stdout": "3 2\nTrue\n(3, 2)\n3 4\n4 2 233/100\n",
+   "our_stderr_tail": "Traceback (most recent call last):\n  File \"/var/folders/mf/1mvt9vbx7q3f9ynln1p79cfr0000gn/T/tmpqqexkb2c.py\", line 8, in <module>\n    print(round(Fraction(7, 2)), round(Fraction(5, 2)), round(Fraction(7, 3), 2))\nTypeError: type object doesn't define __round__ method\n",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-limits",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "ZeroDivisionError: Fraction(1, 0)\nZeroDivisionError: Fraction(1, 0)\nValueError: Invalid literal for Fraction: 'abc'\nTypeError: Fraction.__new__() takes from 1 to 3 positional arguments but 4 were given\n",
+   "ref_stdout": "ZeroDivisionError: Fraction(1, 0)\nZeroDivisionError: Fraction(1, 0)\nValueError: Invalid literal for Fraction: 'abc'\nTypeError: Fraction.__new__() takes from 1 to 3 positional arguments but 4 were given\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-conversions",
+   "match": false,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "1/10\n1000000000000000000000000000000\n0.5 3\n<bound method from_decimal of <class 'Fraction'>>\nTrue\n22/7\n22/7\n",
+   "ref_stdout": "1/10\n1000000000000000000000000000000\n0.5 3\n<bound method Fraction.from_decimal of <class 'fractions.Fraction'>>\nTrue\n22/7\n22/7\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-repr-special",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "0\n0\n100000000000000000000\nFraction(1, 100000000000000000000)\nFraction\nfractions\n",
+   "ref_stdout": "0\n0\n100000000000000000000\nFraction(1, 100000000000000000000)\nFraction\nfractions\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-hash-eq",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "True\nTrue True True\nFalse True\nTrue True\n",
+   "ref_stdout": "True\nTrue True True\nFalse True\nTrue True\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "fr-dir-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['Fraction', 'functools', 'math', 'numbers', 'operator', 're', 'sys']\n",
+   "ref_stdout": "['Fraction', 'functools', 'math', 'numbers', 'operator', 're', 'sys']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ],
+ "decimal": [
+  {
+   "label": "dc-basic",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "3.14\n10\n0.3\nDecimal('1.10') 1.10\nTrue Decimal('-0')\n",
+   "ref_stdout": "3.14\n10\n0.3\nDecimal('1.10') 1.10\nTrue Decimal('-0')\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dc-context",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "28 ROUND_HALF_EVEN\n1.23\n0.3333333333333333333333333333\n",
+   "ref_stdout": "28 ROUND_HALF_EVEN\n1.23\n0.3333333333333333333333333333\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dc-arith-errors",
+   "match": false,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "DivisionByZero x / 0\nInvalidOperation Invalid literal for Decimal: 'abc'\nFalse\nInfinity\n",
+   "ref_stdout": "DivisionByZero [<class 'decimal.DivisionByZero'>]\nInvalidOperation [<class 'decimal.ConversionSyntax'>]\nFalse\nInfinity\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dc-methods",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "11.11107555549866648462149404\nDecimalTuple(sign=0, digits=(1, 2, 3, 4, 5, 6), exponent=-3)\n2 10\n0.6931471805599453094172321215\n0.3010299956639811952137388947\n123.46\n123\n",
+   "ref_stdout": "11.11107555549866648462149404\nDecimalTuple(sign=0, digits=(1, 2, 3, 4, 5, 6), exponent=-3)\n2 10\n0.6931471805599453094172321215\n0.3010299956639811952137388947\n123.46\n123\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dc-rounding",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "2.68\n2.67\n-3\n",
+   "ref_stdout": "2.68\n2.67\n-3\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dc-compare-hash",
+   "match": true,
+   "rc_ours": 1,
+   "rc_ref": 1,
+   "our_stdout": "True True\nTrue\nTrue False\n",
+   "ref_stdout": "True True\nTrue\nTrue False\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dc-format",
+   "match": false,
+   "rc_ours": -6,
+   "rc_ref": 0,
+   "our_stdout": "",
+   "ref_stdout": "1234.57\n1,234.5678\n1E+10 1E+10\n",
+   "our_stderr_tail": "\nantipythony-rss-guard: ABORT: footprint 16.01 GB exceeded cap 16.00 GB (AP_MAX_RSS_GB, default = 25% of RAM); the interpreter path running this script grows unbounded \u2014 file this as a runtime bug, do not just raise the cap\n",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dc-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "True\n['Clamped', 'Context', 'Decimal', 'DefaultContext', 'DivisionByZero', 'Inexact', 'InvalidOperation', 'Overflow', 'ROUND_CEILING', 'Rounded', 'Underflow', 'localcontext', 'setcontext']\n4.0.1\n999999999999999999\n",
+   "ref_stdout": "True\n['Clamped', 'Context', 'Decimal', 'DefaultContext', 'DivisionByZero', 'Inexact', 'InvalidOperation', 'Overflow', 'ROUND_CEILING', 'Rounded', 'Underflow', 'localcontext', 'setcontext']\n4.0.1\n999999999999999999\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ],
+ "difflib": [
+  {
+   "label": "dl-SequenceMatcher-basic",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "0.9230769230769231\n0.75 [Match(a=1, b=0, size=3), Match(a=4, b=4, size=0)]\n[('delete', 0, 1, 0, 0), ('equal', 1, 4, 0, 3), ('insert', 4, 4, 3, 4)]\n",
+   "ref_stdout": "0.9230769230769231\n0.75 [Match(a=1, b=0, size=3), Match(a=4, b=4, size=0)]\n[('delete', 0, 1, 0, 0), ('equal', 1, 4, 0, 3), ('insert', 4, 4, 3, 4)]\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-quick-words",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "0.72\n0.72\n0.5384615384615384\n",
+   "ref_stdout": "0.72\n0.72\n0.5384615384615384\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-unified-diff",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "--- a.txt\n+++ b.txt\n@@ -1,3 +1,3 @@\n one\n two\n-three\n+five\n",
+   "ref_stdout": "--- a.txt\n+++ b.txt\n@@ -1,3 +1,3 @@\n one\n two\n-three\n+five\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-context-diff",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "*** a.txt\n--- b.txt\n***************\n*** 1,3 ****\n  one\n  two\n! three\n--- 1,3 ----\n  one\n  two\n! five\n",
+   "ref_stdout": "*** a.txt\n--- b.txt\n***************\n*** 1,3 ****\n  one\n  two\n! three\n--- 1,3 ----\n  one\n  two\n! five\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-ndiff",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "  one\n  two\n- three\n+ five\n",
+   "ref_stdout": "  one\n  two\n- three\n+ five\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-get-close-matches",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['apple', 'ape']\n['apple']\n[]\n",
+   "ref_stdout": "['apple', 'ape']\n['apple']\n[]\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-Differ",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['  one\\n', '- two\\n', '+ six\\n']\n",
+   "ref_stdout": "['  one\\n', '- two\\n', '+ six\\n']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-HtmlDiff",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "\n\nTrue\n",
+   "ref_stdout": "\n\nTrue\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-restore",
+   "match": false,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "<generator object at 0x9b06b6110>\n<generator object at 0x9b06b5e10>\n",
+   "ref_stdout": "<generator object restore at 0x100497840>\n<generator object restore at 0x100497840>\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-errors",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "0.0\n0.0\n",
+   "ref_stdout": "0.0\n0.0\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "dl-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['Differ', 'GenericAlias', 'HtmlDiff', 'IS_CHARACTER_JUNK', 'IS_LINE_JUNK', 'Match', 'SequenceMatcher', 'context_diff', 'diff_bytes', 'get_close_matches', 'ndiff', 'restore', 'unified_diff']\n",
+   "ref_stdout": "['Differ', 'GenericAlias', 'HtmlDiff', 'IS_CHARACTER_JUNK', 'IS_LINE_JUNK', 'Match', 'SequenceMatcher', 'context_diff', 'diff_bytes', 'get_close_matches', 'ndiff', 'restore', 'unified_diff']\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ],
+ "secrets": [
+  {
+   "label": "sc-token-hex",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "32 True\nTrue\n16\nValueError negative argument not allowed\n",
+   "ref_stdout": "32 True\nTrue\n16\nValueError negative argument not allowed\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "sc-token-bytes-urlbits",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "16 True\nTrue\n22\nTrue\n",
+   "ref_stdout": "16 True\nTrue\n22\nTrue\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "sc-choice-randbelow-compare",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "True\nFalse\nTrue\nTypeError a bytes-like object is required, not 'str'\nTrue\nTrue\n",
+   "ref_stdout": "True\nFalse\nTrue\nTypeError a bytes-like object is required, not 'str'\nTrue\nTrue\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "sc-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['DEFAULT_ENTROPY', 'base64', 'choice', 'compare_digest', 'randbelow', 'randbits', 'token_bytes', 'token_hex', 'token_urlsafe']\nrandom\nIndexError Cannot choose from an empty sequence\n",
+   "ref_stdout": "['DEFAULT_ENTROPY', 'base64', 'choice', 'compare_digest', 'randbelow', 'randbits', 'token_bytes', 'token_hex', 'token_urlsafe']\nrandom\nIndexError Cannot choose from an empty sequence\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-hsv-rgb-roundtrip",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "(0.0, 1.0, 1)\n(0.0, 0.0, 0)\n(0.0, 0.0, 1)\n(1, 0.0, 0.0)\n(0, 0, 0)\n(2.0000000011677344e-07, 1, 0.0)\n",
+   "ref_stdout": "(0.0, 1.0, 1)\n(0.0, 0.0, 0)\n(0.0, 0.0, 1)\n(1, 0.0, 0.0)\n(0, 0, 0)\n(2.0000000011677344e-07, 1, 0.0)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-hls-rgb",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "(0.0, 0.5, 1.0)\n(1.0, 0.0, 0.0)\n(1.0, 0.0, 0.0)\n(0.0, 0.5, 0.0)\n",
+   "ref_stdout": "(0.0, 0.5, 1.0)\n(1.0, 0.0, 0.0)\n(1.0, 0.0, 0.0)\n(0.0, 0.5, 0.0)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-yiq",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "(0.3, 0.599, 0.21299999999999997)\n(1.0, 1.0, 1.0)\n(0.59, -0.2773, -0.5250999999999999)\n",
+   "ref_stdout": "(0.3, 0.599, 0.21299999999999997)\n(1.0, 1.0, 1.0)\n(0.59, -0.2773, -0.5250999999999999)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['ONE_SIXTH', 'ONE_THIRD', 'TWO_THIRD', 'hls_to_rgb', 'hsv_to_rgb', 'rgb_to_hls', 'rgb_to_hsv', 'rgb_to_yiq', 'yiq_to_rgb']\nnone\n",
+   "ref_stdout": "['ONE_SIXTH', 'ONE_THIRD', 'TWO_THIRD', 'hls_to_rgb', 'hsv_to_rgb', 'rgb_to_hls', 'rgb_to_hsv', 'rgb_to_yiq', 'yiq_to_rgb']\nnone\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ],
+ "secrets_r2": [
+  {
+   "label": "sc2-defaults-kw",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "32\nTrue\n64\n",
+   "ref_stdout": "32\nTrue\n64\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "sc2-compare-digest-mixed",
+   "match": false,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "True True\nTypeError Unicode-objects must be encoded before hashing, not int\nFalse\n",
+   "ref_stdout": "True True\nTypeError unsupported operand types(s) or combination of types: 'int' and 'int'\nFalse\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs2-gray-scale",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "(0.0, 0.0, 0.5)\n(0.0, 0.5, 0.0)\n(0.49999999999999994, 2.6090241078691177e-17, 4.940492459581946e-17)\n(1.0, 0.0, 0.0)\n(1, 1, 1)\n(0.5, 0.5, 0.5)\n(0.6666666666666666, 1.0, 1)\n",
+   "ref_stdout": "(0.0, 0.0, 0.5)\n(0.0, 0.5, 0.0)\n(0.49999999999999994, 2.6090241078691177e-17, 4.940492459581946e-17)\n(1.0, 0.0, 0.0)\n(1, 1, 1)\n(0.5, 0.5, 0.5)\n(0.6666666666666666, 1.0, 1)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ],
+ "colorsys": [
+  {
+   "label": "sc-token-hex",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "32 True\nTrue\n16\nValueError negative argument not allowed\n",
+   "ref_stdout": "32 True\nTrue\n16\nValueError negative argument not allowed\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "sc-token-bytes-urlbits",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "16 True\nTrue\n22\nTrue\n",
+   "ref_stdout": "16 True\nTrue\n22\nTrue\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "sc-choice-randbelow-compare",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "True\nFalse\nTrue\nTypeError a bytes-like object is required, not 'str'\nTrue\nTrue\n",
+   "ref_stdout": "True\nFalse\nTrue\nTypeError a bytes-like object is required, not 'str'\nTrue\nTrue\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "sc-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['DEFAULT_ENTROPY', 'base64', 'choice', 'compare_digest', 'randbelow', 'randbits', 'token_bytes', 'token_hex', 'token_urlsafe']\nrandom\nIndexError Cannot choose from an empty sequence\n",
+   "ref_stdout": "['DEFAULT_ENTROPY', 'base64', 'choice', 'compare_digest', 'randbelow', 'randbits', 'token_bytes', 'token_hex', 'token_urlsafe']\nrandom\nIndexError Cannot choose from an empty sequence\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-hsv-rgb-roundtrip",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "(0.0, 1.0, 1)\n(0.0, 0.0, 0)\n(0.0, 0.0, 1)\n(1, 0.0, 0.0)\n(0, 0, 0)\n(2.0000000011677344e-07, 1, 0.0)\n",
+   "ref_stdout": "(0.0, 1.0, 1)\n(0.0, 0.0, 0)\n(0.0, 0.0, 1)\n(1, 0.0, 0.0)\n(0, 0, 0)\n(2.0000000011677344e-07, 1, 0.0)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-hls-rgb",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "(0.0, 0.5, 1.0)\n(1.0, 0.0, 0.0)\n(1.0, 0.0, 0.0)\n(0.0, 0.5, 0.0)\n",
+   "ref_stdout": "(0.0, 0.5, 1.0)\n(1.0, 0.0, 0.0)\n(1.0, 0.0, 0.0)\n(0.0, 0.5, 0.0)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-yiq",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "(0.3, 0.599, 0.21299999999999997)\n(1.0, 1.0, 1.0)\n(0.59, -0.2773, -0.5250999999999999)\n",
+   "ref_stdout": "(0.3, 0.599, 0.21299999999999997)\n(1.0, 1.0, 1.0)\n(0.59, -0.2773, -0.5250999999999999)\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  },
+  {
+   "label": "cs-face",
+   "match": true,
+   "rc_ours": 0,
+   "rc_ref": 0,
+   "our_stdout": "['ONE_SIXTH', 'ONE_THIRD', 'TWO_THIRD', 'hls_to_rgb', 'hsv_to_rgb', 'rgb_to_hls', 'rgb_to_hsv', 'rgb_to_yiq', 'yiq_to_rgb']\nnone\n",
+   "ref_stdout": "['ONE_SIXTH', 'ONE_THIRD', 'TWO_THIRD', 'hls_to_rgb', 'hsv_to_rgb', 'rgb_to_hls', 'rgb_to_hsv', 'rgb_to_yiq', 'yiq_to_rgb']\nnone\n",
+   "our_stderr_tail": "",
+   "ref_stderr_tail": ""
+  }
+ ]
+}

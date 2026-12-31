@@ -1,0 +1,38 @@
+ORACLE: Python 3.14.7
+APX: /Volumes/tmp/aptarget/rd-reds/release/antipythony
+
+[GREEN] dt01_date_isoformat
+[GREEN] dt02_date_today_weekday
+[GREEN] dt03_date_fromisoformat
+[GREEN] dt04_date_replace_compare
+[GREEN] dt05_date_arith
+[GREEN] dt06_time_isoformat
+[GREEN] dt07_time_replace_tz
+[GREEN] dt08_time_fromisoformat
+[GREEN] dt09_datetime_now_utcnow
+[GREEN] dt10_datetime_fromtimestamp
+[GREEN] dt11_datetime_fromisoformat
+[GREEN] dt12_strptime_basic
+[GREEN] dt13_strptime_zeropad_nopad
+[RED] dt14_strptime_literal_percent
+    stderr diverges at byte 288: oracle='^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/opt/homebrew/Cellar/python@3.14/3.14.7/F' apx='^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/Volumes/tmp/apwt/rd-reds/vendored_stdlib'
+[GREEN] dt15_strftime_codes
+[GREEN] dt16_strftime_zone
+[GREEN] dt17_datetime_replace
+[GREEN] dt18_datetime_timestamp
+[GREEN] dt19_datetime_timedelta_arith
+[GREEN] dt20_timedelta_total_seconds
+[GREEN] dt21_timedelta_arith_normalize
+[GREEN] dt22_timedelta_divmod
+[GREEN] dt23_timezone_basics
+[GREEN] dt24_timezone_arith_convert
+
+TOTAL: 24 cases | GREEN 23 | RED 1
+
+=== RED CASE DETAIL ===
+--- dt14_strptime_literal_percent
+  ORACLE stdout: '' rc=1
+  APX    stdout: '' rc=1
+  ORACLE stderr: '815, in _strptime_datetime_datetime\n    tt, fraction, gmtoff_fraction = _strptime(data_string, format)\n                                    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/_strptime.py", line 555, in _strptime\n    raise ValueError("time data %r does not match format %r" %\n                     (data_string, format))\nValueError: time data \'2024-07-15 (Mon)\' does not match format \'%Y-%m-%d (%%a)\'\n'
+  APX    stderr: 'me(cls, date_string, format)\n  File "/Volumes/tmp/apwt/rd-reds/vendored_stdlib/_strptime.py", line 815, in _strptime_datetime_datetime\n    tt, fraction, gmtoff_fraction = _strptime(data_string, format)\n                                    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File "/Volumes/tmp/apwt/rd-reds/vendored_stdlib/_strptime.py", line 555, in _strptime\n    raise ValueError("time data %r does not match format %r" %\nValueError: time data \'2024-07-15 (Mon)\' does not match format \'%Y-%m-%d (%%a)\'\n'
+  DIFF: stderr diverges at byte 288: oracle='^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/opt/homebrew/Cellar/python@3.14/3.14.7/F' apx='^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/Volumes/tmp/apwt/rd-reds/vendored_stdlib'

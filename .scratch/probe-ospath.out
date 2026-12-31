@@ -1,0 +1,47 @@
+ORACLE: Python 3.14.7
+APX: /Users/caimlas/git/antipythony/target-r20/release/antipythony
+
+[RED] op01_join_split
+    stdout diverges at byte 18: oracle='a/b/c\n/a/b\n/b\na/c\n' apx="a/b/c\n/a/b\n/b\na/c\nb''\n('/a/b', 'c.txt')\n('', 'c.txt')\n('/'"
+[GREEN] op02_splitext_base_dir
+[RED] op03_normpath_abspath
+    stderr diverges at byte 173: oracle=" print(p.abspath('') == p.getcwd())\n                           ^^^^^^^^\nAttribut" apx=" print(p.abspath('') == p.getcwd())\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAttri"
+[GREEN] op04_relpath_commonprefix
+[RED] op05_exists_isfile
+    stderr diverges at byte 169: oracle="  d = p.join(p.getcwd(), 'probetmpdir')\n               ^^^^^^^^\nAttributeError: " apx="  d = p.join(p.getcwd(), 'probetmpdir')\nAttributeError: module 'posixpath' has n"
+[RED] op06_expanduser_misc
+    stdout diverges at byte 16: oracle='True\nTrue\nplain\nTrue\nTrue\n' apx='True\nTrue\nplain\nFalse\nTrue\n'
+[GREEN] op07_pathlib_construction
+[GREEN] op08_pathlib_name_stem
+[GREEN] op09_pathlib_fs_checks
+[GREEN] op10_pathlib_glob
+[GREEN] op11_pathlib_read_write
+[GREEN] op12_pathlib_errors
+
+TOTAL: 12 cases | GREEN 8 | RED 4
+
+=== RED CASE DETAIL ===
+--- op01_join_split
+  ORACLE stdout: 'a/b/c\n/a/b\n/b\na/c\n' rc=1
+  APX    stdout: "a/b/c\n/a/b\n/b\na/c\nb''\n('/a/b', 'c.txt')\n('', 'c.txt')\n('/', '')\n" rc=0
+  ORACLE stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/op01_join_split.py", line 6, in <module>\n    print(p.join())\n          ~~~~~~^^\nTypeError: join() missing 1 required positional argument: \'a\'\n'
+  APX    stderr: ''
+  DIFF: stdout diverges at byte 18: oracle='a/b/c\n/a/b\n/b\na/c\n' apx="a/b/c\n/a/b\n/b\na/c\nb''\n('/a/b', 'c.txt')\n('', 'c.txt')\n('/'"
+--- op03_normpath_abspath
+  ORACLE stdout: 'a/c\n../b\n.\n' rc=1
+  APX    stdout: 'a/c\n../b\n.\n' rc=1
+  ORACLE stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/op03_normpath_abspath.py", line 5, in <module>\n    print(p.abspath(\'\') == p.getcwd())\n                           ^^^^^^^^\nAttributeError: module \'posixpath\' has no attribute \'getcwd\'\n'
+  APX    stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/op03_normpath_abspath.py", line 5, in <module>\n    print(p.abspath(\'\') == p.getcwd())\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: module \'posixpath\' has no attribute \'getcwd\'\n'
+  DIFF: stderr diverges at byte 173: oracle=" print(p.abspath('') == p.getcwd())\n                           ^^^^^^^^\nAttribut" apx=" print(p.abspath('') == p.getcwd())\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAttri"
+--- op05_exists_isfile
+  ORACLE stdout: 'True False\nTrue True\n' rc=1
+  APX    stdout: 'True False\nTrue True\n' rc=1
+  ORACLE stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/op05_exists_isfile.py", line 4, in <module>\n    d = p.join(p.getcwd(), \'probetmpdir\')\n               ^^^^^^^^\nAttributeError: module \'posixpath\' has no attribute \'getcwd\'\n'
+  APX    stderr: 'Traceback (most recent call last):\n  File "/Users/caimlas/git/antipythony/.scratch/op05_exists_isfile.py", line 4, in <module>\n    d = p.join(p.getcwd(), \'probetmpdir\')\nAttributeError: module \'posixpath\' has no attribute \'getcwd\'\n'
+  DIFF: stderr diverges at byte 169: oracle="  d = p.join(p.getcwd(), 'probetmpdir')\n               ^^^^^^^^\nAttributeError: " apx="  d = p.join(p.getcwd(), 'probetmpdir')\nAttributeError: module 'posixpath' has n"
+--- op06_expanduser_misc
+  ORACLE stdout: 'True\nTrue\nplain\nTrue\nTrue\n' rc=0
+  APX    stdout: 'True\nTrue\nplain\nFalse\nTrue\n' rc=0
+  ORACLE stderr: ''
+  APX    stderr: ''
+  DIFF: stdout diverges at byte 16: oracle='True\nTrue\nplain\nTrue\nTrue\n' apx='True\nTrue\nplain\nFalse\nTrue\n'

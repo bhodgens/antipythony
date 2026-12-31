@@ -1,0 +1,1 @@
+Verified FIXED on origin/main e9169355: TypedDict classes carry __orig_bases__. Live binary probe.

@@ -1,0 +1,3 @@
+CLOSED (board close-out 2026-12-20) - disposition: PARKED, work not started.
+State: worktree /Volumes/tmp/apwt/gh527-super exists on branch fix/527-super cut from origin/main with ZERO commits ahead - scoped but never implemented. Owner: sibling session 20261214_140817_92157e (its local fixer queue; process still alive but idle since ~22:00).
+Reopen condition: any T4 post-merge super-residual pass. The three faces (instance __call__ super staging, future getattr defaults, context-manager protocol) have their T4-era records in the campaign epics + the gh #497 ledger (closed with evidence).

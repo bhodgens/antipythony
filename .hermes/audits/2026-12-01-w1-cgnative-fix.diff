@@ -1,0 +1,211 @@
+diff --git a/crates/ap-codegen-native/src/aot.rs b/crates/ap-codegen-native/src/aot.rs
+index 00557019..52a9ebf8 100644
+--- a/crates/ap-codegen-native/src/aot.rs
++++ b/crates/ap-codegen-native/src/aot.rs
+@@ -159,7 +159,21 @@ fn temp_of_inst(i: &crate::cfg::Inst) -> crate::cfg::TempId {
+         Inst::MatchExc(_, _, dst) => *dst,
+         Inst::StageExc(dst) => *dst,
+         Inst::Print(v) => *v,
+-        _ => crate::cfg::TempId(0),
++        // L2: the iterator protocol insts (and their result temps) were
++        // falling into the catch-all `TempId(0)`, so `num_slots` could
++        // undercount a maximal iterator dst temp and read `ctx.slots` out
++        // of range.
++        Inst::IterNew(src, dst) => pick(&[*src, *dst]),
++        Inst::IterNext(it, dst, st) => pick(&[*it, *dst, *st]),
++        // No temp operands or defs. Listed explicitly (no catch-all) so a
++        // future Inst addition is a compile error here, never a silent
++        // TempId(0) that under-counts the slot space.
++        Inst::PushExcInfo(_)
++        | Inst::PopExcInfo(_)
++        | Inst::ClearExc
++        | Inst::Reraise
++        | Inst::SuspendMarker
++        | Inst::OsrPoll => crate::cfg::TempId(0),
+     }
+ }
+ 
+diff --git a/crates/ap-codegen-native/src/cfg.rs b/crates/ap-codegen-native/src/cfg.rs
+index 8cd1e629..ac1ad41b 100644
+--- a/crates/ap-codegen-native/src/cfg.rs
++++ b/crates/ap-codegen-native/src/cfg.rs
+@@ -516,11 +516,12 @@ impl<'a> Lowerer<'a> {
+             }
+             Stmt::While(cond, body, orelse) => {
+                 // hp-forloop: while gained break/continue + else (S-02-16).
+-                // Shape: cond_b (head) branches body_b / else-chain entry.
+-                // The body's back-edge re-lowers `cond` into its own block
+-                // (cond2_b) and branches back to cond_b — the poll sits at
+-                // the top of the body block (one per back-edge path, same
+-                // position as the pre-existing while lowering).
++                // Shape: cond_b (head, carries the OsrPoll) branches
++                // body_b / else-chain entry; the body's back-edge is a
++                // Goto(cond_b) and `continue` also targets cond_b, so the
++                // head re-evaluates `cond` on every entry (#158 — the
++                // back-edge used to branch to body_b, leaving the poll off
++                // the loop cycle).
+                 let cond_b = self.func.new_block();
+                 let body_b = self.func.new_block();
+                 // Break lands in brk_b; normal exhaustion falls into the
+@@ -554,10 +555,15 @@ impl<'a> Lowerer<'a> {
+                 self.lower_stmts(body)?;
+                 self.loops.pop();
+                 if self.func.blocks[self.cur.0 as usize].term.is_none() {
+-                    // Re-evaluate cond at the loop head: re-lowering the
+-                    // condition into the current block branches back.
+-                    let c2 = self.lower_expr(cond)?;
+-                    self.set_term(Terminator::Branch(c2, body_b, else_entry));
++                    // #158: back-edge to the loop HEAD (cond_b) — the
++                    // iteration boundary that carries the OsrPoll and the
++                    // block `continue` targets. (Branching back to body_b
++                    // here left the poll off the loop cycle, so
++                    // osr::loop_headers resolved no header and OSR was
++                    // silently ineligible.) cond_b re-evaluates the
++                    // condition on entry; its false arm still runs the
++                    // else chain via else_entry.
++                    self.set_term(Terminator::Goto(cond_b));
+                 }
+                 // Else chain: runs on normal exhaustion (the false arm of
+                 // the head branch); a break edge jumped straight to brk_b,
+@@ -906,6 +912,18 @@ impl<'a> Lowerer<'a> {
+             // try/finally: the dispatch is the unwind path. With the
+             // exception in flight the finally body runs, then the record
+             // re-raises outward.
++            //
++            // #157: this edge LEAVES the protected region (the record
++            // pushed by `PushExcInfo(region)` is still live at the
++            // dispatch) and routes to the ENCLOSING region's dispatch, so
++            // this region's record must be popped first — exactly like
++            // the normal-exit edge above. Without it the enclosing
++            // handler's `PopExcInfo` pops THIS region's record and
++            // `h_pop_exc` raises a spurious `SystemError: PopExcInfo
++            // region mismatch`. Popped BEFORE the `finally` body so a
++            // bare `raise` in it also unwinds to the enclosing region
++            // against a clean stack.
++            self.push_inst(Inst::PopExcInfo(region));
+             if has_finally {
+                 let saved = self.inflight_slot;
+                 self.inflight_slot = Some(exc_slot);
+@@ -987,10 +1005,12 @@ impl<'a> Lowerer<'a> {
+             if let Some(unmatched_b) = unmatched {
+                 self.cur = unmatched_b;
+                 self.func.blocks[unmatched_b.0 as usize].region = self.cur_region();
+-                // Unmatched: no handler claims the record, so it rides the
+-                // unwind to the enclosing region (which pops it). The
+-                // finally runs first when present, with the exception in
+-                // flight.
++                // Unmatched: no handler claims the record. This is also an
++                // EXIT edge of the region, so its record must be popped
++                // before the unwind reaches the enclosing region's
++                // dispatch (which then pops its own) — #157. The finally
++                // runs first when present, with the exception in flight.
++                self.push_inst(Inst::PopExcInfo(region));
+                 if has_finally {
+                     let saved = self.inflight_slot;
+                     self.inflight_slot = Some(exc_slot);
+diff --git a/crates/ap-codegen-native/src/osr.rs b/crates/ap-codegen-native/src/osr.rs
+index 90139d51..98f59395 100644
+--- a/crates/ap-codegen-native/src/osr.rs
++++ b/crates/ap-codegen-native/src/osr.rs
+@@ -123,11 +123,15 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
+             Inst::LoadLocal(_, d)
+             | Inst::Const(_, d)
+             | Inst::LoadGlobal(_, d)
+-            | Inst::Truthy(_, d)
+-            | Inst::UnaryOp(_, _, d)
+             | Inst::MatchExc(_, _, d)
+             | Inst::StageExc(d) => (vec![], vec![*d]),
+-            Inst::LoadAttr(o, _, d) | Inst::Subscript(o, _, d) => (vec![*o], vec![*d]),
++            // L1: the operand of a truthiness test / unary op is a READ.
++            // It was dropped from the use set, so an OSR-live-in temp read
++            // only through one of these could be omitted from a transfer.
++            Inst::Truthy(a, d) | Inst::UnaryOp(_, a, d) => (vec![*a], vec![*d]),
++            Inst::LoadAttr(o, _, d) => (vec![*o], vec![*d]),
++            // L1: both the object AND the key/index are reads.
++            Inst::Subscript(o, k, d) => (vec![*o, *k], vec![*d]),
+             Inst::StoreLocal(s, _) => (vec![*s], vec![]),
+             Inst::StoreAttr(o, _, v) => (vec![*o, *v], vec![]),
+             Inst::StoreSubscript(o, k, v) => (vec![*o, *k, *v], vec![]),
+diff --git a/crates/ap-codegen-native/src/runtime.rs b/crates/ap-codegen-native/src/runtime.rs
+index 787b2545..19a3fd85 100644
+--- a/crates/ap-codegen-native/src/runtime.rs
++++ b/crates/ap-codegen-native/src/runtime.rs
+@@ -71,6 +71,18 @@ pub struct ExecCtx {
+     pub pending_exc: Option<PyException>,
+     /// Open exception-region stack (PushExcInfo/PopExcInfo discipline).
+     pub exc_stack: Vec<u32>,
++    /// #166: the in-flight-exception snapshot captured when each protected
++    /// region was ENTERED (parallel to `exc_stack`; pushed by `h_push_exc`,
++    /// popped by `h_pop_exc`). A handler entry pops its region's record,
++    /// and the snapshot that region entered with is the "previous
++    /// exception" CPython's POP_EXCEPT restores when the handler completes
++    /// — instead of clearing an OUTER in-flight exception.
++    pub saved_exc_stack: Vec<Option<PyException>>,
++    /// #166: the entry snapshot of the region record most recently popped
++    /// (`h_pop_exc`). `h_clear_exc` restores `pending_exc` from it, so a
++    /// nested handler completion cannot destroy an enclosing handler's
++    /// (helper-represented) in-flight exception.
++    pub saved_pending_exc: Option<PyException>,
+     /// The exception object bound by MatchExc (host reads for `as n`).
+     pub matched_exc: Option<PyException>,
+     /// stdout accumulator (h_print writes; the host drains).
+@@ -101,6 +113,8 @@ impl ExecCtx {
+             ret: Value::None,
+             pending_exc: None,
+             exc_stack: Vec::new(),
++            saved_exc_stack: Vec::new(),
++            saved_pending_exc: None,
+             matched_exc: None,
+             out: Vec::new(),
+             host,
+@@ -542,6 +556,11 @@ pub extern "C" fn h_print(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+ /// PushExcInfo: open a protected region.
+ #[export_name = "apjit_h_push_exc"]
+ pub extern "C" fn h_push_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
++    // #166: capture the exception state this region ENTERS with (the
++    // enclosing handler's in-flight exception, or None) — the "previous
++    // exception" CPython's PUSH_EXC_INFO/POP_EXCEPT pair saves and
++    // restores, so a nested handler completion cannot destroy it.
++    ctx.saved_exc_stack.push(ctx.pending_exc.clone());
+     ctx.exc_stack.push(region);
+     0
+ }
+@@ -552,10 +571,18 @@ pub extern "C" fn h_push_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
+ pub extern "C" fn h_pop_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
+     // Pop down to (and including) `region`; mismatch = internal bug, but
+     // fail-closed: report as a runtime error, never continue silently.
++    let saved = ctx.saved_exc_stack.pop().flatten();
+     match ctx.exc_stack.pop() {
+-        Some(r) if r == region => 0,
++        Some(r) if r == region => {
++            // #166: the record is gone; surface the snapshot it entered
++            // with so a completing handler can restore it (POP_EXCEPT).
++            ctx.saved_pending_exc = saved;
++            0
++        }
+         other => {
+             ctx.exc_stack = Vec::new();
++            ctx.saved_exc_stack = Vec::new();
++            ctx.saved_pending_exc = None;
+             park_exc(
+                 ctx,
+                 PyException::new(
+@@ -604,7 +631,17 @@ pub extern "C" fn h_stage_exc(ctx: &mut ExecCtx, dst: u32) -> HelperStatus {
+ /// a LATER bare `raise` (or a later try's dispatch) would re-raise it.
+ #[export_name = "apjit_h_clear_exc"]
+ pub extern "C" fn h_clear_exc(ctx: &mut ExecCtx) -> HelperStatus {
+-    ctx.pending_exc = None;
++    // #166: CPython's POP_EXCEPT RESTORES the exception state that was in
++    // effect before this handler (the enclosing handler's in-flight
++    // exception, or None) rather than wiping all state. The region's entry
++    // snapshot was captured by `h_push_exc` and surfaced by `h_pop_exc` at
++    // the handler entry (`saved_pending_exc`). Restoring it keeps an OUTER
++    // helper-represented exception alive across a nested inner try/except
++    // — a bare `raise` after the inner handler must still re-raise the
++    // outer exception — while a top-level handler still clears to `None`
++    // (its region entered with nothing in flight), so a later bare `raise`
++    // is still `RuntimeError`.
++    ctx.pending_exc = ctx.saved_pending_exc.take();
+     ctx.ret = Value::None;
+     ctx.matched_exc = None;
+     0

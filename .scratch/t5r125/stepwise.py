@@ -1,0 +1,27 @@
+import numpy as np
+m = np.array([[1.0, 2.0], [3.0, 4.0]])
+x = np.array([1.0, 2.0])
+print("STEP ctor OK")
+v = x + 1.0
+print("STEP x+1 ->", repr(v))
+v = x * x
+print("STEP x*x ->", repr(v))
+v = x.sum()
+print("STEP x.sum ->", repr(v))
+v = m.sum()
+print("STEP m.sum ->", repr(v))
+v = m.sum(keepdims=True)
+print("STEP keepdims ->", repr(v))
+v = m.prod()
+print("STEP prod ->", repr(v))
+v = m[0][0]
+print("STEP m[0][0] ->", repr(v))
+v = x.astype(np.float32)
+print("STEP astype ->", repr(v.dtype))
+v = x.mean()
+print("STEP mean ->", repr(v))
+v = x.max()
+print("STEP max ->", repr(v))
+v = x.argmax()
+print("STEP argmax ->", repr(v))
+print("CENSUS-DONE")

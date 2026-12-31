@@ -1,0 +1,1 @@
+Verified LANDED on origin/main e9169355: longgc leg PASS (ce-s1 battery 33/0/0, no wedge). Fix landed via mrgwave2 ce-crash-cluster (d95ee023/883b0c43 family). Evidence: live release binary probe, .scratch/recon/sweep-verdicts.md.

@@ -1,0 +1,34 @@
+ORACLE: Python 3.14.7
+APX: /Users/caimlas/git/antipythony/target-r20/release/antipythony
+
+[GREEN] st01_case_ops
+[GREEN] st02_case_unicode
+[GREEN] st03_strip
+[GREEN] st04_split
+[GREEN] st05_rsplit
+[GREEN] st06_splitlines
+[GREEN] st07_join_replace
+[GREEN] st08_find_rfind
+[GREEN] st09_index_rindex
+[GREEN] st10_count_startsend
+[GREEN] st11_align_zfill
+[GREEN] st12_format_basic
+[GREEN] st13_fstring_basic
+[GREEN] st14_encode_decode
+[RED] st15_is_methods
+    stdout diverges at byte 71: oracle='se\nTrue False\nTrue False\nTrue True True\nTrue True\n' apx='se\nTrue False\nTrue False\nTrue True True\nFalse False\n'
+[GREEN] st16_slice_edges
+[GREEN] st17_iter_misc
+[GREEN] st18_partition_methods
+[GREEN] st19_format_map_dyn
+[GREEN] st20_edge_nul_unicode
+
+TOTAL: 20 cases | GREEN 19 | RED 1
+
+=== RED CASE DETAIL ===
+--- st15_is_methods
+  ORACLE stdout: 'True False False\nTrue False False\nTrue False\nTrue False\nTrue True True\nTrue True\n' rc=0
+  APX    stdout: 'True False False\nTrue False False\nTrue False\nTrue False\nTrue True True\nFalse False\n' rc=0
+  ORACLE stderr: ''
+  APX    stderr: ''
+  DIFF: stdout diverges at byte 71: oracle='se\nTrue False\nTrue False\nTrue True True\nTrue True\n' apx='se\nTrue False\nTrue False\nTrue True True\nFalse False\n'
