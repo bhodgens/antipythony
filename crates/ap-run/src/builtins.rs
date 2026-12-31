@@ -7785,7 +7785,7 @@ pub(crate) const ABC_META_FLAVORED_REPR: &[(&str, &str)] = &[
 /// gh #663 t06: REPR-ONLY module-qualified faces (NO metaclass flavor —
 /// type(typing.TypeVar('T')).__name__ stays "TypeVar"; only the
 /// `<class 'typing.X'>` repr face is module-qualified).
-const MODULE_QUALIFIED_REPR_ONLY: &[(&str, &str)] = &[
+pub(crate) const MODULE_QUALIFIED_REPR_ONLY: &[(&str, &str)] = &[
     ("TypeVar", "typing.TypeVar"),
     ("ParamSpec", "typing.ParamSpec"),
     ("TypeVarTuple", "typing.TypeVarTuple"),

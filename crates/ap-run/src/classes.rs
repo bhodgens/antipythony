@@ -552,8 +552,26 @@ pub fn attr_miss_raise(obj: &Value, name: &str) -> Flow {
                 .as_ref()
                 .map(|t| type_miss_name(&t.name))
                 .unwrap_or_else(|| o.name.clone());
+            // gh #663 t12: the dir(type) suggestion suffix (CPython
+            // _PyErr_Display scans dir(type) for an edit-distance-2 name;
+            // '__defaults__' → '__delattr__').
+            const TYPE_DIR: [&str; 8] = [
+                "__delattr__",
+                "__getattribute__",
+                "__setattr__",
+                "__init_subclass__",
+                "__subclasses__",
+                "mro",
+                "__basicsize__",
+                "__flags__",
+            ];
+            let sugg = TYPE_DIR
+                .iter()
+                .find(|s| crate::methods::lev_lte(name, s, 1 + name.len() / 3))
+                .map(|s| format!(". Did you mean: '{s}'?"))
+                .unwrap_or_default();
             return raise_attr_full(
-                format!("type object '{cn}' has no attribute '{name}'"),
+                format!("type object '{cn}' has no attribute '{name}'{sugg}"),
                 Some(Value::Str(ap_obj::value::PyString::new(name))),
                 Some(obj.clone()),
             );
@@ -7072,6 +7090,20 @@ fn class_attr_get(
             if t.name == "typing._GenericAlias" {
                 return Ok(Value::Str(PyString::new("typing")));
             }
+            // gh #663 t26: the TypeVar-like CLASS mints (type(P) for
+            // ParamSpec 'P') report 'typing' — the C accelerator lives in
+            // _typing, and _collections_abc._is_param_expr keys
+            // `type(obj).__module__ == 'typing'` on this face
+            // (collections.abc.Callable[P, int] acceptance). The INSTANCE
+            // __module__ (the calling-frame stamp) is a different face.
+            if let Some((_, m)) = crate::builtins::MODULE_QUALIFIED_REPR_ONLY
+                .iter()
+                .find(|(n, _)| t.name == *n)
+            {
+                return Ok(Value::Str(PyString::new(
+                    m.rsplit('.').next().unwrap_or(m).to_string(),
+                )));
+            }
             // gh #183: the lru_cache wrapper type reports its home module
             // (CPython functools.py initializes the C wrapper type;
             // type(f).__module__ == 'functools' while the WRAPPER INSTANCE's
@@ -7794,11 +7826,28 @@ fn class_attr_get(
         );
     }
     // gh #469(b): the class-level miss carries name + the class object.
+    // gh #663 t12: + the dir(type) suggestion suffix.
+    const TYPE_DIR: [&str; 8] = [
+        "__delattr__",
+        "__getattribute__",
+        "__setattr__",
+        "__init_subclass__",
+        "__subclasses__",
+        "mro",
+        "__basicsize__",
+        "__flags__",
+    ];
+    let sugg = TYPE_DIR
+        .iter()
+        .find(|s| crate::methods::lev_lte(name, s, 1 + name.len() / 3))
+        .map(|s| format!(". Did you mean: '{s}'?"))
+        .unwrap_or_default();
     Err(raise_attr_full(
         format!(
-            "type object '{}' has no attribute '{}'",
+            "type object '{}' has no attribute '{}'{}",
             type_miss_name(&t.name),
-            name
+            name,
+            sugg
         ),
         Some(Value::Str(PyString::new(name))),
         Some(cls_v.clone()),
@@ -11504,7 +11553,7 @@ fn gh486_is_name_slot(name: &str) -> bool {
 /// which for C-created types is the FULL dotted spec name ("collections.
 /// OrderedDict") and bare for Python user classes. Resolve the registered
 /// FromSpec full name when one exists (ap-run side twin of ce_objproto's).
-fn type_miss_name(t_name: &str) -> String {
+pub(crate) fn type_miss_name(t_name: &str) -> String {
     ap_ce::slots::spec_index_for_class_name(t_name)
         .and_then(|idx| ap_ce::slots::record_clone(idx))
         .map(|r| r.name)

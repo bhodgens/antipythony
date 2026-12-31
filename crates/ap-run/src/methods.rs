@@ -3056,7 +3056,7 @@ pub fn builtin_method_routed(name: &str) -> bool {
 }
 
 /// gh #86: Levenshtein distance capped at `max` (early-out on rows all >max).
-fn lev_lte(a: &str, b: &str, max: usize) -> bool {
+pub(crate) fn lev_lte(a: &str, b: &str, max: usize) -> bool {
     let av: Vec<char> = a.chars().collect();
     let bv: Vec<char> = b.chars().collect();
     if av.len().abs_diff(bv.len()) > max {
