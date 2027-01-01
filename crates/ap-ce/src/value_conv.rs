@@ -124,6 +124,86 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         }
         let name =
             crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
+        // gh #600 R138 — THE IMPORT-BAND GARBAGE-CHAR MINT FIX (the R138
+        // census, bytes first-hand: the failing block h=0x10b940f48 carries
+        // w0=0x50000c0000000 (the numpy static descr), ob_type=0xa58520c00
+        // whose tp_name IS "numpy.dtypes.Int8DType" and ob_type IS in the
+        // dtypemeta registry — i.e. this block is a DESCR INSTANCE of a
+        // registered DType class (the typeinfo dict value), NOT a type
+        // object. Its +0x18 word is the descr FIELD BYTES themselves
+        // (kind/type/byteorder + NUL: 0x1007c6269 = 'i','b','|',0x01,0x07),
+        // never a tp_name pointer. When apx_foreign_type_probe passes on
+        // such a block (the fake-pointer word happens to land on mapped
+        // image bytes forming a printable NUL-terminated cstr —
+        // 'C'/'B'/'Y'/'$' observed, one lucky descr per run, non-stationary
+        // ~1%), the old code minted a UserClass with that GARBAGE short
+        // name and numpy's _type_aliases.py:41 `v.type` fetch died with
+        // "type object 'C' has no attribute 'type'" — the import band. The
+        // R135 REGNAME fix covered the LATER is_foreign_type_object arm
+        // (registry-first there), never THIS arm: the descr-instance
+        // discriminator (is_descr_instance_block) runs BELOW this mint and
+        // was unreachable for exactly the lucky-probe blocks.
+        // THE FIX (R49 contract: the answer must be a REAL registered
+        // identity, never synthesis): when the block's ob_type IS a
+        // registered dtypemeta class block, answer the R43 descr-instance
+        // identity token HERE — the same Value the R43 arm below serves,
+        // whose interp attr face answers `.type` from the block's own
+        // +0x10 typeobj (the scalar class, CPython-exact). Gate
+        // APX_CE_R138_DESCRFIX: absent => ON, =0 => the pre-R138 mint.
+        if crate::chain_gates::r124_gate_on("APX_CE_R138_DESCRFIX")
+            && crate::state::is_descr_instance_block(h as usize)
+        {
+            let v = ap_obj::Value::Obj(ap_obj::PyObject::new(
+                ap_obj::ObjKind::Opaque,
+                format!(
+                    "{}{:#x}",
+                    crate::state::DESCR_INSTANCE_TOKEN_PREFIX,
+                    h as usize
+                ),
+            ));
+            crate::state::block_class_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(h as usize, v.clone());
+            if std::env::var_os("APX_CE_R138_TRACE").is_some() {
+                eprintln!(
+                    "[r138] DESCRFIX h={:#x} garbage-name={name:?} -> descr-instance token",
+                    h as usize
+                );
+            }
+            return Some(v);
+        }
+        // gh #600 R138 — THE IMPORT-BAND GARBAGE-CHAR CENSUS (census-only,
+        // gated APX_CE_R138_CEN default-OFF; answers UNCHANGED). A
+        // single-char (or <???>) tp_name mint here is the known garbage-char
+        // class — name the block's words at mint time so the failing
+        // _type_aliases.py:41 run carries its own evidence.
+        if std::env::var_os("APX_CE_R138_CEN").is_some() && (name.len() <= 2 || name == "<???>") {
+            let ob_type_w = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const u64) };
+            let tp_name_w = unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const u64) };
+            let words: Vec<String> = (0..8)
+                .map(|i| unsafe {
+                    format!(
+                        "{:#x}",
+                        std::ptr::read_unaligned((h as usize + i * 8) as *const u64)
+                    )
+                })
+                .collect();
+            let ob_in_reg = crate::state::dtypemeta_class_blocks()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .any(|&b| b == ob_type_w as usize);
+            let ob_tp = if ob_type_w > 0x1000 {
+                crate::exports_pyfunc::foreign_type_name(ob_type_w as crate::state::CeHandle)
+            } else {
+                None
+            };
+            eprintln!(
+                "[r138] GARBAGE-MINT h={:#x} name={name:?} ob_type={ob_type_w:#x} ob_tp_name={ob_tp:?} ob_in_dtypemeta_reg={ob_in_reg} tp_name_w={tp_name_w:#x} words={words:?}",
+                h as usize,
+            );
+        }
         // t5-scalar round 2 (live-lldb grounded 2026-12-06): the numpy
         // DType CLASSES (numpy.dtypes.Int64DType etc.) reach this face as
         // UNMINTED foreign blocks directly — their tp_name IS the class
