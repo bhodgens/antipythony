@@ -3980,6 +3980,18 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         (Value::Int(_), Value::Obj(_)) | (Value::Obj(_), Value::Int(_)) => {
             // W111: int-payload instances (IntEnum members) equal their
             // numeric value — HTTPStatus.OK == 200 (dict lookups by int).
+            // gh #674 pn19: complex(3,0) == 3 (CPython complex.__eq__ vs a
+            // real: real == real AND imag == 0).
+            if let Some((cr, ci)) = complex_parts(a) {
+                if let Some(s) = scalar_as_f64(b) {
+                    return cr == s && ci == 0.0;
+                }
+            }
+            if let Some((cr, ci)) = complex_parts(b) {
+                if let Some(s) = scalar_as_f64(a) {
+                    return cr == s && ci == 0.0;
+                }
+            }
             match (int_payload(a), int_payload(b), a.as_int(), b.as_int()) {
                 (Some(p), _, _, Some(i)) => p.eq_int(&i),
                 (_, Some(p), Some(i), _) => p.eq_int(&i),
@@ -3996,6 +4008,20 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                 (_, Some(p), _, Value::Bytes(i)) => p.as_ref() == i.as_ref(),
                 _ => false,
             }
+        }
+        (Value::Float(_), Value::Obj(_)) | (Value::Obj(_), Value::Float(_)) => {
+            // gh #674 pn19: complex(3,0) == 3.0 (CPython complex vs float).
+            if let Some((cr, ci)) = complex_parts(a) {
+                if let Some(s) = scalar_as_f64(b) {
+                    return cr == s && ci == 0.0;
+                }
+            }
+            if let Some((cr, ci)) = complex_parts(b) {
+                if let Some(s) = scalar_as_f64(a) {
+                    return cr == s && ci == 0.0;
+                }
+            }
+            false
         }
         // Generic objects compare (and hash) by IDENTITY (default object
         // protocol); equality across different arms is always false.
@@ -4152,6 +4178,30 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
             // A-4 item 1: two bytearrays compare by buffer content.
             // W111: int-payload instances (IntEnum members) compare by
             // PAYLOAD — HTTPStatus.OK == HTTPStatus.OK (same value).
+            // gh #674 pn19: two complex values compare by (re, im) —
+            // CPython complex.__eq__ is componentwise; the Opaque face fell
+            // to identity so (3+4j) == complex(3,4) answered False. A
+            // complex vs a real number compares by CPython's rule: real ==
+            // real AND imag == 0 (complex(3,0) == 3). Handled in the
+            // (Obj, scalar) arms below; this arm is complex-vs-complex.
+            if let (Some((ar, ai)), Some((br, bi))) = (
+                complex_parts(&Value::Obj(x.clone())),
+                complex_parts(&Value::Obj(y.clone())),
+            ) {
+                return ar == br && ai == bi;
+            }
+            if let (Some((ar, ai)), Some(br)) = (
+                complex_parts(&Value::Obj(x.clone())),
+                scalar_as_f64(&Value::Obj(y.clone())),
+            ) {
+                return ar == br && ai == 0.0;
+            }
+            if let (Some(ar), Some((br, bi))) = (
+                scalar_as_f64(&Value::Obj(x.clone())),
+                complex_parts(&Value::Obj(y.clone())),
+            ) {
+                return ar == br && bi == 0.0;
+            }
             if let (Some(a), Some(b)) = (bytearray_data(x), bytearray_data(y)) {
                 a == b
             } else if let (Some(xs), Some(ys)) = (array_elems(x), array_elems(y)) {
@@ -4329,6 +4379,58 @@ pub(crate) fn deque_items(o: &crate::object::PyObject) -> Option<Vec<Value>> {
         }
     } else {
         None
+    }
+}
+
+/// gh #674 pn19: the (re, im) pair off an Opaque complex value (None for
+/// anything else). Mirrors interp.rs complex_parts without the cross-crate
+/// dependency (ap-obj cannot see ap-run).
+pub(crate) fn complex_parts(v: &Value) -> Option<(f64, f64)> {
+    if let Value::Obj(o) = v {
+        if o.kind == crate::object::ObjKind::Opaque && o.name == "complex" {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let r = attrs.get(&Value::Str(crate::PyString::new("real")));
+            let i = attrs.get(&Value::Str(crate::PyString::new("imag")));
+            if let (Some(Value::Float(r)), Some(Value::Float(i))) = (r, i) {
+                return Some((r, i));
+            }
+        }
+    }
+    None
+}
+
+/// gh #674 pn19: the CPython complex str/repr face — shared with ap-run's
+/// make_complex_value (this crate cannot see ap-run) and ops::neg.
+pub(crate) fn complex_repr_text_pub(re: f64, im: f64) -> String {
+    let fmt = |x: f64| {
+        if x.fract() == 0.0 && x.is_finite() && x.abs() < 1e16 {
+            format!("{}", x as i64)
+        } else {
+            crate::float_repr::py_float_repr(x)
+        }
+    };
+    if re != 0.0 {
+        if im >= 0.0 {
+            format!("({}+{}j)", fmt(re), fmt(im))
+        } else {
+            format!("({}-{}j)", fmt(re), fmt(-im))
+        }
+    } else if im == 0.0 && im.is_sign_negative() {
+        "(-0.0-0.0j)".to_string()
+    } else if im >= 0.0 || im.is_nan() {
+        format!("{}j", fmt(im))
+    } else {
+        format!("-{}j", fmt(-im))
+    }
+}
+
+/// gh #674 pn19: a real scalar (int/bool/float) as f64 (None for Obj/other).
+pub(crate) fn scalar_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Float(f) => Some(*f),
+        Value::Int(i) => i.to_i64().map(|x| x as f64),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
     }
 }
 
