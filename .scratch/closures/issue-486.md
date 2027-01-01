@@ -1,1 +1,0 @@
-Verified LANDED on origin/main 2e2e85e9 (fix(interp) gh #486-#490 semantic singles). Gates re-run first-hand at the merged tip before landing. Name-slot set/del now gated on immutable types: int.__name__='x' refuses with the oracle byte-exact error; heap renames still work.

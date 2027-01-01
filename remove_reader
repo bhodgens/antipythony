@@ -1,1 +1,0 @@
-=== since no executor used, _default_executor None - returns immediately. Now: asyncio.run ends. Loop close - - + close fds. Fine.

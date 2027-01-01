@@ -1,5 +1,0 @@
-print(len('héllo'), 'é' in 'héllo')
-print(sorted(set('abca')))
-print(list('abc'), tuple('ab'))
-print('a'.join('xyz'))
-print(min('bca'), max('bca'))

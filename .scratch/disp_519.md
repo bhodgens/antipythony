@@ -1,3 +1,0 @@
-CLOSED (scope close-out 2026-12-20) - disposition: RECORDED-NOT-NOW.
-State: print(flush=True) is accepted but ignored in the engine (builtins.rs print arm); the gh #435 lane found it masked output localization during the capsule wedge. Not a correctness bug on any pinned suite; every differential that pins merged-stream ordering (weakdict, ce-s1) is green with buffering as-is.
-Revisit condition: the next stream/IO semantics leaf (or any hang triage where stdout positional progress matters). Suggested fix shape when opened: route flush=True through the same face CPython's io flush takes; error dialect probed (ValueError on closed file); keep default flush=False ordering byte-identical (dozens of merged-stream pins depend on it).

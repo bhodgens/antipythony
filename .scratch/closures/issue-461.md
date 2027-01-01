@@ -1,1 +1,0 @@
-Disposition complete: weakdict differential 19/19 lines byte-exact vs the committed CPython 3.14.7 pin (cmp rc=0) at e9169355. Caveat recorded: merged-stream line-ORDER can interleave differently under unbuffered capture (content-exact, matches the sl-battletail ordering-flake family noted on #475) - test-harness artifact, not a product bug.

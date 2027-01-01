@@ -1,1 +1,0 @@
-/Users/caimlas/.hermes/skills/software-development/antipythany/scripts/fence-run.sh: line 28: 24369 Segmentation fault: 11     "$BIN" "$@" > "$OUT" 2> "$ERR"

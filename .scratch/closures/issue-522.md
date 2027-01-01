@@ -1,1 +1,0 @@
-Duplicate of #523 (filed independently by the wave-4 landing lane minutes after this one, same first-hand finding on the merged tip b77be84d). #523 carries the sharper fix shape - exact wiring point (exports_alias.rs alias table, one pub_cell! + symbol-list entry) - so that one stays as the primary. Closing this as the duplicate.

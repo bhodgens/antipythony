@@ -1,1 +1,0 @@
-Verified LANDED on origin/main b77be84d: set-algebra arms (| & ^ -) now key the result on the LEFT operand per CPython - set |= frozenset keeps set; .add() works. Also fixed the class __annotations__ annotate-walk (real __annotate__ def preferred over the s026 shadow pin) that this issue's probe surfaced. TypedDict repro byte-exact vs 3.14.7 on both profiles; ap-ce suite 171/0.

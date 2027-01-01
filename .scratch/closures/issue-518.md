@@ -1,1 +1,0 @@
-Verified LANDED on origin/main 7e0fc1d4: ap-cli build.rs now keys linker flags on CARGO_CFG_TARGET_OS via link_flag_for(target_os) (host-cfg removed); both arms unit-tested 5/5. Darwin-to-linux cross-build unblocked.

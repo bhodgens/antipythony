@@ -1,1 +1,0 @@
-Verified FIXED on origin/main e9169355: Exception.add_note works and __notes__ render via traceback. Live binary probe.

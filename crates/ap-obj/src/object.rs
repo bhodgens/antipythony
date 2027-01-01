@@ -471,11 +471,6 @@ impl PyObject {
                 // (the generic Opaque fallback).
                 self.name.clone()
             }
-            // gh #674 pn19: complex is an Opaque (re, im) pair but CPython
-            // reports type(x).__name__ == "complex" (the generic Opaque
-            // fallback flattened it to "object", poisoning abs()'s
-            // "bad operand type" text and the type() face).
-            ObjKind::Opaque if self.name == "complex" => self.name.clone(),
             ObjKind::Opaque => "object".to_string(),
         }
     }

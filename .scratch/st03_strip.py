@@ -1,6 +1,0 @@
-print('  hi  '.strip())
-print('xxhixx'.strip('x'))
-print('  hi  '.lstrip(), '  hi  '.rstrip())
-print('xyabcxy'.lstrip('xy'), 'xyabcxy'.rstrip('yx'))
-print('\t\n hi \n\t'.strip())
-print(''.strip(), 'aaa'.strip('a'))

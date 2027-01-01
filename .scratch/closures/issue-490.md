@@ -1,1 +1,0 @@
-Verified LANDED on origin/main 2e2e85e9 (fix(interp) gh #486-#490 semantic singles). Gates re-run first-hand at the merged tip before landing. dict_items/dict_values join dict_keys: full set ops over live <dict> back-pointers, equality per oracle (values identity-False).

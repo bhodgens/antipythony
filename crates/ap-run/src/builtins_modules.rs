@@ -1098,19 +1098,6 @@ pub fn call_named_kw(
         return crate::builtins::call_builtin_ctor(ctor, args)
             .unwrap_or_else(|| Err(raise("NameError", format!("name '{ctor}' is not defined"))));
     }
-    // gh #674 pn19: the complex.conjugate bound marker — the receiver rides
-    // args[0] (bound self); flip the imaginary part's sign.
-    if name == "pycomplex.conjugate" {
-        if let Some(recv) = args.first() {
-            if let Some((re_v, im_v)) = crate::interp::complex_parts_pub(recv) {
-                return Ok(make_complex_value(re_v, -im_v));
-            }
-        }
-        return Err(raise(
-            "TypeError",
-            "descriptor 'conjugate' requires a 'complex' object",
-        ));
-    }
     // Issue #13: the mbc mixin method markers (`__ap_mbc__.encode` over the
     // wrapper instance riding args[0]) — the class-dict marker arrives here
     // via the BoundMethod dotted route before the generic name lookup.
@@ -2391,6 +2378,7 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
                 .store(2, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    let face = finish(m.clone(), ns.clone());
     // gh #662 lane: give the native re face its vendored package __path__
     // BEFORE the submodule imports below. Without it the dotted walk in
     // import_file_module sees a pathless parent, falls to a top-level
@@ -2405,7 +2393,6 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
             let _ = ns.set(s("__path__"), list(vec![s(re_dir)]));
         }
     }
-    let face = finish(m.clone(), ns.clone());
     // gh #307: the submodule-face imports CPython's re/__init__ binds via
     // its imports. The vendored re/ package files resolve through the file
     // finder (re._constants reaches `from _sre import ...`), so importing
@@ -2415,6 +2402,11 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // needs the Python SRE compiler) — and the child binding goes through
     // link_parent_attr into the module_ns, which only exists after finish().
     crate::importer::sys_modules_insert("re", &face);
+    // gh #307: the four vendored re subpackage faces (re._casefix/
+    // _constants/_parser/_compiler). The FILE-FINDER import of these during
+    // the re build is a tar pit: the finder runs the package __init__ first
+    // (vendored re/__init__ needs the full Python SRE compiler — hang), and
+    // without the parent __path__ the dotted resolution ModuleNotFoundErrors.
     // Native subfaces instead: `import re._constants` then resolves via
     // sys.modules to the SAME object (identity holds); the _constants face
     // carries the CPython-exact MAGIC the vendored _compiler asserts.
@@ -2429,28 +2421,10 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
         ] {
             let sub_v = match crate::importer::import_module(&interp, sub) {
                 Ok(v) => v,
-                Err(f) => {
+                Err(_) => {
                     // Build the native subface over an exec of the vendored
                     // file is out of scope; mint the label-carrying module
                     // face (kind module; the re face binds it by name).
-                    if std::env::var_os("APX_SUBIMPORT_DEBUG").is_some() {
-                        let msg = match &f {
-                            crate::Flow::Raise(exc) => format!(
-                                "{}: {} @ {}",
-                                exc.class,
-                                exc.args
-                                    .first()
-                                    .map(|a| format!("{a:?}"))
-                                    .unwrap_or_default(),
-                                exc.tb
-                                    .last()
-                                    .map(|(q, l, _)| format!("{q}:{l}"))
-                                    .unwrap_or_else(|| "?".to_string())
-                            ),
-                            _ => "flow".to_string(),
-                        };
-                        eprintln!("[SUBIMPORT] {sub} import failed: {msg}");
-                    }
                     let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
                     let (sm, sns) = new_module(&format!("re.{attr}"));
                     let _ = sns.set(s("__path__"), list(vec![s(format!("{vendored}/re"))]));
@@ -35238,17 +35212,6 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
-        // gh #674 pn19: complex.conjugate() — mint the bound marker the
-        // same shape the pyint/pyfloat towers use (the call dispatcher
-        // resolves ("pycomplex", "conjugate") by the marker name).
-        if o.kind == ap_obj::ObjKind::Opaque && o.name == "complex" && name == "conjugate" {
-            let bm = PyObject::with_self(
-                ap_obj::ObjKind::BoundMethod,
-                "pycomplex.conjugate",
-                obj.clone(),
-            );
-            return Some(Value::Obj(bm));
-        }
         // gh #600 R71 - THE NDARRAY INSTANCE METHOD FACE (the x.dot(x)
         // wall): the instance token minted named-from-the-defining-type
         // ("numpy.ndarray" on the empty()/ones() band) answers method
@@ -36711,10 +36674,6 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             Value::Float(_) => Some("pyfloat"),
             // gh #218: range surface (count/index).
             Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => Some("pyrange"),
-            // gh #674 pn19: complex method surface (conjugate).
-            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "complex" => {
-                Some("pycomplex")
-            }
             _ => None,
         };
         // gh #215: the numbers-tower GETSET members answer VALUES directly
@@ -36927,8 +36886,6 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
         // pyint tag; CPython PyBool_Type inherits PyLong's slots).
             | ("pyint", "conjugate")
             | ("pyint", "as_integer_ratio")
-            // gh #674 pn19: complex method surface.
-            | ("pycomplex", "conjugate")
             | ("pyint", "is_integer")
             | ("pyint", "__floor__")
             | ("pyint", "__ceil__")
@@ -42166,21 +42123,6 @@ pub fn call_builtin_values(
                 ))
             }
             ("pyfloat", "imag") => Ok(Value::Float(0.0)),
-            // gh #674 pn19: complex.conjugate() flips the imaginary sign.
-            ("pycomplex", "conjugate") => {
-                if let Some((re_v, im_v)) = crate::interp::complex_parts_pub(&recv) {
-                    Ok(crate::builtins_modules::make_complex_value(re_v, -im_v))
-                } else {
-                    Err(raise(
-                        "SystemError",
-                        format!(
-                            "bad receiver for pydict fn {} (recv={}",
-                            fname,
-                            recv.type_name()
-                        ),
-                    ))
-                }
-            }
             // gh #215: the numbers-tower method surface on float receivers
             // (CPython PyFloat backs __floor__/__ceil__/__trunc__/__round__/
             // __int__/__float__/conjugate/__getnewargs__/__sizeof__ from the
@@ -44108,15 +44050,6 @@ pub fn make_complex_value(re: f64, im: f64) -> Value {
     }
     // CPython repr: (1+2j) with parens when both parts nonzero; 1j / 0j /
     // -1j forms for pure-imaginary; floats keep repr formatting.
-    let text = complex_repr_text(re, im);
-    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
-    Value::Obj(obj)
-}
-
-/// gh #674 pn19: the CPython complex str/repr face (shared with the
-/// format.rs default-spec arm). (1+2j) parens when both parts nonzero;
-/// 1j / 0j / -1j forms for pure-imaginary; integral parts render as ints.
-pub fn complex_repr_text(re: f64, im: f64) -> String {
     let fmt = |x: f64| {
         // CPython complex repr: integral components render as ints (1j, not
         // 1.0j); non-integral keep float repr.
@@ -44126,7 +44059,7 @@ pub fn complex_repr_text(re: f64, im: f64) -> String {
             ap_obj::float_repr::py_float_repr(x)
         }
     };
-    if re != 0.0 {
+    let text = if re != 0.0 {
         if im >= 0.0 {
             format!("({}+{}j)", fmt(re), fmt(im))
         } else {
@@ -44138,7 +44071,9 @@ pub fn complex_repr_text(re: f64, im: f64) -> String {
         format!("{}j", fmt(im))
     } else {
         format!("-{}j", fmt(-im))
-    }
+    };
+    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+    Value::Obj(obj)
 }
 
 thread_local! {

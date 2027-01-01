@@ -1,1 +1,0 @@
-Verified LANDED on origin/main e9169355: t5r4w3 leg PASS, PySequence_DelItem no SIGSEGV.

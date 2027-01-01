@@ -1,5 +1,0 @@
-print('a\x00b'.upper())
-print(len('a\x00b'), 'a\x00b'.find('b'))
-print(''.encode('utf-8'))
-print('日本語'.count('本'))
-print('مثال'.upper())

@@ -1,1 +1,0 @@
-Verified LANDED on origin/main e9169355: pydantic_diff leg PASS, minted-face type-name resolves (2805fcc7). ce-s1 battery 33/0/0.

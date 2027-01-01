@@ -1,1 +1,0 @@
-Verified FIXED on origin/main e9169355: module-class forward-ref eval now raises NameError (no stdlib-shadow leak). Live binary probe.

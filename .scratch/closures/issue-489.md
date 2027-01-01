@@ -1,1 +1,0 @@
-Verified LANDED on origin/main 2e2e85e9 (fix(interp) gh #486-#490 semantic singles). Gates re-run first-hand at the merged tip before landing. __suppress_context__ defaults to False (both Exception-kind and UserInstance arms); __cause__/__context__ stay None.

@@ -1,6 +1,0 @@
-print('a\nb\rc\r\nd'.splitlines())
-print('a\nb'.splitlines(True))
-print('a\nb'.splitlines(keepends=True))
-print('no newline'.splitlines())
-print(''.splitlines())
-print('trailing\n'.splitlines())

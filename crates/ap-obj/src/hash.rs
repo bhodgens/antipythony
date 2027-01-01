@@ -64,27 +64,6 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
         Value::Int(i) => hash_int(i),
         Value::Float(f) => Ok(hash_f64(*f)),
-        // gh #674 pn19: complex hashes as CPython's combine —
-        // hash(real) + imag * 1_000_003 mod 2^61-1 (pyhash.c
-        // _Py_HashPointer-free formula; hash(3+4j) == 3 + 4*1000003).
-        Value::Obj(o) if o.kind == crate::object::ObjKind::Opaque && o.name == "complex" => {
-            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let r = attrs.get(&crate::value::Value::Str(crate::PyString::new("real")));
-            let i = attrs.get(&crate::value::Value::Str(crate::PyString::new("imag")));
-            if let (Some(crate::value::Value::Float(re)), Some(crate::value::Value::Float(im))) =
-                (r, i)
-            {
-                let hr = hash_f64(re) as i128;
-                let hi = hash_f64(im) as i128;
-                let combined = (hr + hi * 1_000_003).rem_euclid(HASH_MODULUS as i128);
-                let h = combined as i64;
-                Ok(if h == -1 { -2 } else { h })
-            } else {
-                // Malformed pair: fall through to identity (unreachable via
-                // make_complex_value, which always parks both floats).
-                py_hash(&Value::Obj(o.clone()))
-            }
-        }
         Value::Str(sv) => Ok(sv.py_hash()),
         Value::Bytes(b) => Ok(hash_bytes(b)),
         Value::Tuple(t) => {

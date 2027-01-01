@@ -1,5 +1,0 @@
-print('a,b,c'.rsplit(','))
-print('a,b,c'.rsplit(',', 1))
-print('  a  b  '.rsplit())
-print('aXXbXXc'.rsplit('XX', 1))
-print(''.rsplit(','))

@@ -929,30 +929,6 @@ pub fn neg(v: &Value) -> Result<Value, PyException> {
         Value::Int(i) => Ok(Value::Int(i.neg())),
         Value::Bool(b) => Ok(Value::Int(Int::Smi(-i64::from(*b)))),
         Value::Float(f) => Ok(Value::Float(-*f)),
-        // gh #674 pn19: -(3+4j) == (-3-4j) — componentwise negation. The
-        // pair construction mirrors ap-run make_complex_value (ap-obj
-        // cannot see ap-run); the repr face rides the same helper.
-        Value::Obj(o) if o.kind == crate::object::ObjKind::Opaque && o.name == "complex" => {
-            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let r = attrs.get(&Value::Str(crate::PyString::new("real")));
-            let i = attrs.get(&Value::Str(crate::PyString::new("imag")));
-            if let (Some(Value::Float(re)), Some(Value::Float(im))) = (r, i) {
-                let obj = crate::object::PyObject::new(crate::object::ObjKind::Opaque, "complex");
-                {
-                    let a = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = a.set(Value::Str(crate::PyString::new("real")), Value::Float(-re));
-                    let _ = a.set(Value::Str(crate::PyString::new("imag")), Value::Float(-im));
-                }
-                *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(crate::dict::complex_repr_text_pub(-re, -im));
-                Ok(Value::Obj(obj))
-            } else {
-                Err(PyException::new(
-                    "TypeError",
-                    format!("bad operand type for unary -: '{}'", v.type_name()),
-                ))
-            }
-        }
         other => Err(PyException::new(
             "TypeError",
             format!("bad operand type for unary -: '{}'", other.type_name()),

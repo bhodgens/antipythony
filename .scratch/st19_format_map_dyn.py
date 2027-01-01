@@ -1,6 +1,0 @@
-print('{a}-{b}'.format_map({'a': 1, 'b': 2}))
-print('{0}{1}{0}'.format('a', 'b'))
-print('{:+d}'.format(5), '{:+d}'.format(-5))
-print('{:#o} {:#x} {:#b}'.format(8, 255, 5))
-print('{:,}'.format(1234567))
-print('{:%}'.format(0.25))

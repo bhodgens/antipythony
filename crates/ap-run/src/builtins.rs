@@ -2596,29 +2596,6 @@ pub fn builtin_abs(args: &[Value]) -> BResult {
         Value::Int(i) => Ok(Value::Int(i.abs())),
         Value::Bool(b) => Ok(Value::Int(Int::Smi(i64::from(*b)))),
         Value::Float(f) => Ok(Value::Float(f.abs())),
-        // gh #674 pn19: abs(complex) = hypot(re, im) — the Opaque (re, im)
-        // pair had no arm and answered "bad operand type for abs():
-        // 'object'".
-        Value::Obj(o)
-            if o.kind == ap_obj::ObjKind::Opaque
-                && o.name == "complex"
-                && o.attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
-                        "real",
-                    )))
-                    .is_some() =>
-        {
-            if let Some((r, i)) = crate::interp::complex_parts_pub(&v) {
-                Ok(Value::Float((r * r + i * i).sqrt()))
-            } else {
-                Err(raise(
-                    "TypeError",
-                    format!("bad operand type for abs(): '{}'", v.type_name()),
-                ))
-            }
-        }
         _ => Err(raise(
             "TypeError",
             format!("bad operand type for abs(): '{}'", v.type_name()),
@@ -3665,12 +3642,6 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
             // ppfix-random: type(Random()) is <class 'Random'> (CPython
             // __name__; the class VALUE is the dotted module marker).
             if let Value::Obj(o) = v {
-                // gh #674 pn19: complex instances type as the interned
-                // `complex` face (CPython type(3+4j) is complex; the Opaque
-                // fallthrough answered <class 'object'>).
-                if o.kind == ap_obj::ObjKind::Opaque && o.name == "complex" {
-                    return Ok(interned_type(interp, "complex"));
-                }
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                     return Ok(interned_type(interp, "Random"));
                 }

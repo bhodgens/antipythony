@@ -1,1 +1,0 @@
-Verified LANDED on origin/main e9169355: ceexc leg - merged==ap pin AND stdout==oracle pin (M1-M6 faces incl. identity).

@@ -18033,16 +18033,6 @@ fn call_value_inner_impl(
                                         &o.name, &full, kwargs,
                                     );
                                 }
-                                // gh #674 pn19: complex.conjugate — bound
-                                // self rides args[0] (CPython bound-method
-                                // shape, like struct./pyexpat above).
-                                if o.name == "pycomplex.conjugate" {
-                                    let mut full: Vec<Value> = vec![recv.clone()];
-                                    full.extend_from_slice(args);
-                                    return crate::builtins_modules::call_named_kw(
-                                        &o.name, &full, kwargs,
-                                    );
-                                }
                                 return crate::builtins_modules::call_named_kw(
                                     &o.name, args, kwargs,
                                 );
@@ -36029,11 +36019,6 @@ pub fn current_interp_handle() -> std::sync::Arc<Interpreter> {
 
 /// 02.08-full part 1: read the (re, im) pair off an Opaque complex value.
 fn complex_parts(v: &Value) -> Option<(f64, f64)> {
-    complex_parts_pub(v)
-}
-
-/// gh #674 pn19: public seam (builtin abs() in builtins.rs reads the pair).
-pub fn complex_parts_pub(v: &Value) -> Option<(f64, f64)> {
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "complex" {
             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());

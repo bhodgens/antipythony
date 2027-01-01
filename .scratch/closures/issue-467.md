@@ -1,1 +1,0 @@
-Verified FIXED on origin/main e9169355: Union['X',T] converts to ForwardRef; PEP604 + empty-ns NameError face correct. Live binary probe.

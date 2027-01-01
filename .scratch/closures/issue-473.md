@@ -1,1 +1,0 @@
-Verified LANDED / disproven-at-base on origin/main e9169355: g6_dynexc leg PASS, dynamic exception-class roundtrip identity True (2805fcc7).

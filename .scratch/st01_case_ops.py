@@ -1,7 +1,0 @@
-print('hello WORLD'.upper())
-print('Hello World'.lower())
-print('hello world'.title())
-print('hello wORLD'.capitalize())
-print('Hello World'.casefold())
-print('AbCdEf'.swapcase())
-print(''.upper(), ''.casefold())

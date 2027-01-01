@@ -1,3 +1,0 @@
-CLOSED (scope close-out 2026-12-20) - disposition: RECORDED-NOT-NOW.
-State: the T1 scrapy gate sits at GREEN for the campaign-defined scope (import deadlock gh #492 fixed: hang -> graceful fail-fast 0.7s; crawl gate was ALREADY red at base - pre-existing). This issue records the NEXT wall deeper in: scrapy's selector unified.py:25 hits the parsel/cssselect _NoSelector fallback. The campaign scope (gh #20) defined T1 as "runs to its historical pre-parse stop or further" - met.
-Revisit condition: any T1-depth push (scrapy end-to-end crawl). Fix shape: stage parsel/cssselect pure-Python faces + the lxml-less selector path; the staging harness lives at sl-t12re .scratch (recreated on demand).

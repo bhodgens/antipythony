@@ -1,4 +1,0 @@
-CLOSED (scope close-out 2026-12-20) - the flag was DELIVERED; this comment is the durable record.
-State protected at close: shared-repo stash chain r31..r36 (T5 scalar WIP instruments - nowhere else), worktrees fx-t5r48/49/51/52/52-base/53 + .worktrees/fix-t5-r22, branches fix-t5-r48..r53. The cleanup audit did NOT touch any of it. Owner for this state: the T5 scalar lane agent.
-Exit procedure when that campaign ends: (1) git stash branch <name> stash@{N} per entry -> push fix/t5-wip-archive; (2) land-or-drop R48/R49/R51/R52/R53 faces (NEXT-T5-SCALAR-R49.md pricing); (3) then remove worktrees (aptarget/ already empty).
-Reopen or file fresh if that agent needs the marker again.

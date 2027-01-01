@@ -1,1 +1,0 @@
-Verified on the live union-equality-era binary (built from e9169355, where mrgwave2 landed gh #484/#485/#491/#493 via the union-equality-family branch), byte-exact vs CPython 3.14.7 first-hand: typing.Optional[int] == typing.Union[int, None] -> True (order-insensitive distinct-match). The gh #467-era early-return regression is gone.

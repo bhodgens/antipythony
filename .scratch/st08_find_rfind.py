@@ -1,5 +1,0 @@
-print('hello world'.find('o'))
-print('hello world'.rfind('o'))
-print('hello'.find('z'), 'hello'.rfind('z'))
-print('aaa'.find('a', 1), 'aaa'.find('a', 1, 2))
-print('hello'.find(''))

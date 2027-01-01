@@ -1,3 +1,0 @@
-CLOSED (board close-out 2026-12-20) - disposition: PARKED with unlanded work preserved.
-State: worktree /Volumes/tmp/apwt/gh504-facesband on branch fix/504-faces-band - 4 commits ahead of origin/main, last commit 4h ago, NOT landed and NOT merge-gated (needs rebase + gates before any land). Owner: sibling session 20261214_140817_92157e.
-Reopen condition: the ast-face landing pass; the branch is the work record.

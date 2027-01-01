@@ -1,6 +1,0 @@
-print('abc'.isalpha(), 'ab1'.isalpha(), ''.isalpha())
-print('123'.isdigit(), '12.3'.isdigit(), ''.isdigit())
-print('   '.isspace(), 'x y'.isspace())
-print('abc123'.isalnum(), 'a b'.isalnum())
-print('ABC'.isupper(), 'abc'.islower(), 'Title'.istitle())
-print('²'.isdigit(), '①'.isdigit())

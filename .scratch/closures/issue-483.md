@@ -1,3 +1,0 @@
-Verified LANDED on origin/main 9ec87c50: native `array` module face cherry-picked onto current main (from fix/ecosystem-module-walls, original work sl/array-t4close 46ac7ff6). The face was verified green on the branch (array_differential 22/22, anyio asyncio backend import PASS) but was missing from main (ledger lane first-hand probe: ModuleNotFoundError at e9169355) - this landing closes that gap. Registered in builtins_modules.rs; typecode/ctor/error dialects byte-exact vs 3.14.7.
-
-Unblocks the anyio asyncio backend import (T4 ladder S2/S3 leg). Note: the full scrapy import chain (gh #494) remains priced-blocked separately on #492 + the lxml shim disposition.
