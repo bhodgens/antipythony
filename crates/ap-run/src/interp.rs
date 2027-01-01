@@ -7199,6 +7199,56 @@ fn eval_compare_body(
     op: CmpOp,
     right: &Value,
 ) -> Result<bool, Flow> {
+    // gh #675 row 2: the re flag IntFlag equality face. CPython's RegexFlag
+    // members/composites are ints — `re.I == 2` True, `f|0 == f` True, and
+    // two composites of the same bits are equal without sharing an object.
+    // The v0 Opaque markers have no __eq__ slot, so this arm owns the band:
+    // a re-flag marker (member OR composed) compares by its <int_value>
+    // against any partner carrying one (other marker) or a plain int/bool.
+    if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+        let re_flag_value = |v: &Value| -> Option<i64> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::Opaque && o.name.starts_with("re.") {
+                    return o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<int_value>")))
+                        .and_then(|iv| match iv {
+                            Value::Int(n) => n.to_i64(),
+                            _ => None,
+                        });
+                }
+            }
+            None
+        };
+        let plain_int_of = |v: &Value| -> Option<i64> {
+            match v {
+                Value::Int(n) => n.to_i64(),
+                Value::Bool(x) => Some(*x as i64),
+                _ => None,
+            }
+        };
+        let lv = re_flag_value(left);
+        let rv = re_flag_value(right);
+        if lv.is_some() || rv.is_some() {
+            // A flag marker on one side: the partner coerces through its int
+            // face (another marker's <int_value>, or a plain int/bool —
+            // CPython Flag.__eq__(int)). A non-int partner (str, None) is
+            // False for Eq (and True for NotEq), the IntFlag default.
+            let marker_bits = lv.or(rv).unwrap_or(0);
+            let partner = if lv.is_some() {
+                rv.or_else(|| plain_int_of(right))
+            } else {
+                plain_int_of(left)
+            };
+            let eq = match partner {
+                Some(p) => marker_bits == p,
+                None => false,
+            };
+            return Ok(if op == CmpOp::Eq { eq } else { !eq });
+        }
+    }
     // Bound methods == by (__func__, __self__) (S-03-21; c024).
     if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
         // gh #309: NamedTuple == NamedTuple compares the <values> elementwise
@@ -9138,6 +9188,16 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = at.set(
                     Value::Str(PyString::new("<int_value>")),
+                    Value::Int(ap_obj::Int::from_i64(combined)),
+                );
+                // gh #675 row 2: the composed marker carries the SAME
+                // shared-identity attribute the member markers carry
+                // (`<re_flag_value_{bits}>` = bits), so the Eq identity band
+                // below recognizes a composed flag equal to its member
+                // (`f = re.I|re.X; f == re.I|re.X` value-True) and the int
+                // coercion band has one value face to decode.
+                let _ = at.set(
+                    Value::Str(PyString::new(format!("<re_flag_value_{combined}>"))),
                     Value::Int(ap_obj::Int::from_i64(combined)),
                 );
             }
@@ -17343,6 +17403,34 @@ fn call_value_inner_impl(
                             }
                         }
                         return Ok(Value::Obj(inst));
+                    }
+                    // gh #675 row 2: the RegexFlag ctor face — CPython's
+                    // IntFlag metaclass __call__ coerces the value arg to the
+                    // member/composite marker (re.RegexFlag(2) IS
+                    // re.IGNORECASE; RegexFlag(66) reprs the composite).
+                    if o.name == "RegexFlag" {
+                        let bits = match args.first() {
+                            Some(Value::Int(n)) => n.to_i64(),
+                            Some(Value::Bool(b)) => Some(*b as i64),
+                            Some(Value::Obj(m)) if m.kind == ap_obj::ObjKind::Opaque => m
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("<int_value>")))
+                                .and_then(|iv| match iv {
+                                    Value::Int(n) => n.to_i64(),
+                                    _ => None,
+                                }),
+                            _ => None,
+                        };
+                        if let Some(bits) = bits {
+                            // Compose through the same shared identity the
+                            // | arm uses: `RegexFlag(2)` == `re.IGNORECASE`
+                            // (the compose arm's value-equality face applies;
+                            // the ctor result of a SINGLE named bit reuses the
+                            // canonical member marker so `is` holds too).
+                            return Ok(crate::builtins_modules::re_flag_from_bits(interp, bits));
+                        }
                     }
                     call_type_ctor(interp, &o.name, args, kwargs)
                 }

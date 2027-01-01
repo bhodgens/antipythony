@@ -2134,6 +2134,77 @@ pub(crate) fn module_attr_for(name: &str) -> Value {
 // never occur (module names / plain messages); a documented v0 gap.
 // ===========================================================================
 
+/// CPython RegexFlag member DEFINITION order (the repr orders by it, not by
+/// value) — shared by the | compose arm (interp.rs) and the RegexFlag(int)
+/// ctor face below.
+pub(crate) const RE_FLAG_MEMBERS: &[(&str, i64)] = &[
+    ("ASCII", 256),
+    ("IGNORECASE", 2),
+    ("LOCALE", 4),
+    ("UNICODE", 32),
+    ("MULTILINE", 8),
+    ("DOTALL", 16),
+    ("VERBOSE", 64),
+    ("DEBUG", 128),
+];
+
+/// gh #675 row 2: the RegexFlag(int) ctor face — coerce `bits` to the member
+/// marker. A SINGLE named bit returns THE canonical member marker out of the
+/// live re module namespace (identity: `re.RegexFlag(2) is re.IGNORECASE`,
+/// CPython EnumMeta.__call__ returns the singleton member); any other value
+/// (0, multi-bit, anonymous bits) mints the composed marker with the same
+/// repr/int faces the | arm produces (RegexFlag(66) -> `re.IGNORECASE|
+/// re.VERBOSE`, == 66 True through the Eq value band). Unknown names in the
+/// namespace fall back to a fresh canonical-shaped marker.
+pub(crate) fn re_flag_from_bits(
+    interp: &std::sync::Arc<crate::frame::Interpreter>,
+    bits: i64,
+) -> Value {
+    if let Some(single) = RE_FLAG_MEMBERS.iter().find(|(_, b)| *b == bits) {
+        if let Some(re_v) = crate::importer::sys_modules_get("re") {
+            if let Value::Obj(m) = &re_v {
+                if let Some(ns) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    if let Some(v) = ns.get_str(single.0) {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    // Composite / NOFLAG face — the same repr algorithm as the | arm.
+    let mut text = String::from("re.");
+    let mut first = true;
+    let mut named_bits = 0i64;
+    for (name, bit) in RE_FLAG_MEMBERS {
+        if bits & bit != 0 {
+            named_bits |= bit;
+            if !first {
+                text.push_str("|re.");
+            }
+            text.push_str(name);
+            first = false;
+        }
+    }
+    let anon = bits & !named_bits;
+    if anon != 0 {
+        if !first {
+            text.push('|');
+        }
+        text.push_str(&format!("{anon:#x}"));
+    }
+    if bits == 0 {
+        text.push_str("NOFLAG");
+    }
+    let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "re.RegexFlag");
+    *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+    {
+        let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = at.set(s("<int_value>"), i(bits));
+        let _ = at.set(s(format!("<re_flag_value_{bits}>")), i(bits));
+    }
+    Value::Obj(o)
+}
+
 fn build_re(_i: &crate::frame::Interpreter) -> Value {
     let (m, mut ns) = new_module("re");
     // gh #307: the submodule-face imports below (re._constants etc.) re-enter
@@ -2155,6 +2226,12 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
         {
             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
             let _ = a.set(s("<int_value>"), i(val));
+            // gh #675 row 2: the IntFlag identity face — every member marker
+            // carries the SAME attribute key spelling `re.<VALUE>` so the
+            // alias holder (flag_alias below) shares the attribute AND the
+            // object (`re.I is re.IGNORECASE`), and the CPython int-coercion
+            // band (== / != vs int) has one value face to decode per value.
+            let _ = a.set(s(&format!("<re_flag_value_{val}>")), i(val));
         }
         let _ = ns.set(s(name), Value::Obj(o));
     };
@@ -2168,6 +2245,9 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // marker as the long name (one object, repr "re.<LONG>") so the flag
     // binop arm (eval_binop re-flag compose) sees <int_value> on every
     // spelling — CPython's re.I IS a RegexFlag member, not a bare int.
+    // gh #675 row 2: the alias holder — the long name MUST already be bound
+    // (build order below calls re_flag_obj first), so `re.I is
+    // re.IGNORECASE` holds by shared OBJECT identity, not a fresh twin.
     let flag_alias = |ns: &mut Gc<ap_obj::dict::PyDict>, alias: &str, long: &str, val: i64| {
         if let Some(Value::Obj(existing)) = ns.get(&s(long)) {
             let _ = ns.set(s(alias), Value::Obj(existing));
@@ -2177,24 +2257,30 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
             {
                 let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = a.set(s("<int_value>"), i(val));
+                let _ = a.set(s(&format!("<re_flag_value_{val}>")), i(val));
             }
             let _ = ns.set(s(alias), Value::Obj(o));
         }
     };
-    flag_alias(&mut ns, "I", "IGNORECASE", 2);
+    // gh #675 row 2: the LONG name binds FIRST — the alias holder then binds
+    // the alias to the SAME object (`re.I is re.IGNORECASE`). The old order
+    // (alias first) made the holder mint a fresh twin before the long name
+    // existed, and the long name minted a second one: two objects, `is`
+    // False.
     re_flag_obj(&mut ns, "IGNORECASE", 2);
-    flag_alias(&mut ns, "L", "LOCALE", 4);
+    flag_alias(&mut ns, "I", "IGNORECASE", 2);
     re_flag_obj(&mut ns, "LOCALE", 4);
-    flag_alias(&mut ns, "M", "MULTILINE", 8);
+    flag_alias(&mut ns, "L", "LOCALE", 4);
     re_flag_obj(&mut ns, "MULTILINE", 8);
-    flag_alias(&mut ns, "S", "DOTALL", 16);
+    flag_alias(&mut ns, "M", "MULTILINE", 8);
     re_flag_obj(&mut ns, "DOTALL", 16);
-    flag_alias(&mut ns, "U", "UNICODE", 32);
+    flag_alias(&mut ns, "S", "DOTALL", 16);
     re_flag_obj(&mut ns, "UNICODE", 32);
-    flag_alias(&mut ns, "X", "VERBOSE", 64);
+    flag_alias(&mut ns, "U", "UNICODE", 32);
     re_flag_obj(&mut ns, "VERBOSE", 64);
-    flag_alias(&mut ns, "A", "ASCII", 256);
+    flag_alias(&mut ns, "X", "VERBOSE", 64);
     re_flag_obj(&mut ns, "ASCII", 256);
+    flag_alias(&mut ns, "A", "ASCII", 256);
     // re.DEBUG is a RegexFlag member too (CPython; no short alias).
     re_flag_obj(&mut ns, "DEBUG", 128);
     // NOFLAG reprs as "re.NOFLAG" (CPython IntFlag _numeric_repr_): an
@@ -44117,27 +44203,40 @@ pub fn make_complex_value(re: f64, im: f64) -> Value {
 /// format.rs default-spec arm). (1+2j) parens when both parts nonzero;
 /// 1j / 0j / -1j forms for pure-imaginary; integral parts render as ints.
 pub fn complex_repr_text(re: f64, im: f64) -> String {
+    // gh #675 row 3: CPython's complex_repr (Objects/complexobject.c) — the
+    // pure-imaginary face fires ONLY for a +0 real part (`real == 0. &&
+    // copysign(1.0, real) == 1.0`); a -0.0 real renders the PARENTHESIZED
+    // form with the real part spelled (repr(-4j) == "(-0-4j)"). The imag
+    // part carries an explicit sign in that form (Py_DTSF_SIGN), and an
+    // integral -0.0 component renders "-0" (NOT "0": 2-0j keeps its sign).
     let fmt = |x: f64| {
         // CPython complex repr: integral components render as ints (1j, not
-        // 1.0j); non-integral keep float repr.
+        // 1.0j); non-integral keep float repr. -0.0 renders "-0" (the
+        // Py_DTSF_SIGN face — `x as i64` folds it to 0 and loses the sign).
         if x.fract() == 0.0 && x.is_finite() && x.abs() < 1e16 {
-            format!("{}", x as i64)
+            if x == 0.0 && x.is_sign_negative() {
+                "-0".to_string()
+            } else {
+                format!("{}", x as i64)
+            }
         } else {
             ap_obj::float_repr::py_float_repr(x)
         }
     };
-    if re != 0.0 {
-        if im >= 0.0 {
-            format!("({}+{}j)", fmt(re), fmt(im))
-        } else {
-            format!("({}-{}j)", fmt(re), fmt(-im))
-        }
-    } else if im == 0.0 && im.is_sign_negative() {
-        "(-0.0-0.0j)".to_string()
-    } else if im >= 0.0 || im.is_nan() {
+    if re == 0.0 && !re.is_sign_negative() {
+        // Real part is +0: just output the imaginary part, no parens.
         format!("{}j", fmt(im))
     } else {
-        format!("-{}j", fmt(-im))
+        // Non-zero OR -0.0 real: parens, real without forced sign, imag WITH.
+        let im_text = {
+            let t = fmt(im);
+            if im >= 0.0 && !t.starts_with('-') {
+                format!("+{t}")
+            } else {
+                t
+            }
+        };
+        format!("({re_text}{im_text}j)", re_text = fmt(re))
     }
 }
 
