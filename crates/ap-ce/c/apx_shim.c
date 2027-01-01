@@ -796,6 +796,7 @@ void apx_read_byte(unsigned long addr, int *ok, unsigned char *out);
  * at addr is mapped-readable, 0 otherwise. */
 int apx_word_readable(unsigned long long addr);
 
+#if defined(__APPLE__)
 int apx_word_readable(unsigned long long addr) {
     if (addr < 4096) {
         return 0;
@@ -807,6 +808,12 @@ int apx_word_readable(unsigned long long addr) {
         (vm_address_t)(uintptr_t)buf, &got);
     return (kr == KERN_SUCCESS && got >= 8) ? 1 : 0;
 }
+#endif /* __APPLE__ — the linux face lives in the gh #89 !__APPLE__ band
+        * below, next to apx_read_byte's; the PyErr_Format census arms
+        * compile on both platforms (the arm is env-gated, platform-
+        * neutral diagnostics), so the probe must resolve there too —
+        * c084843f5 added only the Apple face and linux CI link-redded
+        * (rust-lld undefined symbol). */
 
 void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
     *ok = 0;
@@ -961,13 +968,9 @@ static int apx_linux_range_readable(const void *addr, size_t len) {
 
 /* gh #600 R105/R106/R112 census-band support (the APX_CE_R101_FMTDIAG
  * R105 CENSUS + R106/R112 trace arms call apx_word_readable
- * unconditionally at the PyErr_Format seam): the Linux equivalent of the
- * Apple band's vm_read-backed apx_word_readable — one word (8 bytes)
- * through apx_linux_range_readable's fault-free probe. Same contract:
- * 1 = the 8 bytes at addr are readable, 0 = any part is not. */
-int apx_word_readable(unsigned long long addr) {
-    return apx_linux_range_readable((const void *)(uintptr_t)addr, 8);
-}
+ * unconditionally at the PyErr_Format seam): the Linux face lives in the
+ * gh #394 block below (line ~1082, with the addr<4096 guard) — a single
+ * definition; the duplicate here redefined the symbol and link-redded. */
 
 /* gh #89 contract (byte-identical verdicts to the Apple face): reads
  * two words through the fault-free probe — a minted handle's ob_type
@@ -1065,6 +1068,18 @@ void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
         *out = b;
     }
     *ok = 1;
+}
+
+/* gh #600 R105 linux face (gh #394 class): the word probe the PyErr_Format
+ * census arms call, byte-identical verdict contract to the Apple face
+ * above. apx_linux_range_readable already carries the process_vm_readv
+ * fast path + the /proc/self/mem pread fallback for read-only/rodata
+ * pages; 1 = the full 8-byte word is mapped-readable, 0 otherwise. */
+int apx_word_readable(unsigned long long addr) {
+    if (addr < 4096) {
+        return 0;
+    }
+    return apx_linux_range_readable((const void *)(uintptr_t)addr, 8);
 }
 
 /* ------------------------------------------------------------------ */
