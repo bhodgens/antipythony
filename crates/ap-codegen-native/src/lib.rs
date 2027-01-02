@@ -28,6 +28,7 @@ pub mod cfg;
 pub mod clif;
 pub mod deopt;
 pub mod feedback;
+pub mod ghoist;
 pub mod infer;
 pub mod optimizing;
 pub mod osr;

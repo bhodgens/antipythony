@@ -397,6 +397,10 @@ fn temps_of(inst: &Inst) -> Vec<TempId> {
         // never infer as unboxable.
         Inst::IterNew(src, d) => vec![*src, *d],
         Inst::IterNext(it, d, st) => vec![*it, *d, *st],
+        // PERF-R1 ghoist: the resolve rewrites the hoist temp (boxed,
+        // never unboxable); the probe writes a boxed Bool bit.
+        Inst::GhoistResolve(_, _, t) => vec![*t],
+        Inst::GhoistProbe(_, d) => vec![*d],
         Inst::PushExcInfo(_)
         | Inst::PopExcInfo(_)
         | Inst::ClearExc

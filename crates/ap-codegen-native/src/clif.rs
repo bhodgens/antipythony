@@ -725,6 +725,10 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_unaryop" => &[0, 0, 0],
         "apjit_h_truthy" | "apjit_h_load_local" | "apjit_h_store_local" => &[0, 0],
         "apjit_h_load_global" => &[0, 0, 0],
+        // PERF-R1 ghoist: probe takes (ctx, site, bit_dst); resolve takes
+        // (ctx, site, name_idx, ht).
+        "apjit_h_ghoist_probe" => &[0, 0],
+        "apjit_h_ghoist_resolve" => &[0, 0, 0],
         // gh #359: global-declared store — writes the globals dict at the
         // store point (tree store_name chain). gh #620: TWO extras (name,
         // v_slot) matching the helper's real ABI `h_store_global(ctx,
@@ -868,6 +872,9 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_load_local", h_load_local as *const u8),
         ("apjit_h_store_local", h_store_local as *const u8),
         ("apjit_h_load_global", h_load_global as *const u8),
+        // PERF-R1 ghoist: pure probe + raiseable resolve (runtime.rs).
+        ("apjit_h_ghoist_probe", h_ghoist_probe as *const u8),
+        ("apjit_h_ghoist_resolve", h_ghoist_resolve as *const u8),
         // gh #359: global-declared store — writes the globals dict at the
         // store point (tree store_name chain) instead of deferring to the
         // fn-exit slot sync.
@@ -1427,6 +1434,28 @@ fn emit_cfg_with_osr<M: Module>(
                     // load land in a param/dead slot and every
                     // JIT-routed call site read None as the callee.
                     let a2 = iconst!(fb, temp_slot(*dst));
+                    let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
+                    check_status(fb, r, raise_target);
+                }
+                Inst::GhoistProbe(site, bit) => {
+                    // PERF-R1 ghoist: the PURE freshness probe — writes a
+                    // boxed Bool (never raises; no raise edge). The bit is
+                    // block-local: defined here, consumed by the block's
+                    // Branch terminator (ghoist.rs shape).
+                    let f = helpers["apjit_h_ghoist_probe"];
+                    let a0 = iconst!(fb, *site as i64);
+                    let a1 = iconst!(fb, temp_slot(*bit));
+                    fb.ins().call(f, &[ctx_ptr, a0, a1]);
+                }
+                Inst::GhoistResolve(site, name, ht) => {
+                    // PERF-R1 ghoist: resolve through the EXACT host chain
+                    // (the unhoisted load's chain) into the hoist temp and
+                    // arm the site's epoch. Raiseable (NameError) — the
+                    // slow-path block carries the preheader's raise edge.
+                    let f = helpers["apjit_h_ghoist_resolve"];
+                    let a0 = iconst!(fb, *site as i64);
+                    let a1 = iconst!(fb, name_id(state.name_table, name) as i64);
+                    let a2 = iconst!(fb, temp_slot(*ht));
                     let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
                     check_status(fb, r, raise_target);
                 }

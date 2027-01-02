@@ -183,6 +183,18 @@ pub enum Inst {
     /// helper. The CLIF emits the exit branch on `st` — the loop's
     /// StopIteration edge is control flow, not an error.
     IterNext(TempId, TempId, TempId),
+    /// PERF-R1 ghoist (loop-invariant global hoist): the PURE per-iteration
+    /// freshness probe — writes a boxed Bool into `dst`: true when the
+    /// globals-dict mutation epoch is unchanged since the site's last
+    /// resolve AND a resolve has happened (armed ≠ un-armed sentinel),
+    /// false otherwise (first iteration / rebind). Never raises; region-
+    /// member-eligible (the Truthy class). See ghoist.rs for the shape.
+    GhoistProbe(u32, TempId),
+    /// PERF-R1 ghoist: resolve the hoisted name NOW through the EXACT host
+    /// chain (`ctx.host.load_global` → lookup_name_pub) into the hoist temp
+    /// `t` and record the epoch (arm the site). Raiseable (NameError on
+    /// unbound) — lives ONLY in the slow-path block OUTSIDE the loop SCC.
+    GhoistResolve(u32, String, TempId),
 }
 
 /// Literal constants carried in the CFG (boxed at CLIF lowering).
@@ -347,7 +359,14 @@ pub fn lower_fn(fn_def: &FnDef) -> Result<Func, CodegenError> {
     let mut lw = Lowerer::new(fn_def);
     lw.lower_params()?;
     lw.lower_body(&fn_def.body.blocks)?;
-    lw.finish()
+    let mut func = lw.finish()?;
+    // PERF-R1: loop-invariant global hoist (epoch-guarded; APX_NO_GHOIST).
+    // Runs AFTER finish() so the verifier sees the final shape; the ghoist
+    // insts keep every block terminated (they are plain insts, never
+    // terminators). All downstream consumers (emit, OSR, regions, slot
+    // plans) recompute from the transformed Func.
+    crate::ghoist::apply_ghoist(&mut func);
+    Ok(func)
 }
 
 struct Lowerer<'a> {

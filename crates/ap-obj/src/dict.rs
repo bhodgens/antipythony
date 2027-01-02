@@ -465,6 +465,12 @@ pub struct PyDict {
     /// cheap cross-thread pre-filter — see `probe_cache_get_hashed` and
     /// NEXT-P09-TIER1C.md.
     probe_cache: ProbeCache,
+    /// PERF-R2A (D2): the published smi-key descriptor readers dereference
+    /// lock-free (null = no mirror served). Swapped with a Release store
+    /// under the state lock; the box it points at is immutable after
+    /// publish and freed only in `Drop for PyDict` (readers hold `&self`,
+    /// so a box can never be freed under a live probe).
+    smi_desc: std::sync::atomic::AtomicPtr<crate::smi_desc::DescPub>,
 }
 
 impl std::fmt::Debug for PyDict {
@@ -487,7 +493,25 @@ impl Clone for PyDict {
                 self.epoch.load(std::sync::atomic::Ordering::Relaxed),
             ),
             probe_cache: ProbeCache::default(),
+            // PERF-R2A: the mirror never survives a clone (the clone's
+            // state diverges the moment it is written; publishing a stale
+            // generation would serve wrong misses).
+            smi_desc: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         }
+    }
+}
+
+impl Drop for PyDict {
+    fn drop(&mut self) {
+        // PERF-R2A: free every published DescPub box + the live mirror in
+        // ONE pass (the current AtomicPtr target is among the tracked
+        // boxes — freeing it separately would double-free). No reader can
+        // exist here: a reader only ever holds `&self`.
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .smi_mirror
+            .teardown_and_free();
     }
 }
 
@@ -504,6 +528,31 @@ struct DictState {
     used: usize,
     /// Tombstoned entries (load accounting).
     dummies: usize,
+    /// PERF-R2A (D2): the writer-side smi-key mirror (see smi_desc.rs).
+    /// Mutated only under this state's lock; published to readers through
+    /// `PyDict::smi_desc` (the AtomicPtr) with an epoch bump.
+    smi_mirror: crate::smi_desc::SmiMirror,
+}
+
+impl DictState {
+    /// PERF-R2A: re-derive the mirror's full smi view from this state
+    /// (insertion order, smi keys + i64-magnitude values only). Returns
+    /// `None` when the dict has content that refuses the mirror (a
+    /// non-Smi-Int key or a non-i64 value) — the caller drops instead.
+    fn smi_view(&self) -> Option<Vec<(i64, i64)>> {
+        if self.used == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(self.used);
+        for e in &self.entries {
+            if let Some(e) = e {
+                let k = crate::smi_desc::key_smi(&e.key)?;
+                let v = crate::smi_desc::value_int_i64(&e.value)?;
+                out.push((k, v));
+            }
+        }
+        Some(out)
+    }
 }
 
 impl PyDict {
@@ -515,9 +564,11 @@ impl PyDict {
                 mask: 7,
                 used: 0,
                 dummies: 0,
+                smi_mirror: crate::smi_desc::SmiMirror::default(),
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
             probe_cache: ProbeCache::default(),
+            smi_desc: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         });
         crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
         d
@@ -551,9 +602,11 @@ impl PyDict {
                 mask: cap - 1,
                 used: 0,
                 dummies: 0,
+                smi_mirror: crate::smi_desc::SmiMirror::default(),
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
             probe_cache: ProbeCache::default(),
+            smi_desc: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         });
         crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
         d
@@ -581,9 +634,11 @@ impl PyDict {
                 mask: cap - 1,
                 used: 0,
                 dummies: 0,
+                smi_mirror: crate::smi_desc::SmiMirror::default(),
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
             probe_cache: ProbeCache::default(),
+            smi_desc: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         })
     }
 }
@@ -839,9 +894,11 @@ impl ParseLocalDict {
                 mask: self.mask,
                 used: self.used,
                 dummies: 0,
+                smi_mirror: crate::smi_desc::SmiMirror::default(),
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
             probe_cache: ProbeCache::default(),
+            smi_desc: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         });
         if register {
             crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
@@ -869,9 +926,11 @@ impl PyDict {
                 mask: 7,
                 used: 0,
                 dummies: 0,
+                smi_mirror: crate::smi_desc::SmiMirror::default(),
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
             probe_cache: ProbeCache::default(),
+            smi_desc: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 
@@ -1319,6 +1378,7 @@ impl PyDict {
                     }));
                     state.indices[i] = slot as isize;
                     state.used += 1;
+                    self.smi_sync_put_smi(&mut state, v, &value);
                     self.bump_epoch();
                     return true;
                 }
@@ -1331,6 +1391,7 @@ impl PyDict {
                                     // Overwrite: keep the FIRST key
                                     // object + its position (S-01-23).
                                     entry.value = value.clone();
+                                    self.smi_sync_put_smi(&mut state, v, &value);
                                     self.bump_epoch();
                                     return true;
                                 }
@@ -1754,6 +1815,10 @@ impl PyDict {
             }
         }
         if committed_any {
+            // PERF-R2A: one bulk resync for the whole committed fill
+            // (O(used) once per build — same amortization class as the
+            // fill's own single-epoch-bump design).
+            self.smi_sync_rebuild(&mut state);
             self.bump_epoch();
         }
         drop(state); // guard released before any replay-path store
@@ -1906,9 +1971,15 @@ impl PyDict {
         loop {
             let mut state = self.lock_state_bounded();
             if let Some(slot) = Self::find_or_claim_safe(&mut state, &key, h) {
+                // PERF-R2A: resync AFTER the value move-in — the claimed
+                // slot holds a `Value::None` PLACEHOLDER until the store
+                // below, and smi_view walks every entry (a None value
+                // would refuse the mirror). Borrow the moved pair first.
+                let (sk, sv) = (key.clone(), value.clone());
                 if let Some(Some(entry)) = state.entries.get_mut(slot) {
                     entry.value = value;
                 }
+                self.smi_sync_put(&mut state, &sk, &sv);
                 // C3: content changed (insert OR overwrite) — invalidate
                 // the ap-gc root-seed cache slot for this dict.
                 self.bump_epoch();
@@ -1940,6 +2011,8 @@ impl PyDict {
                         && state.entries.len() == snap.entries.len()
                         && state.entries.get(slot).is_some_and(|e| e.is_some());
                     if stable {
+                        // PERF-R2A: resync BEFORE the value move.
+                        self.smi_sync_put(&mut state, &key, &value);
                         if let Some(Some(entry)) = state.entries.get_mut(slot) {
                             entry.value = value;
                         }
@@ -1963,6 +2036,11 @@ impl PyDict {
                         continue; // re-derive against the live table
                     }
                     let slot = state.entries.len();
+                    // PERF-R2A: admit the pair BEFORE the move (the sync
+                    // only reads &key/&value).
+                    let admit_key = key.clone();
+                    let admit_val = value.clone();
+                    self.smi_sync_put(&mut state, &admit_key, &admit_val);
                     state.entries.push(Some(Entry {
                         key,
                         value,
@@ -2018,6 +2096,180 @@ impl PyDict {
         Self::clear_mk_rows();
         self.epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    // ------------------------------------------------------------------
+    // PERF-R2A (D2): smi-key mirror population + lock-free read face.
+    //
+    // Population discipline: every dict commit point (set_hashed arms,
+    // generic replay, bulk fill, pop, popitem) resyncs the mirror BEFORE
+    // the epoch bump that publishes the mutation. The mirror follows the
+    // committed change incrementally when it can (O(1) append/overwrite),
+    // rebuilds from the full smi view when it cannot (O(used), amortized
+    // against the mutation that forced it), or drops entirely on any
+    // admission refusal (non-Smi key, non-i64 value). The published
+    // DescPub is only re-boxed when the generation Arc changes
+    // (rebuilds); incremental appends mutate the LIVE generation in
+    // place below its fixed capacity (no realloc — published pointers
+    // stay valid), so the steady-state insert pays one Arc-ptr compare
+    // for the publish check.
+    // ------------------------------------------------------------------
+
+    /// PERF-R2A kill switch: APX_DICT_SMI_DESC=0 disables mirror
+    /// population AND the raw read face (every access takes the
+    /// pre-existing path verbatim — byte-identical A/B). Default ON.
+    fn smi_desc_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("APX_DICT_SMI_DESC")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// Resync the mirror after a committed PUT (insert or overwrite of an
+    /// admitted-smi key) under `state`'s lock, before the caller's epoch
+    /// bump. Non-admissible key/value drops the mirror.
+    fn smi_sync_put(&self, state: &mut DictState, key: &Value, value: &Value) {
+        if !Self::smi_desc_enabled() {
+            return;
+        }
+        let k = match crate::smi_desc::key_smi(key) {
+            Some(k) => k,
+            None => return self.smi_sync_drop(state),
+        };
+        let v = match crate::smi_desc::value_int_i64(value) {
+            Some(v) => v,
+            None => return self.smi_sync_drop(state),
+        };
+        let m = &mut state.smi_mirror;
+        let op = crate::smi_desc::SmiOp { key: k, value: v };
+        if m.record(op).is_err() {
+            // Incremental follow failed (fresh mirror, capacity, slot
+            // exhaustion): full resync from the live view.
+            drop(m);
+            self.smi_sync_rebuild(state);
+        }
+    }
+
+    /// Variant for the smi arms: the key is already raw (`v`), only the
+    /// value needs admission.
+    fn smi_sync_put_smi(&self, state: &mut DictState, k: i64, value: &Value) {
+        if !Self::smi_desc_enabled() {
+            return;
+        }
+        let v = match crate::smi_desc::value_int_i64(value) {
+            Some(v) => v,
+            None => return self.smi_sync_drop(state),
+        };
+        let m = &mut state.smi_mirror;
+        let op = crate::smi_desc::SmiOp { key: k, value: v };
+        if m.record(op).is_err() {
+            drop(m);
+            self.smi_sync_rebuild(state);
+        }
+    }
+
+    /// Resync after a committed POP of an admitted smi key. The mirror's
+    /// tombstone is the update itself (the live generation's slot word
+    /// flips to SLOT_RETIRED — the already-published pointers see it
+    /// atomically), so no re-publish is needed on the success path.
+    fn smi_sync_pop(&self, state: &mut DictState, key: i64) {
+        if !Self::smi_desc_enabled() {
+            return;
+        }
+        let m = &mut state.smi_mirror;
+        match m.remove(key) {
+            Ok(true) => {}  // tombstone published through the live gen
+            Ok(false) => {} // not mirrored (Empty/nothing to do)
+            Err(()) => Self::smi_sync_rebuild(self, state), // divergence: full resync
+        }
+    }
+
+    /// Full resync from the dict's live smi view (structural commits:
+    /// popitem, bulk fill, divergence repair). `None` view = the dict
+    /// carries non-admissible content: drop the mirror.
+    fn smi_sync_rebuild(&self, state: &mut DictState) {
+        if !Self::smi_desc_enabled() {
+            return;
+        }
+        let view = state.smi_view();
+        let m = &mut state.smi_mirror;
+        match view {
+            Some(view) => {
+                m.rebuild(&view);
+                match m.publish() {
+                    Ok(Some(p)) => self.smi_desc.store(p, std::sync::atomic::Ordering::Release),
+                    Ok(None) => {}
+                    Err(()) => self.smi_sync_drop(state), // byte cap: permanent disable
+                }
+            }
+            None => self.smi_sync_drop(state),
+        }
+    }
+
+    /// Drop the mirror + null the published pointer (readers fall back).
+    fn smi_sync_drop(&self, state: &mut DictState) {
+        state.smi_mirror.drop_mirror();
+        self.smi_desc
+            .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// PERF-R2A: the lock-free smi read face. `key`/`h` are the raw key +
+    /// its product hash (identity for smis, the same band logic the
+    /// dict's own probe uses). NO Mutex, NO refcount bump; version-
+    /// validated by the dict's epoch + descriptor identity (load / probe
+    /// / re-check; one retry, then fall back). `SmiProbe::Unknown` or a
+    /// failed validation = the caller takes the generic boxed path.
+    pub fn get_i64_raw(&self, key: i64, h: u64) -> crate::smi_desc::SmiProbe {
+        use crate::smi_desc::SmiProbe;
+        if !Self::smi_desc_enabled() {
+            return SmiProbe::Unknown;
+        }
+        for _ in 0..2 {
+            let e0 = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+            let p = self.smi_desc.load(std::sync::atomic::Ordering::Acquire);
+            if p.is_null() {
+                return SmiProbe::Unknown;
+            }
+            // SAFETY: the DescPub box is immutable after publish and is
+            // freed only in `Drop for PyDict` / byte-cap teardown — both
+            // writer-serialized states a reader holding `&self` can never
+            // observe concurrently with its own access (the box is only
+            // reachable through this dict's field, and `&self` keeps the
+            // dict alive). The load reads a box the writer published with
+            // a Release store.
+            let desc = unsafe { &*p };
+            let probe = desc.probe_hashed(key, h);
+            let e1 = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+            let p1 = self.smi_desc.load(std::sync::atomic::Ordering::Acquire);
+            if e0 == e1 && std::ptr::eq(p, p1) {
+                return probe;
+            }
+            // The dict mutated under us: retry once, then let the caller
+            // fall back (the fallback is always correct).
+        }
+        SmiProbe::Unknown
+    }
+
+    /// PERF-R2B emission face: snapshot a Stable descriptor (Arc-pinned;
+    /// probe through it is the same inline body). `Err(())` = no
+    /// servable mirror — compile/runtime must emit the guarded fallback.
+    pub fn smi_desc_snapshot(&self) -> Result<crate::smi_desc::SmiDesc, ()> {
+        if !Self::smi_desc_enabled() {
+            return Err(());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.smi_mirror.snapshot()
+    }
+
+    /// PERF-R2A test/introspection face: is a descriptor published for
+    /// this dict right now?
+    pub fn smi_desc_published(&self) -> bool {
+        !self
+            .smi_desc
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
     }
 
     /// `d.get(key)` — `Some(Value)` (cloned handle) when present; unhashable
@@ -3085,9 +3337,21 @@ impl PyDict {
                 }
             }
             state.indices[table_pos] = DKIX_DUMMY;
+            // PERF-R2A: capture the popped key's raw smi payload (if any)
+            // BEFORE the take so the mirror tombstone can locate the slot.
+            let popped_raw = state
+                .entries
+                .get(slot)
+                .and_then(|e| e.as_ref())
+                .and_then(|e| crate::smi_desc::key_smi(&e.key));
             let entry = state.entries[slot].take();
             state.used -= 1;
             state.dummies += 1;
+            // PERF-R2A: tombstone the popped smi key out of the mirror
+            // (its own hash locates the mirror slot; divergence rebuilds).
+            if let Some(rk) = popped_raw {
+                self.smi_sync_pop(&mut state, rk);
+            }
             // C7: shrink after heavy pruning. The
             // growth resize never shrinks, so a 1M-entry peak was retained
             // forever. Rehash-to-shrink when the live set dropped below 1/8
@@ -3119,6 +3383,11 @@ impl PyDict {
         // purged by maybe_shrink's compaction).
         let slot = state.entries.iter().rposition(|e| e.is_some())?;
         let entry = state.entries[slot].take();
+        // PERF-R2A: popitem removed the dict's LAST entry — a structural
+        // change the incremental path does not track; the commit below
+        // does one full resync. (Computed AFTER `entry` is taken, before
+        // the epoch bump that publishes it.)
+        self.smi_sync_rebuild(&mut state);
         // Issue #175 + #172 combined: tombstone the index slot in O(1)
         // expected using the entry's STORED insert-time hash (#172 made
         // Entry carry `hash`, so this never re-hashes — the old shape both
