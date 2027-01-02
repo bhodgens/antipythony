@@ -2143,13 +2143,23 @@ class TarFile(object):
         except ImportError:
             raise CompressionError("compression.zstd module is not available") from None
 
-        fileobj = ZstdFile(
-            fileobj or name,
-            mode,
-            level=level,
-            options=options,
-            zstd_dict=zstd_dict
-        )
+        # gh #675 row 1: the antipythony zstd shim (compression.zstd) is a
+        # documented NotImplementedError face (gh #631). CPython's real
+        # ZstdFile ctor succeeds on ANY fileobj (lazy decode); our shim raises
+        # at construction, which escaped the TarFile.open OPEN_METH probe loop
+        # (it only catches ReadError/CompressionError) and broke plain-tar
+        # open for every archive. Wrap the ctor face so the shim's refusal
+        # surfaces as CompressionError — the loop's documented skip signal.
+        try:
+            fileobj = ZstdFile(
+                fileobj or name,
+                mode,
+                level=level,
+                options=options,
+                zstd_dict=zstd_dict
+            )
+        except NotImplementedError as e:
+            raise CompressionError(f"zstd compression not available: {e}") from e
 
         try:
             t = cls.taropen(name, mode, fileobj, **kwargs)
