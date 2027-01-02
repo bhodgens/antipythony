@@ -821,6 +821,11 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // out_raw); the counter store matches h_store_smi's (ctx, slot, v).
         "apjit_h_list_cursor_open" => &[0, 0, 0],
         "apjit_h_list_cursor_elem" => &[0, 0, 0],
+        // PERF-R5: the dict-descriptor probe family. open(ctx, obj_slot,
+        // out_gen, out_mask, out_slots, out_keys, out_vals) — SIX extras
+        // (ctx + 6 = 7 CLIF params); pin(ctx, obj_slot) — one extra.
+        "apjit_h_dict_desc_open" => &[0, 0, 0, 0, 0, 0],
+        "apjit_h_dict_desc_pin" => &[0],
         "apjit_h_rawiter_store" => &[0, 0],
         // The exhaustion/produced slot writers (ctx, slot).
         "apjit_h_store_none" => &[0],
@@ -995,6 +1000,16 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
             "apjit_h_list_cursor_elem",
             crate::runtime::h_list_cursor_elem as *const u8,
         ),
+        // PERF-R5: the dict-descriptor probe rawiter family (the p09
+        // getitem shape — the once-per-loop open + the pin face).
+        (
+            "apjit_h_dict_desc_open",
+            crate::runtime::h_dict_desc_open as *const u8,
+        ),
+        (
+            "apjit_h_dict_desc_pin",
+            crate::runtime::h_dict_desc_pin as *const u8,
+        ),
         (
             "apjit_h_rawiter_store",
             crate::runtime::h_rawiter_store as *const u8,
@@ -1163,6 +1178,33 @@ struct RawIterLoop {
     st_t: u32,
     /// The loop's member blocks (head + cycle closure), ascending.
     members: Vec<u32>,
+    /// PERF-R5: the pre-loop preheader blocks (the R1 ghoist probe/
+    /// resolve chain feeding the head) — boxed ONCE in the entry flow.
+    preloop: Vec<u32>,
+    /// PERF-R5: the dict-probe body shape (the p09 getitem workload).
+    /// `Some((obj_t, key_t, sub_t, isnone_t, neg))` when EVERY member's
+    /// body is the whitelisted R4 traffic PLUS exactly one
+    /// `Subscript(obj_t, key_t) -> sub_t` + optional `IsNone(sub_t,
+    /// isnone_t, neg)` whose obj/key come straight from loop traffic:
+    ///   * obj_t: a same-body `LoadGlobal`/`LoadLocal` (the dict never
+    ///     rebinds mid-loop — no writer of that name is admitted anyway),
+    ///   * key_t: EITHER the loop value temp (`val_t` — `D[k]`) OR the
+    ///     value under a whitelisted bitwise/i64-band BinOp/AugOp chain
+    ///     (`D[k & 4095]`, the getitem32k probe shape), OR an Int Const.
+    /// None = the R4 body (no subscript admitted).
+    dict_probe: Option<DictProbe>,
+}
+
+/// PERF-R5: the resolved dict-probe body shape (see RawIterLoop::dict_probe).
+#[derive(Debug, Clone)]
+struct DictProbe {
+    obj_t: u32,
+    key_t: u32,
+    sub_t: u32,
+    /// `Some(isnone_t)` when the body tests the subscript result with
+    /// `is [not] None` (the folded-false register arm only).
+    isnone_t: Option<u32>,
+    neg: bool,
 }
 
 /// PERF-R3: whether ONE inst is admitted raw-iter body traffic (the
@@ -1179,6 +1221,24 @@ fn rawiter_body_inst(inst: &Inst) -> bool {
         | Inst::Compare(..)
         | Inst::Truthy(..)
         | Inst::IsNone(..) => true,
+        _ => false,
+    }
+}
+
+/// PERF-R5: whether ONE inst is admissible in a rawiter PRE-LOOP
+/// (preheader) block — the boxed prologue traffic plus the R1 ghoist
+/// pair (the loop-invariant global resolve chain the cfg desugar hoists
+/// out of the body).
+fn rawiter_preloop_inst(inst: &Inst) -> bool {
+    match inst {
+        Inst::GhoistProbe(..) | Inst::GhoistResolve(..) | Inst::OsrPoll => true,
+        Inst::Const(..)
+        | Inst::LoadLocal(..)
+        | Inst::StoreLocal(..)
+        | Inst::LoadGlobal(..)
+        | Inst::LoadAttr(..)
+        | Inst::Call(..)
+        | Inst::IterNew(..) => true,
         _ => false,
     }
 }
@@ -1237,7 +1297,7 @@ fn find_rawiter_loop(func: &Func) -> Option<RawIterLoop> {
         }
         let mb = &func.blocks[m as usize];
         for inst in &mb.insts {
-            if !rawiter_body_inst(inst) {
+            if !rawiter_body_inst(inst) && !matches!(inst, Inst::Subscript(..)) {
                 return fail("member inst not whitelisted");
             }
             if crate::region::inst_def_dst(inst) == Some(it_t) {
@@ -1253,12 +1313,173 @@ fn find_rawiter_loop(func: &Func) -> Option<RawIterLoop> {
                     return fail("member Goto leaves the loop (break)");
                 }
             }
-            Some(Terminator::Branch(..)) => {
-                return fail("member Branch (v0 slice: Goto-only bodies)");
+            // PERF-R5: internal Branches admitted when BOTH targets stay
+            // inside the loop (the p09 `if D[k] is not None:` shape — the
+            // emitter's member chain + the face's non-head Branch arm both
+            // lower it; the face's boxed re-run reproduces it exactly).
+            Some(Terminator::Branch(_, t, f)) => {
+                if (!member_set.contains(&t.0) && t.0 != h as u32)
+                    || (!member_set.contains(&f.0) && f.0 != h as u32)
+                {
+                    return fail("member Branch leaves the loop");
+                }
             }
             _ => return fail("member terminator not Goto/Branch"),
         }
     }
+    // PERF-R5: resolve the dict-probe body shape. Zero or one Subscript
+    // across the whole loop; its obj temp is produced by a member LoadLocal
+    // (member_homes are exactly the loop-carried locals) or a member
+    // LoadGlobal; its key temp is the loop value, an Int const, or the
+    // result of the loop's whitelisted BitAnd/BitOr/BitXor/BitAnd-band
+    // BinOp/AugOp over those (the i64-band mask — `k & 4095`). Anything
+    // else (a computed/string key, a second subscript, an obj the loop
+    // rebuilds) refuses the probe arm and the loop stays R4-exact.
+    let mut probe: Option<DictProbe> = None;
+    let mut sub_count = 0usize;
+    for &m in &members {
+        if m == h as u32 {
+            continue;
+        }
+        for inst in &func.blocks[m as usize].insts {
+            let Inst::Subscript(obj, key, dst) = inst else {
+                continue;
+            };
+            sub_count += 1;
+            if sub_count > 1 {
+                return fail("more than one Subscript in the loop");
+            }
+            let (obj_t, key_t) = (obj.0, key.0);
+            if obj_t == it_t || key_t == it_t {
+                return fail("subscript over the iterator temp");
+            }
+            // The obj temp's producer: a MEMBER LoadLocal over a hoisted
+            // local or a member LoadGlobal (never the loop value temp —
+            // the dict is not the iterated list here; `val_t`'s producer
+            // is the IterNext, not a load).
+            let mut obj_ok = false;
+            // The producer may live in the PROLOGUE (the p09 shape: `D`
+            // resolves once before the loop) or in a member — both pin
+            // the temp for the loop's extent (the admission forbids
+            // global stores/calls/rebinds anywhere in the fn's loop, and
+            // the prologue has no writers after the load).
+            let mut obj_local: Option<u32> = None;
+            'objp: for (bi0, b0) in func.blocks.iter().enumerate() {
+                if bi0 == h as usize {
+                    continue;
+                }
+                for p in &b0.insts {
+                    match p {
+                        Inst::LoadLocal(s2, d2) if d2.0 == obj_t => {
+                            obj_ok = true;
+                            obj_local = Some(s2.0);
+                            break 'objp;
+                        }
+                        Inst::LoadGlobal(_, d2) if d2.0 == obj_t => {
+                            obj_ok = true;
+                            break 'objp;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !obj_ok {
+                // PERF-R5: the R1 ghoist pass resolves loop-invariant
+                // globals (the dict!) ONCE pre-loop through GhoistResolve
+                // — its dst temp IS the pinned dict handle the probe
+                // opens on. Accept a GhoistResolve producer (its site is
+                // pre-loop by construction: the probe/resolve chain is
+                // emitted outside the loop SCC) plus the plain loads.
+                let mut obj_ok2 = false;
+                'objg: for (bi0, b0) in func.blocks.iter().enumerate() {
+                    if bi0 == h as usize {
+                        continue;
+                    }
+                    for p in &b0.insts {
+                        if let Inst::GhoistResolve(_, _, d2) = p {
+                            if d2.0 == obj_t {
+                                obj_ok2 = true;
+                                break 'objg;
+                            }
+                        }
+                    }
+                }
+                if !obj_ok2 {
+                    return fail("subscript obj not a pinned pre-loop load");
+                }
+            }
+            // PERF-R5: a member LoadLocal producer's local must be
+            // STABLE across the loop (never stored by a member) — the
+            // register chain skips the load (the probe open reads the
+            // ctx slot directly) so an in-loop rebind would desync the
+            // raw loop from the boxed face.
+            if let Some(l) = obj_local {
+                for &pm in &members {
+                    if pm == h as u32 {
+                        continue;
+                    }
+                    for p in &func.blocks[pm as usize].insts {
+                        if let Inst::StoreLocal(_, d2) = p {
+                            if d2.0 == l {
+                                return fail("subscript obj local rebinds in the loop");
+                            }
+                        }
+                    }
+                }
+            }
+            // The key temp: loop value / Int const / whitelisted band-op
+            // result (resolved by the emitter against the member chain).
+            let key_ok = key_t == val_t
+                || members.iter().any(|&pm| {
+                    pm != h as u32
+                        && func.blocks[pm as usize].insts.iter().any(|p| match p {
+                            Inst::Const(ConstValue::Int(_), d2) => d2.0 == key_t,
+                            // A member LoadLocal over loop-carried
+                            // unboxed traffic (the `v = D[k]`-free
+                            // shape binds the loop value to a local
+                            // first) — the raw local IS the key.
+                            Inst::LoadLocal(_, d2) => d2.0 == key_t,
+                            Inst::BinOp(
+                                ap_ir::expr::BinOp::BitAnd
+                                | ap_ir::expr::BinOp::BitOr
+                                | ap_ir::expr::BinOp::BitXor,
+                                ..,
+                            )
+                            | Inst::AugOp(
+                                ap_ir::expr::BinOp::BitAnd
+                                | ap_ir::expr::BinOp::BitOr
+                                | ap_ir::expr::BinOp::BitXor,
+                                ..,
+                            ) => crate::region::inst_def_dst(p) == Some(key_t),
+                            _ => false,
+                        })
+                });
+            if !key_ok {
+                return fail("subscript key not value/const/band-op");
+            }
+            // An optional IsNone over the subscript result (the p09
+            // `if D[k] is not None` condition). The register fold is
+            // exact ONLY for a raw probe verdict (see the emitter arm);
+            // the face carries the boxed semantics on any refusal.
+            let mut isnone: Option<(u32, bool)> = None;
+            for q in &func.blocks[m as usize].insts {
+                if let Inst::IsNone(a, d2, neg) = q {
+                    if a.0 != dst.0 {
+                        return fail("IsNone not over the subscript result");
+                    }
+                    isnone = Some((d2.0, *neg));
+                }
+            }
+            probe = Some(DictProbe {
+                obj_t,
+                key_t,
+                sub_t: dst.0,
+                isnone_t: isnone.map(|(t, _)| t),
+                neg: isnone.map(|(_, n)| n).unwrap_or(false),
+            });
+        }
+    }
+    let dict_probe = probe;
     // The `it` temp's producer: IterNew over a LOCAL-or-GLOBAL load (the
     // open seam reads the ITERATOR temp slot the IterNew minted; the
     // iterable's own binding is pinned by the no-rebind checks below).
@@ -1283,21 +1504,73 @@ fn find_rawiter_loop(func: &Func) -> Option<RawIterLoop> {
         return fail("iterable not a local/global load");
     }
     // No NON-member edge into the loop EXCEPT the desugar's own entry
-    // edge (block 0 → head). Break/continue from outside the closure —
-    // fail-closed.
+    // edge (block 0 → head) and the PERF-R1 GHOIST chain: loop-invariant
+    // global loads hoist OUT of the body into a pre-loop probe/resolve
+    // DAG (GhoistProbe → Branch → GhoistResolve → head) whose blocks sit
+    // outside the closure but feed the head. Allow exactly the pre-loop
+    // pre-header set: blocks reachable from block 0 that can reach the
+    // head WITHOUT passing through a member (acyclic by construction —
+    // members are the whole cycle closure), each admitting only
+    // rawiter-prologue insts (the ghoist pair among them). Break/continue
+    // from outside the closure — fail-closed.
+    let n_blks = func.blocks.len() as u32;
+    // Backward BFS over preds of the head through NON-member blocks.
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n_blks as usize];
     for (bi, b) in func.blocks.iter().enumerate() {
-        if member_set.contains(&(bi as u32)) {
-            continue;
+        match &b.term {
+            Some(Terminator::Goto(t)) => preds[t.0 as usize].push(bi as u32),
+            Some(Terminator::Branch(_, t, f)) => {
+                preds[t.0 as usize].push(bi as u32);
+                preds[f.0 as usize].push(bi as u32);
+            }
+            _ => {}
         }
-        if bi == 0 {
-            // The prologue: its head-edge is the loop entry (the rewrite
-            // routes it through the entry bridge).
+    }
+    let mut preloop: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut queue: Vec<u32> = vec![h as u32];
+    while let Some(b) = queue.pop() {
+        for &p in &preds[b as usize] {
+            if p != 0 && p != h as u32 && !member_set.contains(&p) && preloop.insert(p) {
+                queue.push(p);
+            }
+        }
+    }
+    // Every preloop block must admit ONLY prologue traffic (insts) and
+    // keep both edges inside (preloop ∪ members).
+    for &pb in &preloop {
+        let b0 = &func.blocks[pb as usize];
+        for inst in &b0.insts {
+            if !rawiter_preloop_inst(inst) {
+                return fail("preloop inst not admissible");
+            }
+        }
+        match &b0.term {
+            Some(Terminator::Goto(t)) => {
+                if !member_set.contains(&t.0) && !preloop.contains(&t.0) {
+                    return fail("preloop Goto leaves the preheader");
+                }
+            }
+            Some(Terminator::Branch(_, t, f)) => {
+                let ok_t = member_set.contains(&t.0) || preloop.contains(&t.0);
+                let ok_f = member_set.contains(&f.0) || preloop.contains(&f.0);
+                if !ok_t || !ok_f {
+                    return fail("preloop Branch leaves the preheader");
+                }
+            }
+            _ => return fail("preloop terminator not Goto/Branch"),
+        }
+    }
+    for (bi, b) in func.blocks.iter().enumerate() {
+        if member_set.contains(&(bi as u32)) || preloop.contains(&(bi as u32)) || bi == 0 {
             continue;
         }
         let jumps_in = match &b.term {
-            Some(Terminator::Goto(t)) => member_set.contains(&t.0),
+            Some(Terminator::Goto(t)) => member_set.contains(&t.0) || preloop.contains(&t.0),
             Some(Terminator::Branch(_, t, f)) => {
-                member_set.contains(&t.0) || member_set.contains(&f.0)
+                member_set.contains(&t.0)
+                    || member_set.contains(&f.0)
+                    || preloop.contains(&t.0)
+                    || preloop.contains(&f.0)
             }
             _ => false,
         };
@@ -1312,6 +1585,8 @@ fn find_rawiter_loop(func: &Func) -> Option<RawIterLoop> {
         val_t,
         st_t,
         members,
+        preloop: preloop.into_iter().collect(),
+        dict_probe,
     })
 }
 
@@ -1417,6 +1692,19 @@ fn emit_cfg_aot_rawiter<M: Module>(
     // straight off the snapshot buffer (buf[cur], an emitted load; no
     // helper out-param home exists anymore).
     let home_len = mk_home(fb);
+    // PERF-R5: the D2 descriptor homes (gen/mask/slots/keys/vals) — the
+    // once-block open call parks them; the inline probe dereferences them.
+    let (home_gen, home_mask, home_slots, home_keys, home_vals) = if loop_.dict_probe.is_some() {
+        (
+            Some(mk_home(fb)),
+            Some(mk_home(fb)),
+            Some(mk_home(fb)),
+            Some(mk_home(fb)),
+            Some(mk_home(fb)),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
 
     // Member homes: loop-carried LOCALS (StoreLocal dsts in the chain).
     let mut member_homes: HashMap<u32, cranelift::codegen::ir::StackSlot> = HashMap::new();
@@ -1457,7 +1745,9 @@ fn emit_cfg_aot_rawiter<M: Module>(
         .map_err(|e| CodegenError::Verify(format!("rawiter face declare: {e}")))?;
     let face_ref = module.declare_func_in_func(face_id, fb.func);
 
-    // -------- 1. boxed prologue [0, h) --------
+    // -------- 1. boxed prologue [0, h) + the pre-loop preheader blocks
+    // (the R1 ghoist chain — indices may sit above h; they are emitted in
+    // ascending order after the prologue and fall into the head) --------
     for bi in 0..h {
         fb.switch_to_block(blocks[bi]);
         let blk = &func.blocks[bi];
@@ -1493,6 +1783,63 @@ fn emit_cfg_aot_rawiter<M: Module>(
             other => {
                 return Err(CodegenError::Verify(format!(
                     "rawiter prologue terminator {other:?} — admission bug"
+                )))
+            }
+        }
+    }
+
+    // PERF-R5: the pre-loop preheader blocks (ghoist probe/resolve),
+    // lowered through the boxed arms — their edges land on members via
+    // the ORIGINAL clif blocks (the head's CLIF block is now the entry
+    // bridge, so a preloop Branch targeting the head jumps blocks[h] =
+    // the entry bridge — exactly the R4 open path).
+    for &pb in &loop_.preloop {
+        fb.switch_to_block(blocks[pb as usize]);
+        let blk = &func.blocks[pb as usize];
+        for inst in &blk.insts {
+            match inst {
+                Inst::GhoistProbe(site, bit) => {
+                    let f = helpers["apjit_h_ghoist_probe"];
+                    let a0 = fb.ins().iconst(i64_t, *site as i64);
+                    let a1 = fb.ins().iconst(i64_t, (func.num_locals + bit.0) as i64);
+                    fb.ins().call(f, &[ctx_ptr, a0, a1]);
+                }
+                Inst::GhoistResolve(site, name, ht) => {
+                    let f = helpers["apjit_h_ghoist_resolve"];
+                    let a0 = fb.ins().iconst(i64_t, *site as i64);
+                    let nid = {
+                        if let Some(i) = state.name_table.iter().position(|n| n == name) {
+                            i as i64
+                        } else {
+                            state.name_table.push(name.clone());
+                            (state.name_table.len() - 1) as i64
+                        }
+                    };
+                    let a1 = fb.ins().iconst(i64_t, nid);
+                    let a2 = fb.ins().iconst(i64_t, (func.num_locals + ht.0) as i64);
+                    let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
+                    check_status(fb, r, None);
+                }
+                other => {
+                    emit_rawiter_prologue_inst(fb, func, other, ctx_ptr, module, helpers, state)?;
+                }
+            }
+        }
+        match &blk.term {
+            Some(Terminator::Goto(t)) => {
+                fb.ins().jump(blocks[t.0 as usize], &[]);
+            }
+            Some(Terminator::Branch(c, t, f)) => {
+                let f2 = helpers["apjit_h_truthy_bit"];
+                let a1 = fb.ins().iconst(i64_t, (func.num_locals + c.0) as i64);
+                let call = fb.ins().call(f2, &[ctx_ptr, a1]);
+                let bit = fb.inst_results(call)[0];
+                fb.ins()
+                    .brif(bit, blocks[t.0 as usize], &[], blocks[f.0 as usize], &[]);
+            }
+            other => {
+                return Err(CodegenError::Verify(format!(
+                    "rawiter preloop terminator {other:?} — admission bug"
                 )))
             }
         }
@@ -1577,10 +1924,44 @@ fn emit_cfg_aot_rawiter<M: Module>(
             .ins()
             .icmp_imm_s(cranelift::codegen::ir::condcodes::IntCC::NotEqual, rv, 0);
         let face_call_b = fb.create_block();
-        fb.ins().brif(bad, face_call_b, &[], fast_head, &[]);
+        // PERF-R5: the probe head sits BETWEEN the R4 open and the loop
+        // head — a ONCE block (the latch jumps fast_head, not here), so
+        // the descriptor snapshot happens exactly once per loop entry.
+        let probe_head = fb.create_block();
+        fb.ins().brif(bad, face_call_b, &[], probe_head, &[]);
         // face_call_b: call the face, map its status.
         fb.switch_to_block(face_call_b);
         emit_rawiter_face_call(fb, ctx_ptr, face_ref, &loop_, blocks, i64_t, types::I32);
+        fb.switch_to_block(probe_head);
+        // PERF-R5 DICT PROBE OPEN: one host call per LOOP snapshots the
+        // dict's published D2 descriptor into five stack homes. Refusal
+        // (non-dict, kill switch, no mirror) → the face (the R4-exact
+        // boxed restart); the homes stay unwritten and nothing commits.
+        if loop_.dict_probe.is_some() {
+            let dp = loop_.dict_probe.as_ref().unwrap();
+            let f = helpers["apjit_h_dict_desc_open"];
+            let a0 = fb.ins().iconst(i64_t, (func.num_locals + dp.obj_t) as i64);
+            let ag = fb.ins().stack_addr(i64_t, home_gen.unwrap(), 0);
+            let am = fb.ins().stack_addr(i64_t, home_mask.unwrap(), 0);
+            let asl = fb.ins().stack_addr(i64_t, home_slots.unwrap(), 0);
+            let ak = fb.ins().stack_addr(i64_t, home_keys.unwrap(), 0);
+            let av = fb.ins().stack_addr(i64_t, home_vals.unwrap(), 0);
+            let call = fb.ins().call(f, &[ctx_ptr, a0, ag, am, asl, ak, av]);
+            let rv2 = fb.inst_results(call)[0];
+            let bad2 =
+                fb.ins()
+                    .icmp_imm_s(cranelift::codegen::ir::condcodes::IntCC::NotEqual, rv2, 0);
+            let face_call_b2 = fb.create_block();
+            let fast2 = fb.create_block();
+            fb.ins().brif(bad2, face_call_b2, &[], fast2, &[]);
+            fb.switch_to_block(face_call_b2);
+            emit_rawiter_face_call(fb, ctx_ptr, face_ref, &loop_, blocks, i64_t, types::I32);
+            fb.switch_to_block(fast2);
+        }
+        fb.ins().jump(fast_head, &[]);
+        // Section 3 emits the loop head INTO fast_head — the current
+        // block here is probe_head/fast2 (the once-block chain), so the
+        // explicit switch is required (R4 landed on fast_head directly).
         fb.switch_to_block(fast_head);
     }
 
@@ -1681,6 +2062,16 @@ fn emit_cfg_aot_rawiter<M: Module>(
                 face_ref,
                 blocks,
                 &loop_,
+                if loop_.dict_probe.is_some() {
+                    Some((
+                        home_mask.unwrap(),
+                        home_slots.unwrap(),
+                        home_keys.unwrap(),
+                        home_vals.unwrap(),
+                    ))
+                } else {
+                    None
+                },
             )?;
         }
         match &blk.term {
@@ -1723,9 +2114,12 @@ fn emit_cfg_aot_rawiter<M: Module>(
     emit_rawiter_face_function(module, face_id, face_sig, func, helpers, state, &loop_)?;
 
     // -------- 6. post-loop blocks --------
-    let max_member = loop_.members.iter().copied().max().unwrap_or(h as u32) as usize;
-    for bi in (max_member + 1)..func.blocks.len() {
-        if loop_.members.contains(&(bi as u32)) {
+    // PERF-R5: emit EVERY remaining block (the exit may sit BELOW the
+    // max member index once the body carries an internal branch — the
+    // R4 `max_member+1` start left interior blocks unfilled and the
+    // verifier rejected the "invalid block reference").
+    for bi in (h as usize + 1)..func.blocks.len() {
+        if loop_.members.contains(&(bi as u32)) || loop_.preloop.contains(&(bi as u32)) {
             continue;
         }
         fb.switch_to_block(blocks[bi]);
@@ -1902,6 +2296,20 @@ fn emit_rawiter_face_function<M: Module>(
                         let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
                         let a3 = fb.ins().iconst(i64_t, i64::from(*neg));
                         fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    }
+                    Inst::Subscript(obj, key, dst) => {
+                        // PERF-R5: the face's BOXED subscript arm (the
+                        // exact restart body for any probe miss/refusal —
+                        // h_subscript_aot owns the KeyError raise and the
+                        // descriptor-probe fast face; identical shape to
+                        // the ordinary emitter's boxed Subscript arm).
+                        let f = helper_refs["apjit_h_subscript_aot"];
+                        let a0 = fb.ins().iconst(i64_t, state.site_counter.next() as i64);
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(obj.0));
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(key.0));
+                        let a3 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
+                        rawiter_face_check(&mut fb, r);
                     }
                     Inst::IterNext(it, dst, st) => {
                         let f = helper_refs["apjit_h_iter_next_aot"];
@@ -2163,6 +2571,7 @@ fn emit_rawiter_prologue_inst<M: Module>(
 /// PERF-R3: one REGISTER-CHAIN body inst (Lane 2's unboxed ops). Guards
 /// funnel to the FACE (exact restart — nothing committed).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn emit_rawiter_body_inst(
     fb: &mut FunctionBuilder,
     func: &Func,
@@ -2174,7 +2583,22 @@ fn emit_rawiter_body_inst(
     face_ref: FuncRef,
     blocks: &mut [Block],
     loop_: &RawIterLoop,
+    probe_homes: Option<(
+        cranelift::codegen::ir::StackSlot,
+        cranelift::codegen::ir::StackSlot,
+        cranelift::codegen::ir::StackSlot,
+        cranelift::codegen::ir::StackSlot,
+    )>,
 ) -> Result<(), CodegenError> {
+    // PERF-R5: the local mk_home twin (the probe's steps home is
+    // created at emit time inside this function's scope).
+    fn mk_home_local(fb: &mut FunctionBuilder) -> cranelift::codegen::ir::StackSlot {
+        fb.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ))
+    }
     let i64_t = types::I64;
     let flags = cranelift::codegen::ir::MemFlagsData::new();
     use cranelift::codegen::ir::condcodes::IntCC;
@@ -2187,6 +2611,32 @@ fn emit_rawiter_body_inst(
     };
     // The register-chain guard funnel: any exactness failure → the face
     // (which recomputes the whole loop boxed from untouched state).
+    // PERF-R5: terminal variant — same refusal funnel, but the
+    // continuation block is UNREACHABLE by construction (a probe
+    // miss/unknown always routes through the face); fill it with the
+    // defensive `return 0` the face-call convention documents so no
+    // cranelift block is left unfilled.
+    let face_jmp_terminal = |fb: &mut FunctionBuilder, bad: Value| {
+        let fail_b = fb.create_block();
+        let cont_b = fb.create_block();
+        fb.ins().brif(bad, fail_b, &[], cont_b, &[]);
+        fb.switch_to_block(fail_b);
+        let call = fb.ins().call(face_ref, &[ctx_ptr]);
+        let rv = fb.inst_results(call)[0];
+        let two = fb.ins().iconst(types::I32, 2);
+        let exh = fb.ins().icmp(IntCC::Equal, rv, two);
+        let exh_b = fb.create_block();
+        let exc_b = fb.create_block();
+        fb.ins().brif(exh, exh_b, &[], exc_b, &[]);
+        fb.switch_to_block(exh_b);
+        fb.ins().jump(blocks[loop_.exit as usize], &[]);
+        fb.switch_to_block(exc_b);
+        let one = fb.ins().iconst(types::I32, 1);
+        fb.ins().return_(&[one]);
+        fb.switch_to_block(cont_b);
+        let zero32 = fb.ins().iconst(types::I32, 0);
+        fb.ins().return_(&[zero32]);
+    };
     let face_jmp = |fb: &mut FunctionBuilder, bad: Value| {
         let fail_b = fb.create_block();
         let cont_b = fb.create_block();
@@ -2213,6 +2663,14 @@ fn emit_rawiter_body_inst(
             ssa.insert(dst.0, c);
         }
         Inst::LoadLocal(src, dst) => {
+            // PERF-R5: the dict-probe's obj temp rides the CTX SLOT (the
+            // once-block h_dict_desc_open reads it directly) — the body
+            // never needs it in a register, so the load is a no-op.
+            if let Some(dp) = loop_.dict_probe.as_ref() {
+                if dst.0 == dp.obj_t {
+                    return Ok(());
+                }
+            }
             let Some(&home) = member_homes.get(&src.0) else {
                 return Err(CodegenError::Verify(format!(
                     "rawiter body reads unhoisted local {} — admission bug",
@@ -2315,6 +2773,177 @@ fn emit_rawiter_body_inst(
             let wide = fb.ins().iconst(i64_t, bit);
             let _ = a;
             ssa.insert(dst.0, wide);
+        }
+        Inst::Subscript(obj, key, dst) => {
+            // PERF-R5: the INLINE D2 DESCRIPTOR PROBE (the p09 getitem
+            // shape). Reachable exactly when the admission resolved
+            // loop_.dict_probe for THIS (obj_t, key_t); anything else is
+            // an admission bug. Transliterates DescPub::probe_hashed
+            // over the homes the once-block open call parked, with
+            // hash_i64's IDENTITY band guarded: the probe is exact for
+            // -2^61 < k < 2^61 (h = k, -1 -> -2); outside that band the
+            // hash is modular — the emitter face-jumps and the boxed
+            // face reproduces the exact verdict (hash + generic get).
+            //
+            // Probe arithmetic note: probe_hashed runs in usize/u64 —
+            // band, wrapping imul/add and the LOGICAL perturb >>= 5.
+            // Cranelift i64 band/imul/add are bitwise-identical to the
+            // u64 ops; the only signedness-sensitive op is the shift,
+            // emitted as ushr_imm (logical). `i` stays masked (band
+            // mask), so pointer arithmetic below is in-bounds by the
+            // same argument smi_desc.rs documents for the Rust reader.
+            let dp = loop_.dict_probe.as_ref().ok_or_else(|| {
+                CodegenError::Verify(
+                    "rawiter body Subscript outside the dict-probe shape — admission bug"
+                        .to_string(),
+                )
+            })?;
+            if obj.0 != dp.obj_t || key.0 != dp.key_t || dst.0 != dp.sub_t {
+                return Err(CodegenError::Verify(
+                    "rawiter body Subscript temp mismatch — admission bug".to_string(),
+                ));
+            }
+            let flagsp = cranelift::codegen::ir::MemFlagsData::new();
+            let load_home = |fb: &mut FunctionBuilder, home| {
+                let addr = fb.ins().stack_addr(i64_t, home, 0);
+                fb.ins().load(i64_t, flagsp, addr, 0)
+            };
+            let (home_mask, home_slots, home_keys, home_vals) =
+                probe_homes.expect("probe homes with a dict-probe shape");
+            let mask_v = load_home(fb, home_mask);
+            let slots_v = load_home(fb, home_slots);
+            let keys_v = load_home(fb, home_keys);
+            let vals_v = load_home(fb, home_vals);
+            let key_v = load_ssa(ssa, dp.key_t)?;
+            // -- hash_i64 identity band: -P < k < P (P = 2^61-1).
+            //    Outside → the boxed face (modular hash + generic get).
+            let pos_band = fb
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThan, key_v, 0x1fff_ffff_ffff_ffff);
+            let neg_band =
+                fb.ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThan, key_v, -0x1fff_ffff_ffff_ffff);
+            let bad_band = fb.ins().band(pos_band, neg_band);
+            let one_bit = fb.ins().iconst(types::I8, 1);
+            let not_in_band = fb.ins().bxor(bad_band, one_bit);
+            face_jmp(fb, not_in_band);
+            // h = k == -1 ? -2 : k (the canonical remap).
+            let is_neg1 = fb.ins().icmp_imm_s(IntCC::Equal, key_v, -1);
+            let m2 = fb.ins().iconst(i64_t, -2);
+            let h_v = fb.ins().select(is_neg1, m2, key_v);
+            // i = h & mask; perturb = h. (u64 band semantics; the mask
+            // is a table-size-minus-1 so the result is in bounds.)
+            let i_v = fb.ins().band(h_v, mask_v);
+            let perturb_v = h_v;
+            // steps = 0 (loop-private home — a fresh home per emitted
+            // probe site; the emitter runs this arm once per loop).
+            let steps_home = mk_home_local(fb);
+            let zero = fb.ins().iconst(i64_t, 0);
+            let one = fb.ins().iconst(i64_t, 1);
+            let sa0 = fb.ins().stack_addr(i64_t, steps_home, 0);
+            fb.ins().store(flagsp, zero, sa0, 0);
+            // -- the probe loop (blocks local to this emission; all
+            //    sealed by fb.seal_all_blocks at function end).
+            let probe_body = fb.create_block();
+            let probe_adv = fb.create_block();
+            let probe_hit = fb.create_block();
+            let probe_load = fb.create_block();
+            let probe_rec = fb.create_block();
+            let probe_iter = fb.create_block();
+            let probe_unknown = fb.create_block();
+            let probe_miss = fb.create_block();
+            let probe_done = fb.create_block();
+            let merged_v = fb.append_block_param(probe_done, i64_t);
+            let head_params: Vec<cranelift::codegen::ir::Value> = vec![i_v, perturb_v];
+            let (bi_param, pert_param) = {
+                let bi = fb.append_block_param(probe_body, i64_t);
+                let pt = fb.append_block_param(probe_body, i64_t);
+                (bi, pt)
+            };
+            fb.ins().jump(
+                probe_body,
+                &[
+                    BlockArg::Value(head_params[0]),
+                    BlockArg::Value(head_params[1]),
+                ],
+            );
+            // BODY: s = slots[i] (Acquire in the Rust face — a plain
+            // load here; the loop's no-writer admission argument covers
+            // coherence, and every word was published before the open).
+            fb.switch_to_block(probe_body);
+            let shl = fb.ins().ishl_imm_u(bi_param, 3);
+            let s_addr = fb.ins().iadd(slots_v, shl);
+            let s = fb.ins().load(i64_t, flagsp, s_addr, 0);
+            let is_empty = fb.ins().icmp_imm_s(IntCC::Equal, s, -1);
+            fb.ins().brif(is_empty, probe_miss, &[], probe_adv, &[]);
+            // ADVANCE: s >= 0 → key compare; else (RETIRED -2 / DUMMY)
+            // → the recurrence.
+            fb.switch_to_block(probe_adv);
+            let is_pos = fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, s, 0);
+            fb.ins().brif(is_pos, probe_hit, &[], probe_rec, &[]);
+            // HIT ARM: k = keys[s]; k == key → load vals[s] → done;
+            // else → recurrence.
+            fb.switch_to_block(probe_hit);
+            let ksh = fb.ins().ishl_imm_u(s, 3);
+            let k_addr = fb.ins().iadd(keys_v, ksh);
+            let kv = fb.ins().load(i64_t, flagsp, k_addr, 0);
+            let eq = fb.ins().icmp(IntCC::Equal, kv, key_v);
+            fb.ins().brif(eq, probe_load, &[], probe_rec, &[]);
+            // probe_load: v = vals[s] → probe_done(v).
+            fb.switch_to_block(probe_load);
+            let vsh = fb.ins().ishl_imm_u(s, 3);
+            let v_addr = fb.ins().iadd(vals_v, vsh);
+            let vv = fb.ins().load(i64_t, flagsp, v_addr, 0);
+            fb.ins().jump(probe_done, &[BlockArg::Value(vv)]);
+            // REC: steps += 1; steps > mask+1 → Unknown; perturb >>= 5
+            // (LOGICAL); i = (i*5 + perturb + 1) & mask → body.
+            fb.switch_to_block(probe_rec);
+            let sa = fb.ins().stack_addr(i64_t, steps_home, 0);
+            let steps = fb.ins().load(i64_t, flagsp, sa, 0);
+            let steps1 = fb.ins().iadd(steps, one);
+            fb.ins().store(flagsp, steps1, sa, 0);
+            let mask_p1 = fb.ins().iadd(mask_v, one);
+            let over = fb.ins().icmp(IntCC::UnsignedGreaterThan, steps1, mask_p1);
+            fb.ins().brif(over, probe_unknown, &[], probe_iter, &[]);
+            fb.switch_to_block(probe_iter);
+            let p5 = fb.ins().ushr_imm(pert_param, 5);
+            let five = fb.ins().iconst(i64_t, 5);
+            let i5 = fb.ins().imul(bi_param, five);
+            let i_sum = fb.ins().iadd(i5, p5);
+            let i_sum = fb.ins().iadd(i_sum, one);
+            let i_next = fb.ins().band(i_sum, mask_v);
+            fb.ins()
+                .jump(probe_body, &[BlockArg::Value(i_next), BlockArg::Value(p5)]);
+            // UNKNOWN (safety valve / corruption): the boxed face owns
+            // the verdict (fail-closed, the Rust reader's same posture).
+            fb.switch_to_block(probe_unknown);
+            let always_bad = fb.ins().iconst(types::I8, 1);
+            face_jmp_terminal(fb, always_bad);
+            // MISS (definitive: EMPTY terminated the recurrence): the
+            // live subscript raises KeyError — the boxed face re-runs
+            // the loop from untouched state and h_subscript_aot raises
+            // the exact error. Pin the generation first (one refcount
+            // bump; the face's re-read survives any teardown window).
+            fb.switch_to_block(probe_miss);
+            {
+                let f = helpers["apjit_h_dict_desc_pin"];
+                let a0 = fb.ins().iconst(i64_t, (func.num_locals + dp.obj_t) as i64);
+                let _ = fb.ins().call(f, &[ctx_ptr, a0]);
+            }
+            let always_bad = fb.ins().iconst(types::I8, 1);
+            face_jmp_terminal(fb, always_bad);
+            // DONE: the raw value feeds the SSA temp; the IsNone fold
+            // (if the body tests it) is CONSTANT: a mirror hit is by
+            // construction an i64-domain Int — never None — so
+            // `is None` folds false and `is not None` folds true (the
+            // exact same fold the register arm above applies).
+            fb.switch_to_block(probe_done);
+            ssa.insert(dp.sub_t, merged_v);
+            if let Some(it) = dp.isnone_t {
+                let bit = if dp.neg { 1i64 } else { 0i64 };
+                let wide = fb.ins().iconst(i64_t, bit);
+                ssa.insert(it, wide);
+            }
         }
         other => {
             return Err(CodegenError::Verify(format!(

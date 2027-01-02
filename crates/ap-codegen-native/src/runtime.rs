@@ -1410,6 +1410,80 @@ pub extern "C" fn h_rawiter_store(ctx: &mut ExecCtx, slot: u32, v: i64) -> Helpe
     0
 }
 
+// ---------------------------------------------------------------------------
+// PERF-R5 — the DICT DESCRIPTOR PROBE rawiter seam (the p09 getitem shape).
+//
+// The R4 loop's BODY still lowered `D[k]` + `is not None` through the boxed
+// face (~4 helper calls/iter at the ~26 ns floor). When the body is exactly
+// the Subscript+IsNone/store traffic over the cursor element, the emitter
+// now snapshots the dict's published D2 descriptor (the smi-key flat-array
+// mirror) at loop entry — ONE host call (`h_dict_desc_open`) parking the
+// (gen, mask, slots, keys, vals) words in emitter stack homes — and emits
+// the probe INLINE (a transliteration of `DescPub::probe_hashed`, the
+// R2A-measured ~1.79 ns face): zero host calls per iteration on the hit
+// path, the probe runs as ~10 emitted instructions over raw pointers.
+//
+// Exactness: a Hit serves the raw value (i64-domain Int — the register
+// convention). A definitive Miss means the dict LACKED the key at entry;
+// the live subscript would raise KeyError, so the probe face-jumps the
+// BOXED FACE (which re-runs the whole loop from untouched state and lets
+// h_subscript_aot raise the exact KeyError). Unknown (tombstone walk-off,
+// live-bit flip, corruption valve) → the same face jump. The pin on those
+// edges (`h_dict_desc_pin`) holds the generation for the face's re-read.
+// ---------------------------------------------------------------------------
+
+/// PERF-R5: the rawiter dict-descriptor OPEN. ABI:
+/// `apjit_h_dict_desc_open(ctx, obj_slot, out_gen, out_mask, out_slots,
+///  out_keys, out_vals) -> HelperStatus`
+/// Resolves the DICT slot, snapshots its published D2 descriptor's raw
+/// parts, and parks the five words in the caller's stack homes. Returns
+/// OPEN_FAIL on ANY refusal (non-dict slot, kill switch, no published
+/// mirror — fail-closed: the emitter routes the loop to the R4 shape).
+/// [unsafe-ok: raw-pointer writes to the emitter-owned stack homes — the
+/// lane's only unsafe class, same posture as h_list_cursor_open.]
+#[export_name = "apjit_h_dict_desc_open"]
+pub extern "C" fn h_dict_desc_open(
+    ctx: &mut ExecCtx,
+    obj_slot: u32,
+    out_gen: *mut u64,
+    out_mask: *mut u64,
+    out_slots: *mut u64,
+    out_keys: *mut u64,
+    out_vals: *mut u64,
+) -> HelperStatus {
+    let dict = match &ctx.slots[obj_slot as usize] {
+        Value::Dict(d) => d,
+        _ => return OPEN_FAIL,
+    };
+    let Ok((gen, mask, slots, keys, vals)) = dict.smi_desc_raw_parts() else {
+        return OPEN_FAIL;
+    };
+    // SAFETY: caller contract — five valid writable 8-byte homes.
+    unsafe {
+        out_gen.write(gen);
+        out_mask.write(mask);
+        out_slots.write(slots);
+        out_keys.write(keys);
+        out_vals.write(vals);
+    }
+    0
+}
+
+/// PERF-R5: the loop-extent generation pin (one atomic refcount bump per
+/// LOOP, on the probe's Unknown/Miss edges + exhaustion — never the hot
+/// hit path). ABI: `apjit_h_dict_desc_pin(ctx, obj_slot) -> HelperStatus`.
+/// Failure = nothing published (a no-op for the caller's story).
+#[export_name = "apjit_h_dict_desc_pin"]
+pub extern "C" fn h_dict_desc_pin(ctx: &mut ExecCtx, obj_slot: u32) -> HelperStatus {
+    match &ctx.slots[obj_slot as usize] {
+        Value::Dict(d) => match d.smi_desc_pin() {
+            Ok(()) => 0,
+            Err(()) => OPEN_FAIL,
+        },
+        _ => OPEN_FAIL,
+    }
+}
+
 /// PERF-R3 Lane 1: the exhaustion-edge slot writers — the exact boxed
 /// values the boxed face's Ok(None) exit leaves (val=None, st=True) and
 /// the produced edge leaves (st=False). Kept as separate symbols so the

@@ -3997,10 +3997,23 @@ pub static RAWITER_KEEP: (
     unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32, i64) -> i32,
     unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32) -> i32,
     unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32) -> i32,
+    unsafe extern "C" fn(
+        &mut ap_codegen_native::runtime::ExecCtx,
+        u32,
+        *mut u64,
+        *mut u64,
+        *mut u64,
+        *mut u64,
+        *mut u64,
+    ) -> i32,
+    unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32) -> i32,
 ) = (
     ap_codegen_native::runtime::h_list_cursor_open,
     ap_codegen_native::runtime::h_list_cursor_elem,
     ap_codegen_native::runtime::h_rawiter_store,
     ap_codegen_native::runtime::h_store_none,
     ap_codegen_native::runtime::h_store_bool_true,
+    // PERF-R5: the dict-descriptor probe family (the p09 getitem shape).
+    ap_codegen_native::runtime::h_dict_desc_open,
+    ap_codegen_native::runtime::h_dict_desc_pin,
 );

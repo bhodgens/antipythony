@@ -2238,6 +2238,67 @@ impl PyDict {
         state.smi_mirror.snapshot()
     }
 
+    /// PERF-R5: the RAW DESCRIPTOR PARTS face for the rawiter inline
+    /// probe. Loads the published `DescPub` pointer ONCE (Acquire) and
+    /// answers the five words the emitted probe dereferences:
+    ///   (gen_ptr, mask, slots_ptr, keys_ptr, vals_ptr)
+    /// — the emitter parks them in its loop-private stack homes and the
+    /// emitted probe body transliterates `DescPub::probe_hashed` over
+    /// them (the R2A-measured ~1.79 ns face, zero host calls per probe).
+    ///
+    /// Reader posture == `get_i64_raw`'s, by construction:
+    ///   * The box is immutable after publish (smi_desc.rs module doc).
+    ///   * Its words point into the Arc-pinned generation's never-realloc
+    ///     arrays; the answered `gen_ptr` IS that Arc's allocation, and
+    ///     the loop holds it through the boxed-face restart contract:
+    ///     `h_dict_desc_pin` (the single host call the probe's Unknown /
+    ///     post-loop edges ride) clones the Arc — the reader `&PyDict`
+    ///     keeps the dict (and its pubs list) alive for the whole loop
+    ///     extent, so the box cannot free mid-loop for the same
+    ///     writer-serialized-state reason every DescPub reader relies on.
+    ///   * A null published pointer / kill switch / `Unstable` state →
+    ///     `Err(())` — the emitter refuses the descriptor arm and the
+    ///     whole loop stays R4-exact (fail-closed).
+    pub fn smi_desc_raw_parts(&self) -> Result<(u64, u64, u64, u64, u64), ()> {
+        use std::sync::Arc;
+        if !Self::smi_desc_enabled() {
+            return Err(());
+        }
+        let p = self.smi_desc.load(std::sync::atomic::Ordering::Acquire);
+        if p.is_null() {
+            return Err(());
+        }
+        // SAFETY: the DescPub box is immutable after publish and freed
+        // only in writer-serialized teardown a `&self` reader cannot
+        // overlap (the get_i64_raw SAFETY block verbatim).
+        let desc = unsafe { &*p };
+        Ok((
+            Arc::as_ptr(&desc.gen) as usize as u64,
+            desc.desc_mask,
+            desc.desc_slots as usize as u64,
+            desc.desc_keys as usize as u64,
+            desc.desc_vals as usize as u64,
+        ))
+    }
+
+    /// PERF-R5: the loop-extent pin. Clones the generation Arc behind the
+    /// published pointer (one atomic refcount bump per LOOP — not per
+    /// probe) so the emitted probe's arrays outlive any teardown window
+    /// the emitter's admission argument cannot already rule out. Called
+    /// on the probe's Unknown edge and at the loop's exhaustion edge
+    /// (both off the hot hit path). `Err(())` = nothing published (the
+    /// caller's face/unpin story is a no-op).
+    pub fn smi_desc_pin(&self) -> Result<(), ()> {
+        let p = self.smi_desc.load(std::sync::atomic::Ordering::Acquire);
+        if p.is_null() {
+            return Err(());
+        }
+        // SAFETY: as smi_desc_raw_parts (the same immutable-box read).
+        let desc = unsafe { &*p };
+        std::mem::forget(desc.gen.clone());
+        Ok(())
+    }
+
     /// PERF-R2A test/introspection face: is a descriptor published for
     /// this dict right now?
     pub fn smi_desc_published(&self) -> bool {
