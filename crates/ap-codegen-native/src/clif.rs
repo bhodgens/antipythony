@@ -815,9 +815,10 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_subscript_aot" => &[0, 0, 0, 0],
         "apjit_h_dict_get_aot" => &[0, 0, 0, 0, 0, 0],
         "apjit_h_iter_next_aot" => &[0, 0, 0, 0],
-        // PERF-R3 Lane 1: list_cursor_open(ctx, it_slot, out_ptr); the
-        // raw elem pull takes NO ctx (list_ptr, cur_ptr, out_raw); the
-        // counter store matches h_store_smi's (ctx, slot, v).
+        // PERF-R3 Lane 1 / PERF-R4 buffer cursor: list_cursor_open(ctx,
+        // it_slot, out_buf_ptr, out_len) — THREE extras (ctx + 3 = 4 CLIF
+        // params); the raw elem pull takes NO ctx (buf_ptr, cur_ptr,
+        // out_raw); the counter store matches h_store_smi's (ctx, slot, v).
         "apjit_h_list_cursor_open" => &[0, 0, 0],
         "apjit_h_list_cursor_elem" => &[0, 0, 0],
         "apjit_h_rawiter_store" => &[0, 0],
@@ -1412,7 +1413,9 @@ fn emit_cfg_aot_rawiter<M: Module>(
     }
     let home_list = mk_home(fb);
     let home_cur = mk_home(fb);
-    let home_raw = mk_home(fb);
+    // PERF-R4: home_raw is gone — the produced edge loads the element
+    // straight off the snapshot buffer (buf[cur], an emitted load; no
+    // helper out-param home exists anymore).
     let home_len = mk_home(fb);
 
     // Member homes: loop-carried LOCALS (StoreLocal dsts in the chain).
@@ -1551,6 +1554,13 @@ fn emit_cfg_aot_rawiter<M: Module>(
         }
     }
     {
+        // PERF-R4 BUFFER CURSOR: the open call mints the snapshot buffer
+        // (leaked pool ptr) + the len home in ONE host call; the hot edge
+        // then serves every element with ZERO helper calls — the head's
+        // exhaustion check is an emitted register icmp (cur home vs len
+        // home) and the pull is an emitted load off the buffer pointer
+        // (the elem helper survives ONLY as the face-restart / debug
+        // path; nothing on the hot loop calls it).
         let f = helpers["apjit_h_list_cursor_open"];
         let a1 = fb
             .ins()
@@ -1579,34 +1589,14 @@ fn emit_cfg_aot_rawiter<M: Module>(
     let prod_b;
     {
         let flagsp = cranelift::codegen::ir::MemFlagsData::new();
-        // The pull verdict: elem returns ELEM_EXHAUSTED (exhaustion or a
-        // non-i64 element) → the face owns the REST of the loop (nothing
-        // committed — exact restart) or the exhaustion edge (the emitter
-        // distinguishes via the len home).
-        let f = helpers["apjit_h_list_cursor_elem"];
-        let a1_addr = fb.ins().stack_addr(i64_t, home_list, 0);
-        let lv = fb.ins().load(i64_t, flagsp, a1_addr, 0);
-        let a2 = fb.ins().stack_addr(i64_t, home_cur, 0);
-        let a3 = fb.ins().stack_addr(i64_t, home_raw, 0);
-        let call = fb.ins().call(f, &[lv, a2, a3]);
-        let rv = fb.inst_results(call)[0];
-        let exh_b = fb.create_block();
-        let ref_b = fb.create_block();
-        prod_b = fb.create_block();
-        let eq_exh = fb.ins().icmp_imm_s(
-            cranelift::codegen::ir::condcodes::IntCC::Equal,
-            rv,
-            crate::runtime::ELEM_EXHAUSTED,
-        );
-        fb.ins().brif(eq_exh, exh_b, &[], ref_b, &[]);
-        // ref_b (verdict != EXHAUSTED — an impossible answer for the v0
-        // helper, kept defensively): join the classification block.
-        fb.switch_to_block(ref_b);
-        fb.ins().jump(exh_b, &[]);
-        // POSSIBLY-EXHAUSTED or REFUSED: distinguish with the len home
-        // (cur >= len = true exhaustion → the exit edge; cur < len = a
-        // refused element → the face restarts the rest of the loop).
-        fb.switch_to_block(exh_b);
+        // PERF-R4: the head is CALL-FREE. cur home vs len home — the
+        // exhaustion edge is a register icmp; the pull is a plain load
+        // off the snapshot buffer (home_list carries the buffer's
+        // first-pointer the OPEN call minted). No helper call anywhere on
+        // the produced path: the ~26 ns/emitted-call floor leaves the
+        // per-iteration cost entirely.
+        let buf_addr = fb.ins().stack_addr(i64_t, home_list, 0);
+        let buf_ptr = fb.ins().load(i64_t, flagsp, buf_addr, 0);
         let cur_addr = fb.ins().stack_addr(i64_t, home_cur, 0);
         let cur_v = fb.ins().load(i64_t, flagsp, cur_addr, 0);
         let len_addr = fb.ins().stack_addr(i64_t, home_len, 0);
@@ -1617,8 +1607,8 @@ fn emit_cfg_aot_rawiter<M: Module>(
             len_v,
         );
         let done_b = fb.create_block();
-        let face_b = fb.create_block();
-        fb.ins().brif(is_exh, done_b, &[], face_b, &[]);
+        prod_b = fb.create_block();
+        fb.ins().brif(is_exh, done_b, &[], prod_b, &[]);
         // True exhaustion: flush homes → slots (the ONLY commit point),
         // then the st/val writes (the exact boxed Ok(None) state).
         fb.switch_to_block(done_b);
@@ -1628,9 +1618,15 @@ fn emit_cfg_aot_rawiter<M: Module>(
                 let addr = fb.ins().stack_addr(i64_t, home, 0);
                 let v = fb.ins().load(i64_t, flagsf, addr, 0);
                 let fs = helpers["apjit_h_rawiter_store"];
-                let a = fb
-                    .ins()
-                    .iconst(i64_t, (*slot as i64) + func.num_locals as i64);
+                // PERF-R4 FIX: the flush slot is the LOCAL id AS-IS — the
+                // same convention the entry establish uses
+                // (h_slot_i64_v(ctx, slot) with NO num_locals offset).
+                // The R3 formula (+ num_locals) wrote the flush into the
+                // TEMP band (num_locals+L), so the exit block's read of
+                // the local saw the pre-loop value: every rawiter loop
+                // returned its pre-loop accumulator (exposed by R4 —
+                // R3's smoke battery rode face paths for its exits).
+                let a = fb.ins().iconst(i64_t, *slot as i64);
                 fb.ins().call(fs, &[ctx_ptr, a, v]);
             }
             let fs = helpers["apjit_h_store_none"];
@@ -1645,15 +1641,15 @@ fn emit_cfg_aot_rawiter<M: Module>(
             fb.ins().call(fb2, &[ctx_ptr, ss]);
         }
         fb.ins().jump(blocks[loop_.exit as usize], &[]);
-        // REFUSED element (cur < len): the face recomputes the WHOLE loop
-        // from the untouched slots + its own cursor at 0 — exact restart.
-        fb.switch_to_block(face_b);
-        emit_rawiter_face_call(fb, ctx_ptr, face_ref, &loop_, blocks, i64_t, types::I32);
-        // PRODUCED: raw element → the SSA register ONLY (no slot write —
-        // the commit is the exhaustion flush; refusals restart clean).
+        // PRODUCED: raw element = load off buf[cur] (one emitted load +
+        // an emitted cursor increment — the latch at the member chain's
+        // head-exit does the advancing store). NO call, NO sentinel
+        // protocol on this edge: a refused element is impossible by
+        // construction (the OPEN snapshot refused the whole loop).
         fb.switch_to_block(prod_b);
-        let raw_addr = fb.ins().stack_addr(i64_t, home_raw, 0);
-        let raw_v = fb.ins().load(i64_t, flagsp, raw_addr, 0);
+        let shifted = fb.ins().ishl_imm_u(cur_v, 3);
+        let elem_addr = fb.ins().iadd(buf_ptr, shifted);
+        let raw_v = fb.ins().load(i64_t, flagsp, elem_addr, 0);
         ssa.insert(loop_.val_t, raw_v);
     }
 

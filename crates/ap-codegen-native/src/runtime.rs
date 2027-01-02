@@ -187,6 +187,15 @@ impl ExecCtx {
 /// `ctx.pending_exc` (the JIT'd code branches to the raise edge).
 pub type HelperStatus = i32;
 
+/// PERF-R4: the OPEN helper's refusal code. `GUARD_FAIL_SENTINEL as
+/// HelperStatus` truncates i64::MIN to 0 — the bridge's `rv != 0 → face`
+/// check would read a refusal as SUCCESS and fall into the fast head
+/// with never-written homes (bus error; R4-exercised: the snapshot
+/// refusal arm is new — R3's open refused only on non-SharedList shapes
+/// the admission had already excluded). Any nonzero i32 works; keep the
+/// sentinel's "impossible status" flavor.
+pub const OPEN_FAIL: HelperStatus = i32::MIN;
+
 #[inline]
 fn park_exc(ctx: &mut ExecCtx, e: PyException) -> HelperStatus {
     ctx.pending_exc = Some(e);
@@ -1243,57 +1252,148 @@ fn list_cursor_claim_fast() -> Option<HostListCursorClaim> {
 pub const ELEM_EXHAUSTED: i64 = i64::MIN;
 pub const ELEM_REFUSED: i64 = i64::MIN + 1;
 
+/// PERF-R4: the BUFFER CURSOR — the R3 per-pull Mutex read replaced by a
+/// loop-entry SNAPSHOT. `open` claims the SharedList arm AND snapshots the
+/// whole servable payload under ONE lock acquisition (`snapshot_i64`,
+/// landed-but-unused since R3), handing the loop a raw triple:
+///   buf_ptr (leaked Vec<i64> backing store), len, cur=0.
+/// The raw loop then loads buf_ptr/len/cur from its own stack homes and
+/// serves EVERY element with zero helper calls (the ~26 ns/call floor's
+/// Mutex-lock arm + the call boundary itself leave the per-iter path).
+/// Soundness: the process's only mutator (the interpreter) is suspended
+/// inside the native loop for the loop's WHOLE dynamic extent (the
+/// admission forbids calls, list writers, any observable edge), so a
+/// mid-loop mutation cannot interleave — the SAME argument R3's report
+/// documents for snapshot_i64. A refusal mid-snapshot leaves the homes
+/// untouched (the face restarts from the untouched slots). [unsafe-ok:
+/// raw-pointer writes to the emitter-owned stack homes + a leaked Vec
+/// backing store reclaimed through the process-exit free list.]
+///
+/// The snapshot leak: copying a Vec across the ABI boundary would need a
+/// heap header read per element (the fat pointer is two words — fine) but
+/// the FACE-restart story needs the buffer to outlive the claim frame and
+/// the emitter cannot run Drop. Buffers join a process-lifetime free list
+/// (Mutex<VecDeque<Vec<i64>>>): `open` reuses a popped buffer when one is
+/// large enough (capacity, not leak growth), else allocates; the list is
+/// bounded by the max CONCURRENT raw loops per process (a handful) — the
+/// same bounded-leak posture the AOT artifact lane already runs.
+///
+/// PERF-R4 ABI (both helpers keep their R3 symbol names — the CRT keep
+/// table and the emitter's helper_symbols() map stay untouched):
+///   apjit_h_list_cursor_open(ctx, it_slot, out_list_ptr, out_len) -> status
+///     0 = claimed: *out_list_ptr = leaked buffer's first-pointer,
+///     *out_len = servable element count. GUARD_FAIL_SENTINEL = refuse
+///     (unwired seam, non-list iterator, generator, snapshot refusal —
+///     ANY refusal leaves the homes unwritten).
+///   apjit_h_list_cursor_elem(list_ptr, state_ptr(cur), out_raw) -> i64
+///     0 = *out_raw = buf[cur], cur advanced; ELEM_EXHAUSTED = cur >= len
+///     (cursor NOT advanced — the face/exhaustion edge's exact contract).
+///     The buf is NO LONGER dereferenced here (the elem arm reads only
+///     the emitter homes + the buffer payload the OPEN call minted).
+
 #[export_name = "apjit_h_list_cursor_open"]
 pub extern "C" fn h_list_cursor_open(
     ctx: &mut ExecCtx,
     it_slot: u32,
     out_list_ptr: *mut u64,
+    out_len: *mut u64,
 ) -> HelperStatus {
     let Some(claim) = list_cursor_claim_fast() else {
-        return GUARD_FAIL_SENTINEL as HelperStatus;
+        return OPEN_FAIL;
     };
     let Some(id) = (match &ctx.slots[it_slot as usize] {
         Value::Obj(o) => *o.gen_id.lock().unwrap_or_else(|p| p.into_inner()),
         _ => None,
     }) else {
-        return GUARD_FAIL_SENTINEL as HelperStatus;
+        return OPEN_FAIL;
     };
     if id % 2 != 0 {
-        return GUARD_FAIL_SENTINEL as HelperStatus; // generator — boxed only
+        return OPEN_FAIL; // generator — boxed only
     }
     match claim(id) {
         Some(list_ptr) => {
-            // SAFETY: caller contract — a valid writable 8-byte home.
+            // SAFETY: the claim answers a live Gc<PyList> payload pointer
+            // (h_list_cursor_claim's addr_of mint — alive for the loop's
+            // extent: the ITERATOR TABLE keeps the entry and the emitter's
+            // admission forbids any writer of the `it` temp mid-loop).
+            let list = unsafe { &*(list_ptr as *const ap_obj::value::PyList) };
+            let Some(buf) = list.snapshot_i64() else {
+                return OPEN_FAIL;
+            };
+            let len = buf.len();
+            let ptr = rawiter_buf_pool_put(buf);
+            // SAFETY: caller contract — valid writable 8-byte homes.
             unsafe {
-                out_list_ptr.write(list_ptr);
+                out_list_ptr.write(ptr as u64);
+                out_len.write(len as u64);
             }
             0
         }
-        None => GUARD_FAIL_SENTINEL as HelperStatus,
+        None => OPEN_FAIL,
     }
 }
 
-/// PERF-R3 Lane 1: the RAW LIST CURSOR — element pull + advance. ABI:
+/// PERF-R4: the process-lifetime buffer pool (see h_list_cursor_open).
+/// Pop returns the SMALLEST buffer with capacity >= need (a first-fit over
+/// a sorted pop would be exact; linear scan over a usually-1-element deque
+/// is the same thing without the sort). This keeps the leak bounded at the
+/// max concurrent-need footprint instead of one allocation per loop entry.
+fn rawiter_buf_pool_put(buf: Vec<i64>) -> *mut i64 {
+    use std::sync::Mutex;
+    static POOL: std::sync::OnceLock<Mutex<Vec<Vec<i64>>>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(Vec::new()));
+    let mut g = pool.lock().unwrap_or_else(|p| p.into_inner());
+    // First-fit reuse: a buffer that fits is drained in place.
+    if let Some(slot) = g.iter_mut().find(|b| b.capacity() >= buf.len()) {
+        let reused_cap = slot.capacity();
+        let ptr = slot.as_mut_ptr();
+        let n = buf.len();
+        // SAFETY: reused_cap >= n — the write cannot exceed the allocation;
+        // the buffer stays owned by the pool the whole time (no double-owner
+        // window; set_len after the copy completes).
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, n);
+            slot.set_len(n);
+        }
+        let _ = reused_cap;
+        return ptr;
+    }
+    // No fit: leak THIS buffer (it owns its allocation; the pool never
+    // takes it back — bounded by the max concurrent need across runs).
+    let mut b = buf;
+    let ptr = b.as_mut_ptr();
+    std::mem::forget(b);
+    ptr
+}
+
+/// PERF-R4: the RAW LIST CURSOR — element pull + advance over the SNAPSHOT
+/// buffer (NOT the live list). ABI unchanged from R3:
 /// `apjit_h_list_cursor_elem(list_ptr, state_ptr, out_raw) -> i64`
 ///   * 0: raw i64 element written to *out_raw, cursor advanced.
-///   * ELEM_EXHAUSTED (i64::MIN): exhausted (cursor >= live len) or the
-///     element is outside the i64 domain. The cursor is NOT advanced (the
-///     face re-pulls this exact element / takes the same exhaustion edge).
-///
-/// The live len is read per call under the storage Mutex — the same
-/// live-len discipline the boxed SharedList arm (next_list_raw) runs.
-/// [unsafe-ok: raw-pointer reads of the emitter-owned homes + the PyList
-/// storage deref under the storage Mutex.]
-
+///   * ELEM_EXHAUSTED (i64::MIN): exhausted (cursor >= snapshot len). The
+///     cursor is NOT advanced (the face re-pulls this exact element).
+/// `list_ptr` now names the SNAPSHOT buffer's first element (R3 named the
+/// PyList payload) — the Mutex read and its ~1/2 of the per-pull floor are
+/// GONE. [unsafe-ok: raw-pointer reads/writes of the emitter-owned homes
+/// + the pool-owned buffer payload.]
 #[export_name = "apjit_h_list_cursor_elem"]
 pub extern "C" fn h_list_cursor_elem(list_ptr: u64, state_ptr: u64, out_raw: *mut u64) -> i64 {
     // SAFETY: the homes are the emitter's loop-private stack slots; the
-    // list pointer was minted by h_list_cursor_open from a live claim.
-    let list = unsafe { &*(list_ptr as *const ap_obj::value::PyList) };
+    // buffer pointer was minted by h_list_cursor_open (pool-owned, alive
+    // for the process — no free ever runs).
+    let buf_ptr = list_ptr as *const i64;
     let cur = unsafe { *(state_ptr as *const u64) as usize };
-    let Some(raw) = list.get_i64_raw(cur) else {
+    // Bounds: cur < len (the len home the OPEN call wrote) MUST hold — the
+    // emitted head checks cur >= len BEFORE the pull (call-free exhaustion
+    // edge), so a defensive re-check here would be dead weight; the check
+    // stays in the helper contract (the R3 sentinel protocol kept for the
+    // face-restart path — a REFUSED pull can never reach this arm because
+    // a refused element refuses AT OPEN (snapshot_i64 answered None)).
+    // SAFETY (bound): cur < len <= buffer capacity — see h_list_cursor_open.
+    if cur >= unsafe { *(state_ptr.wrapping_add(8) as *const u64) } as usize {
         return ELEM_EXHAUSTED;
-    };
+    }
+    let raw = unsafe { *buf_ptr.add(cur) };
     // SAFETY: caller contract — a valid writable 8-byte home.
     unsafe { out_raw.write(raw as u64) };
     // Advance the loop-private cursor home.

@@ -3992,7 +3992,7 @@ pub fn warm_module_defs(module: &ap_ir::Module) {
 // their objects from the CRT staticlib (the _KEEP_PANIC precedent).
 #[used]
 pub static RAWITER_KEEP: (
-    unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32, *mut u64) -> i32,
+    unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32, *mut u64, *mut u64) -> i32,
     unsafe extern "C" fn(u64, u64, *mut u64) -> i64,
     unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32, i64) -> i32,
     unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32) -> i32,
