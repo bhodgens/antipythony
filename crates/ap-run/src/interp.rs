@@ -6570,7 +6570,39 @@ pub(crate) fn eval_expr(
                         if let Some(iv) = crate::builtins_modules::current_interp() {
                             match crate::interp::user_hash_pub(&iv, &v) {
                                 Some(Ok(_)) => {}
-                                Some(Err(Flow::Raise(e))) => return Err(Flow::Raise(e)),
+                                Some(Err(Flow::Raise(e))) => {
+                                    // gh #675 follow-up: a bytearray-derived
+                                    // instance's unhashable face rides out with
+                                    // the SET-ELEMENT phrasing (CPython: the
+                                    // display element raises "cannot use 'BA'
+                                    // as a set element", not the bare hash()
+                                    // wording) — the plain "unhashable type"
+                                    // face from the tristate is the __hash__
+                                    // slot's text and needs the display rewrap
+                                    // here. The subclass name rides INSIDE the
+                                    // message (UserInstance type_name() is
+                                    // "object"); parse it back out the same way
+                                    // the dict-key arm above does.
+                                    let inner = e.args.first().and_then(|a| match a {
+                                        ap_obj::Value::Str(s) => Some(
+                                            s.as_str()
+                                                .trim_start_matches("unhashable type: '")
+                                                .trim_end_matches('\'')
+                                                .to_string(),
+                                        ),
+                                        _ => None,
+                                    });
+                                    if let Some(inner) = inner {
+                                        return Err(raise(
+                                            "TypeError",
+                                            format!(
+                                                "cannot use '{}' as a set element (unhashable type: '{}')",
+                                                inner, inner
+                                            ),
+                                        ));
+                                    }
+                                    return Err(Flow::Raise(e));
+                                }
                                 Some(Err(other)) => return Err(other),
                                 None => {}
                             }
@@ -16364,6 +16396,55 @@ fn call_value_inner_impl(
                                 // generic replay).
                                 if let Value::Obj(io) = &subject {
                                     if io.kind == ap_obj::ObjKind::UserInstance {
+                                        // gh #675 follow-up: a bytearray-DERIVED
+                                        // instance lands here too — the
+                                        // synthesized bytearray base carries the
+                                        // SAME __object_virtual_hash__ marker row
+                                        // (classes.rs gh #635 seed), but CPython's
+                                        // bytearray.__hash__ is NONE (a mutable
+                                        // buffer is unhashable; hash(BA(b'a'))
+                                        // raises "unhashable type: 'BA'" with the
+                                        // subclass name). The __ap_bytes__
+                                        // payload probe below would answer the
+                                        // bytes hash (bytearray-derived instances
+                                        // park their buffer under the same marker
+                                        // the len/eq/iter faces read) — so gate
+                                        // the payload arms on NOT bytearray-
+                                        // derived. An explicit `__hash__ = None`
+                                        // (or a user __hash__ def) on the subclass
+                                        // never reaches this arm (user_hash_pub's
+                                        // None-row / override branches answer
+                                        // first); this gate only re-faces the
+                                        // INHERITED virtual marker for the
+                                        // bytearray family.
+                                        let ba_derived = {
+                                            let mro = io
+                                                .class_ref
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            mro.as_ref()
+                                                .map(|t| {
+                                                    t.mro
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .iter()
+                                                        .any(|m| m.name == "bytearray")
+                                                })
+                                                .unwrap_or(false)
+                                        };
+                                        if ba_derived {
+                                            let tname = io
+                                                .class_ref
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_ref()
+                                                .map(|t| t.name.clone())
+                                                .unwrap_or_else(|| "bytearray".to_string());
+                                            return Err(raise(
+                                                "TypeError",
+                                                format!("unhashable type: '{}'", tname),
+                                            ));
+                                        }
                                         let attrs = {
                                             let a =
                                                 io.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -26956,6 +27037,40 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
             "TypeError",
             format!("unhashable type: '{}'", subj_name),
         ))));
+    }
+    // gh #675 follow-up: a bytearray-DERIVED instance resolves its inherited
+    // __hash__ to the __object_virtual_hash__ marker (the synthesized
+    // bytearray base carries the marker row, classes.rs gh #635 seed), but
+    // CPython's bytearray.__hash__ is NONE — a mutable buffer is unhashable,
+    // and BOTH container faces (hash(), dict/set keying via the py_hash hook,
+    // and the set-display precheck) consult this tristate. Without this gate
+    // the marker's __ap_bytes__ payload probe answered the bytes hash
+    // (bytearray-derived instances park their buffer under the same marker
+    // the len/eq/iter faces read): hash(BA(b'a')) returned a number and
+    // d[ba] = 1 stored instead of raising "unhashable type: 'BA'". An
+    // explicit `__hash__ = None` or a user `__hash__` def on the subclass
+    // owns the row and answers in the branches below, untouched.
+    if hash_owner_is_object {
+        if let Value::Obj(o) = v {
+            let ba_derived = {
+                let t = o.class_ref.read().unwrap_or_else(|p| p.into_inner());
+                t.as_ref()
+                    .map(|t| {
+                        t.mro
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .iter()
+                            .any(|m| m.name == "bytearray")
+                    })
+                    .unwrap_or(false)
+            };
+            if ba_derived {
+                return Some(Err(Flow::Raise(ExceptionValue::msg(
+                    "TypeError",
+                    format!("unhashable type: '{}'", subj_name),
+                ))));
+            }
+        }
     }
     match hash_row {
         Some((Value::None, owner)) if owner.name != "object" => Some(Err(Flow::Raise(
