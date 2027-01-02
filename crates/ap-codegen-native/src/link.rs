@@ -88,6 +88,16 @@ pub fn emit_program_object(
     flag_builder
         .set("is_pic", if pic { "true" } else { "false" })
         .map_err(|e| CodegenError::Verify(format!("flags: {e}")))?;
+    // PERF-R3 (A/B lever): the AOT object lane's backend opt level. The
+    // lane ran cranelift's DEFAULT ("none" — no mid-end) since 02.06; the
+    // raw-list-cursor register loop needs the mid-end (home coalescing,
+    // call-adjacent CSE) to reach its floor. APX_AOT_OPT=0 restores the
+    // verbatim unoptimized backend (the whole-artifact A/B lever).
+    if std::env::var("APX_AOT_OPT").as_deref() != Ok("0") {
+        flag_builder
+            .set("opt_level", "speed")
+            .map_err(|e| CodegenError::Verify(format!("flags: opt: {e}")))?;
+    }
     let flags = settings::Flags::new(flag_builder);
     let isa = cranelift_native::builder()
         .map_err(|_| CodegenError::Unsupported("native ISA unavailable"))?

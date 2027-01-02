@@ -1166,6 +1166,50 @@ impl PyList {
         }
     }
 
+    /// PERF-R3 (AOT raw-list cursor): raw i64-magnitude element read.
+    /// Smi storage reads the unboxed payload (no mint); Boxed storage
+    /// serves only i64-magnitude Ints (`to_i64`); anything else — absent
+    /// index, non-Int element, out-of-i64 Big — answers None and the
+    /// caller falls back to the boxed face for that element. One Mutex
+    /// acquisition, zero allocations.
+    pub fn get_i64_raw(&self, i: usize) -> Option<i64> {
+        let b = self.items.lock().unwrap_or_else(|p| p.into_inner());
+        match &*b {
+            ListStorage::Boxed(v) => match v.get(i) {
+                Some(Value::Int(n)) => n.to_i64(),
+                _ => None,
+            },
+            ListStorage::Smi(s) => s.get(i).copied(),
+        }
+    }
+
+    /// PERF-R3 (AOT raw-list cursor): the loop-entry SNAPSHOT — an owned
+    /// i64 copy of every servable element under ONE lock acquisition.
+    /// None = any element is non-servable (non-Int / out-of-i64) — the
+    /// caller refuses the raw claim (the boxed face owns the loop). The
+    /// raw loop then reads the snapshot pure-pointer; mutation mid-loop is
+    /// impossible (the process's only mutator, the interpreter, is
+    /// suspended inside the native loop).
+    pub fn snapshot_i64(&self) -> Option<Vec<i64>> {
+        let b = self.items.lock().unwrap_or_else(|p| p.into_inner());
+        match &*b {
+            ListStorage::Smi(s) => Some(s.clone()),
+            ListStorage::Boxed(v) => {
+                let mut out = Vec::with_capacity(v.len());
+                for e in v {
+                    match e {
+                        Value::Int(n) => match n.to_i64() {
+                            Some(raw) => out.push(raw),
+                            None => return None,
+                        },
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+        }
+    }
+
     /// Overwrite `items[i]` (in-bounds assignment; caller validated).
     /// 02.09c write gate: a non-Smi assignment demotes the storage.
     pub fn set_at(&self, i: usize, v: Value) {

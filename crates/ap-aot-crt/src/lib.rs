@@ -295,6 +295,11 @@ fn keep_panic() {
     std::process::abort();
 }
 
+// PERF-R3: keep the raw-list-cursor helper faces reachable (the AOT
+// program object references these BY SYMBOL; the keep table lives in
+// ap-run's aot_runtime — reachable from aot_set_manifest below).
+use ap_run::rawiter_keep;
+
 #[cfg(test)]
 mod tests {
     use super::*;

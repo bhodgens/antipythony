@@ -169,6 +169,11 @@ pub fn aot_set_manifest(entries: Vec<AotFnEntry>) {
     aot_runtime::set_manifest(entries);
 }
 
+/// PERF-R3: the rawiter helper keep table (the CRT staticlib references
+/// this so the linker's section GC keeps the helper objects the AOT
+/// program object references by symbol).
+pub use jit_hook::RAWITER_KEEP as rawiter_keep;
+
 /// CRT seam: the registered manifest (empty when unset).
 pub fn aot_manifest_slice() -> &'static [AotFnEntry] {
     // The Vec lives in the OnceLock for the process lifetime.

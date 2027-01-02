@@ -418,6 +418,9 @@ fn jit_compile_module(
             cranelift_module::ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
+        if std::env::var("APX_RAWITER_DEBUG").as_deref() == Ok("1") {
+            eprintln!("[RAWITER-DEBUG] FUNC DUMP:\n{}", ctx.func.display());
+        }
         return Err(CodegenError::Verify(format!("define_function: {detail}")));
     }
 
@@ -483,6 +486,12 @@ pub fn emit_cfg_into_object<M: Module>(
     func: &Func,
 ) -> Result<(), CodegenError> {
     let slot_plan = SlotPlan::assign(func);
+    if std::env::var("APX_RAWITER_DEBUG").as_deref() == Ok("1") {
+        eprintln!(
+            "[RAWITER-DEBUG] emit_cfg_into_object nblocks={}",
+            func.blocks.len()
+        );
+    }
     let mut name_table: Vec<String> = Vec::new();
 
     let sig = {
@@ -541,7 +550,10 @@ pub fn emit_cfg_into_object<M: Module>(
         fb.switch_to_block(entry);
         fb.ins().jump(clif_blocks[0], &[]);
 
-        emit_cfg(
+        // PERF-R3: the AOT raw-list-cursor rewrite first (fail-closed —
+        // Ok(false) = the exact pre-R3 emit loop below). AOT OBJECT EMIT
+        // ONLY: this caller is the `antipythony build` pipeline.
+        if !emit_cfg_aot_rawiter(
             &mut fb,
             func,
             &mut clif_blocks,
@@ -549,7 +561,17 @@ pub fn emit_cfg_into_object<M: Module>(
             module,
             &helper_refs,
             &mut emit_state,
-        )?;
+        )? {
+            emit_cfg(
+                &mut fb,
+                func,
+                &mut clif_blocks,
+                ctx_ptr,
+                module,
+                &helper_refs,
+                &mut emit_state,
+            )?;
+        }
 
         for v in &gc_value_declarations {
             fb.declare_value_needs_stack_map(*v);
@@ -568,6 +590,9 @@ pub fn emit_cfg_into_object<M: Module>(
             ModuleError::Compilation(c) => format_codegen_error(c),
             other => format!("{other}"),
         };
+        if std::env::var("APX_RAWITER_DEBUG").as_deref() == Ok("1") {
+            eprintln!("[RAWITER-DEBUG] FUNC DUMP:\n{}", ctx.func.display());
+        }
         return Err(CodegenError::Verify(format!("define_function: {detail}")));
     }
     // Capture the interned table for link.rs's manifest (the assembler
@@ -663,6 +688,9 @@ fn helper_sig(isa: &dyn TargetIsa, name: &'static str) -> cranelift::codegen::ir
 /// arithmetic over raw i64s).
 fn ctx_less(name: &str) -> bool {
     name == "apjit_h_mul_smi"
+        // PERF-R3 Lane 1: the raw element pull takes NO ctx (raw homes
+        // only) — same ctx-less convention as the pure arithmetic seam.
+        || name == "apjit_h_list_cursor_elem"
 }
 
 /// Helpers whose CLIF signature returns i64 (the unboxed smi value) rather
@@ -700,6 +728,10 @@ fn i64_return(name: &str) -> bool {
             | "apjit_h_iter_next_aot"
             // Boxed-prefix lever: the typed IterNext seam (raw value/flags).
             | "apjit_h_iter_next_t"
+            // PERF-R3 Lane 1: the AOT raw-list cursor (open = status i32;
+            // elem = i64 verdict; store = status i32). The open stays
+            // i32-status by contract; elem is the i64 verdict seam.
+            | "apjit_h_list_cursor_elem"
     )
 }
 
@@ -783,6 +815,16 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_subscript_aot" => &[0, 0, 0, 0],
         "apjit_h_dict_get_aot" => &[0, 0, 0, 0, 0, 0],
         "apjit_h_iter_next_aot" => &[0, 0, 0, 0],
+        // PERF-R3 Lane 1: list_cursor_open(ctx, it_slot, out_ptr); the
+        // raw elem pull takes NO ctx (list_ptr, cur_ptr, out_raw); the
+        // counter store matches h_store_smi's (ctx, slot, v).
+        "apjit_h_list_cursor_open" => &[0, 0, 0],
+        "apjit_h_list_cursor_elem" => &[0, 0, 0],
+        "apjit_h_rawiter_store" => &[0, 0],
+        // The exhaustion/produced slot writers (ctx, slot).
+        "apjit_h_store_none" => &[0],
+        "apjit_h_store_bool_true" => &[0],
+        "apjit_h_store_bool_false" => &[0],
         // P09 tier-1 Stage B: the guarded dict-subscript family. Entry
         // guards are i64-returning (sentinel convention); the typed
         // get/set carry the unboxed smi key.
@@ -943,6 +985,31 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
             "apjit_h_iter_next_aot",
             crate::runtime::h_iter_next_aot as *const u8,
         ),
+        // PERF-R3 Lane 1: the AOT raw-list cursor family.
+        (
+            "apjit_h_list_cursor_open",
+            crate::runtime::h_list_cursor_open as *const u8,
+        ),
+        (
+            "apjit_h_list_cursor_elem",
+            crate::runtime::h_list_cursor_elem as *const u8,
+        ),
+        (
+            "apjit_h_rawiter_store",
+            crate::runtime::h_rawiter_store as *const u8,
+        ),
+        (
+            "apjit_h_store_none",
+            crate::runtime::h_store_none as *const u8,
+        ),
+        (
+            "apjit_h_store_bool_true",
+            crate::runtime::h_store_bool_true as *const u8,
+        ),
+        (
+            "apjit_h_store_bool_false",
+            crate::runtime::h_store_bool_false as *const u8,
+        ),
         ("apjit_h_slot_dict_v", h_slot_dict_v as *const u8),
         ("apjit_h_subscript_dict_t", h_subscript_dict_t as *const u8),
         // PC stage 2 sub-c: the unboxed smi-row probe (typed-region
@@ -1046,6 +1113,1283 @@ fn emit_cfg<M: Module>(
         0,
         &mut 0usize,
     )
+}
+
+// ===========================================================================
+// PERF-R3 — the AOT RAW-LIST CURSOR loop (Lane 1) + unboxed loop-carried
+// counters (Lane 2). AOT OBJECT EMIT ONLY (`aot_object_emit` — the JIT
+// lane's faces feed tier-up feedback and never move).
+//
+// The AOT lane has no tier-1 driver and no feedback snapshots, so the
+// for-loop desugar stays on the fully boxed protocol per element (~80.9
+// ns/iter measured on the empty-loop control; CPython 12.2). When a
+// function's single for-loop admits the raw-list rewrite (the admission
+// below — fail-closed), the emitter lowers it as a REGISTER loop:
+//
+//   [boxed prologue, incl. IterNew — ordinary arms]
+//   ENTRY BRIDGE (blocks[h], entered once, consumes nothing):
+//     counter-establishment loads (widened i64 guards, fail → boxed face
+//     — BEFORE any pull, so the boxed face re-iterates from element 0
+//     with its own untouched cursor: exact);
+//     apjit_h_list_cursor_open(ctx, it_slot, home_list)
+//       ok   → REGISTER LOOP        fail → BOXED FACE (fail-closed)
+//   REGISTER LOOP (fresh CLIF blocks):
+//     head: apjit_h_list_cursor_elem(list, cur, raw) -> i64
+//       0        → val/st slot write-through + raw register;
+//       sentinel → val=None/st=True slot write + the exit edge.
+//     member chain: REGISTER arms (Lane 2: AugOp counters ride raw iadd,
+//       no Big mint per iter); latch = cursor += 1 → head.
+//   POST-LOOP: ordinary arms.
+//
+// The boxed face lowers the ORIGINAL head+member blocks through the
+// ordinary arms into fresh CLIF blocks — the verbatim pre-R3 chain, run
+// on any refused claim (non-list iterable, generator, unwired claim,
+// kill switch APX_NO_RAWITER=1). Its exhaustion edge lands on the same
+// exit block the register face uses; the two faces share nothing else
+// (the face's boxed SharedList cursor is untouched by the raw pulls).
+// ===========================================================================
+
+/// PERF-R3: one admitted raw-iter loop, resolved from the CFG.
+#[derive(Debug, Clone)]
+struct RawIterLoop {
+    /// The for-head block (OsrPoll + IterNext + Branch).
+    head: u32,
+    /// The exhaustion edge's target (the else/after block).
+    exit: u32,
+    /// The IterNext's (it, val, st) temps.
+    it_t: u32,
+    val_t: u32,
+    st_t: u32,
+    /// The loop's member blocks (head + cycle closure), ascending.
+    members: Vec<u32>,
+}
+
+/// PERF-R3: whether ONE inst is admitted raw-iter body traffic (the
+/// region.rs unboxable whitelist, transplanted — no snapshot probes: the
+/// AOT lane has no feedback, so the admission is purely structural).
+fn rawiter_body_inst(inst: &Inst) -> bool {
+    match inst {
+        Inst::OsrPoll
+        | Inst::Const(ConstValue::Int(_), _)
+        | Inst::LoadLocal(..)
+        | Inst::StoreLocal(..)
+        | Inst::BinOp(..)
+        | Inst::AugOp(..)
+        | Inst::Compare(..)
+        | Inst::Truthy(..)
+        | Inst::IsNone(..) => true,
+        _ => false,
+    }
+}
+
+/// PERF-R3: the admission. Returns Some(loop) when the function contains
+/// EXACTLY ONE for-loop whose whole cycle closure through the head is
+/// raw-iter admissible. Fail-closed (None = the pre-R3 boxed emit).
+fn find_rawiter_loop(func: &Func) -> Option<RawIterLoop> {
+    let dbg = std::env::var("APX_RAWITER_DEBUG").as_deref() == Ok("1");
+    let fail = |why: &str| -> Option<RawIterLoop> {
+        if dbg {
+            eprintln!("[RAWITER-DEBUG] refuse: {why}");
+        }
+        None
+    };
+    // Kill switch (read once at emit time).
+    if crate::runtime::aot_rawiter_disabled() {
+        return fail("kill switch");
+    }
+    let n = func.blocks.len();
+    let heads: Vec<usize> = (0..n)
+        .filter(|&i| crate::region::block_is_for_head(func, i))
+        .collect();
+    // Exactly ONE for-loop per function (the p09 workload shape; anything
+    // else stays boxed — fail-closed v0).
+    if heads.len() != 1 {
+        return fail("for-head count != 1");
+    }
+    let h = heads[0];
+    let blk = &func.blocks[h];
+    let (it_t, val_t, st_t) = match (blk.insts.first(), blk.insts.get(1)) {
+        (Some(Inst::OsrPoll), Some(Inst::IterNext(it, v, st))) => (it.0, v.0, st.0),
+        _ => return fail("head shape not OsrPoll+IterNext"),
+    };
+    // The head's terminator must be the st Branch: true = exit (else),
+    // false = body (produced) — the cfg.rs For desugar's exact edges.
+    // The For desugar's Branch convention (cfg.rs Stmt::For):
+    // `Branch(st_t, else_entry, body_b)` — TRUE arm = st (StopIteration) =
+    // the EXIT; FALSE arm = produced = the BODY.
+    let (exit_b, first_body) = match &blk.term {
+        Some(Terminator::Branch(c, t, f)) if c.0 == st_t => (t.0, f.0),
+        _ => return fail("head term not the st Branch"),
+    };
+    // The cycle closure through the head: forward-reachable AND
+    // backward-reaching (the fused_loop_context_blocks walk, narrowed).
+    let (members, member_set) = rawiter_cycle_closure(func, h as u32);
+    if members.is_empty() || !member_set.contains(&first_body) {
+        return fail("empty closure / produced edge outside");
+    }
+    // Every non-head member: raw-iter whitelist insts + NO writer of the
+    // `it` temp (the iterator must stay alive + un-rebound) + Goto/Branch
+    // terminators only (no Return/Raise inside the loop).
+    for &m in &members {
+        if m == h as u32 {
+            continue;
+        }
+        let mb = &func.blocks[m as usize];
+        for inst in &mb.insts {
+            if !rawiter_body_inst(inst) {
+                return fail("member inst not whitelisted");
+            }
+            if crate::region::inst_def_dst(inst) == Some(it_t) {
+                return fail("member writes the it temp");
+            }
+        }
+        match &mb.term {
+            // v0 SLICE: Goto-only members (the latch chain). Internal
+            // Branches (if/else inside the loop) stay boxed — fail-closed
+            // (the face/exit plumbing for mid-loop fan-out is not wired).
+            Some(Terminator::Goto(t)) => {
+                if !member_set.contains(&t.0) && t.0 != h as u32 {
+                    return fail("member Goto leaves the loop (break)");
+                }
+            }
+            Some(Terminator::Branch(..)) => {
+                return fail("member Branch (v0 slice: Goto-only bodies)");
+            }
+            _ => return fail("member terminator not Goto/Branch"),
+        }
+    }
+    // The `it` temp's producer: IterNew over a LOCAL-or-GLOBAL load (the
+    // open seam reads the ITERATOR temp slot the IterNew minted; the
+    // iterable's own binding is pinned by the no-rebind checks below).
+    // The iterable temp must be a same-block LoadLocal or LoadGlobal (the
+    // desugar's only producers); anything else (a computed iterable) is
+    // not admitted.
+    let mut iterable_ok = false;
+    'prod: for b0 in &func.blocks {
+        for i in &b0.insts {
+            if let Inst::IterNew(src, d) = i {
+                if d.0 == it_t {
+                    iterable_ok = b0.insts.iter().any(|p| {
+                        matches!(p, Inst::LoadLocal(_, d2) if d2.0 == src.0)
+                            || matches!(p, Inst::LoadGlobal(_, d2) if d2.0 == src.0)
+                    });
+                    break 'prod;
+                }
+            }
+        }
+    }
+    if !iterable_ok {
+        return fail("iterable not a local/global load");
+    }
+    // No NON-member edge into the loop EXCEPT the desugar's own entry
+    // edge (block 0 → head). Break/continue from outside the closure —
+    // fail-closed.
+    for (bi, b) in func.blocks.iter().enumerate() {
+        if member_set.contains(&(bi as u32)) {
+            continue;
+        }
+        if bi == 0 {
+            // The prologue: its head-edge is the loop entry (the rewrite
+            // routes it through the entry bridge).
+            continue;
+        }
+        let jumps_in = match &b.term {
+            Some(Terminator::Goto(t)) => member_set.contains(&t.0),
+            Some(Terminator::Branch(_, t, f)) => {
+                member_set.contains(&t.0) || member_set.contains(&f.0)
+            }
+            _ => false,
+        };
+        if jumps_in {
+            return fail("non-member edge into the loop");
+        }
+    }
+    Some(RawIterLoop {
+        head: h as u32,
+        exit: exit_b,
+        it_t,
+        val_t,
+        st_t,
+        members,
+    })
+}
+
+/// PERF-R3: the cycle closure through one for-head (forward-reachable
+/// from the head AND backward-reaching to it).
+fn rawiter_cycle_closure(func: &Func, head: u32) -> (Vec<u32>, std::collections::BTreeSet<u32>) {
+    let n = func.blocks.len();
+    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut add = |t: u32| {
+            if !succs[bi].contains(&t) {
+                succs[bi].push(t);
+            }
+            if !preds[t as usize].contains(&(bi as u32)) {
+                preds[t as usize].push(bi as u32);
+            }
+        };
+        match &b.term {
+            Some(Terminator::Goto(t)) => add(t.0),
+            Some(Terminator::Branch(_, t, f)) => {
+                add(t.0);
+                add(f.0);
+            }
+            _ => {}
+        }
+    }
+    let reach = |seed: usize, edges: &Vec<Vec<u32>>| -> Vec<bool> {
+        let mut seen = vec![false; n];
+        let mut queue = vec![seed];
+        seen[seed] = true;
+        while let Some(b) = queue.pop() {
+            for &t in &edges[b] {
+                if !seen[t as usize] {
+                    seen[t as usize] = true;
+                    queue.push(t as usize);
+                }
+            }
+        }
+        seen
+    };
+    let fwd = reach(head as usize, &succs);
+    let bwd = reach(head as usize, &preds);
+    let mut members = Vec::new();
+    let mut set = std::collections::BTreeSet::new();
+    for b in 0..n {
+        if fwd[b] && bwd[b] {
+            members.push(b as u32);
+            set.insert(b as u32);
+        }
+    }
+    (members, set)
+}
+
+/// PERF-R3: the AOT raw-iter emit. Returns Ok(true) when the function's
+/// for-loop was admitted AND fully emitted by this rewrite; Ok(false)
+/// means the caller falls back to the ordinary emit loop (the exact pre-R3
+/// binary).
+///
+/// FINAL ARCHITECTURE (exactness by RESTART, no in-function boxed face):
+///   * fn_raw: prologue [0,h) boxed → bridge (establishment + claim,
+///     BOTH before any pull) → REGISTER LOOP (homes only, NO slot
+///     write-through) → exhaustion edge (flush homes + st/val writes →
+///     exit block) → post-loop boxed.
+///   * fn_face (a SEPARATE compiled function, called on ANY claim/guard/
+///     element refusal): the ORIGINAL head+members lowered through the
+///     FULLY BOXED ordinary arms; its exhaustion edge returns 2; helper
+///     failures return 1. fn_raw maps: 2 → jump the exit block; 1 →
+///     return 1 (the exception is parked by the face's helpers).
+///   * RESTART EXACTNESS: on any refusal NOTHING has been committed —
+///     the register loop writes homes only (the ctx slots hold the
+///     PRE-LOOP values) and the raw cursor is loop-private (the face's
+///     boxed SharedList cursor is still at 0). The face recomputes the
+///     whole loop from identical initial state = the exact boxed result.
+///     The body whitelist (no calls / no observable traffic) makes the
+///     re-run side-effect-free.
+#[allow(clippy::too_many_arguments)]
+fn emit_cfg_aot_rawiter<M: Module>(
+    fb: &mut FunctionBuilder,
+    func: &Func,
+    blocks: &mut [Block],
+    ctx_ptr: Value,
+    module: &mut M,
+    helpers: &HashMap<&'static str, FuncRef>,
+    state: &mut EmitState<'_>,
+) -> Result<bool, CodegenError> {
+    let Some(loop_) = find_rawiter_loop(func) else {
+        return Ok(false);
+    };
+    let i64_t = types::I64;
+    let h = loop_.head as usize;
+
+    fn mk_home(fb: &mut FunctionBuilder) -> cranelift::codegen::ir::StackSlot {
+        fb.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ))
+    }
+    let home_list = mk_home(fb);
+    let home_cur = mk_home(fb);
+    let home_raw = mk_home(fb);
+    let home_len = mk_home(fb);
+
+    // Member homes: loop-carried LOCALS (StoreLocal dsts in the chain).
+    let mut member_homes: HashMap<u32, cranelift::codegen::ir::StackSlot> = HashMap::new();
+    for &m in &loop_.members {
+        if m == loop_.head {
+            continue;
+        }
+        for inst in &func.blocks[m as usize].insts {
+            if let Inst::StoreLocal(_, dst) = inst {
+                member_homes.entry(dst.0).or_insert(mk_home(fb));
+            }
+        }
+    }
+
+    // -------- the FACE function (compiled below, called on refusals) ----
+    let face_sig = {
+        let mut s = cranelift::codegen::ir::Signature::new(module.isa().default_call_conv());
+        s.params.push(cranelift::codegen::ir::AbiParam::new(
+            module.isa().pointer_type(),
+        ));
+        s.returns
+            .push(cranelift::codegen::ir::AbiParam::new(types::I32));
+        s
+    };
+    // One face per rawiter function — unique symbol per declaration
+    // (multiple functions in one artifact each lower their own face).
+    thread_local! {
+        static FACE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let face_seq = FACE_SEQ.with(|s| {
+        let n = s.get() + 1;
+        s.set(n);
+        n
+    });
+    let face_name = std::sync::Arc::new(format!("ap_aot_rawiter_face_{face_seq}"));
+    let face_id = module
+        .declare_function(&face_name, cranelift_module::Linkage::Local, &face_sig)
+        .map_err(|e| CodegenError::Verify(format!("rawiter face declare: {e}")))?;
+    let face_ref = module.declare_func_in_func(face_id, fb.func);
+
+    // -------- 1. boxed prologue [0, h) --------
+    for bi in 0..h {
+        fb.switch_to_block(blocks[bi]);
+        let blk = &func.blocks[bi];
+        if let Some(l) = blk.line {
+            let f = helpers["apjit_h_line_note"];
+            let a1 = fb.ins().iconst(i64_t, l as i64);
+            let _ = fb.ins().call(f, &[ctx_ptr, a1]);
+        }
+        for inst in &blk.insts {
+            emit_rawiter_prologue_inst(fb, func, inst, ctx_ptr, module, helpers, state)?;
+        }
+        match &blk.term {
+            Some(Terminator::Goto(t)) => {
+                fb.ins().jump(blocks[t.0 as usize], &[]);
+            }
+            Some(Terminator::Branch(c, t, f)) => {
+                let f2 = helpers["apjit_h_truthy_bit"];
+                let a1 = fb.ins().iconst(i64_t, (func.num_locals + c.0) as i64);
+                let call = fb.ins().call(f2, &[ctx_ptr, a1]);
+                let bit = fb.inst_results(call)[0];
+                fb.ins()
+                    .brif(bit, blocks[t.0 as usize], &[], blocks[f.0 as usize], &[]);
+            }
+            Some(Terminator::Return(v)) => {
+                // h_return parks ret + returns 0 (the baseline shape — no
+                // dangling check_status cont at function end).
+                let f = helpers["apjit_h_return"];
+                let a1 = fb.ins().iconst(i64_t, (func.num_locals + v.0) as i64);
+                fb.ins().call(f, &[ctx_ptr, a1]);
+                let zero = fb.ins().iconst(types::I32, 0);
+                fb.ins().return_(&[zero]);
+            }
+            other => {
+                return Err(CodegenError::Verify(format!(
+                    "rawiter prologue terminator {other:?} — admission bug"
+                )))
+            }
+        }
+    }
+
+    // -------- 2. the ENTRY BRIDGE (blocks[h]) --------
+    // Establishment first (fail → face; nothing consumed yet), then the
+    // claim (fail → face; the boxed cursor untouched at 0).
+    let fast_head = fb.create_block();
+    fb.switch_to_block(blocks[h]);
+    {
+        // Which locals need entry establishment (read before their first
+        // in-chain store — the `hit += 1` accumulator)?
+        let mut first_store_seen: Vec<u32> = Vec::new();
+        let mut to_establish: Vec<u32> = Vec::new();
+        for &m in &loop_.members {
+            if m == loop_.head {
+                continue;
+            }
+            for inst in &func.blocks[m as usize].insts {
+                match inst {
+                    Inst::LoadLocal(src, _) => {
+                        if !first_store_seen.contains(&src.0)
+                            && member_homes.contains_key(&src.0)
+                            && !to_establish.contains(&src.0)
+                        {
+                            to_establish.push(src.0);
+                        }
+                    }
+                    Inst::StoreLocal(_, dst) => {
+                        if !first_store_seen.contains(&dst.0) {
+                            first_store_seen.push(dst.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for slot in to_establish {
+            let home = member_homes[&slot];
+            let f = helpers["apjit_h_slot_i64_v"];
+            let a = fb.ins().iconst(i64_t, slot as i64);
+            let call = fb.ins().call(f, &[ctx_ptr, a]);
+            let v = fb.inst_results(call)[0];
+            let bad = fb.ins().icmp_imm_s(
+                cranelift::codegen::ir::condcodes::IntCC::Equal,
+                v,
+                crate::runtime::GUARD_FAIL_SENTINEL,
+            );
+            let fail_b = fb.create_block();
+            let cont_b = fb.create_block();
+            fb.ins().brif(bad, fail_b, &[], cont_b, &[]);
+            fb.switch_to_block(fail_b);
+            emit_rawiter_face_call(fb, ctx_ptr, face_ref, &loop_, blocks, i64_t, types::I32);
+            fb.switch_to_block(cont_b);
+            let addr = fb.ins().stack_addr(i64_t, home, 0);
+            let flags3 = cranelift::codegen::ir::MemFlagsData::new();
+            fb.ins().store(flags3, v, addr, 0);
+        }
+    }
+    {
+        let f = helpers["apjit_h_list_cursor_open"];
+        let a1 = fb
+            .ins()
+            .iconst(i64_t, (func.num_locals + loop_.it_t) as i64);
+        let a2 = fb.ins().stack_addr(i64_t, home_list, 0);
+        let a4 = fb.ins().stack_addr(i64_t, home_len, 0);
+        let call = fb.ins().call(f, &[ctx_ptr, a1, a2, a4]);
+        let rv = fb.inst_results(call)[0];
+        let zero = fb.ins().iconst(i64_t, 0);
+        let addr = fb.ins().stack_addr(i64_t, home_cur, 0);
+        let flags0 = cranelift::codegen::ir::MemFlagsData::new();
+        fb.ins().store(flags0, zero, addr, 0);
+        let bad = fb
+            .ins()
+            .icmp_imm_s(cranelift::codegen::ir::condcodes::IntCC::NotEqual, rv, 0);
+        let face_call_b = fb.create_block();
+        fb.ins().brif(bad, face_call_b, &[], fast_head, &[]);
+        // face_call_b: call the face, map its status.
+        fb.switch_to_block(face_call_b);
+        emit_rawiter_face_call(fb, ctx_ptr, face_ref, &loop_, blocks, i64_t, types::I32);
+        fb.switch_to_block(fast_head);
+    }
+
+    // -------- 3. the REGISTER LOOP --------
+    let mut ssa: HashMap<u32, Value> = HashMap::new();
+    let prod_b;
+    {
+        let flagsp = cranelift::codegen::ir::MemFlagsData::new();
+        // The pull verdict: elem returns ELEM_EXHAUSTED (exhaustion or a
+        // non-i64 element) → the face owns the REST of the loop (nothing
+        // committed — exact restart) or the exhaustion edge (the emitter
+        // distinguishes via the len home).
+        let f = helpers["apjit_h_list_cursor_elem"];
+        let a1_addr = fb.ins().stack_addr(i64_t, home_list, 0);
+        let lv = fb.ins().load(i64_t, flagsp, a1_addr, 0);
+        let a2 = fb.ins().stack_addr(i64_t, home_cur, 0);
+        let a3 = fb.ins().stack_addr(i64_t, home_raw, 0);
+        let call = fb.ins().call(f, &[lv, a2, a3]);
+        let rv = fb.inst_results(call)[0];
+        let exh_b = fb.create_block();
+        let ref_b = fb.create_block();
+        prod_b = fb.create_block();
+        let eq_exh = fb.ins().icmp_imm_s(
+            cranelift::codegen::ir::condcodes::IntCC::Equal,
+            rv,
+            crate::runtime::ELEM_EXHAUSTED,
+        );
+        fb.ins().brif(eq_exh, exh_b, &[], ref_b, &[]);
+        // ref_b (verdict != EXHAUSTED — an impossible answer for the v0
+        // helper, kept defensively): join the classification block.
+        fb.switch_to_block(ref_b);
+        fb.ins().jump(exh_b, &[]);
+        // POSSIBLY-EXHAUSTED or REFUSED: distinguish with the len home
+        // (cur >= len = true exhaustion → the exit edge; cur < len = a
+        // refused element → the face restarts the rest of the loop).
+        fb.switch_to_block(exh_b);
+        let cur_addr = fb.ins().stack_addr(i64_t, home_cur, 0);
+        let cur_v = fb.ins().load(i64_t, flagsp, cur_addr, 0);
+        let len_addr = fb.ins().stack_addr(i64_t, home_len, 0);
+        let len_v = fb.ins().load(i64_t, flagsp, len_addr, 0);
+        let is_exh = fb.ins().icmp(
+            cranelift::codegen::ir::condcodes::IntCC::UnsignedGreaterThanOrEqual,
+            cur_v,
+            len_v,
+        );
+        let done_b = fb.create_block();
+        let face_b = fb.create_block();
+        fb.ins().brif(is_exh, done_b, &[], face_b, &[]);
+        // True exhaustion: flush homes → slots (the ONLY commit point),
+        // then the st/val writes (the exact boxed Ok(None) state).
+        fb.switch_to_block(done_b);
+        {
+            let flagsf = cranelift::codegen::ir::MemFlagsData::new();
+            for (slot, &home) in &member_homes {
+                let addr = fb.ins().stack_addr(i64_t, home, 0);
+                let v = fb.ins().load(i64_t, flagsf, addr, 0);
+                let fs = helpers["apjit_h_rawiter_store"];
+                let a = fb
+                    .ins()
+                    .iconst(i64_t, (*slot as i64) + func.num_locals as i64);
+                fb.ins().call(fs, &[ctx_ptr, a, v]);
+            }
+            let fs = helpers["apjit_h_store_none"];
+            let vs = fb
+                .ins()
+                .iconst(i64_t, (func.num_locals + loop_.val_t) as i64);
+            fb.ins().call(fs, &[ctx_ptr, vs]);
+            let fb2 = helpers["apjit_h_store_bool_true"];
+            let ss = fb
+                .ins()
+                .iconst(i64_t, (func.num_locals + loop_.st_t) as i64);
+            fb.ins().call(fb2, &[ctx_ptr, ss]);
+        }
+        fb.ins().jump(blocks[loop_.exit as usize], &[]);
+        // REFUSED element (cur < len): the face recomputes the WHOLE loop
+        // from the untouched slots + its own cursor at 0 — exact restart.
+        fb.switch_to_block(face_b);
+        emit_rawiter_face_call(fb, ctx_ptr, face_ref, &loop_, blocks, i64_t, types::I32);
+        // PRODUCED: raw element → the SSA register ONLY (no slot write —
+        // the commit is the exhaustion flush; refusals restart clean).
+        fb.switch_to_block(prod_b);
+        let raw_addr = fb.ins().stack_addr(i64_t, home_raw, 0);
+        let raw_v = fb.ins().load(i64_t, flagsp, raw_addr, 0);
+        ssa.insert(loop_.val_t, raw_v);
+    }
+
+    // -------- 4. the member chain (register arms) --------
+    let member: HashMap<u32, Block> = loop_
+        .members
+        .iter()
+        .filter(|&&m| m != loop_.head)
+        .map(|&m| (m, fb.create_block()))
+        .collect();
+    let mut first = true;
+    for &m in &loop_.members {
+        if m == loop_.head {
+            continue;
+        }
+        let home = if first { prod_b } else { member[&m] };
+        first = false;
+        fb.switch_to_block(home);
+        let blk = &func.blocks[m as usize];
+        for inst in &blk.insts {
+            emit_rawiter_body_inst(
+                fb,
+                func,
+                inst,
+                ctx_ptr,
+                helpers,
+                &mut ssa,
+                &member_homes,
+                face_ref,
+                blocks,
+                &loop_,
+            )?;
+        }
+        match &blk.term {
+            Some(Terminator::Goto(t)) => {
+                if member.contains_key(&t.0) {
+                    fb.ins().jump(member[&t.0], &[]);
+                } else if t.0 == loop_.head {
+                    let addr = fb.ins().stack_addr(i64_t, home_cur, 0);
+                    let flags2 = cranelift::codegen::ir::MemFlagsData::new();
+                    let cv = fb.ins().load(i64_t, flags2, addr, 0);
+                    let one = fb.ins().iconst(i64_t, 1);
+                    let nv = fb.ins().iadd(cv, one);
+                    fb.ins().store(flags2, nv, addr, 0);
+                    fb.ins().jump(fast_head, &[]);
+                } else {
+                    fb.ins().jump(blocks[t.0 as usize], &[]);
+                }
+            }
+            Some(Terminator::Branch(c, t, f)) => {
+                let bit = *ssa.get(&c.0).ok_or_else(|| {
+                    CodegenError::Verify("rawiter branch bit undefined — emitter bug".to_string())
+                })?;
+                let t_clif = member.get(&t.0).copied().unwrap_or(blocks[t.0 as usize]);
+                let f_clif = member.get(&f.0).copied().unwrap_or(blocks[f.0 as usize]);
+                fb.ins().brif(bit, t_clif, &[], f_clif, &[]);
+            }
+            other => {
+                return Err(CodegenError::Verify(format!(
+                    "rawiter member terminator {other:?} — admission bug"
+                )))
+            }
+        }
+    }
+
+    // -------- 5. the FACE function body (compiled now, same module) ------
+    // A SEPARATE cranelift Function — fresh Context/FunctionBuilder. The
+    // face lowers the ORIGINAL head+members through the FULLY BOXED
+    // ordinary arms; exhaustion → return 2; helper failure → the raise
+    // convention (status 1, exception parked in ctx).
+    emit_rawiter_face_function(module, face_id, face_sig, func, helpers, state, &loop_)?;
+
+    // -------- 6. post-loop blocks --------
+    let max_member = loop_.members.iter().copied().max().unwrap_or(h as u32) as usize;
+    for bi in (max_member + 1)..func.blocks.len() {
+        if loop_.members.contains(&(bi as u32)) {
+            continue;
+        }
+        fb.switch_to_block(blocks[bi]);
+        let blk = &func.blocks[bi];
+        if let Some(l) = blk.line {
+            let f = helpers["apjit_h_line_note"];
+            let a1 = fb.ins().iconst(i64_t, l as i64);
+            let _ = fb.ins().call(f, &[ctx_ptr, a1]);
+        }
+        for inst in &blk.insts {
+            emit_rawiter_prologue_inst(fb, func, inst, ctx_ptr, module, helpers, state)?;
+        }
+        emit_rawiter_plain_term(fb, func, blk, blocks, ctx_ptr, helpers)?;
+    }
+    Ok(true)
+}
+
+/// PERF-R3: the face CALL + status map (emitted at a refusal point).
+/// face(ctx) -> i32: 2 = exhausted (fn_raw jumps the exit edge — the
+/// face's boxed chain committed the slot state), 1 = a real exception
+/// (propagate status 1), 0 = unreachable (the face cannot complete
+/// without exhausting or raising — the admission forbids `return` in the
+/// body; kept as a defensive fallthrough to the exit edge).
+fn emit_rawiter_face_call(
+    fb: &mut FunctionBuilder,
+    ctx_ptr: Value,
+    face_ref: FuncRef,
+    loop_: &RawIterLoop,
+    blocks: &mut [Block],
+    i64_t: cranelift::codegen::ir::Type,
+    i32_t: cranelift::codegen::ir::Type,
+) {
+    let call = fb.ins().call(face_ref, &[ctx_ptr]);
+    let rv = fb.inst_results(call)[0];
+    let two = fb.ins().iconst(i32_t, 2);
+    let exh = fb
+        .ins()
+        .icmp(cranelift::codegen::ir::condcodes::IntCC::Equal, rv, two);
+    let exh_b = fb.create_block();
+    let exc_b = fb.create_block();
+    fb.ins().brif(exh, exh_b, &[], exc_b, &[]);
+    fb.switch_to_block(exh_b);
+    fb.ins().jump(blocks[loop_.exit as usize], &[]);
+    fb.switch_to_block(exc_b);
+    let one = fb.ins().iconst(i32_t, 1);
+    fb.ins().return_(&[one]);
+    let _ = i64_t;
+}
+
+/// PERF-R3: the FACE function compiler — a SEPARATE cranelift function
+/// `(ctx) -> i32` lowering the ORIGINAL head+members through the FULLY
+/// BOXED ordinary arms. Exhaustion edge (the head's st Branch true arm)
+/// returns 2 (fn_raw maps it to the exit-block jump); helper failures take
+/// the ordinary raise route (status 1, exception parked). The face's own
+/// per-op slot writes ARE the boxed semantics — the slots it leaves are
+/// exactly the baseline's.
+fn emit_rawiter_face_function<M: Module>(
+    module: &mut M,
+    face_id: cranelift_module::FuncId,
+    face_sig: cranelift::codegen::ir::Signature,
+    func: &Func,
+    helpers: &HashMap<&'static str, FuncRef>,
+    state: &mut EmitState<'_>,
+    loop_: &RawIterLoop,
+) -> Result<(), CodegenError> {
+    use cranelift::codegen::ir::Function;
+    use cranelift::frontend::FunctionBuilderContext;
+    let mut ctx = cranelift::codegen::Context::new();
+    ctx.func = Function::with_name_signature(
+        cranelift::codegen::ir::UserFuncName::user(0, face_id.as_u32()),
+        face_sig,
+    );
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+        let ctx_ptr = fb.block_params(entry)[0];
+
+        let mut helper_refs: HashMap<&'static str, FuncRef> = HashMap::new();
+        for (name, _) in helper_symbols() {
+            let hsig = helper_sig(module.isa(), name);
+            let fid = module
+                .declare_function(name, cranelift_module::Linkage::Import, &hsig)
+                .map_err(|e| CodegenError::Verify(format!("declare helper {name}: {e}")))?;
+            let fref = module.declare_func_in_func(fid, fb.func);
+            helper_refs.insert(name, fref);
+        }
+
+        let i64_t = types::I64;
+        let temp_slot = |t: u32| (func.num_locals + t) as i64;
+        // Face CLIF blocks for head + members (fresh, internal).
+        let mut face: HashMap<u32, Block> = HashMap::new();
+        // (the entry → head jump is emitted after the map is built)
+        for &m in &loop_.members {
+            let b = fb.create_block();
+            face.insert(m, b);
+        }
+        // The ABI entry hand-off: layout entry jumps the face head.
+        fb.switch_to_block(entry);
+        fb.ins().jump(face[&loop_.head], &[]);
+        for &m in &loop_.members {
+            fb.switch_to_block(face[&m]);
+            let blk = &func.blocks[m as usize];
+            if let Some(l) = blk.line {
+                let f = helper_refs["apjit_h_line_note"];
+                let a1 = fb.ins().iconst(i64_t, l as i64);
+                let _ = fb.ins().call(f, &[ctx_ptr, a1]);
+            }
+            for inst in &blk.insts {
+                match inst {
+                    Inst::OsrPoll => {}
+                    Inst::Const(ConstValue::Int(v), dst) => {
+                        let f = helper_refs["apjit_h_const_int"];
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let a2 = fb.ins().iconst(i64_t, *v);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        rawiter_face_check(&mut fb, r);
+                    }
+                    Inst::LoadLocal(src, dst) => {
+                        let f = helper_refs["apjit_h_load_local"];
+                        let a1 = fb.ins().iconst(i64_t, src.0 as i64);
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        rawiter_face_check(&mut fb, r);
+                    }
+                    Inst::StoreLocal(src, dst) => {
+                        let f = helper_refs["apjit_h_store_local"];
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(src.0));
+                        let a2 = fb.ins().iconst(i64_t, dst.0 as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        let _ = r;
+                    }
+                    Inst::BinOp(op, a, b, dst) => {
+                        let f = helper_refs["apjit_h_binop"];
+                        let a0 = fb.ins().iconst(i64_t, state.site_counter.next() as i64);
+                        let a1 = fb.ins().iconst(i64_t, op_code(*op));
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(a.0));
+                        let a3 = fb.ins().iconst(i64_t, temp_slot(b.0));
+                        let a4 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
+                        rawiter_face_check(&mut fb, r);
+                    }
+                    Inst::AugOp(op, a, b, dst) => {
+                        let f = helper_refs["apjit_h_augop"];
+                        let a0 = fb.ins().iconst(i64_t, state.site_counter.next() as i64);
+                        let a1 = fb.ins().iconst(i64_t, op_code(*op));
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(a.0));
+                        let a3 = fb.ins().iconst(i64_t, temp_slot(b.0));
+                        let a4 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
+                        rawiter_face_check(&mut fb, r);
+                    }
+                    Inst::Compare(op, a, b, dst) => {
+                        let f = helper_refs["apjit_h_compare"];
+                        let a1 = fb.ins().iconst(i64_t, cmp_code(*op));
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(a.0));
+                        let a3 = fb.ins().iconst(i64_t, temp_slot(b.0));
+                        let a4 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4]);
+                        rawiter_face_check(&mut fb, r);
+                    }
+                    Inst::Truthy(a, dst) => {
+                        let f = helper_refs["apjit_h_truthy"];
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(a.0));
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                    }
+                    Inst::IsNone(a, dst, neg) => {
+                        let f = helper_refs["apjit_h_is_none"];
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(a.0));
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let a3 = fb.ins().iconst(i64_t, i64::from(*neg));
+                        fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    }
+                    Inst::IterNext(it, dst, st) => {
+                        let f = helper_refs["apjit_h_iter_next_aot"];
+                        let a0 = fb.ins().iconst(i64_t, state.site_counter.next() as i64);
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(it.0));
+                        let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+                        let a3 = fb.ins().iconst(i64_t, temp_slot(st.0));
+                        let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
+                        rawiter_face_check(&mut fb, r);
+                    }
+                    other => {
+                        return Err(CodegenError::Verify(format!(
+                            "rawiter face inst {other:?} — admission bug"
+                        )))
+                    }
+                }
+            }
+            match &blk.term {
+                Some(Terminator::Goto(t)) => {
+                    fb.ins().jump(face[&t.0], &[]);
+                }
+                Some(Terminator::Branch(c, t, f)) => {
+                    // THE HEAD's st Branch: TRUE = exhausted → return 2
+                    // (fn_raw maps to the exit edge); FALSE = produced →
+                    // the body member. Non-head Branches (if/else inside
+                    // the loop): boxed truthy_bit + internal edges.
+                    if m == loop_.head && c.0 == loop_.st_t {
+                        // The desugar convention: TRUE arm = st (exhausted)
+                        // → the face's answer 2; FALSE arm = produced →
+                        // the body member.
+                        let f2 = helper_refs["apjit_h_truthy_bit"];
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(c.0));
+                        let call = fb.ins().call(f2, &[ctx_ptr, a1]);
+                        let bit = fb.inst_results(call)[0];
+                        let exh_b = fb.create_block();
+                        let prod_b = fb.create_block();
+                        fb.ins().brif(bit, exh_b, &[], prod_b, &[]);
+                        fb.switch_to_block(exh_b);
+                        let two = fb.ins().iconst(types::I32, 2);
+                        fb.ins().return_(&[two]);
+                        fb.switch_to_block(prod_b);
+                        let Some(&pf) = face.get(&f.0) else {
+                            return Err(CodegenError::Verify(format!(
+                                "rawiter face: produced edge {} not a member (members={:?}) — admission bug",
+                                f.0, loop_.members
+                            )));
+                        };
+                        fb.ins().jump(pf, &[]);
+                    } else {
+                        let f2 = helper_refs["apjit_h_truthy_bit"];
+                        let a1 = fb.ins().iconst(i64_t, temp_slot(c.0));
+                        let call = fb.ins().call(f2, &[ctx_ptr, a1]);
+                        let bit = fb.inst_results(call)[0];
+                        let Some(&pt) = face.get(&t.0) else {
+                            return Err(CodegenError::Verify(format!(
+                                "rawiter face: branch-t {} not a member — admission bug",
+                                t.0
+                            )));
+                        };
+                        let Some(&pf) = face.get(&f.0) else {
+                            return Err(CodegenError::Verify(format!(
+                                "rawiter face: branch-f {} not a member — admission bug",
+                                f.0
+                            )));
+                        };
+                        fb.ins().brif(bit, pt, &[], pf, &[]);
+                    }
+                }
+                other => {
+                    return Err(CodegenError::Verify(format!(
+                        "rawiter face terminator {other:?} — admission bug"
+                    )))
+                }
+            }
+        }
+        fb.seal_all_blocks();
+        fb.finalize(module.isa().frontend_config());
+    }
+    if let Err(e) = module.define_function(face_id, &mut ctx) {
+        let detail = match &e {
+            cranelift_module::ModuleError::Compilation(c) => format_codegen_error(c),
+            other => format!("{other}"),
+        };
+        return Err(CodegenError::Verify(format!(
+            "rawiter face define: {detail}"
+        )));
+    }
+    Ok(())
+}
+
+/// PERF-R3: the face's helper status check (raise route → status 1).
+fn rawiter_face_check(fb: &mut FunctionBuilder, call: cranelift::codegen::ir::Inst) {
+    let status = fb.inst_results(call)[0];
+    let raise_b = fb.create_block();
+    let cont_b = fb.create_block();
+    fb.ins().brif(status, raise_b, &[], cont_b, &[]);
+    fb.switch_to_block(raise_b);
+    let one = fb.ins().iconst(types::I32, 1);
+    fb.ins().return_(&[one]);
+    fb.switch_to_block(cont_b);
+}
+
+/// PERF-R3: one PROLOGUE/post-loop inst through the ordinary boxed arms
+/// (the shapes the desugar mints pre-loop: consts, local traffic, global/
+/// attr loads, calls, iter mints; anything else is a fail-closed build
+/// error the AOT build surfaces loudly).
+fn emit_rawiter_prologue_inst<M: Module>(
+    fb: &mut FunctionBuilder,
+    func: &Func,
+    inst: &Inst,
+    ctx_ptr: Value,
+    module: &mut M,
+    helpers: &HashMap<&'static str, FuncRef>,
+    state: &mut EmitState<'_>,
+) -> Result<(), CodegenError> {
+    let i64_t = types::I64;
+    let temp_slot = |t: u32| (func.num_locals + t) as i64;
+    match inst {
+        Inst::Const(c, dst) => {
+            let dst_i = temp_slot(dst.0);
+            match c {
+                ConstValue::None => {
+                    let f = helpers["apjit_h_const_none"];
+                    let a1 = fb.ins().iconst(i64_t, dst_i);
+                    let r = fb.ins().call(f, &[ctx_ptr, a1]);
+                    check_status(fb, r, None);
+                }
+                ConstValue::Bool(v) => {
+                    let f = helpers["apjit_h_const_bool"];
+                    let a1 = fb.ins().iconst(i64_t, dst_i);
+                    let a2 = fb.ins().iconst(i64_t, *v as i64);
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                    check_status(fb, r, None);
+                }
+                ConstValue::Int(v) => {
+                    let f = helpers["apjit_h_const_int"];
+                    let a1 = fb.ins().iconst(i64_t, dst_i);
+                    let a2 = fb.ins().iconst(i64_t, *v);
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                    check_status(fb, r, None);
+                }
+                ConstValue::Str(s) => {
+                    // Static string payload: data object in the module (the
+                    // baseline arm's exact shape).
+                    let mut desc = cranelift_module::DataDescription::new();
+                    desc.define(s.as_bytes().to_vec().into_boxed_slice());
+                    let did = module
+                        .declare_anonymous_data(true, false)
+                        .map_err(|e| CodegenError::Verify(format!("data: {e}")))?;
+                    module
+                        .define_data(did, &desc)
+                        .map_err(|e| CodegenError::Verify(format!("data def: {e}")))?;
+                    let ptr = module.declare_data_in_func(did, fb.func);
+                    let addr = fb.ins().symbol_value(i64_t, ptr);
+                    let f = helpers["apjit_h_const_str"];
+                    let a1 = fb.ins().iconst(i64_t, dst_i);
+                    let a3 = fb.ins().iconst(i64_t, s.len() as i64);
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, addr, a3]);
+                    check_status(fb, r, None);
+                }
+                ConstValue::Float(v) => {
+                    let f = helpers["apjit_h_const_float"];
+                    let a1 = fb.ins().iconst(i64_t, dst_i);
+                    let fconst = fb.ins().f64const(*v);
+                    let flags = cranelift::codegen::ir::MemFlagsData::new();
+                    let bits = fb.ins().bitcast(i64_t, flags, fconst);
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, bits]);
+                    check_status(fb, r, None);
+                }
+                other => {
+                    return Err(CodegenError::Verify(format!(
+                        "rawiter prologue const {other:?} — not admitted"
+                    )))
+                }
+            }
+        }
+        Inst::LoadLocal(src, dst) => {
+            let f = helpers["apjit_h_load_local"];
+            let a1 = fb.ins().iconst(i64_t, src.0 as i64);
+            let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+            let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+            check_status(fb, r, None);
+        }
+        Inst::StoreLocal(src, dst) => {
+            let f = helpers["apjit_h_store_local"];
+            let a1 = fb.ins().iconst(i64_t, temp_slot(src.0));
+            let a2 = fb.ins().iconst(i64_t, dst.0 as i64);
+            let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+            let _ = r;
+        }
+        Inst::LoadGlobal(name, dst) => {
+            let f = helpers["apjit_h_load_global"];
+            let a0 = fb.ins().iconst(i64_t, state.site_counter.next() as i64);
+            let nid = {
+                if let Some(i) = state.name_table.iter().position(|n| n == name) {
+                    i as i64
+                } else {
+                    state.name_table.push(name.clone());
+                    (state.name_table.len() - 1) as i64
+                }
+            };
+            let a1 = fb.ins().iconst(i64_t, nid);
+            let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+            let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
+            check_status(fb, r, None);
+        }
+        Inst::LoadAttr(obj, name, dst) => {
+            let f = helpers["apjit_h_load_attr"];
+            let a0 = fb.ins().iconst(i64_t, state.site_counter.next() as i64);
+            let a1 = fb.ins().iconst(i64_t, temp_slot(obj.0));
+            let nid = {
+                if let Some(i) = state.name_table.iter().position(|n| n == name) {
+                    i as i64
+                } else {
+                    state.name_table.push(name.clone());
+                    (state.name_table.len() - 1) as i64
+                }
+            };
+            let a2 = fb.ins().iconst(i64_t, nid);
+            let a3 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+            let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
+            check_status(fb, r, None);
+        }
+        Inst::Call(callee, args, dst) => {
+            let stage = helpers["apjit_h_stage_arg"];
+            for (k, a) in args.iter().enumerate() {
+                let a1 = fb.ins().iconst(i64_t, k as i64);
+                let a2 = fb.ins().iconst(i64_t, temp_slot(a.0));
+                fb.ins().call(stage, &[ctx_ptr, a1, a2]);
+            }
+            let f = helpers["apjit_h_call"];
+            let a0 = fb.ins().iconst(i64_t, state.site_counter.next() as i64);
+            let a1 = fb.ins().iconst(i64_t, temp_slot(callee.0));
+            let a2 = fb.ins().iconst(i64_t, 0i64);
+            let a3 = fb.ins().iconst(i64_t, args.len() as i64);
+            let a4 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+            let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3, a4]);
+            check_status(fb, r, None);
+        }
+        Inst::IterNew(obj, dst) => {
+            let f = helpers["apjit_h_iter_new"];
+            let a1 = fb.ins().iconst(i64_t, temp_slot(obj.0));
+            let a2 = fb.ins().iconst(i64_t, temp_slot(dst.0));
+            let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+            check_status(fb, r, None);
+        }
+        Inst::OsrPoll => {
+            // The AOT artifact never OSRs; a no-op (the baseline's arm).
+        }
+        other => {
+            return Err(CodegenError::Verify(format!(
+                "rawiter prologue inst {other:?} — not admitted (fail-closed build error)"
+            )))
+        }
+    }
+    Ok(())
+}
+
+/// PERF-R3: one REGISTER-CHAIN body inst (Lane 2's unboxed ops). Guards
+/// funnel to the FACE (exact restart — nothing committed).
+#[allow(clippy::too_many_arguments)]
+fn emit_rawiter_body_inst(
+    fb: &mut FunctionBuilder,
+    func: &Func,
+    inst: &Inst,
+    ctx_ptr: Value,
+    helpers: &HashMap<&'static str, FuncRef>,
+    ssa: &mut HashMap<u32, Value>,
+    member_homes: &HashMap<u32, cranelift::codegen::ir::StackSlot>,
+    face_ref: FuncRef,
+    blocks: &mut [Block],
+    loop_: &RawIterLoop,
+) -> Result<(), CodegenError> {
+    let i64_t = types::I64;
+    let flags = cranelift::codegen::ir::MemFlagsData::new();
+    use cranelift::codegen::ir::condcodes::IntCC;
+    let load_ssa = |ssa: &HashMap<u32, Value>, t: u32| -> Result<Value, CodegenError> {
+        ssa.get(&t).copied().ok_or_else(|| {
+            CodegenError::Verify(format!(
+                "rawiter body reads undefined temp {t} — emitter bug"
+            ))
+        })
+    };
+    // The register-chain guard funnel: any exactness failure → the face
+    // (which recomputes the whole loop boxed from untouched state).
+    let face_jmp = |fb: &mut FunctionBuilder, bad: Value| {
+        let fail_b = fb.create_block();
+        let cont_b = fb.create_block();
+        fb.ins().brif(bad, fail_b, &[], cont_b, &[]);
+        fb.switch_to_block(fail_b);
+        let call = fb.ins().call(face_ref, &[ctx_ptr]);
+        let rv = fb.inst_results(call)[0];
+        let two = fb.ins().iconst(types::I32, 2);
+        let exh = fb.ins().icmp(IntCC::Equal, rv, two);
+        let exh_b = fb.create_block();
+        let exc_b = fb.create_block();
+        fb.ins().brif(exh, exh_b, &[], exc_b, &[]);
+        fb.switch_to_block(exh_b);
+        fb.ins().jump(blocks[loop_.exit as usize], &[]);
+        fb.switch_to_block(exc_b);
+        let one = fb.ins().iconst(types::I32, 1);
+        fb.ins().return_(&[one]);
+        fb.switch_to_block(cont_b);
+    };
+    match inst {
+        Inst::OsrPoll => {}
+        Inst::Const(ConstValue::Int(v), dst) => {
+            let c = fb.ins().iconst(i64_t, *v);
+            ssa.insert(dst.0, c);
+        }
+        Inst::LoadLocal(src, dst) => {
+            let Some(&home) = member_homes.get(&src.0) else {
+                return Err(CodegenError::Verify(format!(
+                    "rawiter body reads unhoisted local {} — admission bug",
+                    src.0
+                )));
+            };
+            let addr = fb.ins().stack_addr(i64_t, home, 0);
+            let v = fb.ins().load(i64_t, flags, addr, 0);
+            ssa.insert(dst.0, v);
+        }
+        Inst::StoreLocal(src, dst) => {
+            // Loop-carried store: register → home ONLY (the commit is the
+            // exhaustion flush; refusals restart from the pre-loop slots).
+            let v = load_ssa(ssa, src.0)?;
+            let Some(&home) = member_homes.get(&dst.0) else {
+                return Err(CodegenError::Verify(format!(
+                    "rawiter body stores unhoisted local {} — admission bug",
+                    dst.0
+                )));
+            };
+            let addr = fb.ins().stack_addr(i64_t, home, 0);
+            fb.ins().store(flags, v, addr, 0);
+            ssa.insert(dst.0, v);
+        }
+        Inst::BinOp(op, a, b, dst) | Inst::AugOp(op, a, b, dst) => {
+            let va = load_ssa(ssa, a.0)?;
+            let vb = load_ssa(ssa, b.0)?;
+            use ap_ir::expr::BinOp;
+            let result = match op {
+                BinOp::Add => {
+                    let (v, of) = fb.ins().sadd_overflow(va, vb);
+                    face_jmp(fb, of);
+                    v
+                }
+                BinOp::Sub => {
+                    let (v, of) = fb.ins().ssub_overflow(va, vb);
+                    face_jmp(fb, of);
+                    v
+                }
+                BinOp::Mul => {
+                    let (v, of) = fb.ins().smul_overflow(va, vb);
+                    face_jmp(fb, of);
+                    v
+                }
+                BinOp::BitOr => fb.ins().bor(va, vb),
+                BinOp::BitXor => fb.ins().bxor(va, vb),
+                BinOp::BitAnd => fb.ins().band(va, vb),
+                BinOp::FloorDiv => {
+                    let zero = fb.ins().iconst(i64_t, 0);
+                    let is_zero = fb.ins().icmp(IntCC::Equal, vb, zero);
+                    face_jmp(fb, is_zero);
+                    let min = fb.ins().iconst(i64_t, i64::MIN);
+                    let minus_one = fb.ins().iconst(i64_t, -1);
+                    let a_min = fb.ins().icmp(IntCC::Equal, va, min);
+                    let b_m1 = fb.ins().icmp(IntCC::Equal, vb, minus_one);
+                    let traps = fb.ins().band(a_min, b_m1);
+                    face_jmp(fb, traps);
+                    fb.ins().sdiv(va, vb)
+                }
+                BinOp::Mod => {
+                    let zero = fb.ins().iconst(i64_t, 0);
+                    let is_zero = fb.ins().icmp(IntCC::Equal, vb, zero);
+                    face_jmp(fb, is_zero);
+                    let min = fb.ins().iconst(i64_t, i64::MIN);
+                    let minus_one = fb.ins().iconst(i64_t, -1);
+                    let a_min = fb.ins().icmp(IntCC::Equal, va, min);
+                    let b_m1 = fb.ins().icmp(IntCC::Equal, vb, minus_one);
+                    let traps = fb.ins().band(a_min, b_m1);
+                    face_jmp(fb, traps);
+                    let q = fb.ins().sdiv(va, vb);
+                    let prod = fb.ins().imul(q, vb);
+                    fb.ins().isub(va, prod)
+                }
+                other => {
+                    return Err(CodegenError::Verify(format!(
+                        "rawiter body binop {other:?} — admission bug"
+                    )))
+                }
+            };
+            ssa.insert(dst.0, result);
+        }
+        Inst::Compare(cop, a, b, dst) => {
+            let va = load_ssa(ssa, a.0)?;
+            let vb = load_ssa(ssa, b.0)?;
+            let cc = rawiter_cmp_cc(*cop)?;
+            let bit = fb.ins().icmp(cc, va, vb);
+            let wide = fb.ins().uextend(i64_t, bit);
+            ssa.insert(dst.0, wide);
+        }
+        Inst::Truthy(a, dst) => {
+            let v = load_ssa(ssa, a.0)?;
+            let bit = fb.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+            let wide = fb.ins().uextend(i64_t, bit);
+            ssa.insert(dst.0, wide);
+        }
+        Inst::IsNone(a, dst, neg) => {
+            // Every register value is a REAL i64 (the pulls never carry
+            // None) — the tier-1 fold's exactness argument carries over.
+            let bit = if *neg { 1i64 } else { 0i64 };
+            let wide = fb.ins().iconst(i64_t, bit);
+            let _ = a;
+            ssa.insert(dst.0, wide);
+        }
+        other => {
+            return Err(CodegenError::Verify(format!(
+                "rawiter body inst {other:?} — admission bug"
+            )))
+        }
+    }
+    Ok(())
+}
+
+/// PERF-R3: the register-chain compare codes (the relational whitelist).
+fn rawiter_cmp_cc(
+    op: ap_ir::expr::CmpOp,
+) -> Result<cranelift::codegen::ir::condcodes::IntCC, CodegenError> {
+    use ap_ir::expr::CmpOp::*;
+    use cranelift::codegen::ir::condcodes::IntCC;
+    Ok(match op {
+        Eq => IntCC::Equal,
+        NotEq => IntCC::NotEqual,
+        Lt => IntCC::SignedLessThan,
+        LtE => IntCC::SignedLessThanOrEqual,
+        Gt => IntCC::SignedGreaterThan,
+        GtE => IntCC::SignedGreaterThanOrEqual,
+        Is | IsNot | In | NotIn => {
+            return Err(CodegenError::Verify(
+                "rawiter body non-relational compare — admission bug".to_string(),
+            ))
+        }
+    })
+}
+
+/// PERF-R3: a plain Goto/Branch/Return terminator for post-loop blocks
+/// (boxed arms).
+fn emit_rawiter_plain_term(
+    fb: &mut FunctionBuilder,
+    func: &Func,
+    blk: &crate::cfg::Block,
+    blocks: &mut [Block],
+    ctx_ptr: Value,
+    helpers: &HashMap<&'static str, FuncRef>,
+) -> Result<(), CodegenError> {
+    let i64_t = types::I64;
+    match &blk.term {
+        Some(Terminator::Goto(t)) => {
+            fb.ins().jump(blocks[t.0 as usize], &[]);
+        }
+        Some(Terminator::Branch(c, t, f)) => {
+            let f2 = helpers["apjit_h_truthy_bit"];
+            let a1 = fb.ins().iconst(i64_t, (func.num_locals + c.0) as i64);
+            let call = fb.ins().call(f2, &[ctx_ptr, a1]);
+            let bit = fb.inst_results(call)[0];
+            fb.ins()
+                .brif(bit, blocks[t.0 as usize], &[], blocks[f.0 as usize], &[]);
+        }
+        Some(Terminator::Return(v)) => {
+            // h_return parks the value into ctx.ret and returns 0 (the
+            // baseline terminator's exact shape — no check_status: the
+            // cont block would dangle at function end).
+            let f = helpers["apjit_h_return"];
+            let a1 = fb.ins().iconst(i64_t, (func.num_locals + v.0) as i64);
+            fb.ins().call(f, &[ctx_ptr, a1]);
+            let zero = fb.ins().iconst(types::I32, 0);
+            fb.ins().return_(&[zero]);
+        }
+        other => {
+            return Err(CodegenError::Verify(format!(
+                "rawiter post-loop terminator {other:?} — not admitted"
+            )))
+        }
+    }
+    Ok(())
 }
 
 /// The tier-0 baseline WITH live OSR polls: identical to

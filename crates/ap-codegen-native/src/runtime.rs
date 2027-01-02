@@ -1131,6 +1131,208 @@ pub extern "C" fn h_store_smi(ctx: &mut ExecCtx, slot: u32, v: i64) -> HelperSta
     0
 }
 
+// ---------------------------------------------------------------------------
+// PERF-R3 — the AOT RAW-LIST CURSOR loop (Lane 1) + unboxed loop-carried
+// counter store (Lane 2's exit face).
+//
+// The AOT object lane has NO feedback snapshots and NO tier-1 driver, so no
+// typed region ever forms there: `for k in some_list` pays the FULL boxed
+// protocol per element — IterNew mints a PyIterator + table entry, each
+// IterNext clones the iterator handle, takes the iterator-table RwLock,
+// locks the state Mutex, pulls a boxed Value, mints a Big per 2^62-band
+// element, and writes BOTH slots. Measured (R2C decomposition): 80.9
+// ns/iter on the empty-loop control vs CPython 12.2. The raw D7 seam
+// CANNOT serve the p09 shape (elements outside the positive-smi band are
+// refused per pull), so the entire 80 ns is the AOT dispatch floor.
+//
+// The fix mirrors the tier-1 For-head chain at the AOT emit level: when a
+// function's block shape is EXACTLY the hp-forloop desugar over a list
+// (admission below — static, fail-closed), the emitter rewrites the
+// (IterNew, head: [OsrPoll, IterNext], Branch, body..., Goto head) chain
+// into a REGISTER loop:
+//
+//   entry (once): resolve the list handle from the iterable slot
+//                 (apjit_h_list_cursor_open — a raw len + raw element
+//                 pointer pair parked in two dedicated stack homes).
+//   head (per iter): icmp cursor < len; brif → body / else edge.
+//   body fast edge: apjit_h_list_cursor_elem — loads element i as a raw
+//                 i64 when the storage is Smi and the element is in the
+//                 i64 band (the D2-era widened domain), writes the dst
+//                 slot write-through, and stores the raw into the value's
+//                 SSA home. ANY other element class → the boxed twin
+//                 face for this pull (the body block re-runs through
+//                 h_iter_next_aot at the SAME cursor position — the
+//                 slow edge advances nothing).
+//   latch: cursor += 1 (register only), jump head.
+//
+// Exactness contract (byte-identical semantics vs the boxed chain):
+//   * The admission (aot_rawiter_admissible) is a pure static predicate
+//     over the CFG: no calls, no list writes, no global stores, no
+//     exception machinery anywhere in the loop body (the box-free body
+//     cannot raise), the iterable is a LOCAL slot whose ONLY reads are
+//     this loop's IterNew (no aliasing writes exist to observe), and the
+//     cursor/value homes are emitter-private stack slots (no GC pressure,
+//     no slot-space collision).
+//   * Mutation safety: the body cannot write any list (no Call /
+//     StoreSubscript / StoreAttr admitted) and the fast element load
+//     re-checks the LIVE len per pull — an externally mutated list is
+//     caught by the cursor < len icmp (grow = extra iterations vs the
+//     boxed arm's snapshot cursor? NO: the boxed SharedList arm also
+//     reads the LIVE len per pull — next_list_raw calls l.get(cur) and
+//     answers Exhausted on the OOB index; the raw icmp compares against
+//     the same live len. Shrink: the boxed arm's .get() returns None →
+//     Exhausted; the raw arm's cursor >= len icmp routes to the SAME
+//     exhaustion edge. Byte-identical terminal behavior for both
+//     mutation directions in the admitted no-writer body).
+//   * Kill switch APX_NO_RAWITER=1 (read ONCE, OnceLock — the
+//     APX_NO_AOT_DICT_FAST precedent): the admission returns false for
+//     every loop, the emitted code is byte-identical to the pre-R3
+//     artifact, and the A/B leg proves the delta.
+//
+// Lane 2 rides the SAME body rewrite: `hit += 1` (an AugOp over an
+// unboxable local + smi const) lowers to a register iadd + resident-home
+// store — no Big mint per iteration. The body admission already admits
+// AugOp/BinOp/Compare/StoreLocal over unboxable temps (the region.rs
+// whitelist classes), so the counter stays unboxed through the region and
+// the EXIT edge re-boxes it ONCE through h_store_smi (apjit_h_store_smi:
+// Int::from_i64 — the 2^62-band counter is an i64-band Big, and
+// from_i64 produces the value-identical canonical handle). This is
+// exactly the D5 residency contract, transplanted to the AOT lane.
+// ---------------------------------------------------------------------------
+
+/// PERF-R3: the kill switch (read once).
+pub fn aot_rawiter_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("APX_NO_RAWITER").as_deref() == Ok("1"))
+}
+
+/// PERF-R3 Lane 1: the host CLAIM seam — resolve a registered iterator id
+/// to its live SharedList container (ap-run installs at JIT init; the same
+/// inverted-seam pattern as ITER_NEXT_SMI_FN — ap-codegen-native cannot
+/// depend on ap-run). The claim answers the list Gc pointer; the cursor is
+/// the EMITTER'S loop-private stack home (the raw loop and any interleaved
+/// boxed pull interleave only between full iterations in the admitted
+/// no-call body, so the two cursors cannot tear within an iteration).
+type HostListCursorClaim = fn(id: u64) -> Option<u64>;
+
+static LIST_CURSOR_CLAIM_FN: std::sync::RwLock<Option<HostListCursorClaim>> =
+    std::sync::RwLock::new(None);
+
+/// Install the host list-cursor claim (ap-run calls once at JIT init).
+pub fn set_list_cursor_claim_fn(f: Option<HostListCursorClaim>) {
+    if let Ok(mut g) = LIST_CURSOR_CLAIM_FN.write() {
+        *g = f;
+    }
+}
+
+#[inline]
+fn list_cursor_claim_fast() -> Option<HostListCursorClaim> {
+    LIST_CURSOR_CLAIM_FN.read().ok().and_then(|g| *g)
+}
+
+/// PERF-R3 Lane 1: the RAW LIST CURSOR — open. ABI:
+/// `apjit_h_list_cursor_open(ctx, it_slot, out_list_ptr) -> status`
+/// Reads the iterator handle's slot (the boxed `iter(list)` result the
+/// desugar's IterNew already minted), claims the SharedList arm, and parks
+/// the list Gc pointer in the caller's stack home. Returns
+/// GUARD_FAIL_SENTINEL on ANY non-SharedList state / unwired claim (the
+/// emitter routes the whole loop to the boxed chain — fail-closed), 0 on
+/// a claim. [unsafe-ok: raw-pointer write to the emitter-owned stack
+/// home — the only unsafe class in this lane.]
+/// PERF-R3 Lane 1: the pull verdict codes (the emitter's classification).
+pub const ELEM_EXHAUSTED: i64 = i64::MIN;
+pub const ELEM_REFUSED: i64 = i64::MIN + 1;
+
+#[export_name = "apjit_h_list_cursor_open"]
+pub extern "C" fn h_list_cursor_open(
+    ctx: &mut ExecCtx,
+    it_slot: u32,
+    out_list_ptr: *mut u64,
+) -> HelperStatus {
+    let Some(claim) = list_cursor_claim_fast() else {
+        return GUARD_FAIL_SENTINEL as HelperStatus;
+    };
+    let Some(id) = (match &ctx.slots[it_slot as usize] {
+        Value::Obj(o) => *o.gen_id.lock().unwrap_or_else(|p| p.into_inner()),
+        _ => None,
+    }) else {
+        return GUARD_FAIL_SENTINEL as HelperStatus;
+    };
+    if id % 2 != 0 {
+        return GUARD_FAIL_SENTINEL as HelperStatus; // generator — boxed only
+    }
+    match claim(id) {
+        Some(list_ptr) => {
+            // SAFETY: caller contract — a valid writable 8-byte home.
+            unsafe {
+                out_list_ptr.write(list_ptr);
+            }
+            0
+        }
+        None => GUARD_FAIL_SENTINEL as HelperStatus,
+    }
+}
+
+/// PERF-R3 Lane 1: the RAW LIST CURSOR — element pull + advance. ABI:
+/// `apjit_h_list_cursor_elem(list_ptr, state_ptr, out_raw) -> i64`
+///   * 0: raw i64 element written to *out_raw, cursor advanced.
+///   * ELEM_EXHAUSTED (i64::MIN): exhausted (cursor >= live len) or the
+///     element is outside the i64 domain. The cursor is NOT advanced (the
+///     face re-pulls this exact element / takes the same exhaustion edge).
+///
+/// The live len is read per call under the storage Mutex — the same
+/// live-len discipline the boxed SharedList arm (next_list_raw) runs.
+/// [unsafe-ok: raw-pointer reads of the emitter-owned homes + the PyList
+/// storage deref under the storage Mutex.]
+
+#[export_name = "apjit_h_list_cursor_elem"]
+pub extern "C" fn h_list_cursor_elem(list_ptr: u64, state_ptr: u64, out_raw: *mut u64) -> i64 {
+    // SAFETY: the homes are the emitter's loop-private stack slots; the
+    // list pointer was minted by h_list_cursor_open from a live claim.
+    let list = unsafe { &*(list_ptr as *const ap_obj::value::PyList) };
+    let cur = unsafe { *(state_ptr as *const u64) as usize };
+    let Some(raw) = list.get_i64_raw(cur) else {
+        return ELEM_EXHAUSTED;
+    };
+    // SAFETY: caller contract — a valid writable 8-byte home.
+    unsafe { out_raw.write(raw as u64) };
+    // Advance the loop-private cursor home.
+    unsafe {
+        let p = state_ptr as *mut u64;
+        p.write(p.read().wrapping_add(1));
+    }
+    0
+}
+
+#[export_name = "apjit_h_rawiter_store"]
+pub extern "C" fn h_rawiter_store(ctx: &mut ExecCtx, slot: u32, v: i64) -> HelperStatus {
+    ctx.slots[slot as usize] = Value::Int(ap_obj::Int::from_i64(v));
+    0
+}
+
+/// PERF-R3 Lane 1: the exhaustion-edge slot writers — the exact boxed
+/// values the boxed face's Ok(None) exit leaves (val=None, st=True) and
+/// the produced edge leaves (st=False). Kept as separate symbols so the
+/// rawiter emitter can name them without overloading the generic const
+/// faces' site-counter plumbing.
+#[export_name = "apjit_h_store_none"]
+pub extern "C" fn h_store_none(ctx: &mut ExecCtx, slot: u32) -> HelperStatus {
+    ctx.slots[slot as usize] = Value::None;
+    0
+}
+
+#[export_name = "apjit_h_store_bool_true"]
+pub extern "C" fn h_store_bool_true(ctx: &mut ExecCtx, slot: u32) -> HelperStatus {
+    ctx.slots[slot as usize] = Value::Bool(true);
+    0
+}
+
+#[export_name = "apjit_h_store_bool_false"]
+pub extern "C" fn h_store_bool_false(ctx: &mut ExecCtx, slot: u32) -> HelperStatus {
+    ctx.slots[slot as usize] = Value::Bool(false);
+    0
+}
+
 /// Typed return: park the boxed result and complete.
 #[export_name = "apjit_h_return_smi"]
 pub extern "C" fn h_return_smi(ctx: &mut ExecCtx, v: i64) -> HelperStatus {

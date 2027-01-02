@@ -117,6 +117,12 @@ pub fn lower_module_functions(
                 .map(|t| t.0 + 1)
                 .unwrap_or(0) as u32;
             let num_slots = func.num_locals + max_temp;
+            if std::env::var("APX_RAWITER_DEBUG").as_deref() == Ok("1") {
+                eprintln!(
+                    "[RAWITER-DEBUG] lowered fn {} nblocks_local pending",
+                    f.name
+                );
+            }
             out.push(AotFunction {
                 qualname: f.name.clone(),
                 cfg: func,

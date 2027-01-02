@@ -1276,7 +1276,7 @@ fn fused_dictget_isnone_covers(
 /// at the top of the block (the fixed desugar cfg.rs Stmt::For mints).
 /// Used by find_regions' head-chain admission (fail-closed gate: only the
 /// exact for-head shape qualifies).
-fn block_is_for_head(func: &Func, bi: usize) -> bool {
+pub fn block_is_for_head(func: &Func, bi: usize) -> bool {
     matches!(func.blocks[bi].insts.first(), Some(Inst::OsrPoll))
         && func.blocks[bi]
             .insts
@@ -1545,7 +1545,7 @@ impl RegionCtx {
 }
 
 /// The dst temp an inst defines, if any (for site resolution by handle).
-fn inst_def_dst(inst: &Inst) -> Option<u32> {
+pub fn inst_def_dst(inst: &Inst) -> Option<u32> {
     match inst {
         Inst::LoadLocal(_, d)
         | Inst::Const(_, d)

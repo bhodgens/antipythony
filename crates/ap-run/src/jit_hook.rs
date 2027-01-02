@@ -1127,6 +1127,36 @@ pub fn init_tier(explicit: Option<&str>) {
     if std::env::var("APX_NO_RAW_ITER").as_deref() != Ok("1") {
         ap_codegen_native::runtime::set_iter_next_smi_fn(Some(iter_next_smi_pull));
     }
+    // PERF-R3 Lane 1 (AOT raw-list cursor): the claim seam — resolve a
+    // registered iterator id to its live SharedList container. Same shape
+    // discipline as iter_next_smi_pull's capture arm (even id, SharedList
+    // state); the claim answers the Gc pointer as a raw address. The
+    // ITERATOR TABLE keeps the entry alive for the claim's lifetime
+    // contract (the emitter admission forbids any in-body writer of the
+    // `it` temp — no Drop can fire mid-loop; the F5 dead-id prune cannot
+    // take the iterator out from under a live loop). Unwired otherwise
+    // (fail-closed; APX_NO_RAW_ITER=1 keeps it unwired for the A/B).
+    if std::env::var("APX_NO_RAWITER").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_list_cursor_claim_fn(Some(list_cursor_claim));
+    }
+}
+
+/// PERF-R3 Lane 1: the AOT raw-list-cursor claim — the SharedList arm of
+/// the D7 capture walk, narrowed to the raw pointer answer. Even id only
+/// (generators boxed); the claim is position-independent (no cursor
+/// capture — the raw loop owns its own cursor home).
+pub fn list_cursor_claim(id: u64) -> Option<u64> {
+    if id % 2 != 0 {
+        return None;
+    }
+    let interp = crate::interp::current_interp_for_bindings_pub();
+    let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+    let it = its.get(&id)?;
+    let st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+    match &*st {
+        crate::iter::IterState::SharedList(l, _) => Some(ap_obj::value::addr_of(l) as u64),
+        _ => None,
+    }
 }
 
 /// D7: per-iterator cache entry for the raw dict-cursor pull. Holds the
@@ -3955,3 +3985,22 @@ pub fn warm_module_defs(module: &ap_ir::Module) {
         }
     }
 }
+
+// PERF-R3: the staticlib keep table — the AOT program object references
+// the raw-list-cursor helper faces BY SYMBOL (the emitter's helper
+// table); without a Rust-side reference the linker's section GC drops
+// their objects from the CRT staticlib (the _KEEP_PANIC precedent).
+#[used]
+pub static RAWITER_KEEP: (
+    unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32, *mut u64) -> i32,
+    unsafe extern "C" fn(u64, u64, *mut u64) -> i64,
+    unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32, i64) -> i32,
+    unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32) -> i32,
+    unsafe extern "C" fn(&mut ap_codegen_native::runtime::ExecCtx, u32) -> i32,
+) = (
+    ap_codegen_native::runtime::h_list_cursor_open,
+    ap_codegen_native::runtime::h_list_cursor_elem,
+    ap_codegen_native::runtime::h_rawiter_store,
+    ap_codegen_native::runtime::h_store_none,
+    ap_codegen_native::runtime::h_store_bool_true,
+);
