@@ -13,7 +13,7 @@ ap-conform                  0        0        0        0        0        0      
 ap-gc                      10        2        0        0        0       18            0
 ap-host                     0        0        0        0        0        0            0
 ap-ir                       0        0        0        0        0        0            0
-ap-obj                      4        0        1        0        0       12           12
+ap-obj                      24        0        1        0        0       12           12
 ap-pack                     0        0        0        0        0        0            0
 ap-parse                    0        0        0        0        0        0            0
 ap-run                    607       80       13       38        1      316            8
