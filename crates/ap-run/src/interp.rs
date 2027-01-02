@@ -496,6 +496,68 @@ pub fn run_module(
 /// needs recently-touched files; eviction drops the OLDEST insertion —
 /// plain HashMap iteration order is unspecified, so a VecDeque ring tracks
 /// insertion order for the cap).
+/// gh #675 row 4b (dt14): the statement-extent source echo. CPython's tb
+/// renderer echoes every line of the RAISE STATEMENT when it spans lines
+/// (`raise ValueError("..." %` + the continuation shows BOTH lines). The
+/// statement extent is recovered LEXICALLY (the engine has no AST position
+/// data at tb-render time): accumulate lines while brackets stay unbalanced
+/// (strings/comments ignored) or the line ends with a backslash, capped at
+/// 8 lines. Each echoed line drops `anchor_indent - 4` leading spaces (the
+/// CPython dedent face: the anchor renders at one indent level, the
+/// continuation keeps its relative offset — oracle `_strptime.py:558-559`:
+/// 8->4 and 26->22).
+fn source_statement_lines(content: &str, line: usize) -> Option<String> {
+    const MAX_SPAN: usize = 8;
+    fn scan_depth(l: &str) -> (i64, bool) {
+        // (net bracket depth, ends-in-backslash), strings/comments ignored
+        let mut depth: i64 = 0;
+        let mut in_str: Option<char> = None;
+        let mut escape = false;
+        for ch in l.chars() {
+            if escape {
+                escape = false;
+                continue;
+            }
+            match (in_str, ch) {
+                (None, '"' | '\'') => in_str = Some(ch),
+                (Some(q), c) if c == q => in_str = None,
+                (Some(_), '\\') => escape = true,
+                (None, '#') => break,
+                _ => {}
+            }
+            if in_str.is_none() {
+                match ch {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        (depth, l.trim_end().ends_with('\\'))
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let idx = line.checked_sub(1)?;
+    let anchor = *lines.get(idx)?;
+    let dedent = anchor.len().saturating_sub(anchor.trim_start().len());
+    let strip = dedent.saturating_sub(4);
+    fn cut<'a>(l: &'a str, strip: usize) -> &'a str {
+        &l[strip.min(l.len())..]
+    }
+    let mut out = String::from(cut(anchor, strip));
+    let (mut depth, mut backslash) = scan_depth(anchor);
+    let mut i = idx + 1;
+    while i < lines.len() && i < idx + MAX_SPAN && (depth > 0 || backslash) {
+        let l = lines[i];
+        out.push('\n');
+        out.push_str(cut(l, strip));
+        let (d, b) = scan_depth(l);
+        depth += d;
+        backslash = b;
+        i += 1;
+    }
+    Some(out)
+}
+
 fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option<String> {
     const FILE_SRC_CAP: usize = 64;
     thread_local! {
@@ -527,11 +589,7 @@ fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option
         }
     }
     if file == interp.script_path {
-        return interp
-            .source
-            .lines()
-            .nth(line.saturating_sub(1))
-            .map(|s| s.to_string());
+        return source_statement_lines(&interp.source, line);
     }
     let content: Option<std::rc::Rc<str>> = FILE_SRC.with(|c| {
         if let Some(hit) = c.borrow().map.get(file) {
@@ -546,8 +604,7 @@ fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option
     });
     content
         .as_deref()
-        .and_then(|c| c.lines().nth(line.saturating_sub(1)))
-        .map(|s| s.to_string())
+        .and_then(|c| source_statement_lines(c, line))
 }
 
 /// gh #441 (1): the frame list for ONE traceback section, sourced from the
@@ -740,10 +797,23 @@ fn render_exc_section(
                 file, line, qualname
             ));
             if let Some(src_line) = source_line_for(interp, file, *line) {
+                // gh #675 row 4b: the echo may span the statement's lines
+                // (multi-line raise); each line renders with the 4-space
+                // tb indent, its own dedent preserved. The caret band
+                // (below) anchors on the FIRST line only — CPython bands
+                // the statement's anchor line.
+                let mut span_lines = src_line.split('\n');
+                let first = span_lines.next().unwrap_or("");
                 out.push_str("    ");
-                let trimmed = src_line.trim();
+                let trimmed = first.trim();
                 out.push_str(trimmed);
                 out.push('\n');
+                // The continuation's cut() already carries its CPython
+                // dedent (anchor_indent - 4) — NO extra tb prefix.
+                for cont in span_lines {
+                    out.push_str(cont.trim_end());
+                    out.push('\n');
+                }
                 // gh #538: the source-caret band under the echoed line.
                 // Computed in DEDENTED coords (the echo re-indents 4);
                 // None for the deferred shapes (module header discloses).
@@ -751,7 +821,20 @@ fn render_exc_section(
                 // dt14 (gh #672 residual): the DEEPER frame's qualname —
                 // the nested-callee anchor matches CPython's band on the
                 // call whose frame appears directly below this one.
-                let next_fn = frames.get(idx + 1).map(|(q, _, _)| q.as_str());
+                // gh #675 row 4a: the strptime wrapper frame is dropped from
+                // the tb (above), so the frame BELOW the user frame is the
+                // DELEGATE (`_strptime_datetime_datetime`). CPython's band
+                // anchors on the call text of the ORIGINAL classmethod
+                // (`dt.datetime.strptime(...)` — the call instruction's
+                // location span); map delegate qualname -> the wrapper
+                // qualname for the anchor (one row, mirrors the suppression).
+                let next_fn = frames
+                    .get(idx + 1)
+                    .map(|(q, _, _)| q.as_str())
+                    .map(|q| match q {
+                        "_strptime_datetime_datetime" => "datetime.strptime",
+                        other => other,
+                    });
                 let band = crate::tb_caret::caret_band_for_frame_with_next(
                     dedented,
                     idx == last_idx,
@@ -21141,6 +21224,19 @@ pub(crate) fn call_function(
                 && exc.instance.is_none()
                 && !entry.def.is_generator;
             if is_bare_stopiteration {
+                return Err(Flow::Raise(exc));
+            }
+            // gh #675 row 4a (dt14): the vendored datetime.strptime wrapper
+            // (`vendored_stdlib/_pydatetime.py`, classmethod `strptime` ->
+            // `_strptime._strptime_datetime_datetime`) is a CPython-C-face
+            // stand-in: the oracle binds datetime.strptime straight to
+            // _strptime._strptime_datetime_datetime, so NO `_datetime.py`
+            // wrapper frame renders in a traceback (dt14 frames start at
+            // _strptime.py). Drop THIS frame's tb stamp on both the EV chain
+            // and the render deque (the same posture as CPython hiding its
+            // import._bootstrap wrapper frames) — only this qualname+file
+            // pair, never a user frame.
+            if entry.qualname == "datetime.strptime" && file.ends_with("_pydatetime.py") {
                 return Err(Flow::Raise(exc));
             }
             // gh #441 (band, b6): the b6-dedupe return above already skipped

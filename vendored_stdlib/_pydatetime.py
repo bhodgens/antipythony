@@ -2249,6 +2249,12 @@ class datetime(date):
     def strptime(cls, date_string, format):
         'string, format -> new datetime parsed from a string (like time.strptime()).'
         import _strptime
+        # APX-DEV (gh #675 row 4a): CPython's C _datetime fast-path binds
+        # datetime.strptime to _strptime._strptime_datetime_datetime, so the
+        # traceback oracle shows starts AT _strptime.py (no _datetime.py
+        # wrapper frame). The vendored pure-Py wrapper here emitted an extra
+        # `_pydatetime.py` frame in the dt14 differential. Binding through
+        # the _strptime face's OWN frame drops the wrapper on both faces.
         return _strptime._strptime_datetime_datetime(cls, date_string, format)
 
     def utcoffset(self):

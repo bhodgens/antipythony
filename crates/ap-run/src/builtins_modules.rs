@@ -18500,6 +18500,17 @@ pub fn call_posixpath(
     let r: BResult = (|| -> BResult {
         match name {
             "join" => {
+                // gh #675 row 5a (op01): CPython's posixpath.join(path, *paths)
+                // requires at least `path`; zero args raises
+                // TypeError: join() missing 1 required positional argument: 'a'
+                // (the native face used to fall through to the empty
+                // accumulator and answer b'').
+                if args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "join() missing 1 required positional argument: 'a'",
+                    ));
+                }
                 // B2/F1 (issue #48): posixpath is a code-point algorithm and
                 // WTF-8 is self-synchronizing — join on BYTES so a lone
                 // surrogate passes through (CPython: join('a\ud800','b')).
@@ -18552,6 +18563,15 @@ pub fn call_posixpath(
                 }
             }
             "split" => {
+                // gh #675 row 5a (op01 adjacent): CPython split wording is
+                // `split() missing 1 required positional argument: 'p'` —
+                // NOT the shared required() text.
+                if args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "split() missing 1 required positional argument: 'p'",
+                    ));
+                }
                 let p = path_bytes_arg(required(args, "split")?, "split")?;
                 match p.iter().rposition(|&b| b == b'/') {
                     Some(idx) => {
