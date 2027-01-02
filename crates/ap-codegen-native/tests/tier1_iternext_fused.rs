@@ -30,6 +30,40 @@ use ap_obj::value::Value;
 
 static SEAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// gh #675 CI follow-up: on the linux CI run the FIRST failing test's
+/// panic poisoned SEAM_LOCK and the other four tests died with bare
+/// `PoisonError` unwraps — four masked failures, zero diagnostic signal
+/// for the one real failure. Every test acquires the lock through this
+/// helper: a poisoned lock still yields the guard (the seams themselves
+/// are reset per-test by install/unwire pairs, so a predecessor's panic
+/// leaves no state a successor reads), and each test's own failure then
+/// surfaces on its own terms.
+fn lock_seams() -> std::sync::MutexGuard<'static, ()> {
+    match SEAM_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+/// The install-pin reporting helper: drains compile_tier1's decline
+/// reason (record_tier1_decline in clif.rs) into the expect message so a
+/// linux-only Ok(None) names WHY the plan had no typed regions (every
+/// boxed block's disqualifier) instead of panicking with a bare string.
+fn expect_install(
+    r: Result<Option<ap_codegen_native::clif::Tier1Func>, ap_codegen_native::CodegenError>,
+    what: &str,
+) -> ap_codegen_native::clif::Tier1Func {
+    match r {
+        Ok(Some(t1)) => t1,
+        Ok(None) => {
+            let decline = ap_codegen_native::clif::take_last_tier1_decline()
+                .unwrap_or_else(|| "no decline recorded".to_string());
+            panic!("{what}: compile_tier1 declined — {decline}");
+        }
+        Err(e) => panic!("{what}: compile_tier1 error: {e}"),
+    }
+}
+
 fn smi(v: i64) -> Value {
     Value::Int(ap_obj::Int::Smi(v))
 }
@@ -300,7 +334,7 @@ fn run_compiled_mode(
 /// the iter/head chain out (no fused-iterator admission).
 #[test]
 fn iternext_stays_in_region_for_smi_iterator_loop() {
-    let _guard = SEAM_LOCK.lock().unwrap();
+    let _guard = lock_seams();
     let f = fn_def(smi_iter_getitem_body());
     let func = lower_fn(&f).expect("lower");
     let snaps = hot_snaps(&func);
@@ -346,13 +380,14 @@ fn iternext_stays_in_region_for_smi_iterator_loop() {
 /// seam — values exact, hit == len(keys).
 #[test]
 fn compiled_smi_iter_loop_serves_exactly() {
-    let _guard = SEAM_LOCK.lock().unwrap();
+    let _guard = lock_seams();
     let f = fn_def(smi_iter_getitem_body());
     let func = lower_fn(&f).expect("lower");
     let snaps = hot_snaps(&func);
-    let t1 = compile_tier1(&func, &snaps, 0x5c31)
-        .expect("compile_tier1")
-        .expect("smi-iter getitem loop must install tier-1 (F2 seam admits the body)");
+    let t1 = expect_install(
+        compile_tier1(&func, &snaps, 0x5c31),
+        "smi-iter getitem loop must install tier-1 (F2 seam admits the body)",
+    );
     install_getitem_seam();
     let keys: Vec<Value> = vec![smi(10), smi(20), smi(30), smi(40)];
     let ret = run_compiled(&t1, &func, &keys);
@@ -375,13 +410,14 @@ fn compiled_smi_iter_loop_serves_exactly() {
 /// same exception the pure twin parks (byte-exact abstain).
 #[test]
 fn foreign_iterator_value_side_exits_to_exact_twin() {
-    let _guard = SEAM_LOCK.lock().unwrap();
+    let _guard = lock_seams();
     let f = fn_def(smi_iter_getitem_body());
     let func = lower_fn(&f).expect("lower");
     let snaps = hot_snaps(&func);
-    let t1 = compile_tier1(&func, &snaps, 0x5c32)
-        .expect("compile_tier1")
-        .expect("install");
+    let t1 = expect_install(
+        compile_tier1(&func, &snaps, 0x5c32),
+        "foreign-iterator twin pin must install tier-1 (F2 seam admits the body)",
+    );
     install_getitem_seam();
     // A str key is the foreign shape: the dict holds smi keys only.
     // Missing-key subscript raises KeyError (CPython-exact); the pin is
@@ -469,7 +505,7 @@ fn dump_blocks(func: &ap_codegen_native::cfg::Func) -> String {
 /// constants — the region poison) inside the body block.
 #[test]
 fn t2_emission_routing_invariant_single_iternext_per_region() {
-    let _guard = SEAM_LOCK.lock().unwrap();
+    let _guard = lock_seams();
     let f = fn_def(smi_iter_getitem_body());
     let func = lower_fn(&f).expect("lower");
     // The desugar shape the typed seam serves: exactly ONE IterNext in
@@ -568,13 +604,15 @@ fn t2_emission_routing_invariant_single_iternext_per_region() {
 /// must serve regions[1..] when regions[0] carries no fused payload.
 #[test]
 fn t3_mixed_shape_program_byte_exact_vs_twin() {
-    let _guard = SEAM_LOCK.lock().unwrap();
+    let _guard = lock_seams();
     let f = fn_def(mixed_shape_body());
     let func = lower_fn(&f).expect("lower");
     let snaps = hot_snaps(&func);
     let t1 = compile_tier1(&func, &snaps, 0x5c33).expect("compile_tier1");
     let Some(t1) = t1 else {
-        panic!("T3 DISCLOSED-PARTIAL: mixed program returned no tier-1");
+        let decline = ap_codegen_native::clif::take_last_tier1_decline()
+            .unwrap_or_else(|| "no decline recorded".to_string());
+        panic!("T3 DISCLOSED-PARTIAL: mixed program returned no tier-1 — {decline}");
     };
     install_getitem_seam();
     // Leaf 03-b harness fix (the leaf-03 falsified-premise follow-up):

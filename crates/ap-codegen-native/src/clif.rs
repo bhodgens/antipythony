@@ -2228,6 +2228,28 @@ impl Tier1Func {
     }
 }
 
+/// Thread-local last tier-1 decline reason (gh #675 CI follow-up). One
+/// compile call writes at most one decline; `take_last_tier1_decline`
+/// drains it. Same compile-thread discipline as the region snapshot
+/// carriage (set_region_snapshots): the writer and the diagnostic reader
+/// are the same thread by construction.
+thread_local! {
+    static LAST_TIER1_DECLINE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_tier1_decline(reason: String) {
+    LAST_TIER1_DECLINE.with(|c| *c.borrow_mut() = Some(reason));
+}
+
+/// Drain the last tier-1 decline reason recorded on this thread (an
+/// Ok(None) from compile_tier1). Diagnostic surface — the caller (a test
+/// pin or the tierup enqueue lane) reports it next to the no-install
+/// outcome so the cause is never a bare None again.
+pub fn take_last_tier1_decline() -> Option<String> {
+    LAST_TIER1_DECLINE.with(|c| c.borrow_mut().take())
+}
+
 /// Compile the tier-1 pair for `func`: cold twin (baseline) + typed fast
 /// path. Returns None when the CFG admits no typed region (caller runs the
 /// twin alone). Compile failure of the fast path degrades to twin-only
@@ -2259,6 +2281,28 @@ pub fn compile_tier1(
     };
     crate::region::clear_region_snapshots();
     if !crate::optimizing::has_typed_regions(&plan) {
+        // gh #675 CI follow-up: a silent Ok(None) made the linux-only
+        // `.expect("install")` panic undiagnosable (the OTHER four tests in
+        // the suite died on the poisoned SEAM_LOCK and masked the real
+        // signal — the tier1_iternext_fused CI run printed four PoisonError
+        // panics and zero plan evidence). Surface the decline reason on the
+        // same thread (one compile call = one decline slot) so a caller that
+        // wants to report the no-install outcome can name every boxed
+        // block's disqualifier + the region-finder outcome instead of a
+        // bare None. Read via `take_last_tier1_decline`; a subsequent
+        // compile overwrites it (thread-local, compile-thread discipline
+        // identical to set_region_snapshots).
+        let reason = plan
+            .boxed_blocks
+            .iter()
+            .map(|(b, why)| format!("b{b}:{why}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        record_tier1_decline(format!(
+            "no typed regions (blocks={} regions=0 boxed=[{}])",
+            func.blocks.len(),
+            reason
+        ));
         return Ok(None);
     }
     crate::optimizing::verify_region_terminators(func, &plan)?;
