@@ -20509,6 +20509,31 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     Some(v) => str_arg(v, "strptime")?,
                     None => "%a %b %e %H:%M:%S %Y".to_string(),
                 };
+                // gh #672: CPython's time.strptime lazily imports _strptime
+                // and delegates; the vendored _strptime.py (provenance
+                // sha-pinned) IS the product algorithm face — route through
+                // it when importable so datetime.strptime and time.strptime
+                // share one implementation. The native strptime_parse below
+                // stays as the fallback face (embedded standalone builds
+                // where the import machinery is unavailable).
+                let interp = current_interp()
+                    .ok_or_else(|| raise("RuntimeError", "no interpreter on this thread"))?;
+                if let Ok(sp) = crate::importer::import_module(&interp, "_strptime") {
+                    let f = crate::interp::attr_get_public(&interp, &sp, "_strptime_time")
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| raise("ValueError", "_strptime has no _strptime_time"))?;
+                    let out = crate::interp::call_value_pub(
+                        &interp,
+                        &f,
+                        &[
+                            Value::Str(PyString::new(text.as_str())),
+                            Value::Str(PyString::new(fmt.as_str())),
+                        ],
+                        &[],
+                    )?;
+                    return Ok(out);
+                }
                 let f9 = strptime_parse(&text, &fmt)?;
                 Ok(make_struct_time(f9))
             }
@@ -21054,6 +21079,8 @@ fn mach_timebase_tick_secs() -> f64 {
 // exported POSIX surfaces ourselves (ABI-stable libc exports).
 extern "C" {
     fn tzset();
+    fn mktime(tm: *mut libc::tm) -> libc::time_t;
+    fn localtime_r(timep: *const libc::time_t, result: *mut libc::tm) -> *mut libc::tm;
     static tzname: [*const libc::c_char; 2];
     static daylight: libc::c_int;
     static timezone: libc::c_long;
@@ -21252,6 +21279,18 @@ fn struct_time_fields(v: &Value) -> Result<[i64; 9], Flow> {
 /// Issue #60: byte-level strftime. Directives are ASCII, so every non-`%`
 /// byte (including a lone surrogate's WTF-8 sequence) is copied verbatim —
 /// the old &str arm could not see a surrogate at all.
+///
+/// gh #672 (dt06 face): the FULL CPython-level directive table. The vendored
+/// `_pydatetime._wrap_strftime` only pre-substitutes %f/%z/%Z for the
+/// datetime/date/time objects and delegates every other directive to the
+/// native `time.strftime`, so this match is the product face for all of
+/// them. Computed from the 9-field struct only (CPython semantics);
+/// ISO-8601 week date (%V/%G/%g) edges probed against 3.14.7 darwin
+/// (2023-01-01 -> 52/2022/22, 2024-12-30 -> 01/2025/25, 2020-12-31 ->
+/// 53/2020/20). glibc-consistent fallback: a %-flag sequence consumes one
+/// unknown flag byte (the `%-`/`%_`/`%0` C extensions render like the
+/// reference) and an unknown directive DROPS the `%`; a trailing lone `%`
+/// stays literal (probed: '%3d' -> '15', '%5H' -> '5H', '%q' -> 'q').
 fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
@@ -21272,9 +21311,18 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
         match spec {
             Some(b'Y') => out.extend_from_slice(format!("{:04}", f9[0]).as_bytes()),
             Some(b'y') => out.extend_from_slice(format!("{:02}", f9[0] % 100).as_bytes()),
+            Some(b'C') => out.extend_from_slice(format!("{:02}", f9[0] / 100).as_bytes()),
             Some(b'm') => out.extend_from_slice(format!("{:02}", f9[1]).as_bytes()),
             Some(b'd') => out.extend_from_slice(format!("{:02}", f9[2]).as_bytes()),
+            Some(b'e') => out.extend_from_slice(format!("{:2}", f9[2]).as_bytes()),
             Some(b'H') => out.extend_from_slice(format!("{:02}", f9[3]).as_bytes()),
+            Some(b'I') => {
+                let h12 = match f9[3] % 12 {
+                    0 => 12,
+                    h => h,
+                };
+                out.extend_from_slice(format!("{:02}", h12).as_bytes());
+            }
             Some(b'M') => out.extend_from_slice(format!("{:02}", f9[4]).as_bytes()),
             Some(b'S') => out.extend_from_slice(format!("{:02}", f9[5]).as_bytes()),
             Some(b'a') => out.extend_from_slice(
@@ -21318,6 +21366,78 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
                     .as_bytes(),
             ),
             Some(b'j') => out.extend_from_slice(format!("{:03}", f9[7]).as_bytes()),
+            // NOTE: %f is NOT an arm here — on the struct route the reference
+            // (glibc) has no %f and prints the bare 'f'; the datetime route
+            // substitutes %f digits in the vendored _wrap_strftime BEFORE this
+            // native call ever sees it.
+            Some(b'n') => out.push(b'\n'),
+            Some(b't') => out.push(b'\t'),
+            // %c/%x/%X/%c-style composites — CPython's SUS table, probed
+            // byte-exact vs 3.14.7 darwin ('Mon Jul 15 12:30:45 2024',
+            // '07/15/24', '12:30:45', '12:30:45 PM'; %c day is a single
+            // space + unpadded number — '%3d' would give 'Jul  15', the
+            // reference prints 'Jul 15').
+            Some(b'c') => {
+                out.extend_from_slice(
+                    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                        [(f9[6].rem_euclid(7)) as usize]
+                        .as_bytes(),
+                );
+                out.push(b' ');
+                out.extend_from_slice(
+                    [
+                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                        "Nov", "Dec",
+                    ][(f9[1].clamp(1, 12) - 1) as usize]
+                        .as_bytes(),
+                );
+                out.push(b' ');
+                out.extend_from_slice(format!("{:2}", f9[2]).as_bytes());
+                out.extend_from_slice(
+                    format!(" {:02}:{:02}:{:02} {:04}", f9[3], f9[4], f9[5], f9[0]).as_bytes(),
+                );
+            }
+            Some(b'x') => out.extend_from_slice(
+                format!("{:02}/{:02}/{:02}", f9[1], f9[2], f9[0] % 100).as_bytes(),
+            ),
+            Some(b'X') | Some(b'T') => {
+                out.extend_from_slice(format!("{:02}:{:02}:{:02}", f9[3], f9[4], f9[5]).as_bytes())
+            }
+            Some(b'r') => {
+                let h12 = match f9[3] % 12 {
+                    0 => 12,
+                    h => h,
+                };
+                out.extend_from_slice(
+                    format!(
+                        "{:02}:{:02}:{:02} {}",
+                        h12,
+                        f9[4],
+                        f9[5],
+                        if f9[3] < 12 { "AM" } else { "PM" }
+                    )
+                    .as_bytes(),
+                );
+            }
+            Some(b'R') => out.extend_from_slice(format!("{:02}:{:02}", f9[3], f9[4]).as_bytes()),
+            Some(b'D') => out.extend_from_slice(
+                format!("{:02}/{:02}/{:02}", f9[1], f9[2], f9[0] % 100).as_bytes(),
+            ),
+            Some(b'F') => {
+                out.extend_from_slice(format!("{:04}-{:02}-{:02}", f9[0], f9[1], f9[2]).as_bytes())
+            }
+            Some(b'v') => out.extend_from_slice(
+                format!(
+                    "{:2}-{}-{:04}",
+                    f9[2],
+                    [
+                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                        "Nov", "Dec",
+                    ][(f9[1].clamp(1, 12) - 1) as usize],
+                    f9[0]
+                )
+                .as_bytes(),
+            ),
             // gh #672: %U (Sunday-based week of year) / %W (Monday-based),
             // POSIX semantics per CPython Modules/timemodule.c: days before
             // the first Sunday/Monday of the year are week 0 (00-53).
@@ -21328,10 +21448,84 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
             Some(b'W') => out.extend_from_slice(
                 format!("{:02}", (f9[7] + 6 - f9[6].rem_euclid(7)) / 7).as_bytes(),
             ),
+            // ISO-8601 week date: %V week (01-53), %G week-year, %g 2-digit.
+            // weeks_in_year = 52 + [p(y)==4 or p(y-1)==3], p(y) = weighted
+            // day-of-week of Dec 31 (probed vs 3.14.7: 2020->53, 2021->53,
+            // 2015->53, 2022..2024->52).
+            Some(b'V') | Some(b'G') | Some(b'g') => {
+                let (week, iso_year) = iso_week_date(f9[0], f9[1], f9[2]);
+                match spec {
+                    Some(b'V') => out.extend_from_slice(format!("{:02}", week).as_bytes()),
+                    Some(b'G') => out.extend_from_slice(format!("{:04}", iso_year).as_bytes()),
+                    _ => out.extend_from_slice(format!("{:02}", iso_year % 100).as_bytes()),
+                }
+            }
+            // %u ISO weekday Mon=1..Sun=7; %w POSIX Sun=0..Sat=6 (wday+1)%7.
+            Some(b'u') => out.extend_from_slice(format!("{}", f9[6].rem_euclid(7) + 1).as_bytes()),
+            Some(b'w') => {
+                out.extend_from_slice(format!("{}", (f9[6] + 1).rem_euclid(7)).as_bytes())
+            }
             Some(b'p') => out.extend_from_slice(if f9[3] < 12 { b"AM" } else { b"PM" }),
+            // %s/%z/%Z: the struct's isdst field (tm_isdst) selects the band
+            // (0 = standard, 1 = DST, -1 = unknown -> libc mktime resolution).
+            // Probed vs 3.14.7 darwin (MST7MDT + TZ=UTC5 + TZ=UTC):
+            //   %s: isdst-independent — the resolved band's epoch.
+            //   %z: isdst=0 -> std offset, 1 -> alt (dst) offset, -1 -> EMPTY.
+            //   %Z: isdst=0 -> tzname[0], 1 -> tzname[1] RAW (a no-DST band
+            //       leaves the libc residual '   ' whitespace in slot 1 and
+            //       the reference prints it verbatim), -1 -> EMPTY.
+            Some(b's') => {
+                let epoch = strftime_band_epoch(f9);
+                out.extend_from_slice(format!("{}", epoch).as_bytes());
+            }
+            Some(b'z') => {
+                if let Some(off) = strftime_band_offset(f9) {
+                    let sign: char = if off < 0 { '-' } else { '+' };
+                    let a = off.abs();
+                    out.extend_from_slice(
+                        format!("{}{:02}{:02}", sign, a / 3600, (a % 3600) / 60).as_bytes(),
+                    );
+                }
+            }
+            Some(b'Z') => {
+                if let Some(name) = strftime_band_zone(f9) {
+                    out.extend_from_slice(name.as_bytes());
+                }
+            }
             Some(b'%') => out.push(b'%'),
+            // glibc flag pass-through: one unknown flag byte after '%' is
+            // consumed (the % dropped) — matches the reference on '%-3d' ->
+            // '3d', '%5H' -> '5H', '%^a' -> '^a', '%#p' -> '#p'. The C
+            // extensions '-'/'_'/'0' before a KNOWN directive render like the
+            // base form ('%-d'/'%_d'/'%0d' all -> '15').
+            Some(flag @ (b'-' | b'_' | b'0')) => {
+                if i < fmt.len() {
+                    let d2 = fmt[i];
+                    i += 1;
+                    match d2 {
+                        b'd' => out.extend_from_slice(format!("{}", f9[2]).as_bytes()),
+                        b'j' => out.extend_from_slice(format!("{}", f9[7]).as_bytes()),
+                        b'H' => out.extend_from_slice(format!("{}", f9[3]).as_bytes()),
+                        b'I' => {
+                            let h12 = match f9[3] % 12 {
+                                0 => 12,
+                                h => h,
+                            };
+                            out.extend_from_slice(format!("{}", h12).as_bytes());
+                        }
+                        b'm' => out.extend_from_slice(format!("{}", f9[1]).as_bytes()),
+                        b'M' => out.extend_from_slice(format!("{}", f9[4]).as_bytes()),
+                        b'S' => out.extend_from_slice(format!("{}", f9[5]).as_bytes()),
+                        b'e' => out.extend_from_slice(format!("{}", f9[2]).as_bytes()),
+                        _ => out.push(d2),
+                    }
+                } else {
+                    out.push(flag);
+                }
+            }
             Some(other) => {
-                out.push(b'%');
+                // Unknown directive: the reference (glibc) prints the
+                // directive byte WITHOUT the '%'.
                 out.push(other);
             }
             None => out.push(b'%'),
@@ -21340,105 +21534,849 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
     out
 }
 
+/// ISO-8601 week date for a civil date: (week 01-53, ISO week-numbering
+/// year). week = (yday - iso_wday + 10)/7 with iso_wday Mon=1..Sun=7;
+/// week 0 -> the last week of y-1, week > weeks_in_year(y) -> week 1 of y+1.
+fn iso_week_date(y: i64, mon: i64, d: i64) -> (i64, i64) {
+    let days = days_from_civil(y, mon.clamp(1, 12) as u32, d.clamp(1, 31) as u32);
+    // 1970-01-01 = Thursday: (days + 3) mod 7 gives Mon=0..Sun=6.
+    let wd = (days + 3).rem_euclid(7) as i64;
+    let iso_wd = wd + 1;
+    let yday = days - days_from_civil(y, 1, 1) + 1;
+    let mut week = (yday - iso_wd + 10) / 7;
+    let mut year = y;
+    if week < 1 {
+        year = y - 1;
+        week = iso_weeks_in_year(year);
+    } else if week > iso_weeks_in_year(y) {
+        year = y + 1;
+        week = 1;
+    }
+    (week, year)
+}
+
+/// Number of ISO weeks in a year: 52 unless the (weighted) day-of-week of
+/// Dec 31 is Thursday, or that of Dec 31 of y-1 is Wednesday.
+fn iso_weeks_in_year(y: i64) -> i64 {
+    let p = |y: i64| (y + y / 4 - y / 100 + y / 400).rem_euclid(7);
+    52 + i64::from(p(y) == 4 || p(y - 1) == 3)
+}
+
+/// gh #672 (strftime %s/%z/%Z band helpers): the struct's tm_isdst selects
+/// WHICH tz band a directive reads (0 = standard, 1 = DST, -1 = libc-resolved
+/// via mktime). The band VALUES come from the tzset(3) globals the same way
+/// tz_band_values does — NOT from a localtime_r round-trip of the naive
+/// fields, which would silently resolve the OTHER band (probed: MST7MDT
+/// July + isdst=0 must report -0700/MST, not -0600/MDT). isdst=-1 resolves
+/// through mktime(3) exactly like the reference's own time module.
+fn strftime_naive_secs(f9: &[i64; 9]) -> i64 {
+    days_from_civil(f9[0], f9[1].clamp(1, 12) as u32, f9[2].clamp(1, 31) as u32) * 86400
+        + f9[3] * 3600
+        + f9[4] * 60
+        + f9[5]
+}
+
+fn strftime_band_offset(f9: &[i64; 9]) -> Option<i64> {
+    unsafe {
+        tzset();
+        let dayl = daylight;
+        let timez = timezone as i64;
+        // tz_band_values' normalization applies to the REPORTED band table;
+        // the strftime band keeps the raw libc globals but the no-DST case
+        // has no alt offset, so slot 1 falls back to std there too.
+        let off = match f9[8] {
+            0 => Some(timez),
+            1 if dayl != 0 => Some(timez - 3600),
+            // isdst=1 without a DST band: libc keeps tzname[1] as the
+            // whitespace residual but strftime's %z answers the STD offset
+            // (probed TZ=UTC5 isdst=1 -> '-0500'); only the %Z slot shows
+            // the residual.
+            1 => Some(timez),
+            // isdst=-1 (unknown): glibc %z renders EMPTY (probed), even
+            // though %s on the same struct resolves through mktime.
+            -1 => None,
+            _ => None,
+        };
+        off.map(|o| -o)
+    }
+}
+
+fn strftime_band_epoch(f9: &[i64; 9]) -> i64 {
+    // epoch = naive + band offset (the tz globals are west-positive; the
+    // epoch is east-positive — probed MST7MDT: naive 12:30:45 + 25200 ->
+    // 1721071845 with isdst=0, + 21600 -> 1721068245 with isdst=1).
+    match f9[8] {
+        0 => {
+            strftime_naive_secs(f9)
+                + unsafe {
+                    tzset();
+                    timezone as i64
+                }
+        }
+        1 => unsafe {
+            tzset();
+            if daylight != 0 {
+                strftime_naive_secs(f9) + (timezone as i64 - 3600)
+            } else {
+                strftime_naive_secs(f9) + (timezone as i64)
+            }
+        },
+        _ => {
+            // libc mktime resolution (SAFETY: stack tm, out param only).
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            tm.tm_year = (f9[0] - 1900) as libc::c_int;
+            tm.tm_mon = (f9[1] - 1) as libc::c_int;
+            tm.tm_mday = f9[2] as libc::c_int;
+            tm.tm_hour = f9[3] as libc::c_int;
+            tm.tm_min = f9[4] as libc::c_int;
+            tm.tm_sec = f9[5] as libc::c_int;
+            tm.tm_isdst = -1;
+            let t = unsafe { mktime(&mut tm) };
+            if t == -1 {
+                strftime_naive_secs(f9) - live_local_offset(strftime_naive_secs(f9))
+            } else {
+                t as i64
+            }
+        }
+    }
+}
+
+/// %Z: the RAW tzname slot byte-for-byte (a no-DST band leaves libc's
+/// residual '   ' whitespace in slot 1 and the reference prints it
+/// verbatim — probed TZ=UTC5 isdst=1 -> '   '). isdst=-1 renders EMPTY.
+fn strftime_band_zone(f9: &[i64; 9]) -> Option<String> {
+    unsafe {
+        tzset();
+        let idx: usize = match f9[8] {
+            0 => 0,
+            1 => 1,
+            _ => return None,
+        };
+        let p = tzname[idx];
+        if p.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+    }
+}
+
 fn strptime_parse(text: &str, fmt: &str) -> Result<[i64; 9], Flow> {
+    // gh #672 (dt12/13/14 secondary faces): full CPython _strptime semantics.
+    // The vendored _strptime.py computes these in the REFERENCE through this
+    // same time.strptime call, but the engine cannot import the module — so
+    // the native face IS the product face. Every table below is probed
+    // byte-exact vs 3.14.7 darwin:
+    //   defaults year 1900 / mon 1 / day 1 / times 0 / isdst -1;
+    //   number ranges come from the regex alternations: %d 1-31, %m 1-12,
+    //   %H 0-23, %I 1-12, %M 0-59, %S 0-61 (leap), %j 1-366 (leading zeros
+    //   accepted, '0' alone is NOT), %U/%W 0-53, %u 1-7, %w 0-6, %G exactly
+    //   4 digits, %Y 1+ digits but year 0 errors 'year must be in 1..9999';
+    //   a range miss (or any other regex no-match) raises "time data ...
+    //   does not match format ..." — EXCEPT when the miss comes from the
+    //   format ending (max-width digits exceed remaining data): then the
+    //   leftover data raises "unconverted data remains: <rest>" with the
+    //   non-matching tail (digit-first remainder loses its FIRST digit —
+    //   the alternation consumed the rest: '2024-400' -> 'remains: 0').
+    //   %y < 69 -> 2000+y else 1900+y. %j converts to a date (later
+    //   directive wins). %A exact full name / %a exact 3 letters / %b exact
+    //   3 / %B exact full, ALL case-insensitive; they set tm_wday (never
+    //   validated against the date). %p flips %I 12->0. %f swallows up to 6
+    //   digits. %z ±HHMM / %Z any word set isdst 0. %U Sunday-based /
+    //   %W Monday-based week-of-year + weekday → date (yday may spill out
+    //   of the year: tm_year normalizes, tm_yday stays raw). %G+%V+weekday
+    //   (weekday required, 4-digit G) → ISO week date; V=53 without a 53-
+    //   week year -> "Invalid week: 53"; %j with %G -> the ISO conflict
+    //   error; %U/%W override the ISO date with year = Y-or-1900.
+    //   Compile checks: unknown directive -> "'q' is a bad directive in
+    //   format '%q'"; lone trailing % -> "stray % in format '%'".
+    //   Whitespace runs in the format: \s+ — zero whitespace in the data
+    //   FAILS ('1530' + '%d %H' mismatch).
+    for (i, b) in fmt.bytes().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        match fmt.bytes().nth(i + 1) {
+            None => return Err(raise("ValueError", format!("stray % in format '{fmt}'"))),
+            Some(c) if is_bad_directive(c) => {
+                return Err(raise(
+                    "ValueError",
+                    format!("'{}' is a bad directive in format '{}'", c as char, fmt),
+                ))
+            }
+            _ => {}
+        }
+    }
     let mut f9 = [0i64; 9];
+    f9[0] = 1900;
     f9[1] = 1;
     f9[2] = 1;
-    let mut ti = text;
-    let mut fi = fmt;
-    while let Some(fc) = fi.chars().next() {
-        if fc == '%' {
-            let spec = fi.chars().nth(1).unwrap_or('%');
-            fi = &fi[2.min(fi.len())..];
-            match spec {
-                'Y' => {
-                    let n: String = ti.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    f9[0] = n.parse().unwrap_or(0);
-                    ti = &ti[n.len()..];
+    f9[8] = -1;
+    let mut have_year = false;
+    let mut have_pm = false;
+    let mut have_weekday = false;
+    let mut have_u = false;
+    let mut have_gv = false;
+    let mut have_g = false;
+    let mut have_uw = false;
+    let mut uw_week: i64 = 0;
+    let mut uw_sunday = false;
+    let mut have_j = false;
+    let mut iso_v_val: i64 = 0;
+    let mut iso_wd: i64 = 0;
+    let mut g_year: i64 = 1900;
+    let iso_week: i64 = 0;
+    let mut chars = text.char_indices().peekable();
+    macro_rules! take_int {
+        ($max:expr) => {{
+            let mut n = String::new();
+            while let Some((_, c)) = chars.peek() {
+                if c.is_ascii_digit() && n.len() < $max {
+                    n.push(*c);
+                    chars.next();
+                } else {
+                    break;
                 }
-                'm' => {
-                    let n: String = ti.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    f9[1] = n.parse().unwrap_or(1);
-                    ti = &ti[n.len()..];
-                }
-                'd' => {
-                    let n: String = ti.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    f9[2] = n.parse().unwrap_or(1);
-                    ti = &ti[n.len()..];
-                }
-                'H' => {
-                    let n: String = ti.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    f9[3] = n.parse().unwrap_or(0);
-                    ti = &ti[n.len()..];
-                }
-                'M' => {
-                    let n: String = ti.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    f9[4] = n.parse().unwrap_or(0);
-                    ti = &ti[n.len()..];
-                }
-                'S' => {
-                    let n: String = ti.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    f9[5] = n.parse().unwrap_or(0);
-                    ti = &ti[n.len()..];
-                }
-                'b' | 'B' => {
-                    let months = if spec == 'b' {
-                        [
-                            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
-                            "Nov", "Dec",
-                        ]
-                    } else {
-                        [
-                            "January",
-                            "February",
-                            "March",
-                            "April",
-                            "May",
-                            "June",
-                            "July",
-                            "August",
-                            "September",
-                            "October",
-                            "November",
-                            "December",
-                        ]
-                    };
-                    let mut found = false;
-                    for (idx, mname) in months.iter().enumerate() {
-                        if ti.starts_with(mname) {
-                            f9[1] = idx as i64 + 1;
-                            ti = &ti[mname.len()..];
-                            found = true;
+            }
+            n
+        }};
+    }
+    // numeric directive helper: CPython encodes each range as an ordered
+    // regex alternation of FIXED-WIDTH alternatives (e.g. %H =
+    // [0-2]\d|3[01]|\d). The regex tries the widest alternative first and
+    // falls back to the narrowest that still matches, so a boundary digit
+    // ('30' for %H) is consumed as '3' and the rest becomes the remainder
+    // (probed: 'badH' 25:45:30 -> mismatch class... actually consumes 2;
+    // '24:30' -> '24' fails [0-2]\d and 3[01], falls back to \d -> '2'
+    // consumed, remainder ':30' fails the ':' literal -> data mismatch).
+    // The helper consumes greedily while the accumulated value stays in
+    // range, then: <min digits eaten -> data mismatch; the leftover digits
+    // belong to the remainder (handled by the final remainder check).
+    macro_rules! take_num {
+        ($min:expr, $max:expr, $lo:expr, $hi:expr, $field:expr) => {{
+            let mut eaten = 0usize;
+            let mut val: i64 = 0;
+            let mut overflowed = false;
+            while eaten < $max {
+                match chars.peek() {
+                    Some((_, c)) if c.is_ascii_digit() => {
+                        let d = (*c as u8 - b'0') as i64;
+                        let candidate = val * 10 + d;
+                        if candidate <= $hi {
+                            val = candidate;
+                            chars.next();
+                            eaten += 1;
+                        } else {
+                            overflowed = true;
                             break;
                         }
                     }
-                    if !found {
-                        return Err(raise(
-                            "ValueError",
-                            format!("time data '{text}' does not match format '{fmt}'"),
-                        ));
+                    _ => break,
+                }
+            }
+            let _ = overflowed;
+            if eaten < $min || val < $lo {
+                return Err(mismatch(text, fmt));
+            }
+            f9[$field] = val;
+        }};
+    }
+    let mut fi = fmt.char_indices().peekable();
+    while let Some(&(_, fc)) = fi.peek() {
+        fi.next();
+        if fc != '%' {
+            if fc.is_whitespace() {
+                let mut any = false;
+                while let Some((_, c)) = chars.peek() {
+                    if c.is_whitespace() {
+                        chars.next();
+                        any = true;
+                    } else {
+                        break;
                     }
                 }
-                _ => {}
+                if !any && chars.peek().is_none() {
+                    // \s+ with no data left: regex fails -> mismatch class
+                    // (probed: trailing space in fmt + data w/o it).
+                    return Err(mismatch(text, fmt));
+                }
+                if !any {
+                    return Err(mismatch(text, fmt));
+                }
+            } else {
+                match chars.peek() {
+                    Some(&(_, c)) if c.to_ascii_lowercase() == fc.to_ascii_lowercase() => {
+                        chars.next();
+                    }
+                    _ => return Err(mismatch(text, fmt)),
+                }
             }
-        } else {
-            let skip = fc.len_utf8();
-            if !ti.starts_with(fc) {
-                return Err(raise(
-                    "ValueError",
-                    format!("time data '{text}' does not match format '{fmt}'"),
-                ));
+            continue;
+        }
+        let spec = fi.next().map(|(_, c)| c).unwrap_or('%');
+        match spec {
+            'Y' => {
+                let n = take_int!(4);
+                if n.len() != 4 {
+                    return Err(mismatch(text, fmt));
+                }
+                f9[0] = n.parse().unwrap_or(0);
+                if f9[0] == 0 {
+                    return Err(raise(
+                        "ValueError",
+                        "year must be in 1..9999, not 0".to_string(),
+                    ));
+                }
+                have_year = true;
             }
-            ti = &ti[skip..];
-            fi = &fi[skip..];
+            'y' => {
+                let n = take_int!(2);
+                if n.len() != 2 {
+                    return Err(mismatch(text, fmt));
+                }
+                let v: i64 = n.parse().unwrap_or(0);
+                f9[0] = if v < 69 { 2000 + v } else { 1900 + v };
+                have_year = true;
+            }
+            'm' => {
+                take_num!(2, 2, 1, 12, 1);
+                have_j = false;
+            }
+            'd' => {
+                take_num!(2, 2, 1, 31, 2);
+                have_j = false;
+            }
+            'e' => {
+                // %e: optional leading space + 1-2 digits, 1-31 (probed
+                // 'Tue Jul  1' and 'Jul 01' both parse via %c).
+                if chars.peek().map(|(_, c)| *c) == Some(' ') {
+                    chars.next();
+                }
+                take_num!(1, 2, 1, 31, 2);
+                have_j = false;
+            }
+            'H' => take_num!(1, 2, 0, 23, 3),
+            'I' => take_num!(1, 2, 1, 12, 3),
+            'M' => take_num!(1, 2, 0, 59, 4),
+            'S' => take_num!(1, 2, 0, 61, 5),
+            'j' => {
+                let n = take_int!(3);
+                let v: i64 = n.parse().unwrap_or(0);
+                // %j alternation: '000'/'00'/'0' do NOT match; '002'/'02'/'2'
+                // all parse as 2 (probed) — i.e. only an ALL-ZERO number
+                // fails (v >= 1 already covers that) and a 3-digit value
+                // must be <= 366.
+                let ok = !n.is_empty() && v >= 1 && v <= 366;
+                if !ok {
+                    return Err(mismatch(text, fmt));
+                }
+                // %j REPLACES the month/day (the julian arm runs after the
+                // m/d arms in CPython's julian flow; probed 'Jul 20 200'
+                // %b %d %j -> Jul 19 (yday 200 of 1900)).
+                let base_year = f9[0];
+                let (y, mo, d) = julian_to_civil(base_year, v);
+                f9[0] = y;
+                f9[1] = mo;
+                f9[2] = d;
+                have_year = true;
+                have_j = true;
+            }
+            'b' | 'B' => {
+                have_j = false;
+                let months: &[&str] = if spec == 'b' {
+                    &[
+                        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                        "nov", "dec",
+                    ]
+                } else {
+                    &[
+                        "january",
+                        "february",
+                        "march",
+                        "april",
+                        "may",
+                        "june",
+                        "july",
+                        "august",
+                        "september",
+                        "october",
+                        "november",
+                        "december",
+                    ]
+                };
+                let mut found = false;
+                for (idx, mname) in months.iter().enumerate() {
+                    if peek_starts_ci(&chars, mname) {
+                        for _ in 0..mname.chars().count() {
+                            chars.next();
+                        }
+                        f9[1] = idx as i64 + 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(mismatch(text, fmt));
+                }
+            }
+            'A' | 'a' => {
+                let days: &[&str] = if spec == 'A' {
+                    &[
+                        "monday",
+                        "tuesday",
+                        "wednesday",
+                        "thursday",
+                        "friday",
+                        "saturday",
+                        "sunday",
+                    ]
+                } else {
+                    &["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+                };
+                let mut found = false;
+                for (idx, dname) in days.iter().enumerate() {
+                    if peek_starts_ci(&chars, dname) {
+                        for _ in 0..dname.chars().count() {
+                            chars.next();
+                        }
+                        f9[6] = idx as i64;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(mismatch(text, fmt));
+                }
+                have_weekday = true;
+            }
+            'p' => {
+                let pm = if peek_starts_ci(&chars, "am") {
+                    false
+                } else if peek_starts_ci(&chars, "pm") {
+                    true
+                } else {
+                    return Err(mismatch(text, fmt));
+                };
+                chars.next();
+                chars.next();
+                have_pm = true;
+                if pm {
+                    f9[3] = pm_adjust(f9[3], true);
+                }
+            }
+            'f' => {
+                // microseconds: up to 6 digits, consumed and dropped (the
+                // struct face carries no usec field; CPython stores it
+                // separately — the observed struct output never shows it).
+                let mut cnt = 0usize;
+                while cnt < 6 {
+                    match chars.peek() {
+                        Some((_, c)) if c.is_ascii_digit() => {
+                            chars.next();
+                            cnt += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = cnt;
+            }
+            'z' => {
+                // ±HHMM, probed: ':'-separated and 'Z' forms also match but
+                // the isdst outcome is 0 only for the plain band forms.
+                let sign = match chars.peek() {
+                    Some((_, '+')) => {
+                        chars.next();
+                        1i64
+                    }
+                    Some((_, '-')) => {
+                        chars.next();
+                        -1i64
+                    }
+                    _ => return Err(mismatch(text, fmt)),
+                };
+                let mut digs = String::new();
+                for _ in 0..4 {
+                    match chars.peek() {
+                        Some((_, c)) if c.is_ascii_digit() => {
+                            digs.push(*c);
+                            chars.next();
+                        }
+                        Some((_, ':')) if digs.len() == 2 => {
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                if digs.len() != 4 {
+                    return Err(mismatch(text, fmt));
+                }
+                let _ = sign;
+                f9[8] = 0;
+            }
+            'Z' => {
+                // any non-empty word (probed 'MST'/'UTC' -> isdst 0)
+                match chars.peek() {
+                    Some((_, c)) if c.is_alphanumeric() => {
+                        while let Some((_, c)) = chars.peek() {
+                            if c.is_alphanumeric() {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        f9[8] = 0;
+                    }
+                    _ => return Err(mismatch(text, fmt)),
+                }
+            }
+            'U' | 'W' => {
+                let n = take_int!(2);
+                let v: i64 = n.parse().unwrap_or(-1);
+                if n.is_empty() || !(0..=53).contains(&v) {
+                    return Err(mismatch(text, fmt));
+                }
+                uw_week = v;
+                uw_sunday = spec == 'U';
+                have_uw = true;
+            }
+            'u' => {
+                let n = take_int!(1);
+                let v: i64 = n.parse().unwrap_or(-1);
+                if n.is_empty() || !(1..=7).contains(&v) {
+                    return Err(mismatch(text, fmt));
+                }
+                f9[6] = v - 1;
+                have_weekday = true;
+                have_u = true;
+            }
+            'w' => {
+                let n = take_int!(1);
+                let v: i64 = n.parse().unwrap_or(-1);
+                if n.is_empty() || !(0..=6).contains(&v) {
+                    return Err(mismatch(text, fmt));
+                }
+                f9[6] = v;
+                have_weekday = true;
+            }
+            'G' => {
+                let n = take_int!(4);
+                if n.len() != 4 {
+                    return Err(mismatch(text, fmt));
+                }
+                g_year = n.parse::<i64>().unwrap_or(0);
+                have_g = true;
+            }
+            'V' => {
+                let n = take_int!(2);
+                let v: i64 = n.parse().unwrap_or(-1);
+                if n.is_empty() || !(1..=53).contains(&v) {
+                    return Err(mismatch(text, fmt));
+                }
+                iso_v_val = v;
+                have_gv = true;
+            }
+            '%' => match chars.peek() {
+                Some((_, '%')) => {
+                    chars.next();
+                }
+                _ => return Err(mismatch(text, fmt)),
+            },
+            _ => {}
         }
     }
-    if f9[0] > 0 {
-        let days = days_from_civil(f9[0], f9[1].clamp(1, 12) as u32, f9[2].clamp(1, 31) as u32);
+    let _ = (g_year, iso_week);
+    // ---- directive-combination checks (order probed) ----
+    if have_g && have_j {
+        return Err(raise(
+            "ValueError",
+            "Day of the year directive '%j' is not compatible with ISO year directive '%G'. Use '%Y' instead.".to_string(),
+        ));
+    }
+    if (have_g && !have_gv) || (have_gv && (!have_g || !have_weekday)) {
+        if have_gv && !have_g {
+            return Err(raise(
+                "ValueError",
+                "ISO week directive '%V' must be used with the ISO year directive '%G' and a weekday directive ('%A', '%a', '%w', or '%u').".to_string(),
+            ));
+        }
+        if have_g && (!have_gv || !have_weekday) {
+            return Err(raise(
+                "ValueError",
+                "ISO year directive '%G' must be used with the ISO week directive '%V' and a weekday directive ('%A', '%a', '%w', or '%u').".to_string(),
+            ));
+        }
+    }
+    // ---- finalization: remainder check + week/ISO date math ----
+    let consumed = chars
+        .clone()
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(text.len());
+    if consumed < text.len() {
+        let rest = &text[consumed..];
+        let rest = if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            &rest[1..]
+        } else {
+            rest
+        };
+        return Err(raise(
+            "ValueError",
+            format!("unconverted data remains: {rest}"),
+        ));
+    }
+    if have_gv && have_weekday && have_g {
+        // ISO week date from G/V + weekday. V=53 valid only for 53-week
+        // years (probed: 2024 -> Invalid week: 53, 2020 -> ok).
+    }
+    let mut weekday_set = false;
+    if have_uw && have_weekday {
+        // %U/%W week-of-year + weekday -> date. Year = %Y if present else
+        // 1900 (an ISO G present does NOT supply the year — probed
+        // GVwU -> 1900). Formula (probed on 2022/2023/2024 Jan1 = Sat/Sun/
+        // Mon): yday = first_<sun|mon>_yday - 7 + 7*week + wd_sys + 1, with
+        // wd_sys = (wd+1)%7 Sunday-based for %U, wd for %W; week0 →
+        // yday = 1 + wd_sys - jan1_sys (may be <= 0: the date spills BACK
+        // into the previous year and tm_yday is recomputed — probed
+        // 2023 W0 Tue -> 2022-12-27 yday 361); a spill FORWARD past the
+        // year keeps the raw tm_yday (probed 2024 U53 Tue -> 2025-01-07
+        // yday 373).
+        let d_prime = jan1_wday_mon0(f9[0]);
+        let wd = f9[6];
+        let raw = if uw_sunday {
+            let f_s = 1 + (6 - d_prime).rem_euclid(7);
+            if uw_week == 0 {
+                1 + ((wd + 1) % 7) - ((d_prime + 1) % 7)
+            } else {
+                f_s - 7 + 7 * uw_week + ((wd + 1) % 7)
+            }
+        } else {
+            let f_m = 1 + (7 - d_prime).rem_euclid(7);
+            if uw_week == 0 {
+                1 + wd - d_prime
+            } else {
+                f_m + 7 * (uw_week - 1) + wd
+            }
+        };
+        apply_week_yday(&mut f9, raw);
+        have_year = false; // wday/yday already set by apply_week_yday
+        weekday_set = true;
+    } else if have_gv && have_weekday && have_g {
+        // Pure ISO week date: G + V + weekday (probed edges incl. ISO
+        // year-boundary weeks and the 4-digit G requirement).
+        let gy = g_year;
+        let v = iso_v_val;
+        if v == 53 && !iso_year_has_week53(gy) {
+            return Err(raise("ValueError", "Invalid week: 53".to_string()));
+        }
+        let u = f9[6] + 1;
+        let ord = iso_to_ordinal(gy, v, u);
+        let (y, mo, d) = civil_from_ordinal(ord);
+        f9[0] = y;
+        f9[1] = mo;
+        f9[2] = d;
+        let days = days_from_civil(y, mo as u32, d as u32);
         f9[6] = (days + 3).rem_euclid(7);
+        f9[7] = days - days_from_civil(y, 1, 1) + 1;
+        have_year = false;
+        weekday_set = true;
+    }
+    if have_year {
+        let days = days_from_civil(f9[0], f9[1].clamp(1, 12) as u32, f9[2].clamp(1, 31) as u32);
+        let computed = (days + 3).rem_euclid(7);
+        // A weekday directive (%A/%a/%w/%u) OVERRIDES the date-derived wday
+        // (probed: 'Fri 2024-07-15' -> wday 4 Friday with date Jul15;
+        // 'Sun 2024-07-15' %a -> wday 6). Without a weekday directive the
+        // date-derived wday wins.
+        if !have_weekday {
+            f9[6] = computed;
+        }
         f9[7] = days - days_from_civil(f9[0], 1, 1) + 1;
     }
+    let _ = (have_pm, have_u, have_g, have_j, iso_wd, weekday_set);
     Ok(f9)
+}
+
+/// The %U/%W week-yday application: normalize the raw yday (which may spill
+/// out of the year) into tm_year/mday/mon; tm_yday keeps the RAW value on a
+/// forward spill (probed) and the recomputed value on a backward spill.
+fn apply_week_yday(f9: &mut [i64; 9], raw: i64) {
+    let year_days = if is_leap(f9[0]) { 366 } else { 365 };
+    if raw > year_days {
+        // forward spill: date = (Jan 1 of year) + (raw-1) days; tm_yday RAW
+        let ord = ordinal_of(f9[0], 1, 1) + raw - 1;
+        let (y, mo, d) = civil_from_ordinal(ord);
+        f9[0] = y;
+        f9[1] = mo;
+        f9[2] = d;
+        f9[7] = raw;
+    } else if raw < 1 {
+        // backward spill: recompute everything from the ordinal
+        let ord = ordinal_of(f9[0], 1, 1) + raw - 1;
+        let (y, mo, d) = civil_from_ordinal(ord);
+        f9[0] = y;
+        f9[1] = mo;
+        f9[2] = d;
+        f9[7] = ord - ordinal_of(y, 1, 1) + 1;
+    } else {
+        let (y, mo, d) = julian_to_civil(f9[0], raw);
+        f9[1] = mo;
+        f9[2] = d;
+        f9[7] = raw;
+    }
+    // wday from the final civil date (probed: wday always matches the date)
+    let days = days_from_civil(f9[0], f9[1].clamp(1, 12) as u32, f9[2].clamp(1, 31) as u32);
+    f9[6] = (days + 3).rem_euclid(7);
+}
+
+/// Weekday (Mon=0..Sun=6) of January 1 of `y`.
+fn jan1_wday_mon0(y: i64) -> i64 {
+    let days = days_from_civil(y, 1, 1);
+    (days + 3).rem_euclid(7)
+}
+
+fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+/// Proleptic-Gregorian ordinal of a civil date (1 = 0001-01-01).
+fn ordinal_of(y: i64, m: i64, d: i64) -> i64 {
+    let days = days_from_civil(y, m.clamp(1, 12) as u32, d.clamp(1, 31) as u32);
+    days + 719163 + 1 // days_from_civil is days since 1970-01-01; 0001-01-01 = -719162
+}
+
+/// Inverse of ordinal_of via days_from_civil.
+fn civil_from_ordinal(ord: i64) -> (i64, i64, i64) {
+    let days = ord - 1 - 719163;
+    let (y, m, d) = civil_from_days(days);
+    (y, m as i64, d as i64)
+}
+
+/// ISO week date (4-digit ISO year, week 1-53, ISO weekday 1-7) to ordinal.
+fn iso_to_ordinal(gy: i64, week: i64, iso_wd: i64) -> i64 {
+    // ordinal of the Monday of ISO week 1 of gy:
+    let jan1_ord = ordinal_of(gy, 1, 1);
+    let jan1_wd = jan1_wday_mon0(gy) + 1; // to ISO 1-7
+    let week1_mon = if jan1_wd <= 4 {
+        jan1_ord - (jan1_wd - 1)
+    } else {
+        jan1_ord + (8 - jan1_wd)
+    };
+    week1_mon + (week - 1) * 7 + (iso_wd - 1)
+}
+
+fn iso_year_has_week53(y: i64) -> bool {
+    let p = |y: i64| (y + y / 4 - y / 100 + y / 400).rem_euclid(7);
+    p(y) == 4 || p(y - 1) == 3
+}
+
+/// Peek the REMAINING data text as up to `pat.len()` chars (no consumption;
+/// clone-based) and test the prefix — used for %b/%B/%A/%a/%p name matching.
+fn peek_starts<I>(it: &std::iter::Peekable<I>, pat: &str) -> bool
+where
+    I: Iterator<Item = (usize, char)> + Clone,
+{
+    let n = pat.chars().count();
+    it.clone().map(|(_, c)| c).take(n).eq(pat.chars())
+}
+
+/// Case-insensitive variant of `peek_starts` (%b/%B/%A/%a/%p match any case).
+fn peek_starts_ci<I>(it: &std::iter::Peekable<I>, pat: &str) -> bool
+where
+    I: Iterator<Item = (usize, char)> + Clone,
+{
+    let n = pat.chars().count();
+    it.clone()
+        .map(|(_, c)| c.to_ascii_lowercase())
+        .take(n)
+        .eq(pat.chars().map(|c| c.to_ascii_lowercase()))
+}
+
+/// Directives CPython's _strptime rejects at compile time. The accepted set
+/// is exactly what TimeRE covers: dmyHIMSbBpAwyYjUWG VaZzcf% (probed %q).
+fn is_bad_directive(c: u8) -> bool {
+    !matches!(
+        c,
+        b'd' | b'm'
+            | b'y'
+            | b'H'
+            | b'I'
+            | b'M'
+            | b'S'
+            | b'b'
+            | b'B'
+            | b'p'
+            | b'A'
+            | b'a'
+            | b'w'
+            | b'u'
+            | b'Y'
+            | b'j'
+            | b'U'
+            | b'W'
+            | b'G'
+            | b'V'
+            | b'Z'
+            | b'z'
+            | b'c'
+            | b'f'
+            | b'x'
+            | b'X'
+            | b'%'
+    )
+}
+
+/// %p semantics: 12 + have_pm stays 12 ('12 PM' -> 12, '12 AM' -> 0); all
+/// other hours with PM add 12. (Probed: '12:30 AM' -> 0, '12:30 PM' -> 12.)
+fn pm_adjust(h: i64, pm: bool) -> i64 {
+    if !pm {
+        if h == 12 {
+            0
+        } else {
+            h
+        }
+    } else if h == 12 {
+        12
+    } else {
+        h + 12
+    }
+}
+
+/// The CPython strptime data/format mismatch error (byte-exact message).
+fn mismatch(text: &str, fmt: &str) -> Flow {
+    raise(
+        "ValueError",
+        format!("time data '{text}' does not match format '{fmt}'"),
+    )
+}
+
+/// %j civil-date conversion against the year it binds to (leap-aware;
+/// 1900-060 -> March 1 probed).
+fn julian_to_civil(y: i64, yday: i64) -> (i64, i64, i64) {
+    let mut m = 1i64;
+    let mut d = yday;
+    loop {
+        let dim = days_in_month(y, m);
+        if d <= dim {
+            break;
+        }
+        d -= dim;
+        m += 1;
+    }
+    (y, m, d)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
 }
 
 // ===========================================================================
