@@ -104,6 +104,7 @@ pub mod markers;
 pub mod namehash;
 pub mod object;
 pub mod ops;
+pub mod smi_desc;
 pub mod str_repr;
 pub mod value;
 pub mod versioning;
