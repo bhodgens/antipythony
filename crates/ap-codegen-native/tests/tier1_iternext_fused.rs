@@ -49,6 +49,20 @@ fn lock_seams() -> std::sync::MutexGuard<'static, ()> {
 /// reason (record_tier1_decline in clif.rs) into the expect message so a
 /// linux-only Ok(None) names WHY the plan had no typed regions (every
 /// boxed block's disqualifier) instead of panicking with a bare string.
+///
+/// gh #675 thread-geometry note: on the linux decline run (CI
+/// 53291117319) the panic message carried `blocks=11` for a function
+/// whose deterministic lowering is NINE blocks, and two tests that call
+/// ONLY plan_regions (the finder pin + T2) PASSED in the same 4-way
+/// parallel run. The decline evidence therefore reflects a plan built on
+/// a DIFFERENT thread than the test body's — the tierup compiler-thread
+/// shape — and the thread-local region-snapshot carriage (SUBSCRIPT_
+/// SNAPSHOTS, region.rs) is fragile exactly there: compile_tier1
+/// publishes + clears it per call on the CALLING thread, and this suite
+/// has no dedicated compiler thread. If this suite goes red on linux
+/// again with blocks=N != the direct-walk count, suspect cross-test-
+/// thread snapshot carriage interference FIRST (the harness has no
+/// other platform-dependent input), not the finder logic.
 fn expect_install(
     r: Result<Option<ap_codegen_native::clif::Tier1Func>, ap_codegen_native::CodegenError>,
     what: &str,
@@ -384,6 +398,25 @@ fn compiled_smi_iter_loop_serves_exactly() {
     let f = fn_def(smi_iter_getitem_body());
     let func = lower_fn(&f).expect("lower");
     let snaps = hot_snaps(&func);
+    // gh #675 cross-platform pin: the finder plan MUST classify the body
+    // typed (plan non-empty) BEFORE the install — on the linux decline
+    // run the compile path observed a different plan than any direct
+    // plan_regions walk could produce (blocks=11 vs the deterministic 9,
+    // boxed=[b0:non-smi constant] on a block holding only a smi const).
+    // Asserting the plan here names WHICH half of the pipeline diverged
+    // (finder vs compile/publish) on any future platform split.
+    {
+        let info = infer(&func, &snaps);
+        set_region_snapshots(snaps.clone());
+        let plan = plan_regions(&func, &info);
+        assert!(
+            !plan.regions.is_empty(),
+            "gh675 pin: smi-iter getitem body must classify typed on EVERY \
+             platform (regions={:?} boxed={:?})",
+            plan.regions,
+            plan.boxed_blocks
+        );
+    }
     let t1 = expect_install(
         compile_tier1(&func, &snaps, 0x5c31),
         "smi-iter getitem loop must install tier-1 (F2 seam admits the body)",
