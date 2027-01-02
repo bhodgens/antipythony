@@ -4,7 +4,7 @@ crate                  blocks fns+externC impl/trait transmute static mut rawptr
 ap-aot-crt-hybrid           8        2        0        0        0       10            0
 ap-aot-crt                  6        2        0        0        0        9            0
 ap-bytecode                 0        0        0        0        0        0            0
-ap-ce                     843      649        2       28       11      920          297
+ap-ce                    1078      819        3       28       11     1238          297
 ap-cli                      0        0        0        0        0        0           14
 ap-codegen-cpyc             0        0        0        0        0        0            0
 ap-codegen-native          13       80        3       11        0       78           36
@@ -16,6 +16,6 @@ ap-ir                       0        0        0        0        0        0      
 ap-obj                      4        0        1        0        0       12           12
 ap-pack                     0        0        0        0        0        0            0
 ap-parse                    0        0        0        0        0        0            0
-ap-run                    515       78       13       35        1      242            8
+ap-run                    607       80       13       38        1      315            8
 xtask                       0        0        0        0        0        0            4
-TOTAL                    1399      813       19       74       12     1290          375
+TOTAL                    1726      819       20       77       12     1681          375
