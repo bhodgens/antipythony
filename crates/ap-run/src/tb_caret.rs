@@ -1457,8 +1457,9 @@ fn caret_band_for_frame_inner(
         // (bare `obj.attr` loads band nothing — the _should_show_carets
         // residual rule, oracle-verified).
         if exc_class == "AttributeError" {
-            if let Some(attr) =
-                attr_error_name(exc_msg).or_else(|| type_object_attr_error_name(exc_msg))
+            if let Some(attr) = attr_error_name(exc_msg)
+                .or_else(|| type_object_attr_error_name(exc_msg))
+                .or_else(|| module_attr_error_name(exc_msg))
             {
                 if let Some((base, end)) = attr_occurrence(ded, attr, &mask) {
                     let whole_line = ded[..base].trim().is_empty() && ded[end..].trim().is_empty();
@@ -1504,6 +1505,22 @@ fn caret_band_for_frame_inner(
     if let Some(nfn) = next_frame_fn {
         if let Some(b) = next_frame_callee_band(ded, nfn) {
             return Some(b);
+        }
+    }
+    // gh #675 row 5a (op01): a NATIVE callee raise (`p.join()` arity
+    // TypeError) has NO deeper Python frame, so next_frame_fn is None and
+    // the plain outer-call anchor would band `print(repr(...))` — CPython
+    // bands the FAILING CALL (the instruction's location span). The arity
+    // wording names the callee: `join() missing 1 required positional
+    // argument: ...` — anchor the band on `<chain>.<fname>(` on the line
+    // (the dotted-chain-extending matcher; no match keeps the fallback).
+    if exc_class == "TypeError" {
+        if let Some(fname) = exc_msg.split('(').next() {
+            if !fname.is_empty() && fname.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                if let Some(b) = next_frame_callee_band(ded, fname) {
+                    return Some(b);
+                }
+            }
         }
     }
     let (callee_start, paren_col) = call_statement(ded)?;
@@ -1571,19 +1588,38 @@ fn next_frame_callee_band(ded: &str, next_fn: &str) -> Option<String> {
             && chars[i..i + callee.len()] == callee[..]
             && i + callee.len() < chars.len()
             && chars[i + callee.len()] == '('
-            // the match must not extend a longer identifier/dotted chain to
-            // its left (e.g. `my_datetime.strptime(` would falsely anchor on
-            // the `datetime.strptime` suffix)
-            && (i == 0
-                || !(is_ident_cont(chars[i - 1]) || chars[i - 1] == '.'))
+            // the match must not extend a longer identifier to its left
+            // (`my_datetime.strptime(` would falsely anchor on the
+            // `datetime.strptime` suffix) — but a DOTTED chain prefix
+            // (`dt.datetime.strptime(`) extends the anchor LEFT over the
+            // full receiver chain: CPython bands the whole primary the call
+            // dispatched through (gh #675 row 4a: oracle 20 tildes over
+            // `dt.datetime.strptime`).
+            && (i == 0 || !is_ident_cont(chars[i - 1]))
         {
             let paren_col = i + callee.len();
+            // gh #675 row 4a: extend the BAND ANCHOR left over a dotted
+            // receiver chain (`dt.datetime.strptime(` bands from `dt`).
+            // paren_col stays the ORIGINAL call paren.
+            let mut start = i;
+            while start >= 2 && chars[start - 1] == '.' && is_ident_cont(chars[start - 2]) {
+                let mut j = start - 2;
+                while j > 0 && is_ident_cont(chars[j - 1]) {
+                    j -= 1;
+                }
+                start = j;
+            }
+            let i = start;
             let close = match_paren(ded, paren_col)?;
             let end = close + 1;
+            let chain_len = chars[i..paren_col]
+                .iter()
+                .filter(|c| !c.is_whitespace())
+                .count();
             return Some(format!(
                 "{}{}{}",
                 " ".repeat(i),
-                "~".repeat(callee.len()),
+                "~".repeat(chain_len),
                 "^".repeat(end - paren_col)
             ));
         }
@@ -1613,6 +1649,24 @@ fn attr_error_name(msg: &str) -> Option<&str> {
 /// gh #663 t12: the CLASS-receiver attr-miss dialect — the message is
 /// `type object 'P' has no attribute 'NAME'...`; extract NAME the same way
 /// (the generic extractor's `strip_prefix('\'')` never matches it).
+/// gh #675 row 5b (op03/op05): the MODULE-attr-miss dialect — the message
+/// is `module 'NAME' has no attribute 'ATTR'` (interp.rs module wording,
+/// gh issue-#8 family). The generic extractor's `strip_prefix('\'')` never
+/// matches it, so the AttributeError arm returned None and no caret band
+/// rendered; CPython bands the failing dotted access (`p.getcwd` etc.).
+fn module_attr_error_name(msg: &str) -> Option<&str> {
+    const SEP: &str = "module '";
+    let rest = msg.strip_prefix(SEP)?;
+    let q = rest.find("' has no attribute '")?;
+    let after = &rest[q + "' has no attribute '".len()..];
+    let end = after.find('\'')?;
+    let attr = &after[..end];
+    if attr.is_empty() || !attr.chars().all(is_ident_cont) {
+        return None;
+    }
+    Some(attr)
+}
+
 fn type_object_attr_error_name(msg: &str) -> Option<&str> {
     const SEP: &str = "type object '";
     let rest = msg.strip_prefix(SEP)?;
