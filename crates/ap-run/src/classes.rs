@@ -2869,6 +2869,21 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
             // rides args[0] in call_bytearray_method) so subclass instances
             // carry append/extend/__setitem__ (CPython: the base's C
             // methods resolve through the MRO).
+            // gh #635: the str/bytes bases likewise seed the __hash__ row
+            // (the object-virtual marker): CPython's str/bytes tp_hash IS
+            // the payload hash, and without this row a str-subclass whose
+            // MRO ALSO carries a later class defining __hash__ (StrEnum:
+            // MRO = member -> str -> Enum -> object) resolved Enum's
+            // identity-flavored face INSTEAD of the payload hash —
+            // hash(SC.A) != hash("a") and `d["a"]` missed an entry stored
+            // under SC.A. The marker's payload arm (interp.rs gh #635)
+            // answers the wrapped-str/bytes hash for UserInstance keys.
+            if matches!(o.name.as_str(), "str" | "bytes" | "bytearray" | "int") {
+                let _ = t.dict.set(
+                    Value::Str(PyString::new("__hash__")),
+                    object_virtual_marker_cached("__object_virtual_hash__"),
+                );
+            }
             if o.name == "bytearray" {
                 for m in [
                     "append",

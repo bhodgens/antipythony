@@ -16344,7 +16344,55 @@ fn call_value_inner_impl(
                                 // recursion (hash(any_plain_instance) wedged).
                                 // The marker's semantics ARE the identity
                                 // hash — compute it directly (never -1).
+                                // gh #635: EXCEPT the builtin-payload families,
+                                // whose CPython tp_hash is the PAYLOAD hash —
+                                // the object-virtual marker is inherited by
+                                // str/bytes-subclass instances (the synthesized
+                                // bases carry no __hash__ row, so the MRO walk
+                                // lands here) and an identity hash broke every
+                                // plain-equal-key dict lookup (classx9's
+                                // `d.get("k")` after `d[S("k")] = 1`).
+                                // CPython: hash(S("k")) == hash("k") because
+                                // str.__hash__ IS tp_hash over the wrapped
+                                // text. A USER __hash__ override never reaches
+                                // this arm (user_hash_pub's `Some((f, _))`
+                                // branch calls it directly) — the gh #638
+                                // override dispatch is untouched. The payload
+                                // reads run under a RELEASED attrs guard (the
+                                // gh #646 discipline — the probe `.get()`s may
+                                // re-lock this instance's attrs through the
+                                // generic replay).
+                                if let Value::Obj(io) = &subject {
+                                    if io.kind == ap_obj::ObjKind::UserInstance {
+                                        let attrs = {
+                                            let a =
+                                                io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                            a.clone()
+                                        }; // attrs guard released here
+                                        if let Some(ap_obj::Value::Str(s)) =
+                                            attrs.get(&Value::Str(PyString::new("__ap_str__")))
+                                        {
+                                            return Ok(Value::Int(ap_obj::Int::from_i64(
+                                                s.py_hash(),
+                                            )));
+                                        }
+                                        if let Some(ap_obj::Value::Bytes(b)) =
+                                            attrs.get(&Value::Str(PyString::new("__ap_bytes__")))
+                                        {
+                                            return Ok(Value::Int(ap_obj::Int::from_i64(
+                                                ap_obj::hash::hash_bytes(b.as_ref()),
+                                            )));
+                                        }
+                                    }
+                                }
+                                // gh #635: the 02.08 unwrap above can hand us a
+                                // PLAIN Str subject (an enum member's _value_);
+                                // its CPython face is str.__hash__ = the
+                                // payload hash, NOT an address — hash(SC.A)
+                                // == hash("a") is the very contract the
+                                // unwrap serves.
                                 let h = match &subject {
+                                    Value::Str(s) => s.py_hash(),
                                     Value::Obj(so) => ap_obj::value::addr_of(so) as i64,
                                     other => ap_obj::value::addr_of_value(other) as i64,
                                 };
@@ -26964,9 +27012,11 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
                 std::slice::from_ref(v),
                 &[],
             ) {
-                // gh #635: this arm's callable is the __object_virtual_hash__
-                // marker (object.__hash__/Enum.__hash__ are always the
-                // native marker here) — a NATIVE hash face whose Int answer
+                // gh #635: this arm's callable may BE the __object_virtual_hash__
+                // marker (a str/bytes-subclass instance resolves its inherited
+                // __hash__ to it through the MRO; object.__hash__/Enum.__hash__
+                // are always the native marker here) — a NATIVE hash face whose
+                // Int answer
                 // is ALREADY a Py_hash_t (ops::hash of the subject, or the
                 // enum payload hash). Returning it through hash_public_int
                 // re-hashed the hash: a str-subclass instance (S(str))
@@ -27004,14 +27054,59 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
                 Err(e) => Some(Err(e)),
             }
         }
-        Some((f, _)) => match call_value(
+        Some((f, owner)) => match call_value(
             interp,
             &module_frame_pub(),
             &f,
             std::slice::from_ref(v),
             &[],
         ) {
-            Ok(Value::Int(n)) => Some(Ok(crate::hash_public_int(&n))),
+            // gh #635: a callable inherited from a BUILTIN BASE (the
+            // synthesized str/bytes/int base carries no __hash__ row, so
+            // the MRO walk resolves the OBJECT virtual marker with the
+            // BASE as owner... no — the marker carries owner "object";
+            // this arm fires for marker fns owned by OTHER builtin
+            // families and for Enum's payload face) may itself BE the
+            // native tp_hash face answering an ALREADY-FINAL Py_hash_t.
+            // Detect the marker callable and pass its answer through
+            // verbatim (-1 -> -2 only): re-folding through hash_public_int
+            // 2^61-1-moduloed the payload hash into a DIFFERENT slot than
+            // every store path probes (t = T(str) with __hash__ delegating
+            // str.__hash__ got hash(t) == fold(hash("t")) != hash("t") —
+            // the classx9 d[plain-key] miss). A USER Python __hash__ (a
+            // def, not a BuiltinFn marker) keeps the CPython fold below.
+            Ok(Value::Int(n))
+                if matches!(&f, Value::Obj(fo)
+                    if fo.kind == ap_obj::ObjKind::BuiltinFn
+                        && fo.name.starts_with("__object_virtual_")) =>
+            {
+                Some(Ok(match n.to_i64() {
+                    Some(x) if x == -1 => -2,
+                    Some(x) => x,
+                    None => crate::hash_public_int(&n),
+                }))
+            }
+            // gh #635 (CPython _PyLong_AsPyHashT rule, probed 3.14.7): a USER
+            // __hash__ return that FITS i64 passes VERBATIM (-1 -> -2 only);
+            // only a non-i64 bigint takes the 2^61-1 modulo wrap. The old
+            // hash_public_int folded EVERY return: a str-subclass whose
+            // __hash__ delegates str.__hash__ returned the already-final
+            // payload hash (which may exceed 2^61-1 as an i64) and the
+            // second fold answered fold(hash("t")) != hash("t") — the
+            // plain-equal-key dict miss (classx9 d3 rows).
+            Ok(Value::Int(n)) => {
+                let h = match n.to_i64() {
+                    Some(x) => {
+                        if x == -1 {
+                            -2
+                        } else {
+                            x
+                        }
+                    }
+                    None => crate::hash_public_int(&n),
+                };
+                Some(Ok(h))
+            }
             Ok(Value::Bool(b)) => Some(Ok(if b { 1 } else { 0 })),
             Ok(other) => Some(Err(raise(
                 "TypeError",

@@ -1454,12 +1454,37 @@ impl PyDict {
                         // CPython's lookdict returns the entry on the
                         // `startkey == key` identity hit without ever
                         // calling richcompare.
-                        let hit = crate::dict::nan_identity_pair(&entry.key, key)
-                            .map(|(a, b)| a == b)
-                            .unwrap_or(false)
-                            || matches!((&entry.key, key), (Value::Obj(x), Value::Obj(y)) if std::sync::Arc::ptr_eq(x, y))
-                            || values_eq(&entry.key, key);
+                        // gh #638 + gh #635: a UserInstance pair MUST run the
+                        // user __eq__ dispatch FIRST (CPython lookdict's
+                        // richcompare terminal — a subclass slot that prints
+                        // on every probe must fire), with values_eq (the
+                        // payload arms — a str-subclass instance equal to the
+                        // plain str) as the FALLBACK when the dispatch
+                        // answers NotImplemented-shaped None. The old order
+                        // (values_eq first) answered the (Obj, Str) payload
+                        // arm before the user slot ever ran.
+                        let hit;
                         let mut raised = None;
+                        if Self::pair_has_user_instance(&entry.key, key) {
+                            match crate::dict::user_key_eq(&entry.key, key) {
+                                Some(Ok(hit_eq)) => {
+                                    hit = hit_eq || values_eq(&entry.key, key);
+                                }
+                                Some(Err(e)) => {
+                                    raised = Some(e);
+                                    hit = values_eq(&entry.key, key);
+                                }
+                                None => {
+                                    hit = values_eq(&entry.key, key);
+                                }
+                            }
+                        } else {
+                            hit = crate::dict::nan_identity_pair(&entry.key, key)
+                                .map(|(a, b)| a == b)
+                                .unwrap_or(false)
+                                || matches!((&entry.key, key), (Value::Obj(x), Value::Obj(y)) if std::sync::Arc::ptr_eq(x, y))
+                                || values_eq(&entry.key, key);
+                        }
                         let hit = if hit {
                             true
                         } else {
