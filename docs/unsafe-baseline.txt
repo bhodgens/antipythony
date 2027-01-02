@@ -7,7 +7,7 @@ ap-bytecode                 0        0        0        0        0        0      
 ap-ce                    1078      653        3       28       11     1238          297
 ap-cli                      0        0        0        0        0        0           14
 ap-codegen-cpyc             0        0        0        0        0        0            0
-ap-codegen-native          13       82        3       11        0       80           36
+ap-codegen-native          21      88        3       11        0       91           3639
 ap-codegen-wasm             0        0        0        0        0        1            0
 ap-conform                  0        0        0        0        0        0            4
 ap-gc                      10        2        0        0        0       18            0
