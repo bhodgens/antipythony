@@ -990,15 +990,30 @@ fn bz2lzma_file_marker_call(
                     }
                 }
                 Value::Obj(io) if io.name == "BytesIO" => {
-                    if let Value::Bytes(b) = io
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&s("<buf>"))
-                        .map(|x| x.clone())
-                        .unwrap_or(Value::None)
                     {
-                        existing = (*b).clone();
+                        let a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let b = a.get(&s("<buf>")).map(|x| x.clone());
+                        // gh #675 row 1: CPython's BZ2File reads from the
+                        // stream's CURRENT position — tarfile.open(mode="r")
+                        // hands bz2open a BytesIO parked at the archive head
+                        // while earlier candidates (this IS candidate #2 of
+                        // the OPEN_METH loop) have already seek()ed around.
+                        // Snapshots taken at offset 0 decompressed garbage
+                        // prefixes -> spurious "Invalid data stream" and the
+                        // whole open loop fell to ReadError.
+                        let p = a
+                            .get(&s("<pos>"))
+                            .map(|v| as_int_arg(&v, "pos").unwrap_or(0))
+                            .unwrap_or(0);
+                        let start = p.max(0) as usize;
+                        if let Some(Value::Bytes(b)) = b {
+                            let full = (*b).clone();
+                            existing = if start > 0 && start < full.len() {
+                                full[start..].to_vec()
+                            } else {
+                                full
+                            };
+                        }
                     }
                 }
                 Value::None => {
@@ -1021,21 +1036,38 @@ fn bz2lzma_file_marker_call(
                     ))
                 }
             }
-            let decoded = if mode == "r" && !existing.is_empty() {
-                if module == "bz2" {
-                    bz2_decompress_multistream(&existing)?
-                } else {
-                    lzma_decompress(&existing, 0, None)?
+            // gh #675 row 1: LAZY decode (CPython BZ2File/LZMAFile semantics).
+            // tarfile.open(mode="r") probes every OPEN_METH candidate against
+            // the archive: bz2open's BZ2File(fileobj) ctor must NOT raise on
+            // non-bz2 bytes (CPython defers the magic check to the first
+            // read; tarfile catches the read-path error and falls through to
+            // the next candidate / plain taropen). The old eager decode broke
+            // the whole open loop for ANY uncompressed archive.
+            // Layout in read mode: <rawbuf> = RAW container bytes,
+            // <buf> = decoded payload (empty until a successful lazy decode).
+            let decoded_or_raw = if mode == "r" && !existing.is_empty() {
+                match module {
+                    "bz2" => match bz2_decompress_multistream(&existing) {
+                        Ok(d) => d,
+                        Err(_) => Vec::new(), // deferred: decoded on first read
+                    },
+                    _ => match lzma_decompress(&existing, 0, None) {
+                        Ok(d) => d,
+                        Err(_) => Vec::new(),
+                    },
                 }
             } else {
-                existing
+                existing.clone()
             };
             {
                 let mut a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(p) = &path {
                     let _ = a.set(s("<path>"), Value::Str(PyString::new(p.as_str())));
                 }
-                let _ = a.set(s("<buf>"), Value::Bytes(Gc::new(decoded)));
+                if mode == "r" {
+                    let _ = a.set(s("<rawbuf>"), Value::Bytes(Gc::new(existing)));
+                }
+                let _ = a.set(s("<buf>"), Value::Bytes(Gc::new(decoded_or_raw)));
                 let _ = a.set(s("<pos>"), i(0));
                 let _ = a.set(s("<mode>"), s(mode));
                 let _ = a.set(s("<closed>"), Value::Bool(false));
@@ -1068,12 +1100,43 @@ fn bz2lzma_file_marker_call(
             let _ = a.set(s("<buf>"), Value::Bytes(Gc::new(buf)));
             let _ = a.set(s("<pos>"), i(pos as i64));
         };
+        // gh #675 row 1: lazy decode. The ctor parks the RAW container in
+        // <rawbuf> when the eager decode failed (non-bz2/non-xz bytes —
+        // tarfile's OPEN_METH probe). Decode ONCE on first buffer access:
+        // success replaces <buf>/<rawbuf>; failure raises the exact
+        // CPython read-path error ("Invalid data stream" / end-of-stream
+        // ValueError) so tarfile's except-face falls through to the next
+        // candidate.
+        let decoded_buf_get = || -> Result<Vec<u8>, Flow> {
+            let b = buf_get();
+            if !b.is_empty() {
+                return Ok(b);
+            }
+            let raw = match get("<rawbuf>") {
+                Value::Bytes(x) => (*x).clone(),
+                _ => Vec::new(),
+            };
+            if raw.is_empty() {
+                return Ok(Vec::new());
+            }
+            let d = if module == "bz2" {
+                bz2_decompress_multistream(&raw)?
+            } else {
+                lzma_decompress(&raw, 0, None)?
+            };
+            {
+                let mut a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = a.set(s("<buf>"), Value::Bytes(Gc::new(d.clone())));
+                let _ = a.set(s("<rawbuf>"), Value::Bytes(Gc::new(Vec::new())));
+            }
+            Ok(d)
+        };
         match rest {
             "read" => {
                 if closed_get() {
                     return Err(raise("ValueError", "I/O operation on closed file"));
                 }
-                let buf = buf_get();
+                let buf = decoded_buf_get()?;
                 let pos = pos_get();
                 let n = match args.get(1) {
                     Some(v) if !matches!(v, Value::None) => {

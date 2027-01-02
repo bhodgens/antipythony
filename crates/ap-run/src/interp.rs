@@ -14664,12 +14664,30 @@ fn call_value_inner_impl(
                             // super().__init__(buffer, encoding=...) binds
                             // the backing buffer into the stream attrs.
                             "TextIOWrapper" | "BufferedReader" | "BufferedWriter" | "FileIO" => {
-                                if let Some(Value::Obj(so)) = it {
+                                // gh #675: super().__init__(fileobj) invokes
+                                // this marker with ONE arg (the raw) — self
+                                // rides slice_parts[0] (the surviving stream
+                                // Opaque from the instantiate mint). The
+                                // explicit two-arg face
+                                // io.BufferedReader.__init__(self, raw)
+                                // still passes self as args[0]. Distinguish
+                                // by arity: the old code read the subject
+                                // from args[0] and the raw from args.get(1),
+                                // so the super() route adopted nothing (the
+                                // encoding/pos writes landed on the raw and
+                                // the stream kept its empty <buf> — tarfile
+                                // ExFileObject read-through returned b'').
+                                let (so_v, b_v) = if args.len() >= 2 {
+                                    (it.clone(), args.get(1).cloned())
+                                } else {
+                                    (Some(subject.clone()), args.first().cloned())
+                                };
+                                if let Some(Value::Obj(so)) = so_v {
                                     // Accept the buffer arg: capture its
                                     // current bytes into <buf> when the arg
                                     // is a BytesIO-like stream.
                                     let buf_key = Value::Str(PyString::new("<buf>".to_string()));
-                                    if let Some(Value::Obj(b)) = args.get(1) {
+                                    if let Some(Value::Obj(b)) = b_v {
                                         // gh #673: a NON-native raw (a user
                                         // class — tarfile.ExFileObject's
                                         // super().__init__(_FileInFile(...)))

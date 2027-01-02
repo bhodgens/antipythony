@@ -3986,8 +3986,8 @@ path = "tarfile.py"
 upstream_path = "tarfile.py"
 status = "deviated"
 upstream_sha256 = "3c8d585a77d7d376aea66e5e11a4d53c2605100d4c05a71b5385ed54bc526f51"
-deviated_sha256 = "542904338779c88d74bf3e4001e91717a935f1c5e49a56d6c1261ae0e32fc472"
-note = "reconciliation gh #373: vendored gh #336 (f5a25806) without a DEVIATIONS row; bytes diverge from upstream 3.14.7 (face/deviation landing) - declared here, byte-verified."
+deviated_sha256 = "200eaf784ee186bba94429973d516c47d53e2282dc9cf5299985f224a41b5b3c"
+note = "reconciliation gh #373: vendored gh #336 (f5a25806) without a DEVIATIONS row; bytes diverge from upstream 3.14.7 (face/deviation landing) - declared here, byte-verified. Re-declared gh #675 row 1: zstopen now routes the zstd shim's NotImplementedError face through CompressionError so the TarFile.open OPEN_METH probe loop can skip it (CPython's real ZstdFile ctor is lazy and never raises there)."
 
 [[file]]
 path = "tempfile.py"
