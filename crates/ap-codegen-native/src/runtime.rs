@@ -66,6 +66,11 @@ pub struct ExecCtx {
     /// Flat slot array: locals first (params occupy 0..n_params), then
     /// temps. clif.rs fixes the layout before entry.
     pub slots: Vec<Value>,
+    /// PERF-R1 ghoist: per-site globals-epoch records (index == ghoist site
+    /// id; grown lazily by the arm helper). 0 = un-armed (the check treats
+    /// it as first-pass and re-resolves). Fresh per ExecCtx — no cross-call
+    /// staleness by construction.
+    pub ghoist_epochs: Vec<u64>,
     /// Interned name table (idx → name) for LoadGlobal/LoadAttr sites.
     pub names: Vec<String>,
     /// Argument staging area for Call sites (host reads [arg_start..]).
@@ -134,6 +139,7 @@ impl ExecCtx {
     pub fn new(num_slots: usize, host: HostCallbacks) -> Self {
         ExecCtx {
             slots: (0..num_slots).map(|_| Value::None).collect(),
+            ghoist_epochs: Vec::new(),
             names: Vec::new(),
             args: Vec::new(),
             ret: Value::None,
@@ -600,6 +606,92 @@ pub extern "C" fn h_load_global(
 ) -> HelperStatus {
     match (ctx.host.load_global)(ctx, slot, name_idx, dst) {
         Ok(()) => 0,
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PERF-R1 ghoist: loop-invariant global hoist runtime pair.
+//
+// The epoch source is the executing frame's globals dict — the SAME dict
+// jit_lookup_global resolves names against (lookup_name_pub → Frame::lookup
+// → self.globals). The frame pointer rides ExecCtx as a host fn (the
+// ITER_NEW_FN precedent): ap-run installs the getter once at tier init /
+// AOT registration; the helpers below degrade conservatively when it is
+// absent (unwired → the check ALWAYS re-resolves: byte-identical with the
+// unhoisted route, zero hoist win — fail-closed, never wrong).
+// ---------------------------------------------------------------------------
+
+/// Host callback type: the mutation epoch of the EXECUTING frame's globals
+/// dict (None → unknown/conservative). The ExecCtx param reaches the
+/// frame through jit_hook's HostState (host_data) — both the JIT route and
+/// the AOT route box a HostState carrying `frame: Arc<Frame>`.
+pub type GlobalsEpochFn = fn(&mut ExecCtx) -> Option<u64>;
+
+static GLOBALS_EPOCH_FN: std::sync::RwLock<Option<GlobalsEpochFn>> = std::sync::RwLock::new(None);
+
+/// Init seam (ap-run jit_hook tier init + aot_set_manifest registration).
+pub fn set_globals_epoch_fn(f: Option<GlobalsEpochFn>) {
+    if let Ok(mut g) = GLOBALS_EPOCH_FN.write() {
+        *g = f;
+    }
+}
+
+fn globals_epoch(ctx: &mut ExecCtx) -> Option<u64> {
+    let f = GLOBALS_EPOCH_FN.read().ok().and_then(|g| *g);
+    f.and_then(|f| f(ctx))
+}
+
+/// The un-armed sentinel for a ghoist site (a real epoch can never be
+/// this value in practice; 0 is a LEGAL dict epoch, so the sentinel must
+/// not be 0).
+const GHOIST_UNARMED: u64 = u64::MAX;
+
+/// PERF-R1 ghoist: the PURE per-iteration freshness probe. Writes a boxed
+/// Bool into `bit_dst`: true = the site is armed AND the globals epoch is
+/// unchanged since the last resolve (the hoist temp holds a fresh value —
+/// the fast edge continues in-loop); false = first iteration, unwired
+/// epoch fn, or a rebind since the last resolve (the slow edge resolves).
+/// Never raises. Boxing cost per iteration: one Bool value write; the
+/// compare itself is one Acquire atomic load.
+#[export_name = "apjit_h_ghoist_probe"]
+pub extern "C" fn h_ghoist_probe(ctx: &mut ExecCtx, site: u32, bit_dst: u32) -> HelperStatus {
+    let fresh = match globals_epoch(ctx) {
+        Some(e) => {
+            let armed = ctx.ghoist_epochs.get(site as usize).copied();
+            armed == Some(e) && armed != Some(GHOIST_UNARMED)
+        }
+        None => false, // unwired: always resolve (conservative)
+    };
+    ctx.slots[bit_dst as usize] = Value::Bool(fresh);
+    0
+}
+
+/// PERF-R1 ghoist: resolve — run the EXACT host chain the unhoisted
+/// `apjit_h_load_global` would run (ctx.host.load_global → lookup_name_pub)
+/// into the hoist temp `ht`, then arm the site with the CURRENT epoch.
+/// Raiseable (NameError on unbound — identical class/message/time-window
+/// semantics to the unhoisted load; the slow-path block carries the
+/// preheader's raise edge).
+#[export_name = "apjit_h_ghoist_resolve"]
+pub extern "C" fn h_ghoist_resolve(
+    ctx: &mut ExecCtx,
+    site: u32,
+    name_idx: u32,
+    ht: u32,
+) -> HelperStatus {
+    match (ctx.host.load_global)(ctx, 0, name_idx, ht) {
+        Ok(()) => {
+            // Arm AFTER a successful resolve (slot 0 is a harmless IC key —
+            // the hoisted site has no feedback slot of its own by design).
+            let epoch = globals_epoch(ctx).unwrap_or(GHOIST_UNARMED);
+            let idx = site as usize;
+            if ctx.ghoist_epochs.len() <= idx {
+                ctx.ghoist_epochs.resize(idx + 1, GHOIST_UNARMED);
+            }
+            ctx.ghoist_epochs[idx] = epoch;
+            0
+        }
         Err(e) => park_exc(ctx, e),
     }
 }

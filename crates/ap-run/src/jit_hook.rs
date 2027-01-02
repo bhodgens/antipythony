@@ -444,6 +444,18 @@ pub fn init_tier(explicit: Option<&str>) {
     ap_codegen_native::region::set_fused_forloop_kill_switch(
         std::env::var("APX_NO_FUSED_FORLOOP").as_deref() == Ok("1"),
     );
+    // PERF-R1 ghoist kill-switch + globals-epoch wiring (the APX_NO_* env
+    // read ONCE at tier init, jit_hook.rs:438 precedent). APX_NO_GHOIST=1
+    // disables the loop-invariant global hoist in cfg::lower_fn (the
+    // AOT-build process never runs tier init; ap-cli's build verb reads
+    // the same knob itself). The epoch fn reaches the executing frame's
+    // globals dict through HostState — the same surface jit_lookup_global
+    // resolves names against — so the hoisted values re-validate on the
+    // Frame::lookup glob_cache epoch contract.
+    ap_codegen_native::ghoist::set_ghoist_kill_switch(
+        std::env::var("APX_NO_GHOIST").as_deref() == Ok("1"),
+    );
+    ap_codegen_native::runtime::set_globals_epoch_fn(Some(globals_epoch_for_ghoist));
     // gh #428: wire the tier-1/adaptive explicit-raise converter so a JIT
     // raise chains the interpreter's in-flight exception exactly like the
     // tree Raise arm (see install_inflight_chain / raise_with_context_impl).
@@ -2864,6 +2876,18 @@ fn host(ctx: &mut ExecCtx) -> &mut HostState {
         let p = ctx.host_data as *mut HostState;
         &mut *p
     }
+}
+
+/// PERF-R1 ghoist: the mutation epoch of the EXECUTING frame's globals dict
+/// (the dict jit_lookup_global resolves names against). None when no host
+/// state is parked on the ctx (unit tests) — the check helper then treats
+/// every pass as first-pass and re-resolves (conservative, never wrong).
+pub(crate) fn globals_epoch_for_ghoist(ctx: &mut ExecCtx) -> Option<u64> {
+    if ctx.host_data.is_null() {
+        return None;
+    }
+    let frame = &host(ctx).frame;
+    Some(frame.globals.mutation_epoch())
 }
 
 /// Flatten a Flow into the seam error string (the same rendering the

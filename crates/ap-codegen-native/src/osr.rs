@@ -175,6 +175,12 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             Inst::Print(s) => (vec![*s], vec![]),
             Inst::IterNew(src, d) => (vec![*src], vec![*d]),
             Inst::IterNext(it, d, st) => (vec![*it], vec![*d, *st]),
+            // PERF-R1 ghoist: the resolve REWRITES the hoist temp (and on
+            // first pass re-defines it) — live-in liveness must treat it as
+            // both read and written so the OSR transfer carries it; the
+            // probe defines a fresh block-local bit.
+            Inst::GhoistResolve(_, _, t) => (vec![*t], vec![*t]),
+            Inst::GhoistProbe(_, d) => (vec![], vec![*d]),
             Inst::PushExcInfo(_)
             | Inst::PopExcInfo(_)
             | Inst::ClearExc
@@ -445,6 +451,10 @@ fn reads_of(i: &Inst) -> Vec<TempId> {
         // only reports values defined BEFORE this inst).
         Inst::IterNew(src, _) => vec![*src],
         Inst::IterNext(it, _, _) => vec![*it],
+        // PERF-R1 ghoist: the resolve (may) rewrite the hoist temp; the
+        // probe writes a fresh bit.
+        Inst::GhoistResolve(_, _, t) => vec![*t],
+        Inst::GhoistProbe(..) => vec![],
         Inst::MatchExc(_, _, d) => vec![*d],
         Inst::Print(s) => vec![*s],
         Inst::StageExc(_)
