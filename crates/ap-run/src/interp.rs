@@ -6093,7 +6093,19 @@ pub(crate) fn eval_expr(
                 // not-callable only if invoked — CPython: `x.sum` is a
                 // method; ours is the reduced VALUE per the (1,)
                 // contract).
-                if *attr_name != "__new__" {
+                // gh #680: the kd pre-empt's receiver probe must NOT
+                // re-evaluate an arbitrary expression — the old
+                // unconditional eval_expr(obj_e) ran every tree-walk
+                // `expr.method()` receiver a SECOND time (side effects
+                // doubled; pickle's chained
+                // `self.readline()[:-1].decode("utf-8")` consumed two
+                // lines per read and unpickling answered
+                // `No module named 'encode'`). Every fused arm in this
+                // file gates receiver re-evaluation to a side-effect-free
+                // Name (the #39/join discipline); the kd face rides the
+                // same gate — the rewrapped (1,) instance is always
+                // name-bound (a Call base can never carry the park).
+                if *attr_name != "__new__" && matches!(obj_e.as_ref(), Expr::Name(_)) {
                     if let Ok(recv) = eval_expr(interp, frame, obj_e, reg) {
                         if let Value::Obj(kdo) = &recv {
                             if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")

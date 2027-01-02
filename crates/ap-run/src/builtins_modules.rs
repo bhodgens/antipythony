@@ -3504,6 +3504,384 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             }
             Some(Ok(tuple(vec![s(txt), i(0)])))
         }
+        // gh #680: the escape/charmap/readbuffer stateless primitives the
+        // vendored encodings/*.py wrappers bind as codecs.<name>_encode/
+        // decode (raw_unicode_escape.py: encode = codecs.raw_unicode_escape_
+        // encode; unicode_escape.py, charmap.py, base64 escape surfaces).
+        // The fn1 markers existed (build_codecs' dir-parity list) but the
+        // call dispatch had NO arm — calling codecs.lookup('raw-unicode-
+        // escape').encode(...) or str.encode('raw-unicode-escape') died with
+        // NameError "name '_codecs.raw_unicode_escape_encode' is not
+        // defined", and pickle proto 0's save_str (tmp.encode('raw-unicode-
+        // escape')) failed the same way. Shapes probed vs CPython 3.14:
+        // encode prims take (str, errors?) -> (bytes, len); decode prims
+        // take (bytes, errors?, final?) -> (str, len); escape_encode takes
+        // bytes -> (bytes, len) (the one escape pair that is bytes-in);
+        // charmap_encode takes (str, errors?, mapping=bytes256) -> (bytes,
+        // len) with CPython's ordinal-in-range(256) UnicodeEncodeError for
+        // unmapped chars; charmap_decode (bytes, errors?, mapping='') ->
+        // (str, len) mapping byte b to mapping[b] (empty mapping = latin-1).
+        "raw_unicode_escape_encode" | "unicode_escape_encode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let sv: Arc<PyString> = match arg {
+                Value::Str(x) => x.clone(),
+                other => {
+                    let x = match str_arg(other, fname) {
+                        Ok(x) => x,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    PyString::new(x)
+                }
+            };
+            let cps = ap_obj::wtf8::code_points(sv.as_bytes());
+            let ncps = cps.len() as i64;
+            let mut out: Vec<u8> = Vec::with_capacity(cps.len());
+            for cp in cps {
+                match cp {
+                    // CPython raw_unicode_escape_encode: U+0000..U+00FF emit
+                    // as the RAW latin-1 byte (probed 'héllo' ->
+                    // b'h\\xe9llo' = raw bytes); \\n \\t \\r stay literal
+                    // control bytes on BOTH escape codecs. unicode_escape_
+                    // encode escapes EVERYTHING non-ASCII as \\xNN/\\uNNNN.
+                    0x0a => {
+                        if fname == "unicode_escape_encode" {
+                            out.extend_from_slice(b"\\n");
+                        } else {
+                            out.push(0x0a);
+                        }
+                    }
+                    0x09 => {
+                        if fname == "unicode_escape_encode" {
+                            out.extend_from_slice(b"\\t");
+                        } else {
+                            out.push(0x09);
+                        }
+                    }
+                    0x0d => {
+                        if fname == "unicode_escape_encode" {
+                            out.extend_from_slice(b"\\r");
+                        } else {
+                            out.push(0x0d);
+                        }
+                    }
+                    // gh #680 oracle diff: CPython's
+                    // raw_unicode_escape_encode passes a literal backslash
+                    // through UNESCAPED (probed '\u0000' in ->
+                    // b'\u0000' out); unicode_escape_encode doubles it.
+                    0x5c if fname == "raw_unicode_escape_encode" => out.push(0x5c),
+                    0x5c => out.extend_from_slice(b"\\\\"),
+                    c if c < 0x80 => out.push(c as u8),
+                    // gh #680 oracle diff: raw_unicode_escape emits the RAW
+                    // latin-1 byte for U+0080..U+00FF (CPython's
+                    // PyUnicode_EncodeRawUnicodeEscape only escapes >=
+                    // 0x100); unicode_escape escapes from 0x80 up.
+                    c if c <= 0xFF && fname == "raw_unicode_escape_encode" => out.push(c as u8),
+                    c if c <= 0xFF => out.extend_from_slice(format!("\\x{:02x}", c).as_bytes()),
+                    c if c <= 0xFFFF => out.extend_from_slice(format!("\\u{:04x}", c).as_bytes()),
+                    c => out.extend_from_slice(format!("\\U{:08x}", c).as_bytes()),
+                }
+            }
+            let bs = out;
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(bs)), i(ncps)])))
+        }
+        "raw_unicode_escape_decode" | "unicode_escape_decode" => {
+            // unicode_escape_decode resolves \n \t \r \xNN \uNNNN \UNNNNNNNN
+            // escapes; raw_unicode_escape_decode resolves \xNN/\u/\U only and
+            // passes every other byte through as latin-1 (probed vs 3.14).
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                Value::Str(x) => x.as_bytes().to_vec(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            let is_ue = fname == "unicode_escape_decode";
+            let mut out = String::new();
+            let mut k = 0usize;
+            let n = data.len();
+            while k < n {
+                let b = data[k];
+                if b == b'\\' && k + 1 < n {
+                    let nxt = data[k + 1];
+                    match nxt {
+                        b'\\' => {
+                            out.push('\\');
+                            k += 2;
+                            continue;
+                        }
+                        b'n' if is_ue => {
+                            out.push('\n');
+                            k += 2;
+                            continue;
+                        }
+                        b't' if is_ue => {
+                            out.push('\t');
+                            k += 2;
+                            continue;
+                        }
+                        b'r' if is_ue => {
+                            out.push('\r');
+                            k += 2;
+                            continue;
+                        }
+                        b'x' if k + 3 < n + 1 => {
+                            if let Ok(v) =
+                                u8::from_str_radix(&String::from_utf8_lossy(&data[k + 2..(k + 4).min(n)]), 16)
+                            {
+                                if k + 4 <= n {
+                                    let mut buf = [0u8; 4];
+                                    let len = {
+                                        let cp = v as u32;
+                                        if cp < 0x80 {
+                                            buf[0] = cp as u8;
+                                            1
+                                        } else {
+                                            buf[0] = 0xC0 | (cp >> 6) as u8;
+                                            buf[1] = 0x80 | (cp & 0x3F) as u8;
+                                            2
+                                        }
+                                    };
+                                    out.push_str(&String::from_utf8_lossy(&buf[..len]));
+                                    k += 4;
+                                    continue;
+                                }
+                            }
+                            out.push('\\');
+                            k += 1;
+                        }
+                        b'u' if k + 6 <= n => {
+                            if let Ok(cp) =
+                                u32::from_str_radix(&String::from_utf8_lossy(&data[k + 2..k + 6]), 16)
+                            {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                    k += 6;
+                                    continue;
+                                }
+                            }
+                            out.push('\\');
+                            k += 1;
+                        }
+                        b'U' if k + 10 <= n => {
+                            if let Ok(cp) =
+                                u32::from_str_radix(&String::from_utf8_lossy(&data[k + 2..k + 10]), 16)
+                            {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                    k += 10;
+                                    continue;
+                                }
+                            }
+                            out.push('\\');
+                            k += 1;
+                        }
+                        _ => {
+                            // raw_unicode_escape passes unknown escapes
+                            // through verbatim (the backslash stays).
+                            out.push('\\');
+                            k += 1;
+                        }
+                    }
+                } else {
+                    out.push(b as char);
+                    k += 1;
+                }
+            }
+            Some(Ok(tuple(vec![s(out), i(n as i64)])))
+        }
+        "escape_encode" => {
+            // CPython escape_encode: bytes -> (escaped bytes, len) —
+            // non-printable bytes become \xNN; \n \t \r become \n \t \r
+            // two-byte escapes (probed b'a\nb' -> b'a\\nb').
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                other => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "{}: object must be bytes, not {}",
+                            fname,
+                            other.type_name()
+                        ),
+                    )))
+                }
+            };
+            let mut out: Vec<u8> = Vec::with_capacity(data.len());
+            for &b in &data {
+                match b {
+                    0x0a => out.extend_from_slice(b"\\n"),
+                    0x09 => out.extend_from_slice(b"\\t"),
+                    0x0d => out.extend_from_slice(b"\\r"),
+                    0x5c => out.extend_from_slice(b"\\\\"),
+                    0x20..=0x7e => out.push(b),
+                    _ => out.extend_from_slice(format!("\\x{:02x}", b).as_bytes()),
+                }
+            }
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(out)), i(data.len() as i64)])))
+        }
+        "escape_decode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            let mut out = String::new();
+            let mut k = 0usize;
+            let n = data.len();
+            while k < n {
+                let b = data[k];
+                if b == b'\\' && k + 1 < n {
+                    match data[k + 1] {
+                        b'\\' => {
+                            out.push('\\');
+                            k += 2;
+                        }
+                        b'n' => {
+                            out.push('\n');
+                            k += 2;
+                        }
+                        b't' => {
+                            out.push('\t');
+                            k += 2;
+                        }
+                        b'r' => {
+                            out.push('\r');
+                            k += 2;
+                        }
+                        b'x' if k + 4 <= n => {
+                            if let Ok(v) =
+                                u8::from_str_radix(&String::from_utf8_lossy(&data[k + 2..k + 4]), 16)
+                            {
+                                out.push(v as char);
+                                k += 4;
+                            } else {
+                                out.push('\\');
+                                k += 1;
+                            }
+                        }
+                        _ => {
+                            out.push('\\');
+                            k += 1;
+                        }
+                    }
+                } else {
+                    out.push(b as char);
+                    k += 1;
+                }
+            }
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(out.into_bytes())), i(n as i64)])))
+        }
+        "readbuffer_encode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            let n = data.len() as i64;
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(data)), i(n)])))
+        }
+        "charmap_encode" => {
+            // codecs.py:395 charmap_encode(unicode, errors='strict',
+            // mapping={}) — mapping a bytes256 table: chr -> mapping[ord].
+            // The vendored codecs.py def SHADOWS this native arm for the
+            // 3-arg shape; this arm serves the native marker call form.
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let sv: Arc<PyString> = match arg {
+                Value::Str(x) => x.clone(),
+                other => {
+                    let x = match str_arg(other, fname) {
+                        Ok(x) => x,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    PyString::new(x)
+                }
+            };
+            let mapping: Option<Vec<u8>> = match args.get(2) {
+                Some(Value::Bytes(bb)) => Some(bb.as_ref().clone()),
+                _ => None,
+            };
+            let mut out: Vec<u8> = Vec::with_capacity(sv.len());
+            let mut bad: Option<(usize, u32)> = None;
+            for (idx, ch) in sv.as_str().chars().enumerate() {
+                let cp = ch as u32;
+                let mapped = match &mapping {
+                    Some(m) => m.get(cp as usize).copied(),
+                    None => (cp <= 0xFF).then_some(cp as u8),
+                };
+                match mapped {
+                    Some(b) => out.push(b),
+                    None => {
+                        bad = Some((idx, cp));
+                        break;
+                    }
+                }
+            }
+            if let Some((pos, cp)) = bad {
+                return Some(Err(raise(
+                    "UnicodeEncodeError",
+                    format!(
+                        "'charmap' codec can't encode character '\\\\u{:04x}' in position {}: \
+                         character maps to <undefined>",
+                        cp, pos
+                    ),
+                )));
+            }
+            let n = sv.as_str().chars().count() as i64;
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(out)), i(n)])))
+        }
+        "charmap_decode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                Value::Str(x) => x.as_bytes().to_vec(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            // mapping defaults to latin-1 identity (codecs.py:421 mapping='').
+            let mapping: Option<Vec<u8>> = match args.get(2) {
+                Some(Value::Bytes(bb)) => Some(bb.as_ref().clone()),
+                Some(Value::Str(x)) if x.as_str() == "" => None,
+                _ => None,
+            };
+            let mut out = String::new();
+            for &b in &data {
+                let ch = match &mapping {
+                    Some(m) => m.get(b as usize).map(|&x| x as char).unwrap_or('\u{fffd}'),
+                    None => b as char,
+                };
+                out.push(ch);
+            }
+            let n = data.len() as i64;
+            Some(Ok(tuple(vec![s(out), i(n)])))
+        }
         _ => None,
     }
 }

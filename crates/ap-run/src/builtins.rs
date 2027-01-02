@@ -9848,6 +9848,19 @@ pub fn builtin_id(args: &[Value]) -> BResult {
                 Value::Frozen(st) => Gc::as_ptr(st) as *const u8 as i64,
                 Value::Tuple(t) => Gc::as_ptr(t) as *const u8 as i64,
                 Value::Str(x) => ap_obj::ops::hash(&Value::Str(x.clone())).unwrap_or_default(),
+                // gh #680: bytes fell into the CONSTANT default id — every
+                // bytes value answered id-equal, and pickle's save() memo
+                // (self.memo.get(id(obj))) then deduped DISTINCT bytes
+                // values against each other: dumps([b"ab", ..., b"c"]) wrote
+                // a memo GET for b"c" and loads() answered b"ab". Same
+                // per-value identity contract as the containers above: two
+                // EQUAL bytes objects SHOULD answer id-equal (CPython may
+                // share them via interning; a memo re-GET on equal content
+                // is semantically safe), but two DIFFERENT contents must
+                // never collide. Bytes ride a Gc heap payload — the payload
+                // pointer is a real per-object identity (equal bytes keep
+                // identity through the Gc dedupe; distinct bytes differ).
+                Value::Bytes(b) => Gc::as_ptr(b) as *const u8 as i64,
                 Value::Int(i) => i.to_i64().unwrap_or(0x5EED_0000_0000_0000u64 as i64),
                 // gh #392: NaN floats are value copies in the Value repr —
                 // no heap identity exists to return. Anchor the float at
