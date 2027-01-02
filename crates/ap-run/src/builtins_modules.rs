@@ -13841,7 +13841,33 @@ impl<'a> JsonParser<'a> {
         let mut p = self.pos;
         let mut depth: i32 = 0;
         let mut count: usize = 1;
-        let window = bytes.len().min(p + (1 << 18));
+        // perf-r2b (S3 window): the S2 audit capped the walk at 256KiB, but the
+        // profile shows the walk is STILL the #1 self-time item on the P10
+        // 48KiB row (~28% of parse): the ROOT object's walk must reach its own
+        // closing brace at the END of the doc (depth-0 '}' at EOF) and the
+        // records array's walk covers its full extent — two full bulk scans of
+        // a 71KB doc per parse, for a value that is CAPACITY-ONLY. The hint
+        // never needs to be exact: a smaller hint costs a doubling realloc
+        // chain (64->128->256->512 = 3 reallocs on a 310-element Vec, each a
+        // memcpy of a pointer array — nanoseconds), while the walk saving is a
+        // full-document scan. Cap the walk at 8KiB past the start: hints
+        // beyond that stay capacity-only (same soundness direction as the S2
+        // 256KiB cap; counting WITHIN the window stays byte-identical).
+        // A/B kill switch: APX_NO_JSONFAST=1 restores the S2 256KiB window
+        // (the pre-change walk extent) — measured A/B delta in the branch
+        // report (.scratch/perfr2b/REPORT.md). Cached OnceLock (the
+        // FUSED_HASHLIB_TRACE gh #358 discipline — precount runs PER
+        // CONTAINER, ~620 calls per 71KB parse; a per-call var_os was
+        // measured at -28% on the row).
+        static PRECOUNT_WINDOW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let window_cap = *PRECOUNT_WINDOW.get_or_init(|| {
+            if std::env::var_os("APX_NO_JSONFAST").is_some() {
+                1usize << 18
+            } else {
+                1usize << 13
+            }
+        });
+        let window = bytes.len().min(p + window_cap);
         while p < window {
             let b = bytes[p];
             match b {
