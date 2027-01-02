@@ -4,9 +4,21 @@
 //! "no typed regions (blocks=11 regions=0 boxed=[b0:non-smi constant,
 //! b8:non-smi constant, b10:mixed eligibility])").
 //!
-//! Cross-platform pin: the plan must have the head+body region (the
-//! pipeline is deterministic pure-Rust; any platform divergence in THIS
-//! plan is the bug).
+//! ROOT CAUSE (gh #675, post-diagnosis): NOT a platform gate and NOT a
+//! foreign-thread plan — the branch was built from a main WITHOUT the
+//! PERF-R1 ghoist transform, and CI tests the PR MERGE. Merged with
+//! main (5e57145b7 perf(aot) PERF-R1), cfg::lower_fn unconditionally
+//! runs apply_ghoist (kill switch APX_NO_GHOIST, default ON): the
+//! in-loop `_DICT` LoadGlobal hoists into probe block 9 (GhoistProbe,
+//! Branch fast-edge into the for-head) + resolve block 10 (GhoistResolve
+//! → Goto head) — hence blocks=11 vs the untransformed 9, with the
+//! region entry's outside preds {9, 10} both >= E=1, demoting the
+//! for-head region on BOTH platforms (any tree with the transform).
+//!
+//! Cross-platform pin: the plan must have the head+body region AND the
+//! tier-1 install must survive the prefix admission (the probe/resolve
+//! pair is instrumentation pass-through; the emitter re-validates the
+//! epoch in the entry guard chain — see clif.rs ghoist_entry_probe_block).
 
 use ap_codegen_native::cfg::lower_fn;
 use ap_codegen_native::clif::{compile_tier1, specializable, SiteKind};

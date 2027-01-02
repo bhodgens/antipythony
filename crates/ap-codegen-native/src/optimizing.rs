@@ -309,10 +309,21 @@ fn region_prefix_admissible(func: &Func, region: &TypedRegion) -> bool {
             _ => {}
         }
     }
+    // gh #675 (PERF-R1 ghoist interplay): the hoist PROBE chain's blocks
+    // are instrumentation pass-through, not real control flow. The probe
+    // (a pure epoch check) dominates the loop head on every entry and
+    // re-routes through its resolve on epoch mismatch — the twin's own
+    // rebind validation. An outside pred whose block is exactly a
+    // GhoistProbe/GhoistResolve carrying a fast edge INTO the region
+    // entry is the probe chain's own control flow: it does not demote
+    // the region (the emitter re-validates the epoch in the entry guard
+    // chain — see emit_typed_fastpath's ghoist re-validation — and a
+    // failed probe hands off to the twin AT THE PROBE BLOCK, which runs
+    // the exact resolve). Everything else keeps the old demotion.
     let outside: Vec<u32> = preds[region.entry.0 as usize]
         .iter()
         .copied()
-        .filter(|p| !region.contains(*p))
+        .filter(|p| !region.contains(*p) && !crate::region::is_ghoist_probe_block(func, *p))
         .collect();
     crate::region::entry_reachable_from_prefix(region, &outside)
 }

@@ -299,6 +299,16 @@ fn bench_getitem_shape_executes_fastpath() {
     for (i, k) in keys.iter().enumerate() {
         d.set(k.clone(), smi((i as i64 + 1) * 5)).expect("dict set");
     }
+    // gh #675 (PERF-R1 ghoist interplay): the hoisted _DICT global rides
+    // the epoch probe — wire an epoch fn that always answers a FIXED
+    // epoch and pre-arm the ctx's ghoist site to it (the entry chain's
+    // probe re-validation then passes, matching a twin execution that
+    // resolved _DICT on its first boxed pass).
+    static FIXED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7);
+    fn fixed_epoch(_ctx: &mut rt::ExecCtx) -> Option<u64> {
+        Some(FIXED_EPOCH.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    rt::set_globals_epoch_fn(Some(fixed_epoch));
     install_globals(&[
         ("_KEYS", smi(0)), // placeholder; the stepper owns the items
         ("_DICT", Value::Dict(d)),
@@ -318,6 +328,9 @@ fn bench_getitem_shape_executes_fastpath() {
             None => Err("KeyError: key".to_string()),
         }
     }));
+    ap_codegen_native::runtime::set_host_smirow_probe(Some(std::sync::Arc::new(rt::SmiRowProbe {
+        probe: |d, key| ap_obj::dict::smi_row_probe_pub(d, key),
+    })));
 
     let before = rt::tier1_stats_with_execs().3;
     let mut ctx =
@@ -325,6 +338,19 @@ fn bench_getitem_shape_executes_fastpath() {
     ctx.names = t1.twin.name_table.clone();
     ctx.ic_base = t1.twin.feedback_cells.as_ptr() as *mut _;
     ctx.ic_len = t1.twin.feedback_cells.len() as u32;
+    // gh #675 (PERF-R1 ghoist interplay): warm the ctx exactly like
+    // production — ghoist_epochs start EMPTY (the un-armed sentinel), so
+    // the twin's first probe fails, the resolve runs the EXACT host chain
+    // (writing the hoist slot) and arms the epoch. Pre-arming here would
+    // skip the resolve and leave the hoist slot unwritten (the twin's own
+    // subscript would then read None — the harness bug this pin
+    // documents). After the warm pass the epoch fn still answers the
+    // FIXED epoch, so the fast path's entry re-validation passes.
+    unsafe { t1.twin.call(&mut ctx) }.expect("twin warm pass must complete");
+    // The twin warm pass consumed the list stepper; reset it (the fast
+    // pass walks a fresh iterator — the two-loops-one-iterable harness
+    // shape tier1_iternext_fused's leaf-03-b fix documents).
+    install_list_stepper(keys.clone(), log.clone());
     // SAFETY: t1's fast blob is alive (owned by t1, dropped at scope end
     // after the call) and ctx is exclusively borrowed for the call.
     let r = unsafe { call_fast(t1.fast_ptr, &t1.twin, &mut ctx) };
@@ -339,12 +365,16 @@ fn bench_getitem_shape_executes_fastpath() {
         Value::Int(ap_obj::Int::Smi(4)) => {}
         other => panic!("bench getitem fast-path result must be 4, got {other:?}"),
     }
-    // Each key yielded EXACTLY once (the consumed-iterator invariant).
+    // gh #675 (PERF-R1 ghoist interplay): the fast pass walked its OWN
+    // fresh stepper (installed above) — total yields = warm pass (4) +
+    // fast pass (4). Each loop consumed its own iterator exactly once
+    // (the consumed-iterator invariant — no restart duplicates WITHIN a
+    // pass).
     let yielded = log.lock().unwrap().clone();
     assert_eq!(
         yielded.len(),
-        4,
-        "iterator consumed {yielded:?} — a restart re-iterates"
+        8,
+        "warm(4) + fast(4) — the fast pass re-started the iterator: {yielded:?}"
     );
     let _ = take_pending;
     set_iter_next(None);

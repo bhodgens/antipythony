@@ -1284,6 +1284,27 @@ fn block_is_for_head(func: &Func, bi: usize) -> bool {
             .any(|i| matches!(i, Inst::IterNext(..)))
 }
 
+/// gh #675 (PERF-R1 ghoist interplay): whether block `b` is one of the
+/// hoist transform's instrumentation blocks — EXACTLY one GhoistProbe
+/// (the pure epoch check, Branch into the loop head) or one
+/// GhoistResolve (the raiseable host-chain re-resolve, Goto back to the
+/// head). These blocks mint no user-visible state the region depends on:
+/// the probe's bit is block-local, the resolve writes the hoist temp
+/// through the exact host chain. The tier-1 prefix admission treats them
+/// as transparent pass-through (the emitter re-validates the epoch in
+/// the entry guard chain and hands off to the twin at the probe block on
+/// a failed check — the probe/resolve pair re-runs there boxed-exact).
+pub fn is_ghoist_probe_block(func: &Func, b: u32) -> bool {
+    let Some(blk) = func.blocks.get(b as usize) else {
+        return false;
+    };
+    match blk.insts.as_slice() {
+        [Inst::GhoistProbe(..)] => true,
+        [Inst::GhoistResolve(..)] => true,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PC stage 3 (plans/pc-stage3-region-loop): C1 fused-call-shape admission +
 // C4 kill-switch surface. Owner: 01-call-shape.md; consumers: 03-region-

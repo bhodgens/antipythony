@@ -225,6 +225,25 @@ fn compiled_getitem_fastpath_claims_big_keys() {
     ctx.names = t1.twin.name_table.clone();
     ctx.ic_base = t1.twin.feedback_cells.as_ptr() as *mut _;
     ctx.ic_len = t1.twin.feedback_cells.len() as u32;
+    // gh #675 (PERF-R1 ghoist interplay): warm the ctx exactly like
+    // production — the twin pass resolves the hoisted _DICT global into
+    // its hoist slot and arms the epoch; the fast pass then re-validates
+    // through the entry-chain probe and claims its subscripts. The
+    // GLOBALS-EPOCH seam (process-global) is wired here for this pin and
+    // unwired after (the fixed answer matches the warm pass's arm).
+    static FIXED_EPOCH2: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7);
+    fn fixed_epoch2(_ctx: &mut rt::ExecCtx) -> Option<u64> {
+        Some(FIXED_EPOCH2.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    rt::set_globals_epoch_fn(Some(fixed_epoch2));
+    unsafe { t1.twin.call(&mut ctx) }.expect("twin warm pass");
+    // The warm pass consumed the stepper; install a fresh one for the
+    // measured fast pass.
+    install_list_stepper(
+        keys.iter()
+            .map(|&k| Value::Int(ap_obj::Int::from_i64(k)))
+            .collect(),
+    );
     // SAFETY: t1's fast blob outlives the call (owned by t1); ctx exclusive.
     let r = unsafe { call_fast(t1.fast_ptr, &t1.twin, &mut ctx) };
     let outcome = match &r {
@@ -254,6 +273,7 @@ fn compiled_getitem_fastpath_claims_big_keys() {
         "the COMPILED fast path claims each subscript (SUBSCRIPT-STEPS == nkeys)"
     );
     rt::set_iter_next_fn(None);
+    rt::set_globals_epoch_fn(None);
     rt::set_host_dict_get_i64(None);
     // set_host_subscript_get takes a bare fn pointer (no Option): leave
     // the generic seam wired — this process-global is harmless for the

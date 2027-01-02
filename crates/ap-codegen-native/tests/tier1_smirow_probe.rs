@@ -165,6 +165,15 @@ fn hot_snaps(func: &ap_codegen_native::cfg::Func, key_tag: TypeTag) -> Vec<CellS
 /// The ap-run-exact typed seam body (the e2e suite's shape verbatim),
 /// plus the boxed baseline seams the twin dispatches through.
 fn install_getitem_seam() {
+    // gh #675 (PERF-R1 ghoist interplay): the hoisted _DICT global rides
+    // the epoch probe — wire an epoch fn answering a FIXED epoch (the
+    // twin warm pass's resolve then arms exactly this value; the fast
+    // pass's entry re-validation validates fresh against it).
+    static FIXED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7);
+    fn fixed_epoch(_ctx: &mut rt::ExecCtx) -> Option<u64> {
+        Some(FIXED_EPOCH.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    rt::set_globals_epoch_fn(Some(fixed_epoch));
     rt::set_host_dict_get_i64(Some(|v: &Value, key: i64| {
         let Value::Dict(d) = v else {
             return Err("TypeError: not a dict".to_string());
@@ -218,6 +227,7 @@ fn install_getitem_seam() {
 }
 
 fn unwire() {
+    rt::set_globals_epoch_fn(None);
     rt::set_host_dict_get_i64(None);
     rt::set_host_smirow_probe(None);
 }
@@ -242,9 +252,41 @@ fn run_compiled(t1: &Tier1Func, func: &ap_codegen_native::cfg::Func, keys: &[i64
     ctx.names = t1.twin.name_table.clone();
     ctx.ic_base = t1.twin.feedback_cells.as_ptr() as *mut _;
     ctx.ic_len = t1.twin.feedback_cells.len() as u32;
+    // gh #675 (PERF-R1 ghoist interplay): warm the ctx exactly like
+    // production — the twin pass resolves the hoisted _DICT global into
+    // its hoist slot and arms the epoch (ghoist_epochs start EMPTY =
+    // un-armed); the fast pass then re-validates through the entry-chain
+    // probe and claims its subscripts.
+    //
+    // The warm pass is SKIPPED for the big-key shape: its twin pass
+    // side-exits per iteration (the big keys route through the twin),
+    // and the fast pass must keep riding the twin per big key — the
+    // warm pass would leave the stepper drained with the fast path
+    // seeing an exhausted iterator (hit == 0). The un-armed epoch hands
+    // the fast entry to the twin (status 2) — which IS this shape's
+    // documented compiled-loop route (twin per element, claim 0).
+    let big_keys = keys
+        .iter()
+        .any(|&k| ap_obj::dict::smi_row_stamp_key(k).is_none());
+    if !big_keys {
+        unsafe { t1.twin.call(&mut ctx) }.expect("twin warm pass");
+        // The warm pass consumed the stepper; install a fresh one for
+        // the measured fast pass.
+        install_list_stepper(
+            keys.iter()
+                .map(|&k| Value::Int(ap_obj::Int::from_i64(k)))
+                .collect(),
+        );
+    }
     let before = rt::tier1_subscript_steps();
     // SAFETY: t1's fast blob outlives the call (owned by t1); ctx exclusive.
     let r = unsafe { call_fast(t1.fast_ptr, &t1.twin, &mut ctx) };
+    if let Err(e) = &r {
+        println!(
+            "[gh675-dbg] fast hand-off: {}:{} (twin_start={})",
+            e.class, e.message, ctx.twin_start
+        );
+    }
     let claimed = rt::tier1_subscript_steps() - before;
     if let Err(e) = &r {
         panic!("fast path failed: {}: {}", e.class, e.message);
