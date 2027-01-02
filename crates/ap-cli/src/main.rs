@@ -875,6 +875,12 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
     std::fs::create_dir_all(&build_dir)
         .map_err(|e| format!("antipythony: build dir {}: {e}", build_dir.display()))?;
     let t = target.unwrap_or(ap_codegen_native::aot::AotTarget::MacosNative);
+    // PERF-R1 ghoist: the AOT build process never runs ap-run's tier init,
+    // so the APX_NO_GHOIST knob is read HERE too (the same once-per-process
+    // pattern; a build with the knob set lowers with the pass disabled).
+    ap_codegen_native::ghoist::set_ghoist_kill_switch(
+        std::env::var("APX_NO_GHOIST").as_deref() == Ok("1"),
+    );
     ap_cli::build::build_binary(&source, &path, &out_path, t, &build_dir)?;
     println!("built {} ({t:?})", out_path.display());
     Ok(0)

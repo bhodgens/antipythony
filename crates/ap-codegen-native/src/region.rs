@@ -1107,6 +1107,17 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo, fused_ctx: Option<&R
             // re-dispatches to the fast path. Loop coverage (below) more
             // than compensates.
             Inst::OsrPoll => {}
+            // PERF-R1 ghoist: the epoch arm/check pair is a boxed-protocol
+            // host seam (raiseable re-resolve) — never a region member.
+            // A region whose blocks carry a check stays boxed (the whole
+            // head chain demotes; the hoist still runs on the boxed twin).
+            // PERF-R1 ghoist: the probe is PURE (atomic epoch load +
+            // compare + boxed-Bool write — the Truthy class) and may be a
+            // region member; the RESOLVE is a raiseable host seam and
+            // never is (it lives outside the loop SCC by construction —
+            // this arm is the fail-closed backstop for hand-built CFGs).
+            Inst::GhoistResolve(..) => return false,
+            Inst::GhoistProbe(..) => {}
         }
     }
     // Terminator: Goto/Branch/Return are internal edges or typed exits;
