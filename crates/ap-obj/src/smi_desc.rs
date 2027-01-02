@@ -743,12 +743,17 @@ pub fn value_int_i64(v: &Value) -> Option<i64> {
     }
 }
 
-/// Admission for keys: only `Value::Int(Int::Smi)` is mirrored (Bool is
-/// NOT admitted — `True == 1` collapse is the generic path's job).
+/// Admission for keys: every i64-magnitude `Value::Int` is mirrored — the
+/// Smi payload OR a Big with `to_i64() == Some` (PERF-R2C: the p09 shape's
+/// keys mint as i64-band Bigs — `i * 2654435761 % 2**62` > SMI_MAX — and
+/// refusing them left the mirror unpopulated for exactly the priced
+/// workload). `Int::to_i64` is exact both ways (Smi payload; Big
+/// magnitude-checked), so the mirrored raw key is lossless. Bool is NOT
+/// admitted (`True == 1` collapse is the generic path's job).
 #[inline]
 pub fn key_smi(v: &Value) -> Option<i64> {
     match v {
-        Value::Int(crate::int::Int::Smi(k)) => Some(*k),
+        Value::Int(i) => i.to_i64(),
         _ => None,
     }
 }

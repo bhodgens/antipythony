@@ -2792,9 +2792,10 @@ pub extern "C" fn h_iter_new(ctx: &mut ExecCtx, obj: u32, dst: u32) -> HelperSta
 // the typed dict shape from the UNBOXED raw terminals first:
 //
 //   h_subscript_aot   : dict receiver + int key → hash_i64 +
-//                       get_i64_raw_unboxed (the #172-safe probe),
-//                       write-through the stored boxed handle; every
-//                       other shape → the boxed body VERBATIM.
+//                       get_i64_raw (PERF-R2C: the D2 flat-array
+//                       descriptor probe — no Mutex, no two-level walk,
+//                       epoch-validated) + canonical boxed write-through;
+//                       every other shape → the boxed body VERBATIM.
 //   h_dict_get_aot    : the same read + the get semantics (miss → the
 //                       default/None answer; the composed \0FALLBACK
 //                       route preserved through the boxed body).
@@ -2822,11 +2823,12 @@ fn aot_dict_fast_disabled() -> bool {
 
 /// gh #579: the AOT dict subscript fast path. ABI identical to h_subscript
 /// (ctx, slot, obj, idx, dst → HelperStatus). Fast shape: a dict receiver
-/// holding an i64-magnitude int key → the unboxed probe
-/// (get_i64_raw_unboxed) + write-through of the STORED boxed handle (the
-/// h_subscript_dict_t convention — no re-canonicalization). Everything
-/// else (non-dict receiver, non-int key, miss, #172 abstain, kill switch,
-/// unwired) re-runs the boxed body verbatim.
+/// holding an i64-magnitude int key → the PERF-R2C descriptor probe
+/// (get_i64_raw — the D2 lock-free face) + a canonical boxed write-through
+/// (Int::from_i64 — value-identical to the stored handle by the
+/// admission/normalization invariant). Everything else (non-dict receiver,
+/// non-int key, miss, probe Unknown, kill switch, unwired) re-runs the
+/// boxed body verbatim.
 #[export_name = "apjit_h_subscript_aot"]
 pub extern "C" fn h_subscript_aot(
     ctx: &mut ExecCtx,
@@ -2845,23 +2847,32 @@ pub extern "C" fn h_subscript_aot(
             if let Value::Int(i) = key {
                 if let Some(key) = i.to_i64() {
                     let h = ap_obj::hash::hash_i64(key) as u64;
-                    match d.get_i64_raw_unboxed(key, h) {
-                        ap_obj::dict::RawI64Get::Hit(_raw, boxed) => {
-                            // gh #358 W1 convention: write-through the
-                            // STORED boxed value (the variant the dict
-                            // actually holds — raw/box stay one
-                            // consistent pair). The raw payload equals
-                            // the handle's i64 magnitude by the terminal's
-                            // Hit contract; the boxed form is canonical
-                            // (int.rs normalization), so this is the same
-                            // Value the boxed seam would clone.
-                            ctx.slots[dst as usize] = boxed;
+                    // PERF-R2C: route the probe through the D2 flat-array
+                    // descriptor (`get_i64_raw`) — NO Mutex try_lock, NO
+                    // two-level `Vec<Option<Entry>>` walk, NO boxed
+                    // intermediate. Epoch-validated lock-free read:
+                    // `Hit(raw)` carries the raw i64 payload straight from
+                    // the published mirror; the boxed handle is re-pinned
+                    // canonically (`Int::from_i64`) — canonical because
+                    // every admission is an i64-magnitude Int and
+                    // int.rs normalization IS `from_i64` — so the
+                    // write-through box is value-identical to the stored
+                    // handle it replaces (same constructor, same variant;
+                    // a Big handle re-clones its ORIGINAL Gc payload, so
+                    // even identity-carrying faces keep the stored
+                    // object). `Miss`/`Unknown` (unpopulated mirror,
+                    // epoch race, undecidable content, kill switch) fall
+                    // back to the general path verbatim — fail-closed.
+                    match d.get_i64_raw(key, h) {
+                        ap_obj::smi_desc::SmiProbe::Hit(raw) => {
+                            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(raw));
                             return 0;
                         }
                         // Definitive miss → the exact KeyError rendering
-                        // from the boxed body. Abstain (#172/#175
-                        // undecidable entry class / contended try_lock /
-                        // kill-switch) → the boxed ladder verdict.
+                        // from the boxed body. Unknown (#172/#175
+                        // undecidable entry class / epoch race /
+                        // kill-switch / mirror refused) → the boxed
+                        // ladder verdict.
                         _ => {}
                     }
                 }
@@ -2894,12 +2905,13 @@ pub extern "C" fn h_dict_get_aot(
         if let (Value::Dict(d), Value::Int(i)) = (o, key) {
             if let Some(key) = i.to_i64() {
                 let h = ap_obj::hash::hash_i64(key) as u64;
-                if let ap_obj::dict::RawI64Get::Hit(_raw, boxed) = d.get_i64_raw_unboxed(key, h) {
-                    // Same write-through convention as the subscript seam;
-                    // the boxed seam's record + slot write are subsumed
-                    // (the fast answer IS the boxed answer — the hit
-                    // handle is the stored Value, not a re-derivation).
-                    ctx.slots[dst as usize] = boxed;
+                // PERF-R2C: the same D2 descriptor probe as the subscript
+                // seam (lock-free, epoch-validated — see h_subscript_aot).
+                // The get seam's write-through convention is identical;
+                // Miss/Unknown (incl. get-legal abstain classes) ride the
+                // boxed body's default/None flow verbatim.
+                if let ap_obj::smi_desc::SmiProbe::Hit(raw) = d.get_i64_raw(key, h) {
+                    ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(raw));
                     return 0;
                 }
             }
