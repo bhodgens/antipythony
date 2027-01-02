@@ -125,3 +125,10 @@ Branch fix/perf-r2c-bench. Files committed (named paths only):
   probes/p09_kit/verify_p09_kit.sh (Part B)
 - probes/p06_jitter_instrument.py, probes/analyze_p06_jitter.py (Part C)
 - .scratch/perfr2cb/REPORT.md, .scratch/perfr2c-bench-plan.md (Part D)
+
+## FINAL STATUS (all parts DONE, 2027-01-02 ~05:00 MST)
+
+Pushed: origin/fix/perf-r2c-bench @ b3f5ea561 (4 commits off origin/main
+6b08e570f, named-file commits only, cargo fmt --all --check clean, nothing
+touched in runtime.rs/codegen/smi_desc.rs; PERF-R2C's worktree untouched).
+Untracked residue: .scratch/perfr2cb/build.log only (lane scratch).
