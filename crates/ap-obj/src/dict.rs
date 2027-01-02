@@ -1515,12 +1515,37 @@ impl PyDict {
                         // CPython's lookdict returns the entry on the
                         // `startkey == key` identity hit without ever
                         // calling richcompare.
-                        let hit = crate::dict::nan_identity_pair(&entry.key, key)
-                            .map(|(a, b)| a == b)
-                            .unwrap_or(false)
-                            || matches!((&entry.key, key), (Value::Obj(x), Value::Obj(y)) if std::sync::Arc::ptr_eq(x, y))
-                            || values_eq(&entry.key, key);
+                        // gh #638 + gh #635: a UserInstance pair MUST run the
+                        // user __eq__ dispatch FIRST (CPython lookdict's
+                        // richcompare terminal — a subclass slot that prints
+                        // on every probe must fire), with values_eq (the
+                        // payload arms — a str-subclass instance equal to the
+                        // plain str) as the FALLBACK when the dispatch
+                        // answers NotImplemented-shaped None. The old order
+                        // (values_eq first) answered the (Obj, Str) payload
+                        // arm before the user slot ever ran.
+                        let hit;
                         let mut raised = None;
+                        if Self::pair_has_user_instance(&entry.key, key) {
+                            match crate::dict::user_key_eq(&entry.key, key) {
+                                Some(Ok(hit_eq)) => {
+                                    hit = hit_eq || values_eq(&entry.key, key);
+                                }
+                                Some(Err(e)) => {
+                                    raised = Some(e);
+                                    hit = values_eq(&entry.key, key);
+                                }
+                                None => {
+                                    hit = values_eq(&entry.key, key);
+                                }
+                            }
+                        } else {
+                            hit = crate::dict::nan_identity_pair(&entry.key, key)
+                                .map(|(a, b)| a == b)
+                                .unwrap_or(false)
+                                || matches!((&entry.key, key), (Value::Obj(x), Value::Obj(y)) if std::sync::Arc::ptr_eq(x, y))
+                                || values_eq(&entry.key, key);
+                        }
                         let hit = if hit {
                             true
                         } else {
@@ -4671,25 +4696,35 @@ pub(crate) fn complex_parts(v: &Value) -> Option<(f64, f64)> {
 /// gh #674 pn19: the CPython complex str/repr face — shared with ap-run's
 /// make_complex_value (this crate cannot see ap-run) and ops::neg.
 pub(crate) fn complex_repr_text_pub(re: f64, im: f64) -> String {
+    // gh #675 row 3: CPython complex_repr face — shared with ap-run's
+    // make_complex_value (this crate cannot see ap-run) and ops::neg. The
+    // pure-imaginary face fires ONLY for a +0 real (`copysign(1.0, real)
+    // == 1.0`); -0.0 renders the parenthesized form (repr(-4j) == "(-0-4j)")
+    // with an explicit sign on the imag part (Py_DTSF_SIGN) and "-0" for an
+    // integral negative-zero component.
     let fmt = |x: f64| {
         if x.fract() == 0.0 && x.is_finite() && x.abs() < 1e16 {
-            format!("{}", x as i64)
+            if x == 0.0 && x.is_sign_negative() {
+                "-0".to_string()
+            } else {
+                format!("{}", x as i64)
+            }
         } else {
             crate::float_repr::py_float_repr(x)
         }
     };
-    if re != 0.0 {
-        if im >= 0.0 {
-            format!("({}+{}j)", fmt(re), fmt(im))
-        } else {
-            format!("({}-{}j)", fmt(re), fmt(-im))
-        }
-    } else if im == 0.0 && im.is_sign_negative() {
-        "(-0.0-0.0j)".to_string()
-    } else if im >= 0.0 || im.is_nan() {
+    if re == 0.0 && !re.is_sign_negative() {
         format!("{}j", fmt(im))
     } else {
-        format!("-{}j", fmt(-im))
+        let im_text = {
+            let t = fmt(im);
+            if im >= 0.0 && !t.starts_with('-') {
+                format!("+{t}")
+            } else {
+                t
+            }
+        };
+        format!("({re_text}{im_text}j)", re_text = fmt(re))
     }
 }
 

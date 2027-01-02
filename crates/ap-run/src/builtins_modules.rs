@@ -2134,6 +2134,77 @@ pub(crate) fn module_attr_for(name: &str) -> Value {
 // never occur (module names / plain messages); a documented v0 gap.
 // ===========================================================================
 
+/// CPython RegexFlag member DEFINITION order (the repr orders by it, not by
+/// value) — shared by the | compose arm (interp.rs) and the RegexFlag(int)
+/// ctor face below.
+pub(crate) const RE_FLAG_MEMBERS: &[(&str, i64)] = &[
+    ("ASCII", 256),
+    ("IGNORECASE", 2),
+    ("LOCALE", 4),
+    ("UNICODE", 32),
+    ("MULTILINE", 8),
+    ("DOTALL", 16),
+    ("VERBOSE", 64),
+    ("DEBUG", 128),
+];
+
+/// gh #675 row 2: the RegexFlag(int) ctor face — coerce `bits` to the member
+/// marker. A SINGLE named bit returns THE canonical member marker out of the
+/// live re module namespace (identity: `re.RegexFlag(2) is re.IGNORECASE`,
+/// CPython EnumMeta.__call__ returns the singleton member); any other value
+/// (0, multi-bit, anonymous bits) mints the composed marker with the same
+/// repr/int faces the | arm produces (RegexFlag(66) -> `re.IGNORECASE|
+/// re.VERBOSE`, == 66 True through the Eq value band). Unknown names in the
+/// namespace fall back to a fresh canonical-shaped marker.
+pub(crate) fn re_flag_from_bits(
+    interp: &std::sync::Arc<crate::frame::Interpreter>,
+    bits: i64,
+) -> Value {
+    if let Some(single) = RE_FLAG_MEMBERS.iter().find(|(_, b)| *b == bits) {
+        if let Some(re_v) = crate::importer::sys_modules_get("re") {
+            if let Value::Obj(m) = &re_v {
+                if let Some(ns) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    if let Some(v) = ns.get_str(single.0) {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    // Composite / NOFLAG face — the same repr algorithm as the | arm.
+    let mut text = String::from("re.");
+    let mut first = true;
+    let mut named_bits = 0i64;
+    for (name, bit) in RE_FLAG_MEMBERS {
+        if bits & bit != 0 {
+            named_bits |= bit;
+            if !first {
+                text.push_str("|re.");
+            }
+            text.push_str(name);
+            first = false;
+        }
+    }
+    let anon = bits & !named_bits;
+    if anon != 0 {
+        if !first {
+            text.push('|');
+        }
+        text.push_str(&format!("{anon:#x}"));
+    }
+    if bits == 0 {
+        text.push_str("NOFLAG");
+    }
+    let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "re.RegexFlag");
+    *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+    {
+        let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = at.set(s("<int_value>"), i(bits));
+        let _ = at.set(s(format!("<re_flag_value_{bits}>")), i(bits));
+    }
+    Value::Obj(o)
+}
+
 fn build_re(_i: &crate::frame::Interpreter) -> Value {
     let (m, mut ns) = new_module("re");
     // gh #307: the submodule-face imports below (re._constants etc.) re-enter
@@ -2155,6 +2226,12 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
         {
             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
             let _ = a.set(s("<int_value>"), i(val));
+            // gh #675 row 2: the IntFlag identity face — every member marker
+            // carries the SAME attribute key spelling `re.<VALUE>` so the
+            // alias holder (flag_alias below) shares the attribute AND the
+            // object (`re.I is re.IGNORECASE`), and the CPython int-coercion
+            // band (== / != vs int) has one value face to decode per value.
+            let _ = a.set(s(&format!("<re_flag_value_{val}>")), i(val));
         }
         let _ = ns.set(s(name), Value::Obj(o));
     };
@@ -2168,6 +2245,9 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // marker as the long name (one object, repr "re.<LONG>") so the flag
     // binop arm (eval_binop re-flag compose) sees <int_value> on every
     // spelling — CPython's re.I IS a RegexFlag member, not a bare int.
+    // gh #675 row 2: the alias holder — the long name MUST already be bound
+    // (build order below calls re_flag_obj first), so `re.I is
+    // re.IGNORECASE` holds by shared OBJECT identity, not a fresh twin.
     let flag_alias = |ns: &mut Gc<ap_obj::dict::PyDict>, alias: &str, long: &str, val: i64| {
         if let Some(Value::Obj(existing)) = ns.get(&s(long)) {
             let _ = ns.set(s(alias), Value::Obj(existing));
@@ -2177,24 +2257,30 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
             {
                 let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = a.set(s("<int_value>"), i(val));
+                let _ = a.set(s(&format!("<re_flag_value_{val}>")), i(val));
             }
             let _ = ns.set(s(alias), Value::Obj(o));
         }
     };
-    flag_alias(&mut ns, "I", "IGNORECASE", 2);
+    // gh #675 row 2: the LONG name binds FIRST — the alias holder then binds
+    // the alias to the SAME object (`re.I is re.IGNORECASE`). The old order
+    // (alias first) made the holder mint a fresh twin before the long name
+    // existed, and the long name minted a second one: two objects, `is`
+    // False.
     re_flag_obj(&mut ns, "IGNORECASE", 2);
-    flag_alias(&mut ns, "L", "LOCALE", 4);
+    flag_alias(&mut ns, "I", "IGNORECASE", 2);
     re_flag_obj(&mut ns, "LOCALE", 4);
-    flag_alias(&mut ns, "M", "MULTILINE", 8);
+    flag_alias(&mut ns, "L", "LOCALE", 4);
     re_flag_obj(&mut ns, "MULTILINE", 8);
-    flag_alias(&mut ns, "S", "DOTALL", 16);
+    flag_alias(&mut ns, "M", "MULTILINE", 8);
     re_flag_obj(&mut ns, "DOTALL", 16);
-    flag_alias(&mut ns, "U", "UNICODE", 32);
+    flag_alias(&mut ns, "S", "DOTALL", 16);
     re_flag_obj(&mut ns, "UNICODE", 32);
-    flag_alias(&mut ns, "X", "VERBOSE", 64);
+    flag_alias(&mut ns, "U", "UNICODE", 32);
     re_flag_obj(&mut ns, "VERBOSE", 64);
-    flag_alias(&mut ns, "A", "ASCII", 256);
+    flag_alias(&mut ns, "X", "VERBOSE", 64);
     re_flag_obj(&mut ns, "ASCII", 256);
+    flag_alias(&mut ns, "A", "ASCII", 256);
     // re.DEBUG is a RegexFlag member too (CPython; no short alias).
     re_flag_obj(&mut ns, "DEBUG", 128);
     // NOFLAG reprs as "re.NOFLAG" (CPython IntFlag _numeric_repr_): an
@@ -3417,6 +3503,384 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 return Some(Ok(s(txt)));
             }
             Some(Ok(tuple(vec![s(txt), i(0)])))
+        }
+        // gh #680: the escape/charmap/readbuffer stateless primitives the
+        // vendored encodings/*.py wrappers bind as codecs.<name>_encode/
+        // decode (raw_unicode_escape.py: encode = codecs.raw_unicode_escape_
+        // encode; unicode_escape.py, charmap.py, base64 escape surfaces).
+        // The fn1 markers existed (build_codecs' dir-parity list) but the
+        // call dispatch had NO arm — calling codecs.lookup('raw-unicode-
+        // escape').encode(...) or str.encode('raw-unicode-escape') died with
+        // NameError "name '_codecs.raw_unicode_escape_encode' is not
+        // defined", and pickle proto 0's save_str (tmp.encode('raw-unicode-
+        // escape')) failed the same way. Shapes probed vs CPython 3.14:
+        // encode prims take (str, errors?) -> (bytes, len); decode prims
+        // take (bytes, errors?, final?) -> (str, len); escape_encode takes
+        // bytes -> (bytes, len) (the one escape pair that is bytes-in);
+        // charmap_encode takes (str, errors?, mapping=bytes256) -> (bytes,
+        // len) with CPython's ordinal-in-range(256) UnicodeEncodeError for
+        // unmapped chars; charmap_decode (bytes, errors?, mapping='') ->
+        // (str, len) mapping byte b to mapping[b] (empty mapping = latin-1).
+        "raw_unicode_escape_encode" | "unicode_escape_encode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let sv: Arc<PyString> = match arg {
+                Value::Str(x) => x.clone(),
+                other => {
+                    let x = match str_arg(other, fname) {
+                        Ok(x) => x,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    PyString::new(x)
+                }
+            };
+            let cps = ap_obj::wtf8::code_points(sv.as_bytes());
+            let ncps = cps.len() as i64;
+            let mut out: Vec<u8> = Vec::with_capacity(cps.len());
+            for cp in cps {
+                match cp {
+                    // CPython raw_unicode_escape_encode: U+0000..U+00FF emit
+                    // as the RAW latin-1 byte (probed 'héllo' ->
+                    // b'h\\xe9llo' = raw bytes); \\n \\t \\r stay literal
+                    // control bytes on BOTH escape codecs. unicode_escape_
+                    // encode escapes EVERYTHING non-ASCII as \\xNN/\\uNNNN.
+                    0x0a => {
+                        if fname == "unicode_escape_encode" {
+                            out.extend_from_slice(b"\\n");
+                        } else {
+                            out.push(0x0a);
+                        }
+                    }
+                    0x09 => {
+                        if fname == "unicode_escape_encode" {
+                            out.extend_from_slice(b"\\t");
+                        } else {
+                            out.push(0x09);
+                        }
+                    }
+                    0x0d => {
+                        if fname == "unicode_escape_encode" {
+                            out.extend_from_slice(b"\\r");
+                        } else {
+                            out.push(0x0d);
+                        }
+                    }
+                    // gh #680 oracle diff: CPython's
+                    // raw_unicode_escape_encode passes a literal backslash
+                    // through UNESCAPED (probed '\u0000' in ->
+                    // b'\u0000' out); unicode_escape_encode doubles it.
+                    0x5c if fname == "raw_unicode_escape_encode" => out.push(0x5c),
+                    0x5c => out.extend_from_slice(b"\\\\"),
+                    c if c < 0x80 => out.push(c as u8),
+                    // gh #680 oracle diff: raw_unicode_escape emits the RAW
+                    // latin-1 byte for U+0080..U+00FF (CPython's
+                    // PyUnicode_EncodeRawUnicodeEscape only escapes >=
+                    // 0x100); unicode_escape escapes from 0x80 up.
+                    c if c <= 0xFF && fname == "raw_unicode_escape_encode" => out.push(c as u8),
+                    c if c <= 0xFF => out.extend_from_slice(format!("\\x{:02x}", c).as_bytes()),
+                    c if c <= 0xFFFF => out.extend_from_slice(format!("\\u{:04x}", c).as_bytes()),
+                    c => out.extend_from_slice(format!("\\U{:08x}", c).as_bytes()),
+                }
+            }
+            let bs = out;
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(bs)), i(ncps)])))
+        }
+        "raw_unicode_escape_decode" | "unicode_escape_decode" => {
+            // unicode_escape_decode resolves \n \t \r \xNN \uNNNN \UNNNNNNNN
+            // escapes; raw_unicode_escape_decode resolves \xNN/\u/\U only and
+            // passes every other byte through as latin-1 (probed vs 3.14).
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                Value::Str(x) => x.as_bytes().to_vec(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            let is_ue = fname == "unicode_escape_decode";
+            let mut out = String::new();
+            let mut k = 0usize;
+            let n = data.len();
+            while k < n {
+                let b = data[k];
+                if b == b'\\' && k + 1 < n {
+                    let nxt = data[k + 1];
+                    match nxt {
+                        b'\\' => {
+                            out.push('\\');
+                            k += 2;
+                            continue;
+                        }
+                        b'n' if is_ue => {
+                            out.push('\n');
+                            k += 2;
+                            continue;
+                        }
+                        b't' if is_ue => {
+                            out.push('\t');
+                            k += 2;
+                            continue;
+                        }
+                        b'r' if is_ue => {
+                            out.push('\r');
+                            k += 2;
+                            continue;
+                        }
+                        b'x' if k + 3 < n + 1 => {
+                            if let Ok(v) =
+                                u8::from_str_radix(&String::from_utf8_lossy(&data[k + 2..(k + 4).min(n)]), 16)
+                            {
+                                if k + 4 <= n {
+                                    let mut buf = [0u8; 4];
+                                    let len = {
+                                        let cp = v as u32;
+                                        if cp < 0x80 {
+                                            buf[0] = cp as u8;
+                                            1
+                                        } else {
+                                            buf[0] = 0xC0 | (cp >> 6) as u8;
+                                            buf[1] = 0x80 | (cp & 0x3F) as u8;
+                                            2
+                                        }
+                                    };
+                                    out.push_str(&String::from_utf8_lossy(&buf[..len]));
+                                    k += 4;
+                                    continue;
+                                }
+                            }
+                            out.push('\\');
+                            k += 1;
+                        }
+                        b'u' if k + 6 <= n => {
+                            if let Ok(cp) =
+                                u32::from_str_radix(&String::from_utf8_lossy(&data[k + 2..k + 6]), 16)
+                            {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                    k += 6;
+                                    continue;
+                                }
+                            }
+                            out.push('\\');
+                            k += 1;
+                        }
+                        b'U' if k + 10 <= n => {
+                            if let Ok(cp) =
+                                u32::from_str_radix(&String::from_utf8_lossy(&data[k + 2..k + 10]), 16)
+                            {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                    k += 10;
+                                    continue;
+                                }
+                            }
+                            out.push('\\');
+                            k += 1;
+                        }
+                        _ => {
+                            // raw_unicode_escape passes unknown escapes
+                            // through verbatim (the backslash stays).
+                            out.push('\\');
+                            k += 1;
+                        }
+                    }
+                } else {
+                    out.push(b as char);
+                    k += 1;
+                }
+            }
+            Some(Ok(tuple(vec![s(out), i(n as i64)])))
+        }
+        "escape_encode" => {
+            // CPython escape_encode: bytes -> (escaped bytes, len) —
+            // non-printable bytes become \xNN; \n \t \r become \n \t \r
+            // two-byte escapes (probed b'a\nb' -> b'a\\nb').
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                other => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "{}: object must be bytes, not {}",
+                            fname,
+                            other.type_name()
+                        ),
+                    )))
+                }
+            };
+            let mut out: Vec<u8> = Vec::with_capacity(data.len());
+            for &b in &data {
+                match b {
+                    0x0a => out.extend_from_slice(b"\\n"),
+                    0x09 => out.extend_from_slice(b"\\t"),
+                    0x0d => out.extend_from_slice(b"\\r"),
+                    0x5c => out.extend_from_slice(b"\\\\"),
+                    0x20..=0x7e => out.push(b),
+                    _ => out.extend_from_slice(format!("\\x{:02x}", b).as_bytes()),
+                }
+            }
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(out)), i(data.len() as i64)])))
+        }
+        "escape_decode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            let mut out = String::new();
+            let mut k = 0usize;
+            let n = data.len();
+            while k < n {
+                let b = data[k];
+                if b == b'\\' && k + 1 < n {
+                    match data[k + 1] {
+                        b'\\' => {
+                            out.push('\\');
+                            k += 2;
+                        }
+                        b'n' => {
+                            out.push('\n');
+                            k += 2;
+                        }
+                        b't' => {
+                            out.push('\t');
+                            k += 2;
+                        }
+                        b'r' => {
+                            out.push('\r');
+                            k += 2;
+                        }
+                        b'x' if k + 4 <= n => {
+                            if let Ok(v) =
+                                u8::from_str_radix(&String::from_utf8_lossy(&data[k + 2..k + 4]), 16)
+                            {
+                                out.push(v as char);
+                                k += 4;
+                            } else {
+                                out.push('\\');
+                                k += 1;
+                            }
+                        }
+                        _ => {
+                            out.push('\\');
+                            k += 1;
+                        }
+                    }
+                } else {
+                    out.push(b as char);
+                    k += 1;
+                }
+            }
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(out.into_bytes())), i(n as i64)])))
+        }
+        "readbuffer_encode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            let n = data.len() as i64;
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(data)), i(n)])))
+        }
+        "charmap_encode" => {
+            // codecs.py:395 charmap_encode(unicode, errors='strict',
+            // mapping={}) — mapping a bytes256 table: chr -> mapping[ord].
+            // The vendored codecs.py def SHADOWS this native arm for the
+            // 3-arg shape; this arm serves the native marker call form.
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let sv: Arc<PyString> = match arg {
+                Value::Str(x) => x.clone(),
+                other => {
+                    let x = match str_arg(other, fname) {
+                        Ok(x) => x,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    PyString::new(x)
+                }
+            };
+            let mapping: Option<Vec<u8>> = match args.get(2) {
+                Some(Value::Bytes(bb)) => Some(bb.as_ref().clone()),
+                _ => None,
+            };
+            let mut out: Vec<u8> = Vec::with_capacity(sv.len());
+            let mut bad: Option<(usize, u32)> = None;
+            for (idx, ch) in sv.as_str().chars().enumerate() {
+                let cp = ch as u32;
+                let mapped = match &mapping {
+                    Some(m) => m.get(cp as usize).copied(),
+                    None => (cp <= 0xFF).then_some(cp as u8),
+                };
+                match mapped {
+                    Some(b) => out.push(b),
+                    None => {
+                        bad = Some((idx, cp));
+                        break;
+                    }
+                }
+            }
+            if let Some((pos, cp)) = bad {
+                return Some(Err(raise(
+                    "UnicodeEncodeError",
+                    format!(
+                        "'charmap' codec can't encode character '\\\\u{:04x}' in position {}: \
+                         character maps to <undefined>",
+                        cp, pos
+                    ),
+                )));
+            }
+            let n = sv.as_str().chars().count() as i64;
+            Some(Ok(tuple(vec![Value::Bytes(Gc::new(out)), i(n)])))
+        }
+        "charmap_decode" => {
+            let arg = match required(args, fname) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let data: Vec<u8> = match arg {
+                Value::Bytes(bb) => bb.as_ref().clone(),
+                Value::Str(x) => x.as_bytes().to_vec(),
+                other => crate::builtins::py_str_of(&other)
+                    .map(|x| x.as_str().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            };
+            // mapping defaults to latin-1 identity (codecs.py:421 mapping='').
+            let mapping: Option<Vec<u8>> = match args.get(2) {
+                Some(Value::Bytes(bb)) => Some(bb.as_ref().clone()),
+                Some(Value::Str(x)) if x.as_str() == "" => None,
+                _ => None,
+            };
+            let mut out = String::new();
+            for &b in &data {
+                let ch = match &mapping {
+                    Some(m) => m.get(b as usize).map(|&x| x as char).unwrap_or('\u{fffd}'),
+                    None => b as char,
+                };
+                out.push(ch);
+            }
+            let n = data.len() as i64;
+            Some(Ok(tuple(vec![s(out), i(n)])))
         }
         _ => None,
     }
@@ -44143,27 +44607,40 @@ pub fn make_complex_value(re: f64, im: f64) -> Value {
 /// format.rs default-spec arm). (1+2j) parens when both parts nonzero;
 /// 1j / 0j / -1j forms for pure-imaginary; integral parts render as ints.
 pub fn complex_repr_text(re: f64, im: f64) -> String {
+    // gh #675 row 3: CPython's complex_repr (Objects/complexobject.c) — the
+    // pure-imaginary face fires ONLY for a +0 real part (`real == 0. &&
+    // copysign(1.0, real) == 1.0`); a -0.0 real renders the PARENTHESIZED
+    // form with the real part spelled (repr(-4j) == "(-0-4j)"). The imag
+    // part carries an explicit sign in that form (Py_DTSF_SIGN), and an
+    // integral -0.0 component renders "-0" (NOT "0": 2-0j keeps its sign).
     let fmt = |x: f64| {
         // CPython complex repr: integral components render as ints (1j, not
-        // 1.0j); non-integral keep float repr.
+        // 1.0j); non-integral keep float repr. -0.0 renders "-0" (the
+        // Py_DTSF_SIGN face — `x as i64` folds it to 0 and loses the sign).
         if x.fract() == 0.0 && x.is_finite() && x.abs() < 1e16 {
-            format!("{}", x as i64)
+            if x == 0.0 && x.is_sign_negative() {
+                "-0".to_string()
+            } else {
+                format!("{}", x as i64)
+            }
         } else {
             ap_obj::float_repr::py_float_repr(x)
         }
     };
-    if re != 0.0 {
-        if im >= 0.0 {
-            format!("({}+{}j)", fmt(re), fmt(im))
-        } else {
-            format!("({}-{}j)", fmt(re), fmt(-im))
-        }
-    } else if im == 0.0 && im.is_sign_negative() {
-        "(-0.0-0.0j)".to_string()
-    } else if im >= 0.0 || im.is_nan() {
+    if re == 0.0 && !re.is_sign_negative() {
+        // Real part is +0: just output the imaginary part, no parens.
         format!("{}j", fmt(im))
     } else {
-        format!("-{}j", fmt(-im))
+        // Non-zero OR -0.0 real: parens, real without forced sign, imag WITH.
+        let im_text = {
+            let t = fmt(im);
+            if im >= 0.0 && !t.starts_with('-') {
+                format!("+{t}")
+            } else {
+                t
+            }
+        };
+        format!("({re_text}{im_text}j)", re_text = fmt(re))
     }
 }
 

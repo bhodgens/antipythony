@@ -6093,7 +6093,19 @@ pub(crate) fn eval_expr(
                 // not-callable only if invoked — CPython: `x.sum` is a
                 // method; ours is the reduced VALUE per the (1,)
                 // contract).
-                if *attr_name != "__new__" {
+                // gh #680: the kd pre-empt's receiver probe must NOT
+                // re-evaluate an arbitrary expression — the old
+                // unconditional eval_expr(obj_e) ran every tree-walk
+                // `expr.method()` receiver a SECOND time (side effects
+                // doubled; pickle's chained
+                // `self.readline()[:-1].decode("utf-8")` consumed two
+                // lines per read and unpickling answered
+                // `No module named 'encode'`). Every fused arm in this
+                // file gates receiver re-evaluation to a side-effect-free
+                // Name (the #39/join discipline); the kd face rides the
+                // same gate — the rewrapped (1,) instance is always
+                // name-bound (a Call base can never carry the park).
+                if *attr_name != "__new__" && matches!(obj_e.as_ref(), Expr::Name(_)) {
                     if let Ok(recv) = eval_expr(interp, frame, obj_e, reg) {
                         if let Value::Obj(kdo) = &recv {
                             if ap_ce::chain_gates::r124_gate_on("APX_CE_R134_KEEPDIMS_REWRAP")
@@ -6558,7 +6570,39 @@ pub(crate) fn eval_expr(
                         if let Some(iv) = crate::builtins_modules::current_interp() {
                             match crate::interp::user_hash_pub(&iv, &v) {
                                 Some(Ok(_)) => {}
-                                Some(Err(Flow::Raise(e))) => return Err(Flow::Raise(e)),
+                                Some(Err(Flow::Raise(e))) => {
+                                    // gh #675 follow-up: a bytearray-derived
+                                    // instance's unhashable face rides out with
+                                    // the SET-ELEMENT phrasing (CPython: the
+                                    // display element raises "cannot use 'BA'
+                                    // as a set element", not the bare hash()
+                                    // wording) — the plain "unhashable type"
+                                    // face from the tristate is the __hash__
+                                    // slot's text and needs the display rewrap
+                                    // here. The subclass name rides INSIDE the
+                                    // message (UserInstance type_name() is
+                                    // "object"); parse it back out the same way
+                                    // the dict-key arm above does.
+                                    let inner = e.args.first().and_then(|a| match a {
+                                        ap_obj::Value::Str(s) => Some(
+                                            s.as_str()
+                                                .trim_start_matches("unhashable type: '")
+                                                .trim_end_matches('\'')
+                                                .to_string(),
+                                        ),
+                                        _ => None,
+                                    });
+                                    if let Some(inner) = inner {
+                                        return Err(raise(
+                                            "TypeError",
+                                            format!(
+                                                "cannot use '{}' as a set element (unhashable type: '{}')",
+                                                inner, inner
+                                            ),
+                                        ));
+                                    }
+                                    return Err(Flow::Raise(e));
+                                }
                                 Some(Err(other)) => return Err(other),
                                 None => {}
                             }
@@ -7199,6 +7243,56 @@ fn eval_compare_body(
     op: CmpOp,
     right: &Value,
 ) -> Result<bool, Flow> {
+    // gh #675 row 2: the re flag IntFlag equality face. CPython's RegexFlag
+    // members/composites are ints — `re.I == 2` True, `f|0 == f` True, and
+    // two composites of the same bits are equal without sharing an object.
+    // The v0 Opaque markers have no __eq__ slot, so this arm owns the band:
+    // a re-flag marker (member OR composed) compares by its <int_value>
+    // against any partner carrying one (other marker) or a plain int/bool.
+    if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+        let re_flag_value = |v: &Value| -> Option<i64> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::Opaque && o.name.starts_with("re.") {
+                    return o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<int_value>")))
+                        .and_then(|iv| match iv {
+                            Value::Int(n) => n.to_i64(),
+                            _ => None,
+                        });
+                }
+            }
+            None
+        };
+        let plain_int_of = |v: &Value| -> Option<i64> {
+            match v {
+                Value::Int(n) => n.to_i64(),
+                Value::Bool(x) => Some(*x as i64),
+                _ => None,
+            }
+        };
+        let lv = re_flag_value(left);
+        let rv = re_flag_value(right);
+        if lv.is_some() || rv.is_some() {
+            // A flag marker on one side: the partner coerces through its int
+            // face (another marker's <int_value>, or a plain int/bool —
+            // CPython Flag.__eq__(int)). A non-int partner (str, None) is
+            // False for Eq (and True for NotEq), the IntFlag default.
+            let marker_bits = lv.or(rv).unwrap_or(0);
+            let partner = if lv.is_some() {
+                rv.or_else(|| plain_int_of(right))
+            } else {
+                plain_int_of(left)
+            };
+            let eq = match partner {
+                Some(p) => marker_bits == p,
+                None => false,
+            };
+            return Ok(if op == CmpOp::Eq { eq } else { !eq });
+        }
+    }
     // Bound methods == by (__func__, __self__) (S-03-21; c024).
     if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
         // gh #309: NamedTuple == NamedTuple compares the <values> elementwise
@@ -9138,6 +9232,16 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
                 let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = at.set(
                     Value::Str(PyString::new("<int_value>")),
+                    Value::Int(ap_obj::Int::from_i64(combined)),
+                );
+                // gh #675 row 2: the composed marker carries the SAME
+                // shared-identity attribute the member markers carry
+                // (`<re_flag_value_{bits}>` = bits), so the Eq identity band
+                // below recognizes a composed flag equal to its member
+                // (`f = re.I|re.X; f == re.I|re.X` value-True) and the int
+                // coercion band has one value face to decode.
+                let _ = at.set(
+                    Value::Str(PyString::new(format!("<re_flag_value_{combined}>"))),
                     Value::Int(ap_obj::Int::from_i64(combined)),
                 );
             }
@@ -16272,7 +16376,104 @@ fn call_value_inner_impl(
                                 // recursion (hash(any_plain_instance) wedged).
                                 // The marker's semantics ARE the identity
                                 // hash — compute it directly (never -1).
+                                // gh #635: EXCEPT the builtin-payload families,
+                                // whose CPython tp_hash is the PAYLOAD hash —
+                                // the object-virtual marker is inherited by
+                                // str/bytes-subclass instances (the synthesized
+                                // bases carry no __hash__ row, so the MRO walk
+                                // lands here) and an identity hash broke every
+                                // plain-equal-key dict lookup (classx9's
+                                // `d.get("k")` after `d[S("k")] = 1`).
+                                // CPython: hash(S("k")) == hash("k") because
+                                // str.__hash__ IS tp_hash over the wrapped
+                                // text. A USER __hash__ override never reaches
+                                // this arm (user_hash_pub's `Some((f, _))`
+                                // branch calls it directly) — the gh #638
+                                // override dispatch is untouched. The payload
+                                // reads run under a RELEASED attrs guard (the
+                                // gh #646 discipline — the probe `.get()`s may
+                                // re-lock this instance's attrs through the
+                                // generic replay).
+                                if let Value::Obj(io) = &subject {
+                                    if io.kind == ap_obj::ObjKind::UserInstance {
+                                        // gh #675 follow-up: a bytearray-DERIVED
+                                        // instance lands here too — the
+                                        // synthesized bytearray base carries the
+                                        // SAME __object_virtual_hash__ marker row
+                                        // (classes.rs gh #635 seed), but CPython's
+                                        // bytearray.__hash__ is NONE (a mutable
+                                        // buffer is unhashable; hash(BA(b'a'))
+                                        // raises "unhashable type: 'BA'" with the
+                                        // subclass name). The __ap_bytes__
+                                        // payload probe below would answer the
+                                        // bytes hash (bytearray-derived instances
+                                        // park their buffer under the same marker
+                                        // the len/eq/iter faces read) — so gate
+                                        // the payload arms on NOT bytearray-
+                                        // derived. An explicit `__hash__ = None`
+                                        // (or a user __hash__ def) on the subclass
+                                        // never reaches this arm (user_hash_pub's
+                                        // None-row / override branches answer
+                                        // first); this gate only re-faces the
+                                        // INHERITED virtual marker for the
+                                        // bytearray family.
+                                        let ba_derived = {
+                                            let mro = io
+                                                .class_ref
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            mro.as_ref()
+                                                .map(|t| {
+                                                    t.mro
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .iter()
+                                                        .any(|m| m.name == "bytearray")
+                                                })
+                                                .unwrap_or(false)
+                                        };
+                                        if ba_derived {
+                                            let tname = io
+                                                .class_ref
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_ref()
+                                                .map(|t| t.name.clone())
+                                                .unwrap_or_else(|| "bytearray".to_string());
+                                            return Err(raise(
+                                                "TypeError",
+                                                format!("unhashable type: '{}'", tname),
+                                            ));
+                                        }
+                                        let attrs = {
+                                            let a =
+                                                io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                            a.clone()
+                                        }; // attrs guard released here
+                                        if let Some(ap_obj::Value::Str(s)) =
+                                            attrs.get(&Value::Str(PyString::new("__ap_str__")))
+                                        {
+                                            return Ok(Value::Int(ap_obj::Int::from_i64(
+                                                s.py_hash(),
+                                            )));
+                                        }
+                                        if let Some(ap_obj::Value::Bytes(b)) =
+                                            attrs.get(&Value::Str(PyString::new("__ap_bytes__")))
+                                        {
+                                            return Ok(Value::Int(ap_obj::Int::from_i64(
+                                                ap_obj::hash::hash_bytes(b.as_ref()),
+                                            )));
+                                        }
+                                    }
+                                }
+                                // gh #635: the 02.08 unwrap above can hand us a
+                                // PLAIN Str subject (an enum member's _value_);
+                                // its CPython face is str.__hash__ = the
+                                // payload hash, NOT an address — hash(SC.A)
+                                // == hash("a") is the very contract the
+                                // unwrap serves.
                                 let h = match &subject {
+                                    Value::Str(s) => s.py_hash(),
                                     Value::Obj(so) => ap_obj::value::addr_of(so) as i64,
                                     other => ap_obj::value::addr_of_value(other) as i64,
                                 };
@@ -17344,6 +17545,34 @@ fn call_value_inner_impl(
                         }
                         return Ok(Value::Obj(inst));
                     }
+                    // gh #675 row 2: the RegexFlag ctor face — CPython's
+                    // IntFlag metaclass __call__ coerces the value arg to the
+                    // member/composite marker (re.RegexFlag(2) IS
+                    // re.IGNORECASE; RegexFlag(66) reprs the composite).
+                    if o.name == "RegexFlag" {
+                        let bits = match args.first() {
+                            Some(Value::Int(n)) => n.to_i64(),
+                            Some(Value::Bool(b)) => Some(*b as i64),
+                            Some(Value::Obj(m)) if m.kind == ap_obj::ObjKind::Opaque => m
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("<int_value>")))
+                                .and_then(|iv| match iv {
+                                    Value::Int(n) => n.to_i64(),
+                                    _ => None,
+                                }),
+                            _ => None,
+                        };
+                        if let Some(bits) = bits {
+                            // Compose through the same shared identity the
+                            // | arm uses: `RegexFlag(2)` == `re.IGNORECASE`
+                            // (the compose arm's value-equality face applies;
+                            // the ctor result of a SINGLE named bit reuses the
+                            // canonical member marker so `is` holds too).
+                            return Ok(crate::builtins_modules::re_flag_from_bits(interp, bits));
+                        }
+                    }
                     call_type_ctor(interp, &o.name, args, kwargs)
                 }
                 ap_obj::ObjKind::UserClass => {
@@ -17369,8 +17598,58 @@ fn call_value_inner_impl(
                         let bm = ap_obj::PyObject::with_self(
                             ap_obj::ObjKind::BoundMethod,
                             "method",
-                            recv,
+                            recv.clone(),
                         );
+                        // gh #222 face B: types.MethodType(fn, obj) mints the
+                        // BoundMethod with a method_owner so the BoundMethod
+                        // CALL arm stages the zero-arg-super ctx (defining
+                        // class = fn's __class__-cell class when derivable,
+                        // else the receiver's class). CPython: MethodType
+                        // carries __func__ whose zero-arg super() resolves via
+                        // the __class__ cell — the cache-wrapper chain
+                        // (functools._lru_cache_wrapper over the bound
+                        // method, importlib.metadata._functools.method_cache)
+                        // rides this mint, and without an owner the call arm
+                        // skipped set_pending_super and super() inside the
+                        // wrapped body died "super(): no arguments"
+                        // (FoldedCase.lower at importlib/metadata/_adapters.py
+                        // import time, 4 gh222 rows red).
+                        let owner = (|| {
+                            if let Value::Obj(fo) = &func {
+                                if fo.kind == ap_obj::ObjKind::Function {
+                                    // Prefer the class the function was
+                                    // defined in (qualname root), looked up
+                                    // against the RECEIVER's MRO — the
+                                    // __class__ cell semantics (method_cache
+                                    // re-binds the unbound function; the
+                                    // receiver carries the defining class in
+                                    // its MRO).
+                                    let qroot = fo
+                                        .repr_qualname_pub()
+                                        .split('.')
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if let Some(ct) = crate::classes::class_of_value(interp, &recv)
+                                    {
+                                        let mro = ct
+                                            .mro
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone();
+                                        for m in &mro {
+                                            if qroot.is_empty() || m.name == qroot {
+                                                return Some(m.clone());
+                                            }
+                                        }
+                                        return mro.first().cloned();
+                                    }
+                                }
+                            }
+                            crate::classes::class_of_value(interp, &recv)
+                        })();
+                        *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                            owner.map(|t| std::sync::Arc::downgrade(&t));
                         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(func);
                         return Ok(Value::Obj(bm));
                     }
@@ -20155,7 +20434,35 @@ fn call_type_ctor(
     if name == "method" {
         let func = args.first().cloned().unwrap_or(Value::None);
         let recv = args.get(1).cloned().unwrap_or(Value::None);
-        let bm = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, "method", recv);
+        let bm = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, "method", recv.clone());
+        // gh #222 face B: same method_owner staging as the UserClass-shape
+        // arm above (the interned "method" Type CALLS here; both ctor faces
+        // must mint an owner or zero-arg super() inside the wrapped body
+        // dies "super(): no arguments").
+        let owner = (|| {
+            if let Value::Obj(fo) = &func {
+                if fo.kind == ap_obj::ObjKind::Function {
+                    let qroot = fo
+                        .repr_qualname_pub()
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(ct) = crate::classes::class_of_value(interp, &recv) {
+                        let mro = ct.mro.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        for m in &mro {
+                            if qroot.is_empty() || m.name == qroot {
+                                return Some(m.clone());
+                            }
+                        }
+                        return mro.first().cloned();
+                    }
+                }
+            }
+            crate::classes::class_of_value(interp, &recv)
+        })();
+        *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+            owner.map(|t| std::sync::Arc::downgrade(&t));
         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(func);
         return Ok(Value::Obj(bm));
     }
@@ -26731,6 +27038,40 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
             format!("unhashable type: '{}'", subj_name),
         ))));
     }
+    // gh #675 follow-up: a bytearray-DERIVED instance resolves its inherited
+    // __hash__ to the __object_virtual_hash__ marker (the synthesized
+    // bytearray base carries the marker row, classes.rs gh #635 seed), but
+    // CPython's bytearray.__hash__ is NONE — a mutable buffer is unhashable,
+    // and BOTH container faces (hash(), dict/set keying via the py_hash hook,
+    // and the set-display precheck) consult this tristate. Without this gate
+    // the marker's __ap_bytes__ payload probe answered the bytes hash
+    // (bytearray-derived instances park their buffer under the same marker
+    // the len/eq/iter faces read): hash(BA(b'a')) returned a number and
+    // d[ba] = 1 stored instead of raising "unhashable type: 'BA'". An
+    // explicit `__hash__ = None` or a user `__hash__` def on the subclass
+    // owns the row and answers in the branches below, untouched.
+    if hash_owner_is_object {
+        if let Value::Obj(o) = v {
+            let ba_derived = {
+                let t = o.class_ref.read().unwrap_or_else(|p| p.into_inner());
+                t.as_ref()
+                    .map(|t| {
+                        t.mro
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .iter()
+                            .any(|m| m.name == "bytearray")
+                    })
+                    .unwrap_or(false)
+            };
+            if ba_derived {
+                return Some(Err(Flow::Raise(ExceptionValue::msg(
+                    "TypeError",
+                    format!("unhashable type: '{}'", subj_name),
+                ))));
+            }
+        }
+    }
     match hash_row {
         Some((Value::None, owner)) if owner.name != "object" => Some(Err(Flow::Raise(
             ExceptionValue::msg("TypeError", format!("unhashable type: '{}'", subj_name)),
@@ -26786,9 +27127,11 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
                 std::slice::from_ref(v),
                 &[],
             ) {
-                // gh #635: this arm's callable is the __object_virtual_hash__
-                // marker (object.__hash__/Enum.__hash__ are always the
-                // native marker here) — a NATIVE hash face whose Int answer
+                // gh #635: this arm's callable may BE the __object_virtual_hash__
+                // marker (a str/bytes-subclass instance resolves its inherited
+                // __hash__ to it through the MRO; object.__hash__/Enum.__hash__
+                // are always the native marker here) — a NATIVE hash face whose
+                // Int answer
                 // is ALREADY a Py_hash_t (ops::hash of the subject, or the
                 // enum payload hash). Returning it through hash_public_int
                 // re-hashed the hash: a str-subclass instance (S(str))
@@ -26826,14 +27169,59 @@ pub fn user_hash_pub(interp: &Arc<Interpreter>, v: &Value) -> Option<Result<i64,
                 Err(e) => Some(Err(e)),
             }
         }
-        Some((f, _)) => match call_value(
+        Some((f, owner)) => match call_value(
             interp,
             &module_frame_pub(),
             &f,
             std::slice::from_ref(v),
             &[],
         ) {
-            Ok(Value::Int(n)) => Some(Ok(crate::hash_public_int(&n))),
+            // gh #635: a callable inherited from a BUILTIN BASE (the
+            // synthesized str/bytes/int base carries no __hash__ row, so
+            // the MRO walk resolves the OBJECT virtual marker with the
+            // BASE as owner... no — the marker carries owner "object";
+            // this arm fires for marker fns owned by OTHER builtin
+            // families and for Enum's payload face) may itself BE the
+            // native tp_hash face answering an ALREADY-FINAL Py_hash_t.
+            // Detect the marker callable and pass its answer through
+            // verbatim (-1 -> -2 only): re-folding through hash_public_int
+            // 2^61-1-moduloed the payload hash into a DIFFERENT slot than
+            // every store path probes (t = T(str) with __hash__ delegating
+            // str.__hash__ got hash(t) == fold(hash("t")) != hash("t") —
+            // the classx9 d[plain-key] miss). A USER Python __hash__ (a
+            // def, not a BuiltinFn marker) keeps the CPython fold below.
+            Ok(Value::Int(n))
+                if matches!(&f, Value::Obj(fo)
+                    if fo.kind == ap_obj::ObjKind::BuiltinFn
+                        && fo.name.starts_with("__object_virtual_")) =>
+            {
+                Some(Ok(match n.to_i64() {
+                    Some(x) if x == -1 => -2,
+                    Some(x) => x,
+                    None => crate::hash_public_int(&n),
+                }))
+            }
+            // gh #635 (CPython _PyLong_AsPyHashT rule, probed 3.14.7): a USER
+            // __hash__ return that FITS i64 passes VERBATIM (-1 -> -2 only);
+            // only a non-i64 bigint takes the 2^61-1 modulo wrap. The old
+            // hash_public_int folded EVERY return: a str-subclass whose
+            // __hash__ delegates str.__hash__ returned the already-final
+            // payload hash (which may exceed 2^61-1 as an i64) and the
+            // second fold answered fold(hash("t")) != hash("t") — the
+            // plain-equal-key dict miss (classx9 d3 rows).
+            Ok(Value::Int(n)) => {
+                let h = match n.to_i64() {
+                    Some(x) => {
+                        if x == -1 {
+                            -2
+                        } else {
+                            x
+                        }
+                    }
+                    None => crate::hash_public_int(&n),
+                };
+                Some(Ok(h))
+            }
             Ok(Value::Bool(b)) => Some(Ok(if b { 1 } else { 0 })),
             Ok(other) => Some(Err(raise(
                 "TypeError",
@@ -32306,6 +32694,75 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_tuple_iter__");
                         *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(Value::Obj(f));
                         return Ok(Some(Value::Obj(bm)));
+                    }
+                    // gh #222 face A: str/bytes-family method surface via
+                    // super() — the synthesized `str`/`bytes` base's dict is
+                    // EMPTY (methods live in native surfaces), so the scan
+                    // found no entry and fell through to object: super().lower()
+                    // in a str-subclass method died "'object' object has no
+                    // attribute 'lower'" (importlib.metadata._text.
+                    // FoldedCase.lower — the vendored _adapters.Message import
+                    // face, 4 gh222 rows red). CPython: super().lower() IS
+                    // str.__str__-family bound to the subject's string
+                    // payload; bind the BoundMethod over the payload the same
+                    // shape the INSTANCE attr arm (gh #508 user-instance
+                    // str-payload band) mints — the (Value::Str, name)
+                    // methods.rs/call_builtin_values dispatch answers it.
+                    if matches!(cls.name.as_str(), "str" | "bytes")
+                        && name != "__new__"
+                        && name != "__init__"
+                        && !name.starts_with("__")
+                    {
+                        let payload = if cls.name == "str" {
+                            crate::classes::str_derived_payload(&subject)
+                                .map(|s| Value::Str(PyString::new(s)))
+                        } else if let Value::Obj(so) = &subject {
+                            so.attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        } else {
+                            None
+                        };
+                        if let Some(recv) = payload {
+                            if crate::methods::call_method(
+                                interp,
+                                &Value::Str(ap_obj::PyString::new("x")),
+                                name,
+                                &[],
+                            )
+                            .is_some()
+                                || matches!(
+                                    name,
+                                    "join"
+                                        | "format"
+                                        | "partition"
+                                        | "rpartition"
+                                        | "encode"
+                                        | "decode"
+                                        | "split"
+                                        | "rsplit"
+                                        | "replace"
+                                        | "strip"
+                                        | "lstrip"
+                                        | "rstrip"
+                                        | "startswith"
+                                        | "endswith"
+                                        | "find"
+                                        | "rfind"
+                                        | "index"
+                                        | "rindex"
+                                        | "count"
+                                )
+                            {
+                                let m = ap_obj::PyObject::with_self(
+                                    ap_obj::ObjKind::BoundMethod,
+                                    name,
+                                    recv,
+                                );
+                                return Ok(Some(Value::Obj(m)));
+                            }
+                        }
                     }
                     // T1 (scrapy fix pass): virtual object.__setattr__ —
                     // typing.py's _BaseGenericAlias.__setattr__ calls

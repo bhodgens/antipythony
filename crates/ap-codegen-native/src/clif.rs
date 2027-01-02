@@ -3597,6 +3597,28 @@ impl Tier1Func {
     }
 }
 
+/// Thread-local last tier-1 decline reason (gh #675 CI follow-up). One
+/// compile call writes at most one decline; `take_last_tier1_decline`
+/// drains it. Same compile-thread discipline as the region snapshot
+/// carriage (set_region_snapshots): the writer and the diagnostic reader
+/// are the same thread by construction.
+thread_local! {
+    static LAST_TIER1_DECLINE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_tier1_decline(reason: String) {
+    LAST_TIER1_DECLINE.with(|c| *c.borrow_mut() = Some(reason));
+}
+
+/// Drain the last tier-1 decline reason recorded on this thread (an
+/// Ok(None) from compile_tier1). Diagnostic surface — the caller (a test
+/// pin or the tierup enqueue lane) reports it next to the no-install
+/// outcome so the cause is never a bare None again.
+pub fn take_last_tier1_decline() -> Option<String> {
+    LAST_TIER1_DECLINE.with(|c| c.borrow_mut().take())
+}
+
 /// Compile the tier-1 pair for `func`: cold twin (baseline) + typed fast
 /// path. Returns None when the CFG admits no typed region (caller runs the
 /// twin alone). Compile failure of the fast path degrades to twin-only
@@ -3628,6 +3650,28 @@ pub fn compile_tier1(
     };
     crate::region::clear_region_snapshots();
     if !crate::optimizing::has_typed_regions(&plan) {
+        // gh #675 CI follow-up: a silent Ok(None) made the linux-only
+        // `.expect("install")` panic undiagnosable (the OTHER four tests in
+        // the suite died on the poisoned SEAM_LOCK and masked the real
+        // signal — the tier1_iternext_fused CI run printed four PoisonError
+        // panics and zero plan evidence). Surface the decline reason on the
+        // same thread (one compile call = one decline slot) so a caller that
+        // wants to report the no-install outcome can name every boxed
+        // block's disqualifier + the region-finder outcome instead of a
+        // bare None. Read via `take_last_tier1_decline`; a subsequent
+        // compile overwrites it (thread-local, compile-thread discipline
+        // identical to set_region_snapshots).
+        let reason = plan
+            .boxed_blocks
+            .iter()
+            .map(|(b, why)| format!("b{b}:{why}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        record_tier1_decline(format!(
+            "no typed regions (blocks={} regions=0 boxed=[{}])",
+            func.blocks.len(),
+            reason
+        ));
         return Ok(None);
     }
     crate::optimizing::verify_region_terminators(func, &plan)?;
@@ -3898,6 +3942,52 @@ fn emit_fastpath_body(
 
     // ---- Region-entry guard chain ----
     fb.switch_to_block(guard_landing);
+    // gh #675 (PERF-R1 ghoist interplay): when the prefix admission
+    // passed the region past the hoist PROBE chain (the probe dominates
+    // the entry on every iteration but is OUTSIDE the region), the fast
+    // path re-validates the epoch HERE — the same pure check the probe
+    // block runs — before the first typed iteration. A stale check (a
+    // mid-loop global rebind through a dunder the body dispatched, or an
+    // un-armed site) hands off to the twin AT THE PROBE BLOCK: the twin
+    // re-runs probe → resolve (the exact host chain) → head, so the
+    // typed region never reads a hoist value the boxed route would have
+    // re-resolved. Shape-scoped: fires only when a single probe block
+    // (exactly one GhoistProbe, Branch fast-edge into the region entry)
+    // admits the entry — anything else keeps the historical layout.
+    {
+        let probe = ghoist_entry_probe_block(func, region.entry.0);
+        if let Some((pb, site, bit)) = probe {
+            let f = helpers["apjit_h_ghoist_probe"];
+            let a0 = fb.ins().iconst(types::I64, site as i64);
+            let a1 = fb
+                .ins()
+                .iconst(types::I64, (func.num_locals + bit.0) as i64);
+            fb.ins().call(f, &[ctx_ptr, a0, a1]);
+            let f = helpers["apjit_h_truthy_bit"];
+            let a1 = fb
+                .ins()
+                .iconst(types::I64, (func.num_locals + bit.0) as i64);
+            let call = fb.ins().call(f, &[ctx_ptr, a1]);
+            let bit_v = fb.inst_results(call)[0];
+            // stale (bit clear) → twin continuation at the probe block
+            // (probe re-runs, resolve on mismatch, head follows — exact).
+            let stale = fb.ins().icmp_imm_s(IntCC::Equal, bit_v, 0);
+            guard_or_cont(
+                fb,
+                // NOT bit → fail edge: brif takes the TRUE edge to the
+                // fail landing, so the condition is bit == 0.
+                stale,
+                tail,
+                ctx_ptr,
+                helpers,
+                pb,
+                &FlushCtx {
+                    slots: &[],
+                    homes: &resident_homes,
+                },
+            );
+        }
+    }
     // Dict-aware entry guards FIRST (the boxed-prefix lever): slots the
     // region reads as dict operands (Subscript/DictGet obj) — the smi
     // guard would sentinel on the first iteration and the region would
@@ -4013,6 +4103,21 @@ fn emit_fastpath_body(
     // seam wrote the temp slot write-through) keeps temp_slot. Pure
     // function of the cfg + the guard plan; fail-closed to the temp slot.
     let dict_obj_slot = |t: &TempId| -> i64 {
+        // gh #675 (PERF-R1 ghoist interplay): a hoist TEMP's defining
+        // producer is the GhoistResolve (the slow-path block) — the slot
+        // it names IS written by the resolve (and re-validated by the
+        // entry-chain probe re-run before the first typed iteration), so
+        // the seam reads the temp's own ctx slot exactly like a
+        // LoadGlobal-produced receiver.
+        for blk in &func.blocks {
+            for i in &blk.insts {
+                if let Inst::GhoistResolve(_, _, d) = i {
+                    if d.0 == t.0 {
+                        return temp_slot(*t);
+                    }
+                }
+            }
+        }
         for blk in &func.blocks {
             for i in &blk.insts {
                 if let Inst::LoadLocal(src, d) = i {
@@ -4775,6 +4880,25 @@ fn fused_pair_bit(_func: &Func, block: &crate::cfg::Block, dictget_dst: &TempId)
     None
 }
 
+/// gh #675 (PERF-R1 ghoist interplay): the hoist PROBE block admitting
+/// `entry`, when the shape is exactly the ghoist transform's mint — one
+/// block whose insts are exactly one `GhoistProbe(site, bit)` and whose
+/// Branch terminator's TRUE (fast) edge is the region entry. Returns
+/// (probe block id, probe site, probe bit temp). Any other shape → None
+/// (the entry re-validation stays off; the historical layout unchanged).
+fn ghoist_entry_probe_block(func: &Func, entry: u32) -> Option<(u32, u32, TempId)> {
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        if let [Inst::GhoistProbe(site, bit)] = blk.insts.as_slice() {
+            if let Some(Terminator::Branch(c, t, _)) = &blk.term {
+                if c.0 == bit.0 && t.0 == entry {
+                    return Some((bi as u32, *site, *bit));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Guard-or-tail (legacy shape, E == 0 entry-guard equivalent): branch on
 /// a failure bit to a landing that jumps the deopt tail. No longer used by
 /// the region body emitters (they take the continuation form below — a
@@ -5224,9 +5348,15 @@ fn emit_prefix_block(
 }
 
 /// The CLIF target of a prefix-block edge: into the region entry → the
-/// guard landing; into another prefix block → its home; anything else is
-/// a plan bug (the prefix is straight-line [0, E) with all edges internal
-/// or into E).
+/// guard landing; into another prefix block → its home; into a ghoist
+/// probe block admitting the entry (gh #675: the instrumentation
+/// pass-through — the prologue's Goto(probe) edge) → the guard landing
+/// TOO. The guard chain re-validates the probe's epoch (the
+/// gh-675 entry chain) and a stale check hands off to the twin AT the
+/// probe block, so the probe/resolve pair re-runs boxed-exact; the fast
+/// path itself never executes the probe block's CLIF home (it has none).
+/// Anything else is a plan bug (the prefix is straight-line [0, E) with
+/// all edges internal, into E, or into the admitting probe).
 fn prefix_edge_target(
     t: crate::cfg::BlockId,
     pctx: &PrefixEmitCtx<'_>,
@@ -5237,6 +5367,13 @@ fn prefix_edge_target(
     }
     if let Some(&h) = homes.get(&t.0) {
         return Ok(h);
+    }
+    if crate::region::is_ghoist_probe_block(pctx.func, t.0)
+        && ghoist_entry_probe_block(pctx.func, pctx.entry_block)
+            .map(|(pb, _, _)| pb == t.0)
+            .unwrap_or(false)
+    {
+        return Ok(pctx.guard_landing);
     }
     Err(CodegenError::Verify(format!(
         "prefix edge escapes [0, E) to block {} — plan bug",

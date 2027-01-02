@@ -660,7 +660,29 @@ pub unsafe extern "C" fn PyTuple_SetItem(o: PyObjPtr, i: isize, v: PyObjPtr) -> 
         // gh #100: the block face writes the REAL slot (macro parity) and
         // the payload Vec in lockstep. Slot fill below ob_size keeps the
         // old NULL-slot padding contract for plain mints.
+        //
+        // gh #681 C10 ARG-CHECK: CPython's PyTuple_SetItem refuses ANY
+        // tuple whose refcount exceeds 1 (tupleobject.c:123, the immortality
+        // of the shared shape — a Python-passed tuple arrives rc>1). The
+        // bridge's args_to_handle (ce_bridge.rs) mints EVERY args tuple —
+        // including the Python-passed tuple items PyArg_ParseTuple "O"
+        // hands to the C fn — through mint_pytuple_block (tagged
+        // "pytuple_block_pack"), so the block face here is BOTH the
+        // C-owned PyTuple_New/Pack mints AND the shared runtime mints.
+        // Distinguish by mint origin: the C-owned writes go through
+        // mint_layout_tuple ("pytuple_block" layout face, refcount 1 at
+        // mint, the sole-write-rights owner); the shared runtime mints
+        // ("pytuple_block_pack") raise SystemError tupleobject.c:123 and
+        // leave the tuple unchanged (the old face silently returned 0 with
+        // the content unchanged — the C10 probe's `None` + `(5, 6)` row).
         if crate::exports_pyfunc::is_pytuple_block(h) {
+            if crate::state::mint_origin_of(h as usize) == Some("pytuple_block_pack") {
+                err_set(
+                    "SystemError",
+                    "Objects/tupleobject.c:123: bad argument to internal function",
+                );
+                return -1;
+            }
             if i < 0 {
                 err_set("SystemError", "PyTuple_SetItem: negative index");
                 return -1;
